@@ -166,9 +166,11 @@ public actor NativeRelayHost {
             do {
                 conn.socket.resume()
                 try await sendOuter(OuterFrame(t: "register", tokenHash: tokenHash, name: "MoMo Agent", key: configuration.registrationKey), on: conn)
-                let deadline = Task { [weak self] in do { try await Task.sleep(for: .seconds(Self.handshakeTimeoutSeconds)) } catch { return }; await self?.abort(conn) }
-                let regMsg = try await conn.socket.receive()
-                deadline.cancel()
+                let regMsg: URLSessionWebSocketTask.Message = try await {
+                    let deadline = Task { [weak self] in do { try await Task.sleep(for: .seconds(Self.handshakeTimeoutSeconds)) } catch { return }; await self?.abort(conn) }
+                    defer { deadline.cancel() }
+                    return try await conn.socket.receive()
+                }()
                 guard case .string(let text) = regMsg,
                       let reg = try? JSONDecoder().decode(OuterFrame.self, from: Data(text.utf8)),
                       reg.t == "registered" else {
@@ -472,10 +474,19 @@ private final class LoopbackHTTPBridge: Sendable {
         private let lock = NSLock()
         private var entries: [Int: Entry] = [:]
 
-        func start(_ task: URLSessionDataTask, head: CheckedContinuation<Stream, Error>) {
+        func preRegister(_ task: URLSessionDataTask) {
             let id = task.taskIdentifier
-            lock.withLock { let e = Entry(task); e.head = head; entries[id] = e }
-            task.resume()
+            lock.withLock { entries[id] = Entry(task) }
+        }
+
+        func attachHeaderAndStart(_ task: URLSessionDataTask, head: CheckedContinuation<Stream, Error>) {
+            let id = task.taskIdentifier
+            let shouldStart = lock.withLock { () -> Bool in
+                guard let e = entries[id], !e.done else { return false }
+                e.head = head
+                return true
+            }
+            if shouldStart { task.resume() } else { task.cancel(); head.resume(throwing: CancellationError()) }
         }
 
         func next(_ id: Int) async throws -> Data? {
@@ -575,10 +586,11 @@ private final class LoopbackHTTPBridge: Sendable {
     func open(_ request: URLRequest) async throws -> Stream {
         try Task.checkCancellation()
         let task = session.dataTask(with: request), id = task.taskIdentifier, del = delegate
+        del.preRegister(task)
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { c in
-                if Task.isCancelled { task.cancel(); c.resume(throwing: CancellationError()) }
-                else { del.start(task, head: c) }
+                if Task.isCancelled { del.cancel(id); c.resume(throwing: CancellationError()) }
+                else { del.attachHeaderAndStart(task, head: c) }
             }
         } onCancel: { del.cancel(id) }
     }

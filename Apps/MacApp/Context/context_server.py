@@ -1243,9 +1243,10 @@ class ContextService:
             if job["run_id"]:
                 snapshot = self.request("/v1/runs/" + urllib.parse.quote(job["run_id"], safe=""))
             else:
-                prompt = admit_fn(job)
-                if prompt is None:
+                admitted = admit_fn(job)
+                if admitted is None:
                     return
+                prompt, job = admitted
                 snapshot = self.request("/v1/runs", {"input": prompt, "session_id": session}, job["id"])
                 where_extra = " AND state='pending'" if table == "jobs" else ""
                 store.db.execute(f"UPDATE {table} SET run_id=?,state='running',error=NULL WHERE id=?{where_extra}", (snapshot["run_id"], job["id"]))
@@ -1303,7 +1304,7 @@ class ContextService:
                     return None
             if time.time() >= deadline:
                 raise Conflict("Memory admission receipt expired; inspect the original run")
-            return transcript_ingestion.prompt(batch)
+            return transcript_ingestion.prompt(batch), j
 
         self._advance_durable_job(
             store, job, table="jobs", session_prefix="momo-transcript-", label="Memory task",
@@ -1312,8 +1313,6 @@ class ContextService:
         )
 
     def advance_review(self, store, job):
-        active_job = [job]
-
         def _admit(j):
             deadline = j["replay_before"]
             if j["first_attempt"] is None:
@@ -1327,19 +1326,19 @@ class ContextService:
                         return None
                     if json.loads(j["input"]).get("daily"):
                         j = daily_review.skip_superseded_in_transaction(store, j)
-                    active_job[0] = j
             if time.time() >= deadline:
                 raise Conflict("Memory review admission receipt expired; inspect the original run")
             from app_language import resolve_app_language
             app_lang = resolve_app_language(data_dir=self.data)
-            return (
+            prompt = (
                 daily_review.prompt(store, j, language=app_lang)
                 if json.loads(j["input"]).get("daily")
                 else memory_review.prompt(j, language=app_lang)
             )
+            return prompt, j
 
         self._advance_durable_job(
             store, job, table="memory_reviews", session_prefix="momo-review-", label="Memory review",
-            admit_fn=_admit, finish_fn=lambda _, receipt: memory_review.finish(store, active_job[0], receipt, memory_home(self.data)),
+            admit_fn=_admit, finish_fn=lambda j, receipt: memory_review.finish(store, j, receipt, memory_home(self.data)),
             check_running_timeout=False,
         )

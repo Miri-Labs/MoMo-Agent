@@ -51,6 +51,18 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual('connected', tunnel.state['state'])
             self.assertEqual('https://relay.example', tunnel.state['endpoint'])
             self.assertEqual(2, tunnel.state['reconnect_count'])
+            self.assertEqual(123.0, tunnel.state['connected_since'])
+            self.assertEqual(1, tunnel.state['active_rooms'])
+            # Non-connected states must clear connected_since; invalid/bool/negative counters must fall back safely.
+            tunnel.report({'state': 'reconnecting', 'reconnect_count': -5, 'active_rooms': True, 'connected_since': 999.0})
+            self.assertEqual('reconnecting', tunnel.state['state'])
+            self.assertEqual(2, tunnel.state['reconnect_count'])
+            self.assertEqual(0, tunnel.state['active_rooms'])
+            self.assertIsNone(tunnel.state['connected_since'])
+            tunnel.report({'state': 'connected', 'reconnect_count': 'bad', 'active_rooms': 'bad', 'connected_since': True})
+            self.assertEqual(2, tunnel.state['reconnect_count'])
+            self.assertEqual(0, tunnel.state['active_rooms'])
+            self.assertIsNone(tunnel.state['connected_since'])
             with self.assertRaises(ValueError):
                 tunnel.report({'state': 'bogus'})
 

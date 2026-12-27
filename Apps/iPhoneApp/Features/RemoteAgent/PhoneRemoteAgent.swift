@@ -63,7 +63,7 @@ final class PhoneRemoteAgent {
     @ObservationIgnored private let archive: ArchiveStore
     @ObservationIgnored private let deviceID: UUID
     @ObservationIgnored private let directory: URL
-    @ObservationIgnored private let voiceprintCacheWriter = VoiceprintCacheWriter()
+    @ObservationIgnored private let voiceprintCacheWriter = AtomicJSONDiskWriter()
     @ObservationIgnored private(set) var active = false
     @ObservationIgnored private var rt = Runtime()
     @ObservationIgnored private var relayTransport: RelayTransport? {
@@ -74,17 +74,6 @@ final class PhoneRemoteAgent {
     private var voiceprintCacheFile: URL { directory.appendingPathComponent("voiceprints-cache.json") }
     private static let relayWarmBackgroundThreshold: Duration = .seconds(8)
     private static let fileProtection: [FileAttributeKey: Any] = [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication]
-
-    private actor VoiceprintCacheWriter {
-        private var latestGeneration: UInt64 = 0
-        func write(_ profiles: [VoiceprintProfile], generation: UInt64, to url: URL) {
-            guard generation >= latestGeneration else { return }
-            latestGeneration = generation
-            if let encoded = try? JSONEncoder().encode(profiles) {
-                try? encoded.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-            }
-        }
-    }
 
     @ObservationIgnored private(set) lazy var connectionManager: PhoneMacConnectionManager = PhoneMacConnectionManager(
         canProbe: { [weak self] manual in
@@ -662,7 +651,7 @@ final class PhoneRemoteAgent {
     private func storeVoiceprintProfilesCache(_ profiles: [VoiceprintProfile]) {
         cachedVoiceprintProfiles = profiles; hasLoadedVoiceprintProfiles = true; rt.voiceprintCacheGeneration &+= 1
         let gen = rt.voiceprintCacheGeneration, url = voiceprintCacheFile, writer = voiceprintCacheWriter
-        Task.detached(priority: .utility) { await writer.write(profiles, generation: gen, to: url) }
+        Task.detached(priority: .utility) { try? await writer.write(profiles, generation: gen, to: url) }
     }
 
     private func refreshChatContent() {

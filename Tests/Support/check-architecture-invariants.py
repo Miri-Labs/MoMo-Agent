@@ -5257,7 +5257,8 @@ def main() -> int:
     socks_go = read("Vendor/TailscaleKit/momo_socks_bridge.go")
     check("netns.SetEnabled(false)" in proxy_go
           and "makePhysicalBoundDialer" not in proxy_go
-          and "autoDirectInFlight" in proxy_go
+          and "ttlSingleFlight" in proxy_go
+          and "autoDirectCache" in proxy_go
           and "momo_eval_pac_script" in proxy_go
           and "socksBridgeURL" in proxy_go
           and "func socksBridgeURL(" in socks_go,
@@ -5627,13 +5628,13 @@ def main() -> int:
     check("statusRefreshTask" in embedded_tailnet and "func pollStatusUntil(" in embedded_tailnet,
           "EmbeddedTailnet.swift: must single-flight refreshStatus and share one unified pollStatusUntil helper across readiness/login waits")
     check('"context-meta.json"' in phone_ctx_sync
-          and "private actor ContextDiskWriter" in phone_ctx_sync
-          and "private actor MemoryCacheWriter" in phone_ctx_sync,
+          and "diskWriter = AtomicJSONDiskWriter()" in phone_ctx_sync
+          and "memoryWriter = AtomicJSONDiskWriter()" in phone_ctx_sync,
           "PhoneContextSync.swift: must persist tiny metadata to context-meta.json and write multi-MB caches off MainActor")
     rec_summaries = read("Apps/iPhoneApp/Features/RemoteAgent/PhoneRecordingSummaries.swift")
     check("strippedLegacyWindow" in rec_summaries
           and "rawData.count > 256 * 1024" not in rec_summaries
-          and "private actor SummaryDiskWriter" in rec_summaries,
+          and "diskWriter = AtomicJSONDiskWriter()" in rec_summaries,
           "PhoneRecordingSummaries.swift: must only compact legacy terminal windows and write recording-summaries.json off MainActor")
     m_sub_failed = re.search(r"failed:\s*\{\s*\[weak self\] error in[\s\S]{0,1400}?recordConnectionFailure", remote_store)
     check(bool(m_sub_failed and "self.flushPendingPersistence()" not in m_sub_failed.group(0)),
@@ -5710,9 +5711,8 @@ def main() -> int:
           and _phone_notifications_open_restores_final_target(phone_notifications),
           "PhoneNotifications.swift: must relax settled foreground push polling to 300s and call restoreTarget() for kind == \"final\" taps too")
     check("private actor HealthDiskWriter" in health_sync_swift
-          and "private actor SourcesDiskWriter" in sources_sync_swift
-          and "private actor TelemetryDiskWriter" in sources_sync_swift
-          and "private actor VoiceprintCacheWriter" in phone_remote,
+          and sources_sync_swift.count("diskWriter = AtomicJSONDiskWriter()") >= 2
+          and "voiceprintCacheWriter = AtomicJSONDiskWriter()" in phone_remote,
           "PhoneHealthSync, PhoneSourcesSync & PhoneRemoteAgent: must encode and write JSON state caches off MainActor")
     check("private struct RemoteWatchBadgeHost: View" in phone_remote_view
           and "private struct PhoneTodayTabHost: View" in phone_root

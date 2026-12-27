@@ -1,6 +1,7 @@
 """Relay identity & status holder for macOS native `NativeRelayHost` (`--native-relay`)."""
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
@@ -47,6 +48,8 @@ class RelayTunnel:
 
     def report(self, body):
         """Accept live connection status reported by macOS `NativeRelayHost`."""
+        if not isinstance(body, dict):
+            raise ValueError('Invalid relay state')
         st = body.get('state')
         if st not in ('stopped', 'starting', 'connected', 'reconnecting', 'needs_setup'):
             raise ValueError('Invalid relay state')
@@ -54,11 +57,12 @@ class RelayTunnel:
         err = str(body.get('error') or '')[:500] or None
         rc = body.get('reconnect_count')
         rooms = body.get('active_rooms')
+        cs = body.get('connected_since')
         self.state.update(
             state=st,
             endpoint=ep,
             error=err,
-            reconnect_count=int(rc) if rc is not None else int(self.state.get('reconnect_count', 0)),
-            connected_since=body.get('connected_since'),
-            active_rooms=int(rooms) if rooms is not None else 0,
+            reconnect_count=rc if (isinstance(rc, int) and not isinstance(rc, bool) and rc >= 0) else int(self.state.get('reconnect_count', 0)),
+            connected_since=float(cs) if (st == 'connected' and isinstance(cs, (int, float)) and not isinstance(cs, bool) and math.isfinite(cs)) else None,
+            active_rooms=rooms if (isinstance(rooms, int) and not isinstance(rooms, bool) and rooms >= 0) else 0,
         )

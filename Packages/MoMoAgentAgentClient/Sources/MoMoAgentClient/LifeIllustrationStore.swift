@@ -250,7 +250,7 @@ public final class LifeIllustrationStore {
     private func checkCurrent(_ rev: Int) throws { try Task.checkCancellation(); guard self.revision == rev else { throw CancellationError() } }
 
     private func publish(_ snapshot: LifeIllustrationCache.Snapshot) {
-        let sorted = snapshot.items.values.sorted { $0.windowStart == $1.windowStart ? $0.id < $1.id : $0.windowStart > $1.windowStart }
+        let sorted = snapshot.items.values.sorted { $0.windowStart == $1.windowStart ? $0.id < $1.id : $0.windowStart < $1.windowStart }
         if cachedItems != sorted { cachedItems = sorted; cachedItemIDs = Set(sorted.map(\.id)) }
         rebuildReadyProjection()
     }

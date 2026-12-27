@@ -17,7 +17,7 @@ final class PhoneRecordingSummaries {
     @ObservationIgnored private let file: URL
     @ObservationIgnored private let expectedLibraryID: UUID
     @ObservationIgnored private let expectedConnection: AgentConnection
-    @ObservationIgnored private let diskWriter = SummaryDiskWriter()
+    @ObservationIgnored private let diskWriter = AtomicJSONDiskWriter()
     @ObservationIgnored private var persistGeneration: UInt64 = 0
     private var saved: State
     @ObservationIgnored private var hydrated = true
@@ -102,12 +102,6 @@ final class PhoneRecordingSummaries {
             byFingerprint = try c.decodeIfPresent([String: CachedFingerprintSummary].self, forKey: .byFingerprint) ?? [:]
             completedCursor = try c.decodeIfPresent(String.self, forKey: .completedCursor)
             completedWatermark = try c.decodeIfPresent(String.self, forKey: .completedWatermark)
-        }
-    }
-
-    private actor SummaryDiskWriter {
-        func write(_ state: State, to url: URL) throws {
-            try AtomicFileIO.writeProtected(try JSONEncoder().encode(state), to: url)
         }
     }
 

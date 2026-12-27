@@ -43,23 +43,18 @@ final class PhoneSourcesSync {
         var lastSyncedDigest: String? = nil
     }
     private struct State: Codable, Sendable { let workspaceID: UUID; var sources: [String: Preference] = [:] }
-    private actor SourcesDiskWriter {
-        private let writer = AtomicJSONDiskWriter()
-        func write(_ state: State, generation: UInt64, to url: URL) async throws {
-            try await writer.write(state, generation: generation, to: url)
-        }
-        func contentDigest(state: String, records: [PhoneSourceSnapshot.Record]) -> String {
-            struct Payload: Encodable { let state: String; let records: [PhoneSourceSnapshot.Record] }
-            let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
-            return SHA256.hash(data: (try? encoder.encode(Payload(state: state, records: records))) ?? Data()).map { String(format: "%02x", $0) }.joined()
-        }
+
+    nonisolated private static func contentDigest(state: String, records: [PhoneSourceSnapshot.Record]) -> String {
+        struct Payload: Encodable { let state: String; let records: [PhoneSourceSnapshot.Record] }
+        let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
+        return SHA256.hash(data: (try? encoder.encode(Payload(state: state, records: records))) ?? Data()).map { String(format: "%02x", $0) }.joined()
     }
 
     @ObservationIgnored private let file: URL
     @ObservationIgnored private let deviceID: UUID
     @ObservationIgnored private let client: AgentClient
     @ObservationIgnored private let reader: any PhoneSourcesReading
-    @ObservationIgnored private let diskWriter = SourcesDiskWriter()
+    @ObservationIgnored private let diskWriter = AtomicJSONDiskWriter()
     @ObservationIgnored private var writeGeneration: UInt64 = 0
     @ObservationIgnored private var polling: Task<Void, Never>?
     @ObservationIgnored private var coalescedChangeTask: Task<Void, Never>?
@@ -255,7 +250,7 @@ final class PhoneSourcesSync {
                     catch { status = "temporarily_unavailable" }
                 }
                 try Task.checkCancellation()
-                let digest = await diskWriter.contentDigest(state: status, records: records)
+                let digest = await Task.detached(priority: .utility) { [status, records] in Self.contentDigest(state: status, records: records) }.value
                 try Task.checkCancellation()
                 let existing = preference(kind)
                 if effectiveSkip, existing.pending == nil, existing.lastSynced != nil, existing.lastSyncedDigest == digest {
@@ -296,7 +291,7 @@ final class PhoneSourcesSync {
         let resolvedDigest: String?
         if let digest { resolvedDigest = digest }
         else if pending.state == "disabled" { resolvedDigest = nil }
-        else { resolvedDigest = await diskWriter.contentDigest(state: pending.state, records: pending.records) }
+        else { resolvedDigest = await Task.detached(priority: .utility) { Self.contentDigest(state: pending.state, records: pending.records) }.value }
         var next = preference(kind); next.pending = nil; next.lastSynced = Date()
         next.count = pending.records.count; next.availability = pending.state; next.lastSyncedDigest = resolvedDigest
         try await commit(next, kind)
@@ -321,18 +316,11 @@ final class PhoneDeviceTelemetrySync {
         var lastPhoneBatteryState: String?
         var lastWatchBatteryState: String?
     }
-    private actor TelemetryDiskWriter {
-        private let writer = AtomicJSONDiskWriter()
-        func write(_ state: State, generation: UInt64, to url: URL) async throws {
-            try await writer.write(state, generation: generation, to: url)
-        }
-    }
-
     @ObservationIgnored private let file: URL
     @ObservationIgnored private let directory: URL
     @ObservationIgnored private let deviceID: UUID
     @ObservationIgnored private let client: AgentClient
-    @ObservationIgnored private let diskWriter = TelemetryDiskWriter()
+    @ObservationIgnored private let diskWriter = AtomicJSONDiskWriter()
     @ObservationIgnored private var writeGeneration: UInt64 = 0
     @ObservationIgnored private var expectedLibraryID: UUID?
     @ObservationIgnored private var latestWatchStatus: WatchStatusObservation?

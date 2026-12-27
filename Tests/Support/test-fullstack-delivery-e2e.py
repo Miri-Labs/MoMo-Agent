@@ -304,8 +304,11 @@ func drainStream(_ stream: AgentByteStream) async throws -> Data {
         try await waitUntil("scenario 6 choice reply assistant message", timeout: .seconds(8)) {
             reloaded.messages.contains { $0.role == "assistant" && $0.content.contains("已按原计划执行") }
         }
+        let expectedLang = try client.authorizedURLRequest(path: ["v1", "capabilities"]).value(forHTTPHeaderField: "X-MoMo-Language") ?? ""
+        precondition(!expectedLang.isEmpty, "Missing X-MoMo-Language header on AgentClient")
         _ = try await ctlPost(ctlURL, "ctl/assert_feedback_and_lang", body: [
             "message_id": firstAssistant.id, "reaction": "thumbs_up", "card_key": "plan-card",
+            "expected_language": expectedLang,
         ])
         print("SCENARIO_6_OK msg=\(firstAssistant.id)"); fflush(stdout)
 
@@ -632,6 +635,7 @@ async def run_fullstack_e2e() -> None:
         async def ctl_assert_feedback_and_lang(req: web.Request) -> web.Response:
             body = await req.json()
             mid, reaction, card_key = str(body["message_id"]), str(body["reaction"]), str(body["card_key"])
+            expected_lang = str(body.get("expected_language") or "")
             rx = gateway.store.db.execute("SELECT reaction FROM chat_message_reactions WHERE message_id=?", (mid,)).fetchone()
             ch = gateway.store.db.execute(
                 "SELECT disposition, status FROM chat_choice_states WHERE message_id=? AND card_key=?", (mid, card_key)
@@ -642,8 +646,8 @@ async def run_fullstack_e2e() -> None:
                 return web.json_response({"error": f"reaction mismatch: {rx}"}, status=400)
             if not ch or ch[0] != "proceed" or ch[1] != "submitted":
                 return web.json_response({"error": f"choice mismatch: {tuple(ch) if ch else None}"}, status=400)
-            if lang_val not in ("zh-Hans", "en", "ja", "ko"):
-                return web.json_response({"error": f"language header not persisted: {lang_val!r}"}, status=400)
+            if not expected_lang or lang_val != expected_lang:
+                return web.json_response({"error": f"language header mismatch: got={lang_val!r} expected={expected_lang!r}"}, status=400)
             return web.json_response({"ok": True, "language": lang_val})
 
         async def ctl_revoke_device(_req: web.Request) -> web.Response:
@@ -671,6 +675,7 @@ async def run_fullstack_e2e() -> None:
         client_dir = tmp / "iPhoneClient"
         client_dir.mkdir()
 
+        driver_proc = None
         try:
             async with ClientSession() as probe_session:
                 async with asyncio.timeout(5):
@@ -702,7 +707,20 @@ async def run_fullstack_e2e() -> None:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
-            out_b, err_b = await asyncio.wait_for(driver_proc.communicate(), timeout=60)
+            driver_comm = asyncio.create_task(driver_proc.communicate())
+            done, _ = await asyncio.wait({driver_comm, responder_task}, timeout=60, return_when=asyncio.FIRST_COMPLETED)
+            if responder_task in done and not driver_comm.done():
+                driver_comm.cancel()
+                with suppress(asyncio.CancelledError):
+                    await driver_comm
+                exc = responder_task.exception() if not responder_task.cancelled() else RuntimeError("responder_task cancelled unexpectedly")
+                raise exc or RuntimeError("responder_task exited prematurely")
+            if driver_comm not in done:
+                driver_comm.cancel()
+                with suppress(asyncio.CancelledError):
+                    await driver_comm
+                raise TimeoutError("Fullstack E2E driver timed out after 60s")
+            out_b, err_b = driver_comm.result()
             out, err = out_b.decode(errors="replace"), err_b.decode(errors="replace")
             if driver_proc.returncode != 0:
                 raise RuntimeError(f"Fullstack E2E driver failed (rc={driver_proc.returncode}):\nSTDOUT:\n{out}\nSTDERR:\n{err}")
@@ -716,23 +734,44 @@ async def run_fullstack_e2e() -> None:
                 assert msg_count >= 9 and msg_count == distinct_ids, f"Unexpected message integrity: total={msg_count} distinct={distinct_ids}"
             print(f"PASS: Full-stack Swift <-> Go <-> Python E2E verified ({msg_count} messages, 7/7 scenarios)")
         finally:
+            if driver_proc is not None and driver_proc.returncode is None:
+                with suppress(ProcessLookupError):
+                    driver_proc.terminate()
+                with suppress(Exception):
+                    await asyncio.wait_for(driver_proc.wait(), timeout=5)
             responder_stop.set()
-            responder_task.cancel()
-            with suppress(asyncio.CancelledError):
+            if not responder_task.done():
+                responder_task.cancel()
+            responder_exc: BaseException | None = None
+            try:
                 await responder_task
-            await mac_proxy.stop()
-            await client_proxy.stop()
-            await ctl_runner.cleanup()
-            await access_runner.cleanup()
-            await access_service.tunnel.shutdown()
-            await access_session.close()
-            access_service.store.db.close()
-            await ctx_runner.cleanup()
-            await gw_runner.cleanup()
+            except asyncio.CancelledError:
+                pass
+            except BaseException as exc:
+                responder_exc = exc
+            for coro in (
+                mac_proxy.stop(),
+                client_proxy.stop(),
+                ctl_runner.cleanup(),
+                access_runner.cleanup(),
+                access_service.tunnel.shutdown(),
+                access_session.close(),
+                ctx_runner.cleanup(),
+                gw_runner.cleanup(),
+            ):
+                with suppress(Exception):
+                    await coro
+            for close_fn in (access_service.store.db.close, gateway.store.db.close, gateway.bridge.close):
+                with suppress(Exception):
+                    close_fn()
             if relay_proc.returncode is None:
-                relay_proc.terminate()
-                await relay_proc.wait()
+                with suppress(ProcessLookupError):
+                    relay_proc.terminate()
+                with suppress(Exception):
+                    await asyncio.wait_for(relay_proc.wait(), timeout=5)
             await asyncio.sleep(0.05)
+            if responder_exc is not None and sys.exc_info()[0] is None:
+                raise responder_exc
 
 
 if __name__ == "__main__":

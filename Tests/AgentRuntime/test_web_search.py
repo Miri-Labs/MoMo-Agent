@@ -243,6 +243,7 @@ class StandaloneWebSearchTests(unittest.TestCase):
         self.assertFalse(web_search.is_public_http_url("http://localhost:8000/"))
         self.assertFalse(web_search.is_public_http_url("https://foo.local/secret"))
         self.assertFalse(web_search.is_public_http_url("http://198.18.0.58/literal-fake-ip"))
+        self.assertFalse(web_search.is_public_http_url("http://100.64.0.1:8767/v1/capabilities"))
         self.assertFalse(web_search.is_public_http_url("file:///etc/passwd"))
 
         # Public domain resolving to TUN Fake-IP (198.18.0.0/15) is permitted for proxy users.

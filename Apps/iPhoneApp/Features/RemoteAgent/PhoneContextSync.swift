@@ -53,8 +53,8 @@ final class PhoneContextSync {
     @ObservationIgnored private let metaFile: URL
     @ObservationIgnored private let memoryFile: URL
     @ObservationIgnored private let memoryGraphFile: URL
-    @ObservationIgnored private let diskWriter = ContextDiskWriter()
-    @ObservationIgnored private let memoryWriter = MemoryCacheWriter()
+    @ObservationIgnored private let diskWriter = AtomicJSONDiskWriter()
+    @ObservationIgnored private let memoryWriter = AtomicJSONDiskWriter()
     @ObservationIgnored private let memoryGraphWriter = AtomicJSONDiskWriter()
     @ObservationIgnored private var memoryGraphHydrateTask: Task<Void, Never>?
     @ObservationIgnored private var memoryGraphTask: Task<Void, Never>?
@@ -125,17 +125,6 @@ final class PhoneContextSync {
     }
     private struct MemoryGraphCache: Codable, Sendable {
         let libraryID: UUID, instanceID: UUID, workspaceID: UUID, snapshot: MemoryGraphSnapshot
-    }
-    private actor ContextDiskWriter {
-        private let writer = AtomicJSONDiskWriter()
-        func write(_ state: State, generation: UInt64 = 0, to url: URL) async throws {
-            try await writer.write(state, generation: generation, to: url)
-        }
-    }
-    private actor MemoryCacheWriter {
-        func write(_ cache: MemoryCache, to url: URL) throws {
-            try AtomicFileIO.writeProtected(try JSONEncoder().encode(cache), to: url)
-        }
     }
 
     init(directory: URL, archive: ArchiveStore, deviceID: UUID, connection: AgentConnection, key: String,

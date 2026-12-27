@@ -6,11 +6,7 @@ public enum AtomicFileIO {
         if ensureDirectory {
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         }
-        #if os(iOS)
         try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-        #else
-        try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-        #endif
     }
 }
 
@@ -69,8 +65,9 @@ public final class CoalescedJSONWriter<Value: Encodable & Sendable>: @unchecked 
                     return s
                 }
                 guard let next else { return }
-                do { try self.writeEncoded(next.value, revision: next.rev); onResult(next.value, next.rev, nil) }
-                catch { self.stateLock.withLock { self.drainScheduled = false }; onResult(next.value, next.rev, error); return }
+                do {
+                    if try self.writeEncoded(next.value, revision: next.rev) { onResult(next.value, next.rev, nil) }
+                } catch { self.stateLock.withLock { self.drainScheduled = false }; onResult(next.value, next.rev, error); return }
             }
         }
     }
@@ -80,29 +77,32 @@ public final class CoalescedJSONWriter<Value: Encodable & Sendable>: @unchecked 
         try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
             ioQueue.async { [weak self] in
                 guard let self else { c.resume(); return }
-                do { try self.writeEncoded(value, revision: rev); c.resume() } catch { c.resume(throwing: error) }
+                do { _ = try self.writeEncoded(value, revision: rev); c.resume() } catch { c.resume(throwing: error) }
             }
         }
     }
 
-    public func writeSync(_ value: Value, revision rev: UInt64) throws { stage(value, revision: rev); try writeEncoded(value, revision: rev) }
+    public func writeSync(_ value: Value, revision rev: UInt64) throws { stage(value, revision: rev); _ = try writeEncoded(value, revision: rev) }
 
     public func flushStagedIfNeeded() throws {
         let pending: (value: Value, rev: UInt64)? = stateLock.withLock {
             guard !invalidated, let s = staged, s.rev > latestCommitted else { staged = nil; return nil }
             return s
         }
-        if let pending { try writeEncoded(pending.value, revision: pending.rev) }
+        if let pending { _ = try writeEncoded(pending.value, revision: pending.rev) }
     }
 
-    private func writeEncoded(_ value: Value, revision rev: UInt64) throws {
+    @discardableResult
+    private func writeEncoded(_ value: Value, revision rev: UInt64) throws -> Bool {
+        guard stateLock.withLock({ !invalidated && rev > latestCommitted }) else { return false }
         try preflight?()
-        try writeData(try JSONEncoder().encode(value), revision: rev)
+        return try writeData(try JSONEncoder().encode(value), revision: rev)
     }
 
-    public func writeData(_ data: Data, revision rev: UInt64) throws {
+    @discardableResult
+    public func writeData(_ data: Data, revision rev: UInt64) throws -> Bool {
         try ioLock.withLock {
-            guard stateLock.withLock({ !invalidated && rev > latestCommitted }) else { return }
+            guard stateLock.withLock({ !invalidated && rev > latestCommitted }) else { return false }
             try AtomicFileIO.writeProtected(data, to: file)
             stateLock.withLock {
                 if rev > latestCommitted { latestCommitted = rev }
@@ -111,6 +111,7 @@ public final class CoalescedJSONWriter<Value: Encodable & Sendable>: @unchecked 
                 writes += 1
                 #endif
             }
+            return true
         }
     }
 

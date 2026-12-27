@@ -109,14 +109,7 @@ class WebSearchError(RuntimeError):
 
 
 def _is_non_public_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    return (
-        ip.is_private
-        or ip.is_loopback
-        or ip.is_link_local
-        or ip.is_multicast
-        or ip.is_reserved
-        or ip.is_unspecified
-    )
+    return not (getattr(ip, "ipv4_mapped", None) or ip).is_global
 
 
 def is_public_http_url(url: str) -> bool:

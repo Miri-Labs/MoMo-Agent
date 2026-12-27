@@ -116,4 +116,68 @@ final class CoalescedJSONWriterTests: XCTestCase {
         let decoded2 = try JSONDecoder().decode(SamplePayload.self, from: Data(contentsOf: nested))
         XCTAssertEqual(decoded2, SamplePayload(rev: 11, text: "gen11"))
     }
+
+    func testBackgroundDrainRecoversAfterErrorAndPreflightSkippedWhenInvalidatedOrStale() async throws {
+        struct TransientError: Error {}
+        let file = try tempDir().appendingPathComponent("retry.json")
+        final class State: @unchecked Sendable {
+            private let lock = NSLock()
+            var fail = true, preflightCalls = 0
+            func check() throws { try lock.withLock { preflightCalls += 1; if fail { throw TransientError() } } }
+            func setFail(_ v: Bool) { lock.withLock { fail = v } }
+            func calls() -> Int { lock.withLock { preflightCalls } }
+        }
+        let state = State()
+        let writer = CoalescedJSONWriter<SamplePayload>(file: file, label: "test.coalesced.retry") { try state.check() }
+        writer.seedCommittedRevision(5)
+        // Stale revisions <= seeded 5 must never invoke preflight or write.
+        writer.stage(SamplePayload(rev: 4, text: "stale"), revision: 4)
+        try writer.writeSync(SamplePayload(rev: 5, text: "equal"), revision: 5)
+        XCTAssertEqual(state.calls(), 0)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+
+        // First background drain fails and resets drainScheduled so a retry succeeds.
+        writer.stage(SamplePayload(rev: 6, text: "attempt"), revision: 6)
+        let failExp = expectation(description: "first drain reports error")
+        writer.scheduleBackgroundDrain { _, rev, err in
+            XCTAssertEqual(rev, 6)
+            XCTAssertNotNil(err)
+            failExp.fulfill()
+        }
+        await fulfillment(of: [failExp], timeout: 3.0)
+
+        state.setFail(false)
+        let okExp = expectation(description: "second drain succeeds after error reset")
+        writer.scheduleBackgroundDrain { val, rev, err in
+            XCTAssertNil(err)
+            XCTAssertEqual(rev, 6)
+            XCTAssertEqual(val, SamplePayload(rev: 6, text: "attempt"))
+            okExp.fulfill()
+        }
+        await fulfillment(of: [okExp], timeout: 3.0)
+        XCTAssertEqual(try JSONDecoder().decode(SamplePayload.self, from: Data(contentsOf: file)).rev, 6)
+
+        // After invalidate(), preflight must never run again, nor should flush/drain/clear mutate disk.
+        let callsBeforeInvalidate = state.calls()
+        state.setFail(true)
+        writer.invalidate()
+        writer.stage(SamplePayload(rev: 9, text: "post-inv"), revision: 9)
+        try writer.writeSync(SamplePayload(rev: 10, text: "post-inv-sync"), revision: 10)
+        try writer.flushStagedIfNeeded()
+        writer.clearIfNotNewer(than: 100, sync: true)
+        XCTAssertEqual(state.calls(), callsBeforeInvalidate)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+    }
+
+    func testAsyncClearIfNotNewerDoesNotDeleteNewerWrite() async throws {
+        let file = try tempDir().appendingPathComponent("async-clear.json")
+        let writer = CoalescedJSONWriter<SamplePayload>(file: file, label: "test.coalesced.asyncclear")
+        try writer.writeSync(SamplePayload(rev: 1, text: "v1"), revision: 1)
+        writer.clearIfNotNewer(than: 1, sync: false)
+        try writer.writeSync(SamplePayload(rev: 2, text: "v2"), revision: 2)
+        // Wait for async clear closure on ioQueue to drain via writeOffMain barrier.
+        try await writer.writeOffMain(SamplePayload(rev: 3, text: "v3"), revision: 3)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+        XCTAssertEqual(try JSONDecoder().decode(SamplePayload.self, from: Data(contentsOf: file)).rev, 3)
+    }
 }
