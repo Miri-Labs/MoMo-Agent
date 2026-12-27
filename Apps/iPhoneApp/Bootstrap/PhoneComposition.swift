@@ -163,7 +163,6 @@ enum PhoneComposition {
             guard let tailnet = await remoteAgent?.tailnet else { throw CancellationError() }
             return try await tailnet.dial(host: host, port: port)
         }
-        earphone.onVoiceCallEnded = { [weak remoteAgent] in remoteAgent?.voiceCallEnded() }
         let automaticUpdateChecksEnabled: Bool
 #if DEBUG
         automaticUpdateChecksEnabled = (testConfiguration == nil)

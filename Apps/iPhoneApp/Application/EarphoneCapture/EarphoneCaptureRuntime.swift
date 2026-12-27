@@ -41,6 +41,7 @@ final class EarphoneCaptureRuntime {
     private(set) var savedSeconds: TimeInterval = 0
     private(set) var deliveryFailure: String?
     var isActive: Bool { sessionID != nil }
+    var isInVoiceCall: Bool { voiceCall != nil }
     @ObservationIgnored var onWillClaimAudioSession: (@MainActor () async -> Void)?
     @ObservationIgnored var onDelivered: (@MainActor ([UUID]) async -> Void)?
     @ObservationIgnored var onYieldShutdownForTesting: (@MainActor () async -> Void)?

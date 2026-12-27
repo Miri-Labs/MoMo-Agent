@@ -2128,4 +2128,37 @@ final class MacAudioTransferRobustnessTests: XCTestCase {
         await drainTask.value
         XCTAssertEqual(hits.value, 1, "Audio upload must resume promptly once chat outbox upload finishes")
     }
+
+    func testAudioWaitsForTheEndOfAVoiceConversation() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("MoMoVoiceHold-\(UUID())", isDirectory: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let device = UUID(), session = UUID()
+        let archive = try ArchiveStore(rootURL: root, receiverDeviceID: device)
+        _ = try await stagePCMChunk(in: archive, root: root, sessionID: session, seconds: 1, wallClock: Date())
+
+        var inConversation = true
+        let client = try makeStubClient { req, body in
+            guard req.url?.path.hasSuffix("/v1/audio/chunks") == true else { return (200, [:], Data("{\"items\":[]}".utf8)) }
+            let meta = Self.decodeMeta(from: req) ?? [:]
+            let receipt: [String: Any] = [
+                "accepted": true, "deduplicated": false, "chunk_id": (meta["chunk_id"] as? String ?? "").lowercased(),
+                "source_id": "\(meta["library_id"] ?? "")/\(meta["session_id"] ?? "")",
+                "sha256": Self.sha256Hex(body), "transcription_status": "pending",
+            ]
+            return (200, [:], try! JSONSerialization.data(withJSONObject: receipt))
+        }
+        let probe = MacSpeechStatusProbe(client: client)
+        let uploader = AudioUploadCoordinator(
+            archive: archive, deviceID: device, speechStatusProvider: { probe }, shouldHoldUploads: { inConversation })
+
+        await uploader.drainUploadQueue()
+        try await uploader.deliverInBackgroundPass()
+        XCTAssertEqual(uploader.uploadedCount, 0)
+        XCTAssertEqual(uploader.failedCount, 0, "Waiting is not a failure and starts no retry delay")
+        XCTAssertTrue(uploader.hasPendingWork)
+
+        inConversation = false
+        try await uploader.deliverInBackgroundPass()
+        XCTAssertEqual(uploader.uploadedCount, 1)
+    }
 }

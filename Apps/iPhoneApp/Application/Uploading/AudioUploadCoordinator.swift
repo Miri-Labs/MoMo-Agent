@@ -92,6 +92,8 @@ final class AudioUploadCoordinator {
     @ObservationIgnored private let onLinkFailure: @MainActor (Error) -> Void
     @ObservationIgnored private let onAuthenticationRequired: @MainActor (Error) -> Void
     @ObservationIgnored private let shouldYieldForPriorityTransfer: @MainActor () -> Bool
+    /// True during a voice conversation: transcribing new audio would slow the voice on the same Mac.
+    @ObservationIgnored private let shouldHoldUploads: @MainActor () -> Bool
     @ObservationIgnored private var uploadTask: Task<Error?, Never>?
     @ObservationIgnored private var uploadTaskToken = UUID()
     @ObservationIgnored private var syncTask: Task<Void, Never>?
@@ -125,7 +127,8 @@ final class AudioUploadCoordinator {
         onTranscriptsUpdated: @escaping @MainActor () async -> Void = {},
         onLinkFailure: @escaping @MainActor (Error) -> Void = { _ in },
         onAuthenticationRequired: @escaping @MainActor (Error) -> Void = { _ in },
-        shouldYieldForPriorityTransfer: @escaping @MainActor () -> Bool = { false }
+        shouldYieldForPriorityTransfer: @escaping @MainActor () -> Bool = { false },
+        shouldHoldUploads: @escaping @MainActor () -> Bool = { false }
     ) {
         self.archive = archive
         self.deviceID = deviceID
@@ -134,6 +137,7 @@ final class AudioUploadCoordinator {
         self.onLinkFailure = onLinkFailure
         self.onAuthenticationRequired = onAuthenticationRequired
         self.shouldYieldForPriorityTransfer = shouldYieldForPriorityTransfer
+        self.shouldHoldUploads = shouldHoldUploads
     }
 
     func notePendingUploadArrived() {
@@ -575,7 +579,9 @@ final class AudioUploadCoordinator {
 
     /// Yields audio bulk upload bandwidth while a higher-priority interactive chat attachment or
     /// message upload is actively transmitting, bounded to 20s per pause so audio never starves.
+    /// Returns true when the pass should stop; a held pass stops at once and is requested again later.
     private func waitForPriorityTransferYieldIfNeeded(deadline: ContinuousClock.Instant?) async -> Bool {
+        if shouldHoldUploads() { return true }
         guard shouldYieldForPriorityTransfer() else { return false }
         let maxYieldDeadline = ContinuousClock.now.advanced(by: .seconds(20))
         while !Task.isCancelled && shouldYieldForPriorityTransfer() {
@@ -598,7 +604,7 @@ final class AudioUploadCoordinator {
         backgroundDeadline: ContinuousClock.Instant? = nil
     ) async -> Error? {
         await refreshCounts()
-        guard uploadTaskToken == token, !Task.isCancelled else { return nil }
+        guard uploadTaskToken == token, !Task.isCancelled, !shouldHoldUploads() else { return nil }
         guard let client = speechStatusProvider()?.client else {
             if pendingCount > 0 || failedCount > 0 {
                 // During normal foreground startup/resume, wait quietly for `onConnectionConfirmed`

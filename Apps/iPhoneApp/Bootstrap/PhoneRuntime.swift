@@ -131,7 +131,8 @@ final class PhoneRuntime {
             },
             shouldYieldForPriorityTransfer: { [weak remoteAgent] in
                 remoteAgent?.store?.hasActiveOutboxUpload == true
-            }
+            },
+            shouldHoldUploads: { [weak earphone] in earphone?.isInVoiceCall == true }
         )
         refreshCallback = { [weak self] in
             guard let self else { return }
@@ -224,6 +225,11 @@ final class PhoneRuntime {
             for chunkID in chunkIDs { self.audioReceived(chunkID) }
             await self.archiveChanged()
         }
+        earphone?.onVoiceCallEnded = { [weak self] in
+            guard let self else { return }
+            self.deliverAudio()
+            self.remoteAgent.voiceCallEnded()
+        }
         receiver.onStatusFailure = { [weak self] message in self?.setStatusFailure(message) }
         receiver.onStatusChanged = { [weak self] in
             guard let self, !self.libraryPresentationDeferred else { return }
@@ -280,12 +286,17 @@ final class PhoneRuntime {
         transport.activate()
     }
 
-    private func archiveChanged() async {
+    private func deliverAudio() {
         if isForeground {
             uploader.requestUpload()
         } else {
+            // Single background grant owner: PhoneContextDelivery drives AudioUploadCoordinator.deliverInBackgroundPass().
             remoteAgent.contextDelivery.request()
         }
+    }
+
+    private func archiveChanged() async {
+        deliverAudio()
         if !libraryPresentationDeferred {
             await refresh(reconcileFiles: false, deferBurstProjection: true)
         }
@@ -293,12 +304,7 @@ final class PhoneRuntime {
 
     private func audioReceived(_ chunkID: UUID) {
         uploader.notePendingUploadArrived()
-        if isForeground {
-            uploader.requestUpload()
-        } else {
-            // Single background grant owner: PhoneContextDelivery drives AudioUploadCoordinator.deliverInBackgroundPass().
-            remoteAgent.contextDelivery.request()
-        }
+        deliverAudio()
         playback.requestWaveformPreparation(chunkID: chunkID, run: isForeground && !isChatTabActive)
     }
 
