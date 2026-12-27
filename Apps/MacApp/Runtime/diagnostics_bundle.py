@@ -338,49 +338,35 @@ def _read_network_timing_summary(data: Path) -> dict[str, Any] | None:
     if not isinstance(doc, dict):
         return None
 
-    allowed_scalar_keys = ("at", "category", "event", "stage", "lane", "http", "status", "durationMs", "method")
     raw_events = doc.get("requests") if isinstance(doc.get("requests"), list) else []
     entries: list[dict[str, Any]] = []
     for item in raw_events[-80:]:
-        if not isinstance(item, dict):
-            continue
-        clean: dict[str, Any] = {}
-        for k in allowed_scalar_keys:
-            if k in item and isinstance(item[k], (str, int, float, bool)):
-                clean[k] = redact_text(str(item[k]), max_len=120) if isinstance(item[k], str) else item[k]
-        if isinstance(item.get("statistics"), dict):
+        clean = _pick_fields(
+            item,
+            scalar_keys=("at", "category", "event", "stage", "lane", "http", "status", "durationMs", "method"),
+            scalar_max_len=120,
+        )
+        if isinstance(item, dict) and isinstance(item.get("statistics"), dict):
             stats = item["statistics"]
             clean["stats"] = {
                 sk: stats[sk]
                 for sk in (
-                    "outbound-rtp.frameWidth",
-                    "outbound-rtp.frameHeight",
-                    "outbound-rtp.framesPerSecond",
-                    "outbound-rtp.qualityLimitationReason",
-                    "pair.rttMs",
-                    "pair.localType",
-                    "pair.remoteType",
-                    "codec.mimeType",
+                    "outbound-rtp.frameWidth", "outbound-rtp.frameHeight", "outbound-rtp.framesPerSecond",
+                    "outbound-rtp.qualityLimitationReason", "pair.rttMs", "pair.localType", "pair.remoteType", "codec.mimeType",
                 )
                 if sk in stats
             }
         if clean:
             entries.append(clean)
 
-    allowed_detail_keys = ("lane", "count", "category", "ms", "route", "proxyMode", "primary", "routeChanged", "trigger", "candidate")
     raw_links = doc.get("link") if isinstance(doc.get("link"), list) else []
     links: list[dict[str, Any]] = []
     for item in raw_links[-48:]:
-        if not isinstance(item, dict):
-            continue
-        clean_link: dict[str, Any] = {}
-        for k in ("at", "stage", "outcome"):
-            if k in item and isinstance(item[k], (str, int, float)):
-                clean_link[k] = redact_text(str(item[k]), max_len=80) if isinstance(item[k], str) else item[k]
-        if isinstance(item.get("details"), dict):
+        clean_link = _pick_fields(item, scalar_keys=("at", "stage", "outcome"), scalar_max_len=80)
+        if isinstance(item, dict) and isinstance(item.get("details"), dict):
             det = {
                 dk: redact_text(str(item["details"][dk]), max_len=80)
-                for dk in allowed_detail_keys
+                for dk in ("lane", "count", "category", "ms", "route", "proxyMode", "primary", "routeChanged", "trigger", "candidate")
                 if dk in item["details"] and isinstance(item["details"][dk], (str, int, float, bool))
             }
             if det:
@@ -391,26 +377,15 @@ def _read_network_timing_summary(data: Path) -> dict[str, Any] | None:
     raw_routes = doc.get("routes") if isinstance(doc.get("routes"), list) else []
     routes: list[dict[str, Any]] = []
     for item in raw_routes[-24:]:
-        if not isinstance(item, dict):
-            continue
-        clean_route: dict[str, Any] = {}
-        for k in ("at", "backend", "scope"):
-            if k in item and isinstance(item[k], (str, int, float)):
-                clean_route[k] = redact_text(str(item[k]), max_len=40) if isinstance(item[k], str) else item[k]
-        if isinstance(item.get("health"), list):
+        clean_route = _pick_fields(item, scalar_keys=("at", "backend", "scope"), scalar_max_len=40)
+        if isinstance(item, dict) and isinstance(item.get("health"), list):
             clean_route["health"] = [redact_text(str(h), max_len=40) for h in item["health"][:8] if isinstance(h, str)]
-        if isinstance(item.get("peers"), list):
-            clean_peers: list[dict[str, str]] = []
-            for p in item["peers"][:8]:
-                if isinstance(p, dict):
-                    cp = {
-                        pk: redact_text(str(p[pk]), max_len=32)
-                        for pk in ("route", "online", "mapped")
-                        if pk in p and isinstance(p[pk], str)
-                    }
-                    if cp:
-                        clean_peers.append(cp)
-            clean_route["peers"] = clean_peers
+        if isinstance(item, dict) and isinstance(item.get("peers"), list):
+            clean_route["peers"] = [
+                cp
+                for p in item["peers"][:8]
+                if (cp := _pick_fields(p, str_limits=(("route", 32), ("online", 32), ("mapped", 32))))
+            ]
         if clean_route:
             routes.append(clean_route)
 
@@ -445,75 +420,86 @@ def _select_newest_records(items: list[Any], *, limit: int, time_keys: tuple[str
     return [pair[1] for pair in indexed[:limit]]
 
 
+def _pick_fields(
+    raw: Any,
+    *,
+    int_keys: tuple[str, ...] = (),
+    nonneg_int_keys: tuple[str, ...] = (),
+    str_limits: tuple[tuple[str, int], ...] = (),
+    scalar_keys: tuple[str, ...] = (),
+    scalar_max_len: int = 80,
+    redact_path: bool = False,
+) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, Any] = {}
+    for k in int_keys:
+        v = raw.get(k)
+        if isinstance(v, int) and not isinstance(v, bool):
+            out[k] = v
+    for k in nonneg_int_keys:
+        v = raw.get(k)
+        if isinstance(v, int) and not isinstance(v, bool) and v >= 0:
+            out[k] = v
+    for k, lim in str_limits:
+        v = raw.get(k)
+        if isinstance(v, str) and (s := v.strip()):
+            cleaned = redact_text(s, max_len=lim)
+            out[k] = redact_paths(cleaned) if redact_path else cleaned
+    for k in scalar_keys:
+        v = raw.get(k)
+        if isinstance(v, (str, int, float, bool)):
+            out[k] = redact_text(str(v), max_len=scalar_max_len) if isinstance(v, str) else v
+    return out
+
+
 def _sanitize_orchestrator_error(raw: Any) -> dict[str, Any] | None:
     if not isinstance(raw, dict):
         return None
-    out: dict[str, Any] = {}
-    for key in ("turn", "seq", "status"):
-        val = raw.get(key)
-        if isinstance(val, int) and not isinstance(val, bool):
-            out[key] = val
-    for key, max_len in (("at", 64), ("code", 80), ("provider", 80), ("message", 200)):
-        val = raw.get(key)
-        if isinstance(val, str) and val.strip():
-            out[key] = redact_paths(redact_text(val.strip(), max_len=max_len))
-    raw_triggers = raw.get("triggerIds")
-    if isinstance(raw_triggers, list):
-        out["trigger_count"] = len(raw_triggers)
+    out = _pick_fields(
+        raw,
+        int_keys=("turn", "seq", "status"),
+        str_limits=(("at", 64), ("code", 80), ("provider", 80), ("message", 200)),
+        redact_path=True,
+    )
+    if isinstance(raw.get("triggerIds"), list):
+        out["trigger_count"] = len(raw["triggerIds"])
     return out or None
 
 
 def _sanitize_master_session(raw: Any) -> dict[str, Any] | None:
     if not isinstance(raw, dict):
         return None
-    out: dict[str, Any] = {}
+    out = _pick_fields(
+        raw,
+        int_keys=(
+            "inboxPending", "eventCount", "sizeBytes", "estimatedTokens",
+            "contextWindow", "consecutiveMaxTokensTurns", "compactionFailures",
+        ),
+    )
     for key in ("status", "lastTurnEndReason"):
-        val = raw.get(key)
-        if isinstance(val, str) and val.strip():
-            out[key] = val.strip()[:40]
-    for key in (
-        "inboxPending",
-        "eventCount",
-        "sizeBytes",
-        "estimatedTokens",
-        "contextWindow",
-        "consecutiveMaxTokensTurns",
-        "compactionFailures",
-    ):
-        val = raw.get(key)
-        if isinstance(val, int) and not isinstance(val, bool):
-            out[key] = val
-    raw_events = raw.get("recentEvents")
-    if isinstance(raw_events, list):
-        events: list[dict[str, Any]] = []
-        for item in raw_events[-12:]:
-            if not isinstance(item, dict):
-                continue
-            clean_ev: dict[str, Any] = {}
-            for k in ("seq", "status", "retry", "inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens", "toolCalls"):
-                v = item.get(k)
-                if isinstance(v, int) and not isinstance(v, bool):
-                    clean_ev[k] = v
-            for k, lim in (("at", 64), ("type", 40), ("kind", 40), ("code", 64), ("provider", 64)):
-                v = item.get(k)
-                if isinstance(v, str) and v.strip():
-                    clean_ev[k] = redact_text(v.strip(), max_len=lim)
-            if clean_ev:
-                events.append(clean_ev)
+        if isinstance(raw.get(key), str) and raw[key].strip():
+            out[key] = raw[key].strip()[:40]
+    if isinstance(raw.get("recentEvents"), list):
+        events = [
+            ev
+            for item in raw["recentEvents"][-12:]
+            if (ev := _pick_fields(
+                item,
+                int_keys=("seq", "status", "retry", "inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens", "toolCalls"),
+                str_limits=(("at", 64), ("type", 40), ("kind", 40), ("code", 64), ("provider", 64)),
+            ))
+        ]
         out["recent_events"] = events
-    raw_usage = raw.get("sessionUsage")
-    if isinstance(raw_usage, dict):
-        clean_usage: dict[str, dict[str, int]] = {}
-        for role in ("master", "worker", "memory"):
-            bucket = raw_usage.get(role)
-            if isinstance(bucket, dict):
-                clean_bucket = {
-                    k: v
-                    for k in ("calls", "inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens", "totalTokens")
-                    if isinstance((v := bucket.get(k)), int) and not isinstance(v, bool) and v >= 0
-                }
-                if clean_bucket:
-                    clean_usage[role] = clean_bucket
+    if isinstance(raw.get("sessionUsage"), dict):
+        clean_usage = {
+            role: bucket
+            for role in ("master", "worker", "memory")
+            if (bucket := _pick_fields(
+                raw["sessionUsage"].get(role),
+                nonneg_int_keys=("calls", "inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens", "totalTokens"),
+            ))
+        }
         if clean_usage:
             out["session_usage"] = clean_usage
     return out or None
@@ -620,16 +606,11 @@ def _sanitize_dsh_snapshot(gateway_state: dict[str, Any] | None) -> dict[str, An
 
 
 def _sanitize_client_context(raw: dict[str, Any] | None) -> dict[str, str]:
-    if not isinstance(raw, dict):
-        return {}
-    out: dict[str, str] = {}
-    for key, limit in (("platform", 32), ("client_version", 32), ("client_build", 32), ("note", MAX_NOTE_CHARS)):
-        val = raw.get(key)
-        if isinstance(val, str):
-            cleaned = redact_paths(redact_text(val.strip(), max_len=limit))
-            if cleaned:
-                out[key] = cleaned
-    return out
+    return _pick_fields(
+        raw,
+        str_limits=(("platform", 32), ("client_version", 32), ("client_build", 32), ("note", MAX_NOTE_CHARS)),
+        redact_path=True,
+    )
 
 
 def build_diagnostics_summary(

@@ -108,6 +108,17 @@ class WebSearchError(RuntimeError):
 # ── SSRF & Public URL Guard ────────────────────────────────────────────────────
 
 
+def _is_non_public_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    return (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    )
+
+
 def is_public_http_url(url: str) -> bool:
     """Return True iff *url* is an http(s) URL resolving exclusively to public IPs.
 
@@ -122,9 +133,7 @@ def is_public_http_url(url: str) -> bool:
         parsed = urlparse(cleaned)
     except ValueError:
         return False
-    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
-        return False
-    if parsed.username or parsed.password:
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname or parsed.username or parsed.password:
         return False
     host = parsed.hostname.strip().lower().rstrip(".")
     if not host or host in ("localhost", "ip6-localhost", "ip6-loopback") or host.endswith(
@@ -136,14 +145,7 @@ def is_public_http_url(url: str) -> bool:
     try:
         lit = ipaddress.ip_address(host.strip("[]"))
         is_literal_ip = True
-        if (
-            lit.is_private
-            or lit.is_loopback
-            or lit.is_link_local
-            or lit.is_multicast
-            or lit.is_reserved
-            or lit.is_unspecified
-        ):
+        if _is_non_public_ip(lit):
             return False
     except ValueError:
         if "." not in host:
@@ -158,21 +160,13 @@ def is_public_http_url(url: str) -> bool:
         return False
 
     for info in infos:
-        addr = info[4][0]
         try:
-            ip = ipaddress.ip_address(addr)
+            ip = ipaddress.ip_address(info[4][0])
         except ValueError:
             return False
         if not is_literal_ip and isinstance(ip, ipaddress.IPv4Address) and ip in _TUN_FAKE_IP_NET:
             continue
-        if (
-            ip.is_private
-            or ip.is_loopback
-            or ip.is_link_local
-            or ip.is_multicast
-            or ip.is_reserved
-            or ip.is_unspecified
-        ):
+        if _is_non_public_ip(ip):
             return False
     return True
 
@@ -487,27 +481,43 @@ def _exa_extract(http_request: HttpRequestFn, urls: list[str], timeout: float) -
     return out
 
 
+def _http_json(
+    http_request: HttpRequestFn,
+    method: str,
+    url: str,
+    *,
+    label: str,
+    headers: Mapping[str, str] | None = None,
+    json_body: Any = None,
+    params: Mapping[str, Any] | None = None,
+    timeout: float = DEFAULT_TIMEOUT_SECONDS,
+) -> dict[str, Any]:
+    kwargs: dict[str, Any] = {"headers": headers, "timeout": timeout}
+    if json_body is not None:
+        kwargs["json_body"] = json_body
+    if params is not None:
+        kwargs["params"] = params
+    resp = http_request(method, url, **kwargs)
+    if resp.status_code >= 400:
+        raise WebSearchError(f"HTTP {resp.status_code}: {resp.text.strip()[:240]}")
+    try:
+        return json.loads(resp.text) or {}
+    except json.JSONDecodeError as exc:
+        raise WebSearchError(f"unexpected {label} payload: {exc}") from exc
+
+
 def _keenable_search(http_request: HttpRequestFn, query: str, limit: int, timeout: float) -> list[dict[str, Any]]:
-    resp = http_request(
+    data = _http_json(
+        http_request,
         "POST",
         f"{KEENABLE_API_URL}/v1/search/public",
+        label="Keenable",
         headers={"X-Keenable-Title": _USER_AGENT, "Content-Type": "application/json"},
         json_body={"query": query, "max_results": max(1, int(limit))},
         timeout=timeout,
     )
-    if resp.status_code >= 400:
-        raise WebSearchError(f"HTTP {resp.status_code}: {resp.text.strip()[:240]}")
-    try:
-        data = json.loads(resp.text) or {}
-    except json.JSONDecodeError as exc:
-        raise WebSearchError(f"unexpected Keenable payload: {exc}") from exc
     rows = [
-        _hit(
-            r.get("url") or "",
-            r.get("title") or "",
-            r.get("snippet") or r.get("description") or "",
-            idx + 1,
-        )
+        _hit(r.get("url") or "", r.get("title") or "", r.get("snippet") or r.get("description") or "", idx + 1)
         for idx, r in enumerate(data.get("results") or [])
         if isinstance(r, dict)
     ]
@@ -518,18 +528,17 @@ def _keenable_extract(http_request: HttpRequestFn, urls: list[str], timeout: flo
     out: list[dict[str, Any]] = []
     for u in urls:
         try:
-            resp = http_request(
+            data = _http_json(
+                http_request,
                 "GET",
                 f"{KEENABLE_API_URL}/v1/fetch/public",
+                label="Keenable extract",
                 headers={"X-Keenable-Title": _USER_AGENT},
                 params={"url": u},
                 timeout=timeout,
             )
-            if resp.status_code >= 400:
-                raise WebSearchError(f"HTTP {resp.status_code}: {resp.text.strip()[:240]}")
-            data = json.loads(resp.text) or {}
             out.append(_doc(data.get("url") or u, data.get("title") or "", data.get("content") or ""))
-        except (WebSearchError, json.JSONDecodeError) as exc:
+        except WebSearchError as exc:
             out.append(_doc(u, "", "", error=str(exc)))
     return out
 
@@ -537,27 +546,22 @@ def _keenable_extract(http_request: HttpRequestFn, urls: list[str], timeout: flo
 # ── Optional Keyed Providers (Tavily, Brave) ───────────────────────────────────
 
 
+def _tavily_headers(api_key: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json", "X-Client-Name": _USER_AGENT}
+
+
 def _tavily_search(
     http_request: HttpRequestFn, query: str, limit: int, api_key: str, base_url: str, timeout: float
 ) -> list[dict[str, Any]]:
-    endpoint = f"{(base_url or TAVILY_DEFAULT_BASE_URL).rstrip('/')}/search"
-    resp = http_request(
+    data = _http_json(
+        http_request,
         "POST",
-        endpoint,
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-            "X-Client-Name": _USER_AGENT,
-        },
+        f"{(base_url or TAVILY_DEFAULT_BASE_URL).rstrip('/')}/search",
+        label="Tavily",
+        headers=_tavily_headers(api_key),
         json_body={"query": query, "max_results": limit, "include_raw_content": False, "include_images": False},
         timeout=timeout,
     )
-    if resp.status_code >= 400:
-        raise WebSearchError(f"HTTP {resp.status_code}: {resp.text.strip()[:240]}")
-    try:
-        data = json.loads(resp.text) or {}
-    except json.JSONDecodeError as exc:
-        raise WebSearchError(f"unexpected Tavily payload: {exc}") from exc
     rows = [
         _hit(r.get("url") or "", r.get("title") or "", r.get("content") or "", idx + 1)
         for idx, r in enumerate(data.get("results") or [])
@@ -569,30 +573,18 @@ def _tavily_search(
 def _tavily_extract(
     http_request: HttpRequestFn, urls: list[str], api_key: str, base_url: str, timeout: float
 ) -> list[dict[str, Any]]:
-    endpoint = f"{(base_url or TAVILY_DEFAULT_BASE_URL).rstrip('/')}/extract"
-    resp = http_request(
+    data = _http_json(
+        http_request,
         "POST",
-        endpoint,
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-            "X-Client-Name": _USER_AGENT,
-        },
+        f"{(base_url or TAVILY_DEFAULT_BASE_URL).rstrip('/')}/extract",
+        label="Tavily extract",
+        headers=_tavily_headers(api_key),
         json_body={"urls": list(urls)},
         timeout=timeout,
     )
-    if resp.status_code >= 400:
-        raise WebSearchError(f"HTTP {resp.status_code}: {resp.text.strip()[:240]}")
-    try:
-        data = json.loads(resp.text) or {}
-    except json.JSONDecodeError as exc:
-        raise WebSearchError(f"unexpected Tavily extract payload: {exc}") from exc
     by_url: dict[str, dict[str, Any]] = {}
     for r in data.get("results") or []:
-        if not isinstance(r, dict):
-            continue
-        u = str(r.get("url") or "").strip()
-        if u:
+        if isinstance(r, dict) and (u := str(r.get("url") or "").strip()):
             by_url[u] = _doc(u, r.get("title") or "", str(r.get("raw_content") or r.get("content") or ""))
     return [by_url.get(u) or _doc(u, "", "", error="No content returned") for u in urls]
 
@@ -600,19 +592,15 @@ def _tavily_extract(
 def _brave_search(
     http_request: HttpRequestFn, query: str, limit: int, api_key: str, timeout: float
 ) -> list[dict[str, Any]]:
-    resp = http_request(
+    data = _http_json(
+        http_request,
         "GET",
         BRAVE_SEARCH_URL,
+        label="Brave",
         headers={"X-Subscription-Token": api_key, "Accept": "application/json"},
         params={"q": query, "count": max(1, min(int(limit), 20))},
         timeout=timeout,
     )
-    if resp.status_code >= 400:
-        raise WebSearchError(f"HTTP {resp.status_code}: {resp.text.strip()[:240]}")
-    try:
-        data = json.loads(resp.text) or {}
-    except json.JSONDecodeError as exc:
-        raise WebSearchError(f"unexpected Brave payload: {exc}") from exc
     raw_items = (data.get("web") or {}).get("results") or []
     rows = [
         _hit(r.get("url") or "", r.get("title") or "", r.get("description") or "", idx + 1)
@@ -626,6 +614,9 @@ def _brave_search(
 
 
 class _ReadableHTMLParser(HTMLParser):
+    _SKIP_TAGS = frozenset({"script", "style", "noscript", "svg", "template"})
+    _BLOCK_TAGS = frozenset({"p", "div", "section", "article", "li", "h1", "h2", "h3", "h4", "br", "tr"})
+
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self._skip_depth = 0
@@ -635,44 +626,20 @@ class _ReadableHTMLParser(HTMLParser):
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         lower = tag.lower()
-        if lower in ("script", "style", "noscript", "svg", "template"):
+        if lower in self._SKIP_TAGS:
             self._skip_depth += 1
         elif lower == "title":
             self._in_title = True
-        elif self._skip_depth == 0 and lower in (
-            "p",
-            "div",
-            "section",
-            "article",
-            "li",
-            "h1",
-            "h2",
-            "h3",
-            "h4",
-            "br",
-            "tr",
-        ):
+        elif self._skip_depth == 0 and lower in self._BLOCK_TAGS:
             self.chunks.append("\n")
 
     def handle_endtag(self, tag: str) -> None:
         lower = tag.lower()
-        if lower in ("script", "style", "noscript", "svg", "template") and self._skip_depth > 0:
+        if lower in self._SKIP_TAGS and self._skip_depth > 0:
             self._skip_depth -= 1
         elif lower == "title":
             self._in_title = False
-        elif self._skip_depth == 0 and lower in (
-            "p",
-            "div",
-            "section",
-            "article",
-            "li",
-            "h1",
-            "h2",
-            "h3",
-            "h4",
-            "br",
-            "tr",
-        ):
+        elif self._skip_depth == 0 and lower in self._BLOCK_TAGS:
             self.chunks.append("\n")
 
     def handle_data(self, data: str) -> None:
@@ -884,63 +851,28 @@ def host_web_search(
             return cached
 
     errors: list[str] = []
-
-    # 1. Optional keyed providers when the user explicitly supplies an API key.
-    tavily_key = _env_val(active_env, "TAVILY_API_KEY")
-    if tavily_key:
-        try:
-            rows = _tavily_search(
-                req, clean_query, clean_limit, tavily_key, _env_val(active_env, "TAVILY_BASE_URL"), timeout
-            )
-            if rows:
-                out = {"success": True, "data": {"web": rows, "provider": "tavily"}}
-                if cache_enabled:
-                    _cache_put(cache_key, out)
-                return out
-            errors.append("tavily: no results")
-        except WebSearchError as exc:
-            errors.append(f"tavily: {exc}")
-            log.warning("Tavily web search failed; failing over: %s", exc)
-
-    brave_key = _env_val(active_env, "BRAVE_SEARCH_API_KEY") or _env_val(active_env, "BRAVE_API_KEY")
-    if brave_key:
-        try:
-            rows = _brave_search(req, clean_query, clean_limit, brave_key, timeout)
-            if rows:
-                out = {"success": True, "data": {"web": rows, "provider": "brave"}}
-                if cache_enabled:
-                    _cache_put(cache_key, out)
-                return out
-            errors.append("brave: no results")
-        except WebSearchError as exc:
-            errors.append(f"brave: {exc}")
-            log.warning("Brave web search failed; failing over: %s", exc)
-
-    # 2. Zero-config keyless failover ring (Parallel, Exa, Keenable).
+    providers: list[tuple[str, Callable[[], list[dict[str, Any]]], bool]] = []
+    if tavily_key := _env_val(active_env, "TAVILY_API_KEY"):
+        tavily_base = _env_val(active_env, "TAVILY_BASE_URL")
+        providers.append(("tavily", lambda: _tavily_search(req, clean_query, clean_limit, tavily_key, tavily_base, timeout), True))
+    if brave_key := (_env_val(active_env, "BRAVE_SEARCH_API_KEY") or _env_val(active_env, "BRAVE_API_KEY")):
+        providers.append(("brave", lambda: _brave_search(req, clean_query, clean_limit, brave_key, timeout), True))
     for vendor in _next_ring_order():
+        providers.append((vendor, lambda v=vendor: _KEYLESS_SEARCHERS[v](req, clean_query, clean_limit, timeout), True))
+    providers.append(("duckduckgo-html", lambda: _duckduckgo_html_search(req, clean_query, clean_limit, timeout), False))
+
+    for name, fn, warn in providers:
         try:
-            rows = _KEYLESS_SEARCHERS[vendor](req, clean_query, clean_limit, timeout)
-            if rows:
-                out = {"success": True, "data": {"web": rows, "provider": vendor}}
+            if rows := fn():
+                out = {"success": True, "data": {"web": rows, "provider": name}}
                 if cache_enabled:
                     _cache_put(cache_key, out)
                 return out
-            errors.append(f"{vendor}: no results")
+            errors.append(f"{name}: no results")
         except WebSearchError as exc:
-            errors.append(f"{vendor}: {exc}")
-            log.warning("Keyless web search vendor %s failed; failing over: %s", vendor, exc)
-
-    # 3. Last-resort DuckDuckGo HTML fallback.
-    try:
-        rows = _duckduckgo_html_search(req, clean_query, clean_limit, timeout)
-        if rows:
-            out = {"success": True, "data": {"web": rows, "provider": "duckduckgo-html"}}
-            if cache_enabled:
-                _cache_put(cache_key, out)
-            return out
-        errors.append("duckduckgo-html: no results")
-    except WebSearchError as exc:
-        errors.append(f"duckduckgo-html: {exc}")
+            errors.append(f"{name}: {exc}")
+            if warn:
+                log.warning("Web search provider %s failed; failing over: %s", name, exc)
 
     summary = "; ".join(errors) if errors else "Web search unavailable"
     log.warning("Host web search exhausted all providers: %s", summary)
