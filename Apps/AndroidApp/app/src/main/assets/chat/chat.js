@@ -451,7 +451,7 @@
   function isActionTriggerEligiblePart(turn, part) {
     if (!isSettledAssistantPart(turn, part)) return false;
     if (latest?.chatFeedbackSupported !== false) return true;
-    return !isAndroidPlatform() && hasReplyableProse(part?.text || '');
+    return hasReplyableProse(part?.text || '');
   }
   function reactionLabel(rid) {
     return ({
@@ -528,7 +528,7 @@
   }
   function openReactionPopoverFor(messageID, row, wrap, turnNode, copyText) {
     const supportsFeedback = latest?.chatFeedbackSupported !== false;
-    const canShowReply = !isAndroidPlatform() && hasReplyableProse(copyText);
+    const canShowReply = hasReplyableProse(copyText);
     if (!messageID || !row || !wrap || (!supportsFeedback && !canShowReply)) return;
     closeReactionPopover();
     const currentReaction = resolvedReactionForMessageID(messageID);
@@ -1502,7 +1502,7 @@
         if (jumpMotion) {
           // Use the current bottom on every frame so streaming and viewport resizes
           // share the button's scroll instead of issuing a competing jump.
-          jumpMotion.start ??= now;
+          if (jumpMotion.start == null) jumpMotion.start = now;
           const progress = reduced || motionPreference.matches ? 1 : Math.min(1,(now - jumpMotion.start) / jumpMotion.duration);
           const eased = progress * progress * (3 - 2 * progress);
           top = jumpMotion.from + (top - jumpMotion.from) * eased;

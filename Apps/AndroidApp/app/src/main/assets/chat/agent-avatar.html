@@ -33,13 +33,37 @@ function cancelGreeting(){
   greetingLayer.removeAttribute('transform');
   actor.setExpression(baseExpression());
 }
-function greet(){
+function runGesture(tracks, duration, onProgress){
   if(greetingFrame !== null) cancelAnimationFrame(greetingFrame);
+  const started = performance.now();
+  lastPaint = -Infinity;
+  const sample = (track,time) => {
+    const index = track.findIndex(point => point[0] >= time);
+    if(index <= 0) return track[index < 0 ? track.length - 1 : 0][1];
+    const [start,a] = track[index-1], [end,b] = track[index];
+    const t = (time-start)/(end-start), ease = t*t*(3-2*t);
+    return a+(b-a)*ease;
+  };
+  function tick(now){
+    greetingFrame = null;
+    const elapsed = now - started;
+    if(!canMove() || elapsed >= duration){cancelGreeting();return}
+    if(onProgress) onProgress(elapsed);
+    if(now-lastPaint >= 1000/(appearance.lowPower ? 30 : 60)){
+      for(const field of Object.keys(tracks)) pose[field] = sample(tracks[field],elapsed);
+      // SVG geometry redraws at the current device scale; the WKWebView stays stationary.
+      greetingLayer.setAttribute('transform',`translate(0 ${-pose.lift}) rotate(${pose.rotation}) translate(0 150) scale(${2-pose.squash} ${pose.squash}) translate(0 -150)`);
+      lastPaint = now;
+    }
+    greetingFrame = requestAnimationFrame(tick);
+  }
+  greetingFrame = requestAnimationFrame(tick);
+}
+function greet(){
   const busy = isBusy(baseExpression());
   actor.setExpression(busy ? 'listening' : 'greeting');
-  const started = performance.now(), from = {...pose};
+  const from = {...pose};
   const duration = busy ? 600 : appearance.playful ? 900 : 780;
-  lastPaint = -Infinity;
   const tracks = busy ? {
     lift:[[0,from.lift],[200,7],[600,0]],
     squash:[[0,from.squash],[160,.95],[320,1.03],[600,1]],
@@ -53,30 +77,24 @@ function greet(){
     squash:[[0,from.squash],[100,.89],[280,1.07],[610,.93],[780,1]],
     rotation:[[0,from.rotation],[100,-6],[300,7],[780,0]]
   };
-  const sample = (track,time) => {
-    const index = track.findIndex(point => point[0] >= time);
-    if(index <= 0) return track[index < 0 ? track.length - 1 : 0][1];
-    const [start,a] = track[index-1], [end,b] = track[index];
-    const t = (time-start)/(end-start), ease = t*t*(3-2*t);
-    return a+(b-a)*ease;
-  };
-  function tick(now){
-    greetingFrame = null;
-    if(!canMove() || now-started >= duration){cancelGreeting();return}
-    if(now-lastPaint >= 1000/(appearance.lowPower ? 30 : 60)){
-      for(const field of Object.keys(tracks)) pose[field] = sample(tracks[field],now-started);
-      // SVG geometry redraws at the current device scale; the WKWebView stays stationary.
-      greetingLayer.setAttribute('transform',`translate(0 ${-pose.lift}) rotate(${pose.rotation}) translate(0 150) scale(${2-pose.squash} ${pose.squash}) translate(0 -150)`);
-      lastPaint = now;
-    }
-    greetingFrame = requestAnimationFrame(tick);
-  }
-  greetingFrame = requestAnimationFrame(tick);
+  runGesture(tracks, duration);
+}
+function wakeUp(){
+  actor.setExpression('listening');
+  let settledEyes = false;
+  const from = {...pose};
+  runGesture({
+    lift:[[0,from.lift],[220,11],[500,0],[660,0]],
+    squash:[[0,from.squash],[180,1.04],[440,.98],[660,1]],
+    rotation:[[0,from.rotation],[660,0]]
+  }, 660, elapsed => {
+    if(!settledEyes && elapsed >= 320){settledEyes = true; actor.setExpression(baseExpression());}
+  });
 }
 function sync(){
-  actor.setLowPower(appearance.lowPower);
   const expression = baseExpression();
-  const profile = {listening:'attentive', thinking:'thinking', working:'focused', speaking:'speaking'}[expression];
+  actor.setLowPower(appearance.lowPower || expression === 'connecting');
+  const profile = {listening:'attentive', thinking:'thinking', working:'focused', speaking:'speaking', connecting:'connecting'}[expression];
   actor.setAnimation(profile || (appearance.playful ? 'home' : 'listening'));
   actor.setActive(canMove());
   if(!canMove()) cancelGreeting();
@@ -85,6 +103,7 @@ function sync(){
 window.agentAvatar = {
   update(value){
     const changed = value.greeting !== appearance.greeting;
+    const wokeFromConnecting = appearance.expression === 'connecting' && value.expression === 'present';
     if(value.conversationID !== appearance.conversationID || value.expression !== 'settled') completionFeedback = false;
     else if(isBusy(appearance.expression)) completionFeedback = true;
     appearance=value;
@@ -92,6 +111,7 @@ window.agentAvatar = {
     sync();
     if(changed && canMove()) greet();
     else if(changed && value.active && !document.hidden) actor.setExpression(isBusy(baseExpression()) ? 'listening' : 'greeting');
+    else if(wokeFromConnecting && canMove()) wakeUp();
   },
   destroy(){destroyed=true;cancelGreeting();actor.destroy()}
 };

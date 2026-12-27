@@ -399,7 +399,7 @@ class Peer:
             if route is None: raise ValueError('Route not allowed')
             target, context, stream = route
             headers = value.get('headers', {})
-            if not isinstance(headers, dict) or set(headers) - {'Idempotency-Key', 'Last-Event-ID', 'Accept', 'X-MoMo-Language'}:
+            if not isinstance(headers, dict) or set(headers) - {'Idempotency-Key', 'Last-Event-ID', 'Accept', 'X-MoMo-Language', 'X-MoMo-Prefetch'}:
                 raise ValueError('Headers not allowed')
             if any(not isinstance(v, str) or len(v) > 4096 or any(ord(c) < 32 for c in v) for v in headers.values()):
                 raise ValueError('Invalid headers')
