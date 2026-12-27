@@ -5,7 +5,6 @@ import Observation
 import Security
 import UIKit
 import MoMoAgentClient
-import MoMoAgentRTC
 import MoMoArchive
 
 @MainActor @Observable
@@ -35,7 +34,6 @@ final class PhoneRemoteAgent {
     private(set) var health: PhoneHealthSync?
     private(set) var sources: PhoneSourcesSync?
     private(set) var sourcesFailure: String?
-    private(set) var network: AgentRTCTransport?
     @ObservationIgnored private var relayTransport: RelayTransport?
     @ObservationIgnored private var mainEndpoint: RoutedBackendEndpoint?
     @ObservationIgnored private var dataEndpoint: RoutedBackendEndpoint?
@@ -179,8 +177,6 @@ final class PhoneRemoteAgent {
                     if !self.active || self.tailnet.state != "Running" {
                         self.tailnet.resumeForForeground(peer: self.connection?.baseURL.host)
                     }
-                } else if self.connection?.network == nil {
-                    self.network?.resume()
                 }
                 if let store = self.store, store.hasPendingOutboxDelivery, !self.active {
                     try await store.deliverPendingInBackground()
@@ -196,13 +192,8 @@ final class PhoneRemoteAgent {
                 try await self.runContextSyncPass()
                 guard !self.active else { return }
                 await self.piggybackSituationalContextAfterDelivery()
-            }, prepare: { [weak self] in
-                guard let self else { return }
-                // Tailscale wake is owned solely by `deliver()` (`resumeForForeground`) so
-                // background wakes stay non-blocking without duplicate soft wakes.
-                if self.connection?.network != "tailscale" {
-                    self.network?.resume()
-                }
+            }, prepare: { _ in
+                // Tailscale wake is owned solely by `deliver()` (`resumeForForeground`).
             }, suspend: { [weak self] in self?.suspendTransportIfIdle() },
             cancel: { [weak self] in
                 guard let self else { return }
@@ -274,7 +265,7 @@ final class PhoneRemoteAgent {
                     let key = try Self.readKey(connection.instanceID)
                     let restored = try makeTransportServices(connection, key: key, existingStore: nil)
                     let s = restored.services
-                    store = restored.tasks; context = s.sync; deviceTelemetry = s.telemetry; health = s.health; sources = s.sources; network = s.network; relayTransport = s.relay; mainEndpoint = s.mainEndpoint; dataEndpoint = s.dataEndpoint; desktopClient = s.desktop; backendDataClient = s.dataClient; speechStatus = s.speechStatus
+                    store = restored.tasks; context = s.sync; deviceTelemetry = s.telemetry; health = s.health; sources = s.sources; relayTransport = s.relay; mainEndpoint = s.mainEndpoint; dataEndpoint = s.dataEndpoint; desktopClient = s.desktop; backendDataClient = s.dataClient; speechStatus = s.speechStatus
                     if let latestWatchStatus {
                         s.telemetry?.updateWatchStatus(latestWatchStatus, expectedLibraryID: archive.libraryInstanceID)
                         s.sources?.ingestWatchLocationAnchor(from: latestWatchStatus, expectedLibraryID: archive.libraryInstanceID)
@@ -366,7 +357,7 @@ final class PhoneRemoteAgent {
             contextDelivery.expire()
             lifeIllustrations.stopPolling()
             lifeIllustrations.cancelSynchronization()
-            previousStore?.background(); context?.background(); deviceTelemetry?.background(); health?.background(); sources?.background(); network?.suspend()
+            previousStore?.background(); context?.background(); deviceTelemetry?.background(); health?.background(); sources?.background()
             var built: (tasks: RemoteTaskStore, services: TransportServices)?
             do {
                 // Transfer ownership of the already-authenticated transport (e.g. warmed E2EE Relay WebSocket)
@@ -380,7 +371,6 @@ final class PhoneRemoteAgent {
             } catch {
                 if let built {
                     built.tasks.retire()
-                    built.services.network?.suspend()
                     if let relay = built.services.relay { Task { await relay.suspend() } }
                 }
                 if let previousKey { try? Self.writeKey(previousKey, id: proposed.instanceID) }
@@ -413,7 +403,7 @@ final class PhoneRemoteAgent {
             previousStore?.retire()
             let previousRelay = relayTransport
             Task { await previousRelay?.suspend() }
-            connection = proposed; store = restored.tasks; context = s.sync; deviceTelemetry = s.telemetry; health = s.health; sources = s.sources; network = s.network; relayTransport = s.relay; mainEndpoint = s.mainEndpoint; dataEndpoint = s.dataEndpoint; desktopClient = s.desktop; backendDataClient = s.dataClient; speechStatus = s.speechStatus; failure = nil
+            connection = proposed; store = restored.tasks; context = s.sync; deviceTelemetry = s.telemetry; health = s.health; sources = s.sources; relayTransport = s.relay; mainEndpoint = s.mainEndpoint; dataEndpoint = s.dataEndpoint; desktopClient = s.desktop; backendDataClient = s.dataClient; speechStatus = s.speechStatus; failure = nil
             pendingBetterRoute = nil
             routeCatalog = ConnectionRouteCatalog(primary: proposed.primaryRoute, alternates: proposed.alternateRoutes ?? [])
             connectionManager.activeRouteKind = proposed.primaryRoute.kind
@@ -574,8 +564,6 @@ final class PhoneRemoteAgent {
                 await relayTransport?.resetConnection()
                 try Task.checkCancellation()
             }
-        } else {
-            network?.resume()
         }
         guard self.store === store else { throw CancellationError() }
         if active, store.canContactServer { store.foreground() }
@@ -873,29 +861,22 @@ final class PhoneRemoteAgent {
             cancelForegroundContextSync()
             onAudioRelayCancel?()
             contextDelivery.expire()
-            let newNetwork = promoted.network == nil ? try AgentRTCTransport(connection: promoted, credential: key) : nil
             let reused = candidateTransport
             candidateTransport = nil
             let explicitTransport: (any AgentTransport)?
             do {
                 explicitTransport = try reused ?? transport(for: promoted)
             } catch {
-                newNetwork?.suspend()
                 if let relay = reused as? RelayTransport { Task { await relay.suspend() } }
                 throw error
             }
             let newRelay = explicitTransport as? RelayTransport
-            let newRoute = explicitTransport ?? newNetwork
             let previousMain = mainEndpoint.route
             let previousData = dataEndpoint?.route
             do {
-                // Hot-swap (baseURL, transport) atomically in-place across ALL bound stores
-                // (chat, memories, recording summaries, illustrations, Today, health, telemetry,
-                // sources, speech/audio, connectors, voiceprints) with ZERO store reconstruction
-                // and ZERO MainActor disk re-decode.
-                try mainEndpoint.update(baseURL: promoted.baseURL, transport: newRoute)
+                try mainEndpoint.update(baseURL: promoted.baseURL, transport: explicitTransport)
                 if let dataEndpoint, let promotedDataURL = promoted.dataURL {
-                    try dataEndpoint.update(baseURL: promotedDataURL, transport: newRoute)
+                    try dataEndpoint.update(baseURL: promotedDataURL, transport: explicitTransport)
                 }
                 try existingStore.rebindConnection(promoted, client: existingMainClient)
             } catch {
@@ -903,7 +884,6 @@ final class PhoneRemoteAgent {
                 if let dataEndpoint, let previousData {
                     try? dataEndpoint.update(baseURL: previousData.baseURL, transport: previousData.transport)
                 }
-                newNetwork?.suspend()
                 if let newRelay { Task { await newRelay.suspend() } }
                 throw error
             }
@@ -914,12 +894,9 @@ final class PhoneRemoteAgent {
                 to: directory.appendingPathComponent("connection.json"),
                 options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
             )
-            let previousNetwork = network
             let previousRelay = relayTransport
-            previousNetwork?.suspend()
             Task { await previousRelay?.suspend() }
             connection = promoted
-            network = newNetwork
             relayTransport = newRelay
             setFailure(nil)
             let baseCatalog = routeCatalog ?? ConnectionRouteCatalog(primary: promoted.primaryRoute, alternates: promoted.alternateRoutes ?? [])
@@ -1199,8 +1176,6 @@ final class PhoneRemoteAgent {
         if connection.network == "tailscale" {
             if tailnet.node != nil { store?.markCurrentSubscriptionStale() }
             tailnet.resumeForForeground(peer: connection.baseURL.host)
-        } else if connection.network == nil {
-            network?.resume()
         }
     }
 
@@ -1269,8 +1244,6 @@ final class PhoneRemoteAgent {
         connectionManager.foreground()
         if let connection, connection.network == "tailscale" {
             tailnet.resumeForForeground(peer: connection.baseURL.host)
-        } else if connection?.network == nil {
-            network?.resume()
         }
         if let store, store.canContactServer {
             store.foreground()
@@ -1336,8 +1309,6 @@ final class PhoneRemoteAgent {
         }
         if connection?.network == "tailscale" {
             tailnet.resumeForForeground(peer: connection?.baseURL.host)
-        } else if connection?.network == nil {
-            network?.resume()
         }
         let refreshed = try await store.refreshInboxInBackground()
         if store.hasPendingOutboxDelivery {
@@ -1351,7 +1322,7 @@ final class PhoneRemoteAgent {
         let openingFromNotification = notificationOpeningUntil.map { .now < $0 } ?? false
         guard !active, !openingFromNotification, backgroundInboxReads == 0, !replyContinuation.isActive, !contextDelivery.isActive else { return }
         relayLeftForegroundAt = nil
-        context?.background(); store?.background(); network?.suspend()
+        context?.background(); store?.background()
         if let relay = relayTransport { Task { await relay.suspend() } }
         lifeIllustrations.cancelSynchronization()
         tailnet.suspendSessions()
@@ -1515,7 +1486,6 @@ final class PhoneRemoteAgent {
         let telemetry: PhoneDeviceTelemetrySync?
         let health: PhoneHealthSync?
         let sources: PhoneSourcesSync?
-        let network: AgentRTCTransport?
         let relay: RelayTransport?
         let mainEndpoint: RoutedBackendEndpoint
         let dataEndpoint: RoutedBackendEndpoint?
@@ -1531,10 +1501,9 @@ final class PhoneRemoteAgent {
         reusedTransport: (any AgentTransport)? = nil,
         configuration: URLSessionConfiguration = .ephemeral
     ) throws -> (tasks: RemoteTaskStore, services: TransportServices) {
-        let network = connection.network == nil ? try AgentRTCTransport(connection: connection, credential: key) : nil
         let explicitTransport = try reusedTransport ?? transport(for: connection)
         let relay = explicitTransport as? RelayTransport
-        let route = explicitTransport ?? network
+        let route = explicitTransport
         do {
             let mainEndpoint = try RoutedBackendEndpoint(baseURL: connection.baseURL, transport: route)
             let client = try AgentClient(endpoint: mainEndpoint, credential: key, assistantID: connection.assistantID, configuration: configuration)
@@ -1589,7 +1558,7 @@ final class PhoneRemoteAgent {
                     self.cancelForegroundContextSync()
                     self.connectionManager.reset(authenticationRequired: true)
                     self.ancillaryStarted = false
-                    self.context?.background(); self.deviceTelemetry?.background(); self.health?.background(); self.sources?.background(); self.network?.suspend(); self.notifications.background(); self.notifications.clearAppBadge()
+                    self.context?.background(); self.deviceTelemetry?.background(); self.health?.background(); self.sources?.background(); self.notifications.background(); self.notifications.clearAppBadge()
                     self.lifeIllustrations.stopPolling()
                     self.lifeIllustrations.invalidateSupport()
                     self.interestReading.invalidate()
@@ -1708,7 +1677,6 @@ final class PhoneRemoteAgent {
                 telemetry: telemetry,
                 health: health,
                 sources: sources,
-                network: network,
                 relay: relay,
                 mainEndpoint: mainEndpoint,
                 dataEndpoint: dataEndpoint,
@@ -1718,7 +1686,6 @@ final class PhoneRemoteAgent {
             )
             return (tasks, services)
         } catch {
-            network?.suspend()
             if let relay { Task { await relay.suspend() } }
             throw error
         }

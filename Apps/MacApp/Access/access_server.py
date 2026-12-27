@@ -21,7 +21,7 @@ if sys.flags.isolated:
 from pairing_store import PairingStore, is_tailnet_endpoint
 from tunnel import TunnelLifecycle, EmbeddedTailscale
 from relay_access import RelayTunnel
-from rtc_transport import RTCTransport, permitted_route
+from rtc_transport import permitted_route
 from desktop_control import DesktopBridge, DesktopFrameFeed
 
 
@@ -53,7 +53,6 @@ class AccessService:
         self.invitation = None
         self.paired_device_id = None
         self.session = None
-        self.rtc = RTCTransport(self)
         self.desktop = DesktopBridge(self)
         self.last_stall = None
         self.last_tailnet_goodput_mono = None
@@ -177,7 +176,6 @@ class AccessService:
     async def maintain_tunnel(self):
         while True:
             await self.tunnel.tick(self.probe)
-            await self.rtc.prune()
             await asyncio.sleep(5)
 
     def public_connection(self, url):
@@ -230,7 +228,7 @@ class AccessService:
         return {'agent_online': online, 'tunnel': self.provider.state, 'backup_relay': self.tunnel.backup_relay_state(),
                 'devices': self.store.devices(),
                 'invitation': self.invitation, 'paired_device_id': self.paired_device_id,
-                'connection': self.public_connection(f'http://127.0.0.1:{self.port}'), 'webrtc': self.rtc.status(),
+                'connection': self.public_connection(f'http://127.0.0.1:{self.port}'),
                 'tailnet_goodput_age_s': goodput_age}
 
     def token(self, request):
@@ -256,12 +254,6 @@ class AccessService:
         if not self.store.authorized(self.token(request)): raise web.HTTPUnauthorized()
         if self._is_tailnet_forwarded(request):
             request[TAILNET_AUTHENTICATED] = True
-        if path == '/transport/v1/config' and request.method == 'GET':
-            return web.json_response(self.rtc.configuration())
-        if path == '/transport/v1/offer' and request.method == 'POST':
-            if request.content_length is None or request.content_length > 147456:
-                raise web.HTTPRequestEntityTooLarge(max_size=147456, actual_size=request.content_length or 0)
-            return web.json_response(await self.rtc.offer(self.token(request), await request.json()))
         if path == '/desktop/v2/offer' and request.method == 'POST' and not request.query_string:
             if request.content_length is None or request.content_length > 147456:
                 raise web.HTTPRequestEntityTooLarge(max_size=147456, actual_size=request.content_length or 0)
@@ -543,7 +535,6 @@ class AccessService:
             self.invitation = None; self.paired_device_id = None
         elif path == '/tunnel/stop':
             await self.tunnel.stop()
-            await self.rtc.close()
             self.invitation = None
             self.store.invalidate_invitations()
         elif path == '/tunnel/embedded':
@@ -581,8 +572,7 @@ class AccessService:
             if body['allow'] is True:
                 self.invitation = None; self.paired_device_id = body['id']
         elif path == '/devices/revoke':
-            self.store.revoke(body['id']); await self.rtc.prune()
-        elif path == '/webrtc/configure': await self.rtc.configure(body)
+            self.store.revoke(body['id'])
         else: raise web.HTTPNotFound()
         return web.json_response(await self.status())
 
@@ -620,7 +610,7 @@ def control_application(service):
     local = web.Application(middlewares=[errors], client_max_size=49152)
     local.router.add_get('/status', service.control)
     local.router.add_get('/tunnel/relay-config', service.control)
-    for path in ['/tunnel/start', '/tunnel/stop', '/tunnel/configure', '/tunnel/embedded', '/tunnel/relay-state', '/tunnel/backup-relay', '/tunnel/wake', '/pair/invite', '/pair/decide', '/devices/revoke', '/webrtc/configure', '/desktop/rtc']:
+    for path in ['/tunnel/start', '/tunnel/stop', '/tunnel/configure', '/tunnel/embedded', '/tunnel/relay-state', '/tunnel/backup-relay', '/tunnel/wake', '/pair/invite', '/pair/decide', '/devices/revoke', '/desktop/rtc']:
         local.router.add_post(path, service.control)
     return local
 
