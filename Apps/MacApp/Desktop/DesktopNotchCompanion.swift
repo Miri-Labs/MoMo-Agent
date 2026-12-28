@@ -15,7 +15,7 @@ final class DesktopNotchCompanion: NSObject {
     let presentation = DesktopNotchPresentation()
     private weak var model: DesktopModel?
     private var undo: DesktopCompanionDismissUndo?
-    private var panel: CompanionPanel?
+    private var panel: DesktopNotchPanel?
     private var host: NSHostingView<DesktopNotchView>?
     private var layout: DesktopNotchLayout?
     private var contentHeight: CGFloat = 180
@@ -37,25 +37,7 @@ final class DesktopNotchCompanion: NSObject {
         self.model = model
         self.undo = undo
         self.layout = layout
-        let panel = CompanionPanel(
-            contentRect: layout.compactFrame,
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
-        )
-        panel.title = "MoMo"
-        panel.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
-        panel.isFloatingPanel = true
-        panel.becomesKeyOnlyIfNeeded = true
-        panel.allowsToolTipsWhenApplicationIsInactive = true
-        panel.hidesOnDeactivate = false
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.hasShadow = false
-        panel.isMovable = false
-        panel.isReleasedWhenClosed = false
-        panel.isExcludedFromWindowsMenu = true
+        let panel = DesktopNotchPanel(contentRect: layout.compactFrame)
         let view = DesktopNotchView(
             model: model,
             presentation: presentation,
@@ -117,6 +99,7 @@ final class DesktopNotchCompanion: NSObject {
     private func pin() {
         presentation.pinned = true
         dismissTask?.cancel()
+        panel?.orderFrontRegardless()
         panel?.makeKey()
     }
 
@@ -189,24 +172,6 @@ final class DesktopNotchCompanion: NSObject {
     }
 }
 
-private final class CompanionPanel: NSPanel {
-    var onEscape: (() -> Void)?
-    var onUndo: (() -> Bool)?
-    override var canBecomeKey: Bool { true }
-    override var canBecomeMain: Bool { false }
-    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
-    override func cancelOperation(_ sender: Any?) { onEscape?() }
-    override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        if flags == .command,
-           event.charactersIgnoringModifiers?.lowercased() == "z",
-           onUndo?() == true {
-            return true
-        }
-        return super.performKeyEquivalent(with: event)
-    }
-}
-
 struct DesktopNotchView: View {
     let model: DesktopModel
     let presentation: DesktopNotchPresentation
@@ -227,8 +192,8 @@ struct DesktopNotchView: View {
 
     var body: some View {
         DesktopNotchSurface(expanded: presentation.expanded) {
+            topControl
             if presentation.expanded {
-                topControl.frame(width: layout.expandedWidth)
                 DesktopCompanionCard(
                     model: model,
                     undo: undo,
@@ -239,8 +204,6 @@ struct DesktopNotchView: View {
                 )
                 .frame(width: layout.expandedWidth)
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { heightChanged($0) }
-            } else {
-                topControl
             }
         }
         .onHover(perform: hover)
@@ -270,7 +233,9 @@ struct DesktopNotchView: View {
                 Color.clear.frame(width: layout.notch.width)
                 DesktopNotchQuotaRing(ring: companion.quotaRing, online: companion.online)
                     .frame(width: 44)
-            }.frame(height: layout.topPadding).contentShape(Rectangle())
+            }
+            .frame(width: presentation.expanded ? layout.expandedWidth : nil, height: layout.topPadding)
+            .contentShape(Rectangle())
         }.buttonStyle(.plain)
             .accessibilityLabel(presentation.expanded ? (presentation.pinned ? "收起 MoMo" : "固定 MoMo") : "MoMo，\(companion.subtitle)")
             .accessibilityIdentifier("companion.notch")
