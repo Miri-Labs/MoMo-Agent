@@ -281,8 +281,8 @@ struct ChatRendererView: View {
                 }
                 .scrollBounceBehavior(.always, axes: .vertical)
                 .overlay(alignment: .top) {
-                    if !renderingFailed {
-                        LinearGradient(colors: [MoMoPalette.canvas, MoMoPalette.canvas.opacity(0)],
+                    if !renderingFailed, headerInset > 0 {
+                        LinearGradient(colors: [MoMoPalette.pane, MoMoPalette.pane.opacity(0)],
                                        startPoint: .top, endPoint: .bottom)
                             .frame(height: headerInset + 16)
                             .allowsHitTesting(false)

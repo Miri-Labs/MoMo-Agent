@@ -91,6 +91,15 @@ STANDALONE_CHECKS: tuple[DesktopCheck, ...] = (
         needs_agent_client=True,
         frameworks=("AppKit", "AVFoundation", "AVKit", "ImageIO", "PDFKit", "SwiftUI", "UniformTypeIdentifiers", "WebKit"),
     ),
+    DesktopCheck(
+        name="DesktopTopChromeLayoutChecks",
+        sources=(
+            "Apps/Shared/BrandPalette.swift",
+            "Apps/MacApp/Desktop/DesktopWindowChrome.swift",
+            "Tests/MacDesktop/DesktopTopChromeLayoutChecks.swift",
+        ),
+        frameworks=("AppKit", "SwiftUI"),
+    ),
 )
 
 
