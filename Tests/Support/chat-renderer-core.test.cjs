@@ -11,6 +11,22 @@ const core = context.MoMoChatCore;
 core.installRecordingSourceLinks(context.marked);
 let passed = 0;
 function test(name, block) { block(); passed++; console.log('PASS',name); }
+function extractFunction(src, name) {
+  const start = src.indexOf(`function ${name}(`);
+  assert.ok(start >= 0, `missing function ${name}`);
+  let i = src.indexOf('{', start);
+  assert.ok(i >= 0, `missing body for ${name}`);
+  let depth = 0;
+  for (; i < src.length; i++) {
+    const ch = src[i];
+    if (ch === '{') depth++;
+    else if (ch === '}') {
+      depth--;
+      if (depth === 0) return src.slice(start, i + 1);
+    }
+  }
+  throw new Error(`unterminated function ${name}`);
+}
 
 const sourceURL = 'momoagent://source/d64b7800-be32-49ed-b6f1-7530ebf8c1be/6b1b8ca7-8855-3eb4-756b-05400adf5599?version=78&generation=0';
 test('bare recording citations render as compact links with exact version and punctuation',() => {
@@ -583,23 +599,6 @@ test('collectBubbleRegions reports tapback chipRect and setBubbleHidden hides bo
   assert.ok(chatJS.includes('item.chipRect ? [Math.round(item.chipRect.x)'),
     'flushBubbleRegions signature must include chipRect so adding/removing a reaction flushes updated bounds');
 
-  function extractFunction(src, name) {
-    const start = src.indexOf(`function ${name}(`);
-    assert.ok(start >= 0, `missing function ${name} in chat.js`);
-    let i = src.indexOf('{', start);
-    assert.ok(i >= 0, `missing body for ${name}`);
-    let depth = 0;
-    for (; i < src.length; i++) {
-      const ch = src[i];
-      if (ch === '{') depth++;
-      else if (ch === '}') {
-        depth--;
-        if (depth === 0) return src.slice(start, i + 1);
-      }
-    }
-    throw new Error(`unterminated function ${name}`);
-  }
-
   function makeFakeNode({ bubbleId, messageId, copyText, isUser = false, rect, chip = null }) {
     const attrs = new Map();
     const wrap = isUser ? null : {
@@ -748,23 +747,6 @@ test('NB2: multi-message assistant turns preserve per-part messageID, messageSta
 });
 
 test('focusNotification arms guarded message entry scroll on iOS and Android chat.js', () => {
-  const vm = require('node:vm');
-  function extractFunction(src, name) {
-    const start = src.indexOf(`function ${name}(`);
-    assert.ok(start >= 0, `missing function ${name}`);
-    let i = src.indexOf('{', start);
-    assert.ok(i >= 0, `missing body for ${name}`);
-    let depth = 0;
-    for (; i < src.length; i++) {
-      const ch = src[i];
-      if (ch === '{') depth++;
-      else if (ch === '}') {
-        depth--;
-        if (depth === 0) return src.slice(start, i + 1);
-      }
-    }
-    throw new Error(`unterminated function ${name}`);
-  }
   const files = [
     path.join(web, 'chat.js'),
     path.join(__dirname, '../../Apps/AndroidApp/app/src/main/assets/chat/chat.js')
@@ -995,22 +977,6 @@ test('segmented bubbles sharing turnID keep earlier attachments in chronological
 });
 
 test('positionReactionPopover flips up and clamps within [visTop, visBottom] for bottom long/short messages across iOS and Android chat.js', () => {
-  function extractFunction(src, name) {
-    const start = src.indexOf(`function ${name}(`);
-    assert.ok(start >= 0, `missing function ${name}`);
-    let i = src.indexOf('{', start);
-    assert.ok(i >= 0, `missing body for ${name}`);
-    let depth = 0;
-    for (; i < src.length; i++) {
-      const ch = src[i];
-      if (ch === '{') depth++;
-      else if (ch === '}') {
-        depth--;
-        if (depth === 0) return src.slice(start, i + 1);
-      }
-    }
-    throw new Error(`unterminated function ${name}`);
-  }
   function makeClassList() {
     const set = new Set();
     return {
@@ -1024,14 +990,19 @@ test('positionReactionPopover flips up and clamps within [visTop, visBottom] for
       }
     };
   }
-  function makeStack({ width = 192, height = 87, hasActionCard = true } = {}) {
+  function makeStack({ width = 192, height = 87, rectWidth = width, rectHeight = height, hasPill = true, actionItems = 1 } = {}) {
     return {
       classList: makeClassList(),
       style: { bottom: '' },
       offsetWidth: width,
       offsetHeight: height,
-      getBoundingClientRect: () => ({ width, height }),
-      querySelector: sel => (sel === '.momo-action-card' && hasActionCard ? {} : null)
+      getBoundingClientRect: () => ({ width: rectWidth, height: rectHeight }),
+      querySelector: sel => {
+        if (sel === '.momo-pill-bar') return hasPill ? {} : null;
+        if (sel === '.momo-action-card') return actionItems > 0 ? {} : null;
+        return null;
+      },
+      querySelectorAll: sel => (sel === '.momo-action-card .menu-item' ? Array.from({ length: actionItems }, () => ({})) : [])
     };
   }
   function placedBounds(stack, wrapRect, stackHeight = 87) {
@@ -1068,12 +1039,12 @@ test('positionReactionPopover flips up and clamps within [visTop, visBottom] for
     {
       curInnerHeight = 680; curHeaderInset = 12; curBottomInset = 0;
       const wrapRect = { left: 36, right: 656, top: 60, bottom: 638, width: 620, height: 578 };
-      const stack = makeStack({ width: 192, height: 87, hasActionCard: true });
+      const stack = makeStack({ width: 192, height: 119, actionItems: 2 });
       positionReactionPopover(stack, { getBoundingClientRect: () => wrapRect });
       assert.equal(stack.classList.contains('flip-up'), true, `${filePath}: bottom long briefing must flip up`);
       assert.equal(stack.classList.contains('align-left'), false);
-      const bounds = placedBounds(stack, wrapRect, 87);
-      assert.ok(bounds.bottom <= 680 - 10, `${filePath}: copy card bottom (${bounds.bottom}) must stay inside visible bottom`);
+      const bounds = placedBounds(stack, wrapRect, 119);
+      assert.ok(bounds.bottom <= 680 - 10, `${filePath}: action card bottom (${bounds.bottom}) must stay inside visible bottom`);
       assert.ok(bounds.top >= 12 + 8, `${filePath}: pill top (${bounds.top}) must stay below header`);
     }
 
@@ -1081,10 +1052,10 @@ test('positionReactionPopover flips up and clamps within [visTop, visBottom] for
     {
       curInnerHeight = 680; curHeaderInset = 12; curBottomInset = 0;
       const wrapRect = { left: 36, right: 656, top: -420, bottom: 638, width: 620, height: 1058 };
-      const stack = makeStack({ width: 192, height: 87, hasActionCard: true });
+      const stack = makeStack({ width: 192, height: 119, actionItems: 2 });
       positionReactionPopover(stack, { getBoundingClientRect: () => wrapRect });
       assert.equal(stack.classList.contains('flip-up'), true, `${filePath}: tall message with negative top must still flip up`);
-      const bounds = placedBounds(stack, wrapRect, 87);
+      const bounds = placedBounds(stack, wrapRect, 119);
       assert.ok(bounds.bottom <= 680 - 10 && bounds.top >= 20, `${filePath}: tall message bounds=${JSON.stringify(bounds)}`);
     }
 
@@ -1092,7 +1063,7 @@ test('positionReactionPopover flips up and clamps within [visTop, visBottom] for
     {
       curInnerHeight = 680; curHeaderInset = 12; curBottomInset = 0;
       const wrapRect = { left: 36, right: 100, top: 592, bottom: 638, width: 64, height: 46 };
-      const stack = makeStack({ width: 192, height: 87, hasActionCard: true });
+      const stack = makeStack({ width: 192, height: 87, actionItems: 1 });
       positionReactionPopover(stack, { getBoundingClientRect: () => wrapRect });
       assert.equal(stack.classList.contains('flip-up'), true, `${filePath}: bottom short message must flip up`);
       assert.equal(stack.classList.contains('align-left'), true, `${filePath}: narrow short bubble must align-left`);
@@ -1100,61 +1071,150 @@ test('positionReactionPopover flips up and clamps within [visTop, visBottom] for
       assert.ok(bounds.bottom <= 680 - 10 && bounds.top >= 20, `${filePath}: short message bounds=${JSON.stringify(bounds)}`);
     }
 
-    // 4. Short message in compact viewport where default bottom:8px flip-up would clip above header.
+    // 4. Compact & ultra-compact viewports: default flip-up clamps top >= visTop even when minBottom > maxBottom.
     {
       curInnerHeight = 160; curHeaderInset = 12; curBottomInset = 0;
       const wrapRect = { left: 36, right: 100, top: 56, bottom: 102, width: 64, height: 46 };
-      const stack = makeStack({ width: 192, height: 87, hasActionCard: true });
+      const stack = makeStack({ width: 192, height: 87, actionItems: 1 });
       positionReactionPopover(stack, { getBoundingClientRect: () => wrapRect });
       assert.equal(stack.classList.contains('flip-up'), true);
       const bounds = placedBounds(stack, wrapRect, 87);
-      assert.ok(bounds.top >= 20, `${filePath}: compact viewport flip-up must clamp top >= visTop, got ${bounds.top}`);
-      assert.ok(bounds.bottom <= 150, `${filePath}: compact viewport flip-up must clamp bottom <= safeBottom, got ${bounds.bottom}`);
+      assert.ok(bounds.top >= 20 && bounds.bottom <= 150, `${filePath}: compact viewport bounds=${JSON.stringify(bounds)}`);
+    }
+    {
+      // Ultra-compact viewport where safeBottom - visTop (82) < stackHeight (119), so minBottom > maxBottom.
+      curInnerHeight = 200; curHeaderInset = 80; curBottomInset = 20;
+      const wrapRect = { left: 36, right: 500, top: 100, bottom: 165, width: 464, height: 65 };
+      const stack = makeStack({ width: 192, height: 119, actionItems: 2 });
+      positionReactionPopover(stack, { getBoundingClientRect: () => wrapRect });
+      assert.equal(stack.classList.contains('flip-up'), true);
+      const bounds = placedBounds(stack, wrapRect, 119);
+      assert.ok(bounds.top >= 88, `${filePath}: ultra-compact viewport must preserve header clearance, got top=${bounds.top}`);
     }
 
-    // 5. Short & tall messages partially scrolled below visBottom (old wrapRect.height-44 cap failed for short bubble).
+    // 5. Short & tall messages partially scrolled below visBottom, plus near-top downTop < visTop.
     for (const wrapRect of [
       { left: 36, right: 100, top: 654, bottom: 700, width: 64, height: 46 },
-      { left: 36, right: 656, top: -120, bottom: 840, width: 620, height: 960 }
+      { left: 36, right: 656, top: -120, bottom: 840, width: 620, height: 960 },
+      { left: 36, right: 500, top: -40, bottom: 24, width: 464, height: 64 }
     ]) {
       curInnerHeight = 680; curHeaderInset = 12; curBottomInset = 0;
-      const stack = makeStack({ width: 192, height: 87, hasActionCard: true });
+      const stack = makeStack({ width: 192, height: 87, actionItems: 1 });
       positionReactionPopover(stack, { getBoundingClientRect: () => wrapRect });
       assert.equal(stack.classList.contains('flip-up'), true);
       const bounds = placedBounds(stack, wrapRect, 87);
-      assert.ok(bounds.bottom <= 670 && bounds.top >= 20, `${filePath}: partial-below bounds=${JSON.stringify(bounds)}`);
+      assert.ok(bounds.bottom <= 670 && bounds.top >= 20, `${filePath}: edge wrapRect bounds=${JSON.stringify(bounds)}`);
     }
 
     // 6. Android headerInset + non-zero bottomInsetPx overlay clearance.
     {
       curInnerHeight = 760; curHeaderInset = 116; curBottomInset = 280;
       const wrapRect = { left: 28, right: 110, top: 392, bottom: 438, width: 82, height: 46 };
-      const stack = makeStack({ width: 192, height: 87, hasActionCard: true });
+      const stack = makeStack({ width: 192, height: 119, actionItems: 2 });
       positionReactionPopover(stack, { getBoundingClientRect: () => wrapRect });
       assert.equal(stack.classList.contains('flip-up'), true);
-      const bounds = placedBounds(stack, wrapRect, 87);
+      const bounds = placedBounds(stack, wrapRect, 119);
       assert.ok(bounds.bottom <= 470 && bounds.top >= 124, `${filePath}: android/inset bounds=${JSON.stringify(bounds)}`);
     }
 
-    // 7. Positive control & idempotent resize reset: ample room below opens downward cleanly.
+    // 7. Positive control, scaled anim-pop rect, zero-height fallbacks (2-item+pill / card-only / pill-only), and idempotent reset.
     {
       curInnerHeight = 680; curHeaderInset = 12; curBottomInset = 0;
       const wrapRect = { left: 36, right: 500, top: 180, bottom: 280, width: 464, height: 100 };
-      const stack = makeStack({ width: 192, height: 87, hasActionCard: true });
+      const stack = makeStack({ width: 192, height: 119, actionItems: 2 });
       stack.classList.add('flip-up');
       stack.style.bottom = '24px';
       positionReactionPopover(stack, { getBoundingClientRect: () => wrapRect });
       assert.equal(stack.classList.contains('flip-up'), false, `${filePath}: mid-viewport message with room below opens downward`);
       assert.equal(stack.style.bottom, '', `${filePath}: downward reset clears inline bottom offset`);
-      const bounds = placedBounds(stack, wrapRect, 87);
+      const bounds = placedBounds(stack, wrapRect, 119);
       assert.ok(bounds.top >= 20 && bounds.bottom <= 670, `${filePath}: mid-viewport bounds=${JSON.stringify(bounds)}`);
     }
+    {
+      // Scaled anim-pop rect (102px) must defer to unscaled offsetHeight (119px) at borderline bottom=570.
+      curInnerHeight = 680; curHeaderInset = 12; curBottomInset = 0;
+      const wrapRect = { left: 36, right: 500, top: 470, bottom: 570, width: 464, height: 100 };
+      const stack = makeStack({ width: 192, height: 119, rectWidth: 165, rectHeight: 102, actionItems: 2 });
+      positionReactionPopover(stack, { getBoundingClientRect: () => wrapRect });
+      assert.equal(stack.classList.contains('flip-up'), true, `${filePath}: anim-pop scaled rect must still flip up using offsetHeight`);
+    }
+    {
+      // Zero-height fallback honors 2-item+pill (~120px), card-only without pill (~72px, min-width 132px), and pill-only (~42px).
+      curInnerHeight = 680; curHeaderInset = 12; curBottomInset = 0;
+      const twoItem = makeStack({ width: 0, height: 0, hasPill: true, actionItems: 2 });
+      positionReactionPopover(twoItem, { getBoundingClientRect: () => ({ left: 36, right: 500, top: 480, bottom: 580, width: 464, height: 100 }) });
+      assert.equal(twoItem.classList.contains('flip-up'), true, `${filePath}: 2-item zero-height fallback must flip up when 120px overflows`);
 
-    // 8. Reposition open popover on resize, bottom-inset updates, and follow() frames.
-    assert.ok(src.includes('if (openReactionPopover) {\n      positionReactionPopover(openReactionPopover.node, openReactionPopover.wrap);\n    }'),
-      `${filePath}: setBottomInset and handleViewportResize must reposition an open reaction popover`);
-    assert.ok(src.includes('if (openReactionPopover) {\n        positionReactionPopover(openReactionPopover.node, openReactionPopover.wrap);\n      }\n      updateJump();'),
-      `${filePath}: follow() rAF must reposition an open reaction popover when ResizeObserver coalesces resize frames`);
+      const cardOnly = makeStack({ width: 0, height: 0, hasPill: false, actionItems: 2 });
+      positionReactionPopover(cardOnly, { getBoundingClientRect: () => ({ left: 36, right: 170, top: 520, bottom: 600, width: 134, height: 80 }) });
+      assert.equal(cardOnly.classList.contains('flip-up'), false, `${filePath}: 2-item card-only fallback (72px) fits below bottom=600`);
+      assert.equal(cardOnly.classList.contains('align-left'), false, `${filePath}: card-only fallback width (132px) fits right-aligned on right=170`);
+
+      const pillOnly = makeStack({ width: 0, height: 0, hasPill: true, actionItems: 0 });
+      positionReactionPopover(pillOnly, { getBoundingClientRect: () => ({ left: 36, right: 500, top: 580, bottom: 630, width: 464, height: 50 }) });
+      assert.equal(pillOnly.classList.contains('flip-up'), false, `${filePath}: pill-only fallback (42px) fits below bottom=630`);
+    }
+
+    // 8. Independently execute follow(), setBottomInset(), and handleViewportResize() (sync + rAF + coalesced frame).
+    {
+      const calls = [];
+      const rafQueue = [];
+      const popover = { node: { id: 'stack' }, wrap: { id: 'wrap' } };
+      const dynamicHarness = vm.createContext({
+        frame: null,
+        cachedScrollHeight: 0,
+        bottomInsetPx: 0,
+        restoring: null,
+        entryGuard: null,
+        pendingPrependAnchor: null,
+        jumpMotion: null,
+        reduced: false,
+        userScrolling: false,
+        wheelScrolling: false,
+        pin: { pinned: false, top: 0 },
+        openReactionPopover: popover,
+        window: { scrollY: 0 },
+        performance: { now: () => 0 },
+        document: { documentElement: { scrollHeight: 1200, style: { setProperty() {} } } },
+        requestAnimationFrame: cb => { rafQueue.push(cb); return rafQueue.length; },
+        internalScrollTo: () => {},
+        maximumScrollTop: () => 600,
+        restoreReadingPosition: () => {},
+        entryGuardTargetTop: () => null,
+        cancelScrollIntent: () => {},
+        updateJump: () => {},
+        scheduleReadingPosition: () => {},
+        syncBubbleRegions: () => {},
+        positionReactionPopover: (node, wrap) => calls.push([node, wrap])
+      });
+      const api = vm.runInContext(
+        [
+          extractFunction(src, 'follow'),
+          extractFunction(src, 'setBottomInset'),
+          extractFunction(src, 'handleViewportResize'),
+          '({ follow, setBottomInset, handleViewportResize })'
+        ].join('\n'),
+        dynamicHarness,
+        { filename: path.basename(filePath) }
+      );
+      api.setBottomInset(120);
+      assert.equal(calls.length, 1, `${filePath}: setBottomInset must reposition open popover`);
+      api.handleViewportResize();
+      assert.equal(calls.length, 2, `${filePath}: handleViewportResize must synchronously reposition open popover`);
+      assert.equal(rafQueue.length, 1);
+      rafQueue.shift()(16);
+      assert.equal(calls.length, 3, `${filePath}: handleViewportResize rAF must reposition open popover`);
+      api.follow();
+      api.handleViewportResize(); // coalesces into follow()'s pending rAF
+      assert.equal(calls.length, 4, `${filePath}: handleViewportResize still repositions sync while frame is pending`);
+      assert.equal(rafQueue.length, 1);
+      rafQueue.shift()(32);
+      assert.equal(calls.length, 5, `${filePath}: follow() rAF must reposition open popover on coalesced resize frame`);
+      for (const [n, w] of calls) {
+        assert.equal(n, popover.node);
+        assert.equal(w, popover.wrap);
+      }
+    }
   }
 });
 console.log(`${passed} renderer core tests passed`);

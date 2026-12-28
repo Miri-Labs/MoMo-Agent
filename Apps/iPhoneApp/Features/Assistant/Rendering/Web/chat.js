@@ -498,10 +498,13 @@
     if (!stack || !wrap) return;
     const wrapRect = wrap.getBoundingClientRect();
     const stackRect = stack.getBoundingClientRect();
-    const hasActionCard = Boolean(stack.querySelector?.('.momo-action-card'));
-    const pillWidth = Math.max(196, stack.offsetWidth || 0, stackRect.width || 0);
+    const hasPill = Boolean(stack.querySelector?.('.momo-pill-bar'));
+    const itemCount = stack.querySelectorAll?.('.momo-action-card .menu-item')?.length
+      || (stack.querySelector?.('.momo-action-card') ? 1 : 0);
+    const pillWidth = Math.max(!hasPill && itemCount ? 132 : 196, stack.offsetWidth || 0, stackRect.width || 0);
     const measuredHeight = Math.max(stack.offsetHeight || 0, stackRect.height || 0);
-    const stackHeight = measuredHeight > 0 ? measuredHeight : (hasActionCard ? 92 : 44);
+    const fallbackHeight = (hasPill ? 42 : 0) + (itemCount ? (hasPill ? 6 : 0) + 8 + itemCount * 32 : 0) || 44;
+    const stackHeight = measuredHeight > 0 ? measuredHeight : fallbackHeight;
     stack.classList.toggle('align-left', (wrapRect.right - 8 - pillWidth) < 12);
     const visBottom = visibleViewportBottom();
     const visTop = headerInset() + 8;
@@ -1516,9 +1519,7 @@
         pin.top = window.scrollY;
         if (jumpMotion) { follow(); return; }
       }
-      if (openReactionPopover) {
-        positionReactionPopover(openReactionPopover.node, openReactionPopover.wrap);
-      }
+      if (openReactionPopover) positionReactionPopover(openReactionPopover.node, openReactionPopover.wrap);
       updateJump();
       scheduleReadingPosition();
       syncBubbleRegions();
@@ -1538,9 +1539,7 @@
       internalScrollTo(maximumScrollTop());
       pin.top = window.scrollY;
     }
-    if (openReactionPopover) {
-      positionReactionPopover(openReactionPopover.node, openReactionPopover.wrap);
-    }
+    if (openReactionPopover) positionReactionPopover(openReactionPopover.node, openReactionPopover.wrap);
     updateJump();
   }
   function currentScrollHeight() {
@@ -2725,9 +2724,7 @@
   });
   function handleViewportResize() {
     cachedScrollHeight = 0;
-    if (openReactionPopover) {
-      positionReactionPopover(openReactionPopover.node, openReactionPopover.wrap);
-    }
+    if (openReactionPopover) positionReactionPopover(openReactionPopover.node, openReactionPopover.wrap);
     if (frame === null) {
       frame = requestAnimationFrame(() => {
         frame = null;
@@ -2736,9 +2733,7 @@
           internalScrollTo(maximumScrollTop());
           pin.top = window.scrollY;
         }
-        if (openReactionPopover) {
-          positionReactionPopover(openReactionPopover.node, openReactionPopover.wrap);
-        }
+        if (openReactionPopover) positionReactionPopover(openReactionPopover.node, openReactionPopover.wrap);
         updateJump();
         scheduleReadingPosition();
         // Coalesce bubble-region IPC until keyboard animation settles instead of posting every frame.
