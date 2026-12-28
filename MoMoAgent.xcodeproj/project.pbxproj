@@ -221,6 +221,7 @@
 		A119DF79EEDA838E16E122EE /* PhoneRecordingSummaries.swift in Sources */ = {isa = PBXBuildFile; fileRef = FA8FCB606732A61D52DDCD0A /* PhoneRecordingSummaries.swift */; };
 		A16D305DEB1E80C1977CC628 /* EarphoneStatusView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2DC8F73657B55FB254BD5E98 /* EarphoneStatusView.swift */; };
 		A1A01111FA7FF1FE236801E9 /* DesktopMemory.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1173742A35D700E6FACE7E4E /* DesktopMemory.swift */; };
+		1A6E067C19FA210D5D11C0A9 /* DesktopMigration.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3894B8ABE36CB5E2B9946EA9 /* DesktopMigration.swift */; };
 		A278E404CA0704E68A45A8AE /* DesktopPreparationProgress.swift in Sources */ = {isa = PBXBuildFile; fileRef = 94F9C6BA6AE0118960A338F0 /* DesktopPreparationProgress.swift */; };
 		A546F271360B50DCE64AA649 /* AttachmentPresentation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 513D8E755734D80C5815200D /* AttachmentPresentation.swift */; };
 		A55BCAD92B5F30A71E79B4C5 /* ClientTypography.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5EF63B479F5C20FCDF1411C0 /* ClientTypography.swift */; };
@@ -480,6 +481,7 @@
 		0FE57BF276EE3F6133A6ACEE /* TailnetProxySettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TailnetProxySettings.swift; sourceTree = "<group>"; };
 		102DEAFD55CA9F2F76DE47CC /* DesktopPIMDriver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopPIMDriver.swift; sourceTree = "<group>"; };
 		1173742A35D700E6FACE7E4E /* DesktopMemory.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopMemory.swift; sourceTree = "<group>"; };
+		3894B8ABE36CB5E2B9946EA9 /* DesktopMigration.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopMigration.swift; sourceTree = "<group>"; };
 		11860C77B03DC38DB5952039 /* MoMoMacSpeech */ = {isa = PBXFileReference; lastKnownFileType = folder; name = MoMoMacSpeech; path = Packages/MoMoMacSpeech; sourceTree = SOURCE_ROOT; };
 		1305E2350B88D78C443D6169 /* PhoneMacConnectionManagerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneMacConnectionManagerTests.swift; sourceTree = "<group>"; };
 		13BC0A4B064309E142AD922B /* MemoryOrbitGraphView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MemoryOrbitGraphView.swift; sourceTree = "<group>"; };
@@ -860,6 +862,7 @@
 				2AE9B3734DB878DA0141DB9D /* DesktopControlHost.swift */,
 				FBCAC3E57A15A5971B29F5DB /* DesktopInputDriver.swift */,
 				1173742A35D700E6FACE7E4E /* DesktopMemory.swift */,
+				3894B8ABE36CB5E2B9946EA9 /* DesktopMigration.swift */,
 				445931A655B93680C3035A77 /* DesktopModel.swift */,
 				AE621F10252E224BBB117838 /* DesktopModelConnection.swift */,
 				2BE09E69ADD261F665A6FB0B /* DesktopNetworkProxy.swift */,
@@ -2126,6 +2129,7 @@
 				81F5DB5F510A6EA67754E3B8 /* DesktopInputDriver.swift in Sources */,
 				6749DEADD320DD8C96B17A6D /* DesktopMediaRoute.swift in Sources */,
 				A1A01111FA7FF1FE236801E9 /* DesktopMemory.swift in Sources */,
+				1A6E067C19FA210D5D11C0A9 /* DesktopMigration.swift in Sources */,
 				018D32F2549A278726927741 /* DesktopModel.swift in Sources */,
 				AA6030A974DD7589D320A7EB /* DesktopModelConnection.swift in Sources */,
 				34B4164E4430BC3B66E74166 /* DesktopNetworkProxy.swift in Sources */,

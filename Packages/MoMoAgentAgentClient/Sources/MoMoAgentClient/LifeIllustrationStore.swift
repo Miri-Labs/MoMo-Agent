@@ -83,6 +83,18 @@ public final class LifeIllustrationStore {
     public func stopPolling() { polling?.cancel(); polling = nil }
     public func cancelSynchronization() { refreshTask?.cancel() }
 
+    public func resetForMigration() {
+        stopPolling()
+        revision += 1
+        hydrateTask?.cancel(); hydrateTask = nil
+        refreshTask?.cancel(); refreshTask = nil
+        isRefreshing = false
+        client = nil; scope = nil; cache = nil
+        settings = LifeIllustrationSettings(); hasLoadedSettings = false
+        cachedItems = []; cachedItemIDs = []; assetURLs = [:]; readyItems = []; readyItemsByDay = [:]
+        refreshedAt = .distantPast; error = nil; synchronizationFailure = nil
+    }
+
     public func synchronize() async throws {
         guard !mutating, isConfigured else { throw LifeIllustrationError.unavailable }
         let owner = revision; await refresh(); try checkCurrent(owner)

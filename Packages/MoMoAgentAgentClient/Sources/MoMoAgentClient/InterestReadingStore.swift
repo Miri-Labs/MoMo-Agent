@@ -211,6 +211,23 @@ public final class InterestReadingStore {
         if hasPendingTodoMutations { hasDeferredTodoSync = true }
     }
 
+    public func resetForMigration() async {
+        cancelTransientTasks(includePersist: true)
+        editionFetchedAt.removeAll()
+        client = nil; scope = nil; scopeDirectory = nil
+        feed = .empty; items = []; todos = []; currentEdition = nil; availableDays = []; setEditionSummaries([])
+        selectedDay = ""; editionCache = [:]
+        for slot in editionSlots.values where slot.edition != nil { slot.edition = nil }; editionSlots.removeAll()
+        localImageURLs = [:]; visionTitleCardFlags = [:]
+        for slot in coverSlots.values where slot.url != nil { slot.url = nil }; coverSlots.removeAll()
+        locallyDismissedIDs = []; locallyOpenedIDs = []; pendingTodoMutations = [:]; pendingReadingFeedback = [:]
+        mutationSequence = 1; pendingMutationCount = 0; hasDeferredTodoSync = false; hasLoaded = false; error = nil; refreshedAt = .distantPast
+        // Drain any already-enqueued disk writes before the data directory is swapped.
+        await withCheckedContinuation { continuation in
+            diskQueue.async { continuation.resume() }
+        }
+    }
+
     public func coverImageURL(for item: InterestReadingItem) -> URL? {
         guard let fn = item.imageFile, !fn.isEmpty, !item.imageIsTitleCard else { return nil }
         return coverSlot(for: fn).url

@@ -58,5 +58,26 @@
 	<string>允许 MoMo 读取和整理你的提醒事项，帮你在对话与录音后创建、编辑、完成或删除待办。</string>
 	<key>NSRemindersUsageDescription</key>
 	<string>允许 MoMo 读取和整理你的提醒事项，帮你在对话与录音后创建、编辑、完成或删除待办。</string>
+	<key>UTExportedTypeDeclarations</key>
+	<array>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.tar-archive</string>
+				<string>public.data</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>MoMo Agent Migration Archive</string>
+			<key>UTTypeIdentifier</key>
+			<string>com.momoagent.migration-backup</string>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>momobackup</string>
+				</array>
+			</dict>
+		</dict>
+	</array>
 </dict>
 </plist>
