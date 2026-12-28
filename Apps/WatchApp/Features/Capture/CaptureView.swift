@@ -184,8 +184,7 @@ struct CaptureView: View {
     }
     private var showsMoreBadge: Bool {
         showsRecoveryControl ||
-        runtime.failure != nil || runtime.syncFailure != nil || runtime.archiveFailure != nil ||
-        runtime.pendingReceiver != nil
+        runtime.failure != nil || runtime.syncFailure != nil || runtime.archiveFailure != nil
     }
     private var peekMode: MoMoPeekMode {
         if isLuminanceReduced { return .aod }
@@ -650,16 +649,12 @@ struct CaptureView: View {
                                 .font(.footnote)
                         }
                     }
-                    if runtime.pendingReceiver != nil {
-                        Text("手机资料库发生变化。确认后，仍在手表上的片段会传到这个资料库。")
-                        Text("已经从手表清理的原音不会自动恢复。").font(.footnote).foregroundStyle(.secondary)
-                        Button("使用新的手机资料库") { perform { try await runtime.confirmReceiverChange() } }
-                    } else if runtime.hasActionableAudio {
+                    if runtime.hasActionableAudio {
                         Button("立即同步") { perform { await runtime.retryRecordingBacklog() } }
                             .disabled(busy)
                             .accessibilityIdentifier("capture.retrySync")
                     }
-                    if runtime.pendingReceiver == nil, runtime.pendingChunkCount == 0 || runtime.hasActionableAudio {
+                    if runtime.pendingChunkCount == 0 || runtime.hasActionableAudio {
                         Text("录音会自动同步，连接恢复后继续。")
                             .font(.footnote).foregroundStyle(.secondary)
                             .accessibilityIdentifier("capture.automaticSync")

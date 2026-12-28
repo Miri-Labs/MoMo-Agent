@@ -1034,6 +1034,79 @@ final class PhoneReceiveStatusTests: XCTestCase {
         let normalReply = await coordinator.inlineControlReply(for: .captureMark(mark))
         XCTAssertNil(normalReply)
     }
+
+    func testUniformReceiverMismatchRecoveryInteractiveRouteSplitAndCompanionLiveStatus() async throws {
+        let fixture = try await Fixture(), coordinator = fixture.coordinator()
+        let clock = SelectedWatchEventClock()
+        await coordinator.receive(.selectedWatchChanged(clock.select(
+            activation: .activated, peerState: .companionNotInstalled, directoryURL: nil)))
+        var statusFailure: String?, generalFailure: String?
+        coordinator.onStatusFailure = { statusFailure = $0 }
+        coordinator.onFailure = { generalFailure = $0 }
+
+        // 1. Mismatched Watch controls (inline AND background reconcile) uniformly drain without sticking and reply ReceiverIdentity.
+        let oldPhoneID = UUID(), oldLibraryID = UUID()
+        let oldReceipt = try Receipt(receiverDeviceID: oldPhoneID, libraryInstanceID: oldLibraryID, chunkID: UUID(),
+                                     audioSHA256: fixture.envelope.manifest.audioSHA256, manifestSHA256: fixture.envelope.manifestSHA256)
+        let oldApplied = ReceiptApplied(receipt: oldReceipt)
+        let oldBatch = try ControlMessage.packReceiptsApplied([
+            oldApplied,
+            ReceiptApplied(receipt: try Receipt(receiverDeviceID: oldPhoneID, libraryInstanceID: oldLibraryID, chunkID: UUID(),
+                                                audioSHA256: fixture.envelope.manifest.audioSHA256, manifestSHA256: fixture.envelope.manifestSHA256)),
+        ])
+        try fixture.controls.preserve(.receiptApplied(oldApplied))
+        let inlineAppliedReply = await coordinator.inlineControlReply(for: .receiptApplied(oldApplied))
+        XCTAssertEqual(inlineAppliedReply, .receiverIdentity(fixture.identity))
+        XCTAssertTrue(try fixture.controls.pending().isEmpty)
+
+        try fixture.controls.preserve(.receiptApplied(oldApplied))
+        try fixture.controls.preserve(oldBatch)
+        try fixture.controls.preserve(.receiptApplied(ReceiptApplied(receipt: fixture.receipt)))
+        await coordinator.reconcile()
+        XCTAssertNil(generalFailure)
+        XCTAssertTrue(try fixture.controls.pending().isEmpty)
+        let remainingPending = try await fixture.archive.pendingReceipts()
+        XCTAssertTrue(remainingPending.isEmpty)
+
+        // 2. Capture event from unconfirmed Watch during companionNotInstalled piggybacks ReceiverIdentity.
+        let mark = try CaptureMark(sessionID: UUID(), epochID: UUID(), sourceDeviceID: UUID(), sourceFrame: 1600)
+        let markReply = await coordinator.inlineControlReply(for: .captureMark(mark))
+        XCTAssertEqual(markReply, .receiverIdentity(fixture.identity))
+
+        // 3. CompanionNotInstalled status presentation: cached restored ignored; live mismatch & unbound surface fallback copy (no dead Watch manual-confirm prompt); live match clears banner.
+        let mismatchedSnapshot = try fixture.snapshot(revision: 1, library: oldLibraryID)
+        await coordinator.receive(.selectedWatchStatusReceived(mismatchedSnapshot, origin: .restoredApplicationContext, context: clock.receive()))
+        XCTAssertNil(statusFailure); XCTAssertNil(coordinator.currentWatchStatus)
+        await coordinator.receive(.selectedWatchStatusReceived(mismatchedSnapshot, origin: .applicationContextCallback, context: clock.receive()))
+        XCTAssertNotNil(statusFailure)
+        XCTAssertFalse(statusFailure?.contains("录音信息") == true, "Must not instruct user to tap deleted Watch confirmation UI")
+        statusFailure = nil
+        await coordinator.receive(.selectedWatchStatusReceived(try fixture.snapshot(revision: 2, receiverBound: false), origin: .applicationContextCallback, context: clock.receive()))
+        XCTAssertNotNil(statusFailure)
+        let matchedSnapshot = try fixture.snapshot(revision: 3, library: fixture.archive.libraryInstanceID)
+        await coordinator.receive(.selectedWatchStatusReceived(matchedSnapshot, origin: .applicationContextCallback, context: clock.receive()))
+        XCTAssertNil(statusFailure)
+        XCTAssertEqual(coordinator.currentWatchStatus?.snapshot, matchedSnapshot)
+
+        // 4. AudioBlock mismatch reply embeds ReceiverIdentity, and interactive-only control route skips background queue when allowBackground == false.
+        let transport = try WatchConnectivityTransport(
+            preserveFile: { _, _ in }, preserveControl: { _ in }, event: { _ in },
+            receiveAudioBlock: { _ in throw AudioBlockTransferError.receiverMismatch },
+            receiverIdentity: fixture.identity
+        )
+        let routes = try transport.reserveControlRoutes(.receiverIdentity(fixture.identity), outstanding: nil, isReachable: true, allowBackground: false)
+        XCTAssertEqual(routes.background, .deferred)
+        XCTAssertEqual(routes.interactive, .submitted)
+
+        let block = try AudioBlock(receiverDeviceID: oldPhoneID, libraryInstanceID: oldLibraryID, envelope: fixture.envelope, offset: 0, payload: Data([0, 1, 2, 3]))
+        let replied = expectation(description: "AudioBlock mismatch replies with ReceiverIdentity")
+        var replyPayload: [String: Any]?
+        transport.receiveAudioBlockData(try WireJSON.encode(block)) { reply in replyPayload = reply; replied.fulfill() }
+        await fulfillment(of: [replied], timeout: 5)
+        let payload = try XCTUnwrap(replyPayload)
+        XCTAssertEqual(payload["audio_block_rejected"] as? Bool, true)
+        XCTAssertEqual(try LinkWireFormat.controlReplyMessage(payload), .receiverIdentity(fixture.identity))
+    }
 }
 
 private actor PhoneReceiptRecoverySleeper {

@@ -357,6 +357,32 @@ private func linkEnvelope() throws -> ManifestEnvelope {
     let rejected = try LinkWireFormat.controlReplyMetadata(preserved: false, reply: identity)
     #expect(rejected["control_preserved"] as? Bool == false)
     #expect(try LinkWireFormat.controlReplyMessage(rejected) == nil)
+
+    // AudioBlock receiverMismatch reply embeds LinkWireFormat.controlMetadata without control_preserved.
+    var blockMismatchReply = try LinkWireFormat.controlMetadata(identity)
+    blockMismatchReply["audio_block_rejected"] = true
+    #expect(try LinkWireFormat.controlReplyMessage(blockMismatchReply) == identity)
+    #expect(AudioBlockTransferError.receiverMismatch != AudioBlockTransferError.rejected)
+
+    // SelectedWatchContext.canExchangeLiveStatus distinguishes live interactive status from background availability.
+    let clock = SelectedWatchEventClock()
+    let staged = clock.select(activation: .activated, peerState: .companionNotInstalled, directoryURL: nil)
+    #expect(!staged.isAvailable && staged.canExchangeLiveStatus)
+    let unpaired = clock.select(activation: .activated, peerState: .notPaired, directoryURL: nil)
+    #expect(!unpaired.canExchangeLiveStatus)
+
+    // ControlMessage.targetedReceiverIdentity uniformly extracts receiver-bound Watch controls.
+    let dev = UUID(), lib = UUID()
+    let env = try linkEnvelope()
+    let rec = try Receipt(receiverDeviceID: dev, libraryInstanceID: lib, chunkID: env.manifest.chunkID,
+                          audioSHA256: env.manifest.audioSHA256, manifestSHA256: env.manifestSHA256)
+    let applied = ControlMessage.receiptApplied(ReceiptApplied(receipt: rec))
+    #expect(applied.targetedReceiverIdentity?.deviceID == dev && applied.targetedReceiverIdentity?.libraryInstanceID == lib)
+    let req = ControlMessage.reconcileRequest(try ReconcileRequest(sourceDeviceID: UUID(), receiverDeviceID: dev, libraryInstanceID: lib,
+                                                                    items: [ReconcileChunkIdentity(envelope: env)]))
+    #expect(req.targetedReceiverIdentity?.deviceID == dev && req.targetedReceiverIdentity?.libraryInstanceID == lib)
+    let mark = ControlMessage.captureMark(try CaptureMark(sessionID: UUID(), epochID: UUID(), sourceDeviceID: UUID(), sourceFrame: 16))
+    #expect(mark.targetedReceiverIdentity == nil)
 }
 
 @Test func precheckReservationAndSubmittedLookupMatchReserveAcrossLargeBacklog() async throws {

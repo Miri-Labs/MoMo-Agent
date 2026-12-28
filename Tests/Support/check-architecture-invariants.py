@@ -6202,7 +6202,7 @@ def main() -> int:
     )
     wc_transport_swift = (ROOT / "Packages/MoMoAgentKit/Sources/MoMoLink/WatchConnectivity/WatchConnectivityTransport.swift").read_text()
     watch_status_view_swift = (ROOT / "Apps/iPhoneApp/Features/Library/WatchStatusView.swift").read_text()
-    reconcile_section_idx = watch_runtime_swift.find("if linkActivated, pendingReceiver == nil")
+    reconcile_section_idx = watch_runtime_swift.find("if linkActivated, !connectivityGrant || !grantSubmitted")
     reconcile_section = watch_runtime_swift[reconcile_section_idx:reconcile_section_idx + 1500] if reconcile_section_idx != -1 else ""
     reconcile_bulk_idx = reconcile_section.find("startLocalBulkSyncIfPossible()")
     reconcile_file_idx = reconcile_section.find("try await submitFileBatch(")

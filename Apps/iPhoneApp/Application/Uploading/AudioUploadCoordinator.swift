@@ -859,7 +859,7 @@ final class AudioUploadCoordinator {
                                 guard r.chunkId.lowercased() == expectedID,
                                       let rSHA = r.sha256,
                                       rSHA.lowercased() == item.payload.sha256.lowercased(),
-                                      let sourceID = r.sourceId, sourceID.lowercased() == item.expectedSourceID else {
+                                      let sourceID = r.sourceId, item.matchesReceiptSourceID(sourceID) else {
                                     failedInPass.insert(item.chunk.chunkID)
                                     let mismatch = UploadError.receiptIntegrityMismatch(
                                         expectedChunkID: expectedID,
@@ -1057,7 +1057,7 @@ final class AudioUploadCoordinator {
                             let expectedChunkID = item.chunk.chunkID.uuidString.lowercased()
                             guard receipt.accepted,
                                   receipt.chunkId.lowercased() == expectedChunkID,
-                                  receipt.sourceId.lowercased() == item.expectedSourceID,
+                                  item.matchesReceiptSourceID(receipt.sourceId),
                                   receipt.sha256.lowercased() == item.payload.sha256.lowercased() else {
                                 let mismatch = UploadError.receiptIntegrityMismatch(
                                     expectedChunkID: expectedChunkID,
@@ -1134,7 +1134,7 @@ final class AudioUploadCoordinator {
                             let expectedChunkID = item.chunk.chunkID.uuidString.lowercased()
                             guard receipt.accepted,
                                   receipt.chunkId.lowercased() == expectedChunkID,
-                                  receipt.sourceId.lowercased() == item.expectedSourceID,
+                                  item.matchesReceiptSourceID(receipt.sourceId),
                                   receipt.sha256.lowercased() == item.payload.sha256.lowercased() else {
                                 failedInPass.insert(item.chunk.chunkID)
                                 let mismatch = UploadError.receiptIntegrityMismatch(
@@ -1326,7 +1326,7 @@ final class AudioUploadCoordinator {
             let receipts = items.compactMap { item -> (chunkID: UUID, remoteSHA256: String, remoteSourceID: String)? in
                 guard let entry = statuses.statuses[item.meta.chunkId], entry.uploaded,
                       let sha = entry.sha256, sha.lowercased() == item.payload.sha256.lowercased(),
-                      let source = entry.verifiedSourceId, source.lowercased() == item.expectedSourceID
+                      let source = entry.verifiedSourceId, item.matchesReceiptSourceID(source)
                 else { return nil }
                 return (item.chunk.chunkID, sha, source)
             }
@@ -1436,7 +1436,11 @@ final class AudioUploadCoordinator {
         let chunk: PendingMacAudioChunk
         let payload: PreparedWirePayload
         let meta: AudioChunkUploadMeta
-        var expectedSourceID: String { "\(meta.libraryId)/\(meta.sessionId)" }
+
+        func matchesReceiptSourceID(_ remoteSourceID: String) -> Bool {
+            let parts = remoteSourceID.lowercased().split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false)
+            return parts.count == 2 && UUID(uuidString: String(parts[0])) != nil && parts[1] == meta.sessionId.lowercased()
+        }
     }
 
     private nonisolated static func packHTTPBatches(
@@ -2427,7 +2431,9 @@ final class AudioUploadCoordinator {
                         // exact remote_source_id that originally restored/owns this session on Mac.
                         let owningRemoteID = remoteSourceIDsBySession[sessionUUID]?.lowercased()
                         guard isLocalLibrarySource || owningRemoteID == src.id.lowercased() else {
-                            knownSourceRevisions[src.id] = src.revision
+                            if owningRemoteID != nil {
+                                knownSourceRevisions[src.id] = src.revision
+                            }
                             continue
                         }
                         let (macGen, macVer) = Self.parseRevision(src.revision)

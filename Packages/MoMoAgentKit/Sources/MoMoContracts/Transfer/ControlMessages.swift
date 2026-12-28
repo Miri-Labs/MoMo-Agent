@@ -235,6 +235,20 @@ public enum ControlMessage: Codable, Equatable, Sendable {
         }
     }
 
+    /// Receiver identity targeted by a Watch-to-Phone control message, when the message is bound to a specific library.
+    public var targetedReceiverIdentity: (deviceID: UUID, libraryInstanceID: UUID)? {
+        switch self {
+        case .reconcileRequest(let value):
+            (value.receiverDeviceID, value.libraryInstanceID)
+        case .receiptApplied(let value):
+            (value.receipt.receiverDeviceID, value.receipt.libraryInstanceID)
+        case .receiptAppliedBatch(let value):
+            value.items.first.map { ($0.receipt.receiverDeviceID, $0.receipt.libraryInstanceID) }
+        default:
+            nil
+        }
+    }
+
     public static func packReceipts(_ items: [Receipt]) throws -> ControlMessage {
         if items.count == 1 { return .receipt(items[0]) }
         return .receiptBatch(try ReceiptBatch(items: items))

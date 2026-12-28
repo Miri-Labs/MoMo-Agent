@@ -8887,36 +8887,6 @@
         }
       }
     },
-    "使用新的手机资料库": {
-      "extractionState": "manual",
-      "generatesSymbol": false,
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Using the new mobile database"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "新しいモバイル データベースの使用"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "새로운 모바일 데이터베이스 사용"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "使用新的手机资料库"
-          }
-        }
-      }
-    },
     "使用这家服务的搜索和网页读取会停用，模型服务配置不受影响。": {
       "extractionState": "manual",
       "generatesSymbol": false,
@@ -23579,36 +23549,6 @@
         }
       }
     },
-    "已经从手表清理的原音不会自动恢复。": {
-      "extractionState": "manual",
-      "generatesSymbol": false,
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Original audios that have been cleared from the watch are not restored automatically."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "時計から消去された元の音声は自動的には復元されません。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "시계에서 삭제된 원본 사운드는 자동으로 복원되지 않습니다."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "已经从手表清理的原音不会自动恢复。"
-          }
-        }
-      }
-    },
     "已结束": {
       "extractionState": "manual",
       "generatesSymbol": false,
@@ -29093,62 +29033,32 @@
         }
       }
     },
-    "手机资料库发生变化。确认后，仍在手表上的片段会传到这个资料库。": {
+    "手机资料库身份已变化，正在同步当前资料库。": {
       "extractionState": "manual",
       "generatesSymbol": false,
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "The mobile database has changed. After confirmation, the clips still on the watch are transferred to this database."
+            "value": "Phone library identity changed. Syncing the current library."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "モバイル データベースが変更されました。確認後、ウォッチ上にあるクリップがこのデータベースに転送されます。"
+            "value": "iPhoneのライブラリIDが変更されました。現在のライブラリを同期しています。"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "모바일 데이터베이스가 변경되었습니다. 확인 후 시계에 남아 있는 클립이 이 데이터베이스로 전송됩니다."
+            "value": "iPhone 라이브러리 ID가 변경되어 현재 라이브러리를 동기화하고 있습니다."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "手机资料库发生变化。确认后，仍在手表上的片段会传到这个资料库。"
-          }
-        }
-      }
-    },
-    "手机资料库身份已变化，请先确认接收方。": {
-      "extractionState": "manual",
-      "generatesSymbol": false,
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "The identity of the mobile phone database has changed, please confirm the recipient first."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "携帯電話データベースの ID が変更されました。最初に受信者を確認してください。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "휴대폰 데이터베이스의 ID가 변경되었습니다. 먼저 수신자를 확인하세요."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "手机资料库身份已变化，请先确认接收方。"
+            "value": "手机资料库身份已变化，正在同步当前资料库。"
           }
         }
       }
@@ -29296,36 +29206,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "手表会保留原音，直到手机完成接收并确认。"
-          }
-        }
-      }
-    },
-    "手表尚未确认当前资料库，请在手表的“录音信息”中确认连接。": {
-      "extractionState": "manual",
-      "generatesSymbol": false,
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "The watch has not confirmed the current database. Please confirm the connection in the \"Recording Information\" of the watch."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "時計は現在のデータベースを確認していません。時計の「録音情報」で接続を確認してください。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "시계가 현재 데이터베이스를 확인하지 않았습니다. 시계의 \"녹음 정보\"에서 연결을 확인하세요."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "手表尚未确认当前资料库，请在手表的“录音信息”中确认连接。"
           }
         }
       }
@@ -52594,36 +52474,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "等待确认"
-          }
-        }
-      }
-    },
-    "等待确认手机资料库": {
-      "extractionState": "manual",
-      "generatesSymbol": false,
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Waiting for confirmation of mobile database"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "モバイルデータベースの確認を待っています"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "모바일 데이터베이스 확인을 기다리는 중"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "等待确认手机资料库"
           }
         }
       }

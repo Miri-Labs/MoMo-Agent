@@ -1036,4 +1036,139 @@ struct MacAudioUploadStoreTests {
         #expect(plan.contains(where: { $0.contains("mac_audio_uploads_actionable") }), "Must use mac_audio_uploads_actionable: \(plan)")
         #expect(plan.contains(where: { $0.contains("transcription_jobs_incomplete") }), "Must use transcription_jobs_incomplete: \(plan)")
     }
+
+    @Test func restoredMacSessionMigratesUpgradesPlaceholdersSafelyAndRejectsForeignWatch() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let initialStore = try fixture.store()
+        let watchID = UUID(), foreignWatchID = UUID(), oldLibraryID = UUID(), sessionID = UUID(), realEpochID = UUID()
+        let chunk0ID = UUID(), chunk1ID = UUID(), chunk2ID = UUID(), span0ID = UUID(), span1ID = UUID()
+        let baseDate = Date(timeIntervalSince1970: 1_798_370_000), tz = 28_800
+        let remoteSourceID = "\(oldLibraryID.uuidString.lowercased())/\(sessionID.uuidString.lowercased())"
+
+        try await initialStore.restoreMacRemoteSession(
+            sessionID: sessionID,
+            remoteSourceID: remoteSourceID,
+            spans: [
+                MacRemoteTranscriptSpanInput(id: span0ID, text: "第一段坐标偏移转写。", recordedAt: baseDate.addingTimeInterval(0.02),
+                                             endAt: baseDate.addingTimeInterval(0.08), speaker: "我", isOwner: true, timezoneOffset: tz),
+                MacRemoteTranscriptSpanInput(id: span1ID, text: "第二段合成纪元转写。", recordedAt: baseDate.addingTimeInterval(10.02),
+                                             endAt: baseDate.addingTimeInterval(10.08), speaker: "我", isOwner: true, timezoneOffset: tz),
+            ],
+            remoteAudioChunks: [
+                MacRemoteAudioChunkInput(chunkID: chunk0ID, sequence: 0, recordedAt: baseDate, durationSeconds: 1.0,
+                                         codec: "pcm_s16le", byteCount: Int64(fixture.audio.count), existsOnMac: true),
+                MacRemoteAudioChunkInput(chunkID: chunk1ID, sequence: 1, recordedAt: baseDate.addingTimeInterval(10.0), durationSeconds: 1.0,
+                                         codec: "pcm_s16le", byteCount: Int64(fixture.audio.count), existsOnMac: true),
+            ],
+            macGeneration: 1,
+            macVersion: 2
+        )
+
+        // Simulate a true pre-migration restored DB (columns absent) + FK speaker_feedback_anchors + unplayable chunk1.
+        let oldSyntheticEpochID = try #require(
+            try await initialStore.database.rows("SELECT epoch_id FROM chunks WHERE id=?", [.text(chunk0ID.uuidString)]).first?.string(0)
+        )
+        try await initialStore.database.execute("ALTER TABLE chunks DROP COLUMN is_remote_placeholder")
+        try await initialStore.database.execute("ALTER TABLE sessions DROP COLUMN source_device_unbound")
+        try await initialStore.database.execute("UPDATE mac_audio_uploads SET remote_sha256=NULL WHERE chunk_id=?", [.text(chunk1ID.uuidString)])
+        let anchorID = UUID().uuidString
+        try await initialStore.database.execute("""
+            INSERT INTO speaker_feedback_anchors(id,session_id,epoch_id,start_frame,end_frame,confirmed_person,rejected_people_json,batch_key,batch_size,seeded_revision,reconciled)
+            VALUES(?,?,?,?,?,?,?,?,?,?,0)
+            """, [.text(anchorID), .text(sessionID.uuidString), .text(oldSyntheticEpochID), .integer(0), .integer(1600),
+                  .text("p1"), .text("[]"), .text("b1"), .integer(1), .null])
+
+        // Reopen ArchiveStore -> one-time migration must backfill explicit placeholder & unbound flags.
+        let store = try fixture.store()
+        let shiftedAnchor = baseDate.addingTimeInterval(-0.01)
+        func makeEnv(chunkID: UUID, source: UUID = watchID, epoch: UUID = realEpochID, start: Int64, seq: Int64, offset: TimeInterval) throws -> ManifestEnvelope {
+            try ManifestEnvelope(manifest: ChunkManifest(
+                sessionID: sessionID, epochID: epoch, chunkID: chunkID, sourceDeviceID: source, sourceBuild: "194",
+                sequence: seq, frames: FrameRange(start: start, count: 1600), timebaseHz: 16_000,
+                wallClockAnchor: shiftedAnchor, timezoneOffset: tz, codec: .pcmInt16, sampleRate: 16_000,
+                channels: 1, decodedFrameCount: 1600, byteCount: Int64(fixture.audio.count),
+                audioSHA256: ContentHash.sha256(fixture.audio), sealedAt: baseDate.addingTimeInterval(offset), sourceKind: .watch
+            ))
+        }
+        let env0 = try makeEnv(chunkID: chunk0ID, start: 160, seq: 0, offset: 0.1)
+        let env1 = try makeEnv(chunkID: chunk1ID, start: 160_160, seq: 1, offset: 10.1)
+        let env2 = try makeEnv(chunkID: chunk2ID, start: 161_760, seq: 2, offset: 11.1)
+
+        // 1. Reconcile + Watch status bind the unbound restored session cleanly without .conflict / sourceMismatch.
+        let recResp = try await store.receiveReconcileRequest(try ReconcileRequest(
+            sourceDeviceID: watchID, receiverDeviceID: fixture.deviceID, libraryInstanceID: store.libraryInstanceID,
+            items: [ReconcileChunkIdentity(envelope: env0), ReconcileChunkIdentity(envelope: env2)]
+        ))
+        #expect(recResp.results.allSatisfy { $0.state == .unknown })
+        let watchStatus = try StatusSnapshot(
+            sourceDeviceID: watchID, sourceBuild: "194", sourceStoreInstanceID: UUID(), revision: 1, sampledAt: baseDate.addingTimeInterval(5),
+            payload: .watch(WatchCaptureStatus(receiverLibraryInstanceID: store.libraryInstanceID, sessionID: sessionID, epochID: realEpochID,
+                                               activity: .recording, capturedDuration: 5, sealedDuration: 0.2, pendingChunkCount: 2, pendingBytes: 6400,
+                                               lastSampleFrame: 163_360, timebaseHz: 16_000, lastSampleAge: 0.1))
+        )
+        #expect(try await store.receiveWatchStatusReport(watchStatus, restored: false).observation?.snapshot == watchStatus)
+
+        // Warm chunkOrderCache before upgrading chunk0.
+        _ = try await store.applyMacRemoteTranscriptDelta(sessionID: sessionID, upsertedSpans: [], deletedSpanIDs: [], resetExisting: false, macGeneration: 1, macVersion: 3)
+
+        // 2. Upgrade chunk0 via direct chunk -> shifted wall-clock span remapped (320 -> 480), old epoch min_chunk_rowid updated to chunk1, zero double-count.
+        let r0 = try await store.receiveDirectChunk(envelope: env0, audioData: fixture.audio, receiverDeviceID: fixture.deviceID, libraryInstanceID: store.libraryInstanceID)
+        #expect(r0.matches(env0))
+        let chunk1RowID = try #require(try await store.database.rows("SELECT rowid FROM chunks WHERE id=?", [.text(chunk1ID.uuidString)]).first?.integer(0))
+        #expect(try await store.database.rows("SELECT min_chunk_rowid FROM epochs WHERE id=?", [.text(oldSyntheticEpochID)]).first?.integer(0) == chunk1RowID)
+        let docAfter0 = try await store.readTranscript(sessionID: sessionID)
+        let remapped0 = try #require(docAfter0.spans.first(where: { $0.id == span0ID }))
+        #expect(remapped0.frames.start == 480 && remapped0.frames.count == 1280)
+        #expect(!(try await store.searchTranscripts(query: "坐标偏移").isEmpty))
+        let day = TimelineDay(baseDate.addingTimeInterval(Double(tz)), calendar: TimelineDay.calendar)
+        let midTimeline = try await store.timelineDay(day)
+        #expect(Set(midTimeline.flatMap(\.sources).map(\.epochID)) == Set([realEpochID, try #require(UUID(uuidString: oldSyntheticEpochID))]))
+        let midText = midTimeline.flatMap(\.paragraphs).map(\.text).joined(separator: "\n")
+        #expect(midText.components(separatedBy: "第一段坐标偏移转写").count == 2 && midText.contains("第二段合成纪元转写"))
+
+        // 2b. Partial-upgrade file projection & recovery must NOT throw ArchiveError.invalidQuery on remaining placeholder chunk1,
+        //     and already-upgraded real chunk0 must reject conflicting re-uploads cleanly.
+        try await store.projectPendingDocuments(sessionID: sessionID)
+        let mdURL = try await store.transcriptFileURL(sessionID: sessionID, markdown: true)
+        try FileManager.default.removeItem(at: mdURL)
+        let midIssue = try #require(try await store.inspectRecordingFiles(sessionID: sessionID).issue)
+        _ = try await store.resolveRecordingFiles(midIssue, choosing: .restoreDatabase)
+        #expect(FileManager.default.fileExists(atPath: mdURL.path))
+        let conflictingEnv0 = try makeEnv(chunkID: chunk0ID, start: 320, seq: 0, offset: 0.2)
+        await #expect(throws: ArchiveError.conflictingChunk(chunk0ID)) {
+            _ = try await store.commitReceivedChunk(try fixture.deliver(conflictingEnv0, to: store))
+        }
+
+        // 3. Upgrade last placeholder chunk1 via commitReceivedChunk + new chunk2 via AudioBlock + epoch end:
+        //    zero FK error on speaker_feedback_anchors, empty old epoch inert, chunk1+chunk2 queued for Mac (chunk0 stays uploaded).
+        guard case .accepted(let r1) = try await store.commitReceivedChunk(try fixture.deliver(env1, to: store)) else {
+            Issue.record("Expected placeholder chunk1 upgrade to succeed"); return
+        }
+        #expect(r1.matches(env1))
+        let blockReply = try await store.receiveAudioBlock(try AudioBlock(receiverDeviceID: fixture.deviceID, libraryInstanceID: store.libraryInstanceID, envelope: env2, offset: 0, payload: fixture.audio))
+        #expect(blockReply.receipt?.matches(env2) == true)
+        try await store.receiveEpochEnd(CaptureEpochEnded(sessionID: sessionID, epochID: realEpochID, sourceDeviceID: watchID, endFrame: 163_360, reason: .stopped))
+
+        #expect(try await store.database.rows("SELECT COUNT(*) FROM speaker_feedback_anchors WHERE id=?", [.text(anchorID)]).first?.integer(0) == 1)
+        let inertEpoch = try await store.database.rows("SELECT min_chunk_rowid, wall_clock_anchor FROM epochs WHERE id=?", [.text(oldSyntheticEpochID)]).first
+        #expect(inertEpoch?.integer(0) == nil && inertEpoch?.double(1) == nil)
+        #expect(Set(try await store.pendingMacAudioUploads(limit: 16).map(\.chunkID)) == [chunk1ID, chunk2ID])
+        #expect(Set(try await store.timelineDay(day).flatMap(\.sources).map(\.epochID)) == [realEpochID])
+
+        // 4. Negative security control: foreign Watch B is strictly rejected on chunk, status, and reconcile.
+        let foreignEnv = try makeEnv(chunkID: UUID(), source: foreignWatchID, epoch: UUID(), start: 0, seq: 3, offset: 12.0)
+        await #expect(throws: ArchiveError.self) { _ = try await store.commitReceivedChunk(try fixture.deliver(foreignEnv, to: store)) }
+        let foreignStatus = try StatusSnapshot(
+            sourceDeviceID: foreignWatchID, sourceBuild: "194", sourceStoreInstanceID: UUID(), revision: 1, sampledAt: baseDate.addingTimeInterval(12),
+            payload: .watch(WatchCaptureStatus(receiverLibraryInstanceID: store.libraryInstanceID, sessionID: sessionID, epochID: nil,
+                                               activity: .idle, capturedDuration: 0, sealedDuration: 0, pendingChunkCount: 0, pendingBytes: 0))
+        )
+        await #expect(throws: ArchiveStatusError.sourceMismatch) { _ = try await store.receiveWatchStatusReport(foreignStatus, restored: false) }
+        let foreignRec = try await store.receiveReconcileRequest(try ReconcileRequest(
+            sourceDeviceID: foreignWatchID, receiverDeviceID: fixture.deviceID, libraryInstanceID: store.libraryInstanceID,
+            items: [ReconcileChunkIdentity(envelope: foreignEnv)]
+        ))
+        #expect(foreignRec.results.first?.state == .conflict)
+    }
 }

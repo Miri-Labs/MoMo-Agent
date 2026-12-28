@@ -6,7 +6,7 @@ import MoMoContracts
 
 extension WatchConnectivityTransport {
     public var canTransferAudioBlocks: Bool {
-        activation == .activated && session.isReachable && peerState == .available
+        canSendInteractive
             && audioBlockTask == nil && ProcessInfo.processInfo.systemUptime >= audioBlockRetryAt
     }
     public var hasActiveAudioBlockTransfer: Bool { audioBlockTask != nil }
@@ -82,7 +82,7 @@ extension WatchConnectivityTransport {
                 event(.fileTransportFinished(chunkID: chunkID, failure: failure))
                 return
             }
-            if error as? AudioBlockTransferError == .rejected {
+            if error as? AudioBlockTransferError == .rejected || error as? AudioBlockTransferError == .receiverMismatch {
                 resumableAudioBlockChunkID = nil
             }
             audioBlockRetryAt = ProcessInfo.processInfo.systemUptime + audioBlockBackoff.nextDelay()
@@ -125,9 +125,16 @@ extension WatchConnectivityTransport {
                 guard gate.install(continuation) else { return }
                 gate.startDeadline(after: .seconds(12))
                 if Task.isCancelled { gate.finish(.failure(CancellationError())); return }
-                session.sendMessage(message, replyHandler: { @Sendable reply in
+                session.sendMessage(message, replyHandler: { @Sendable [weak self] reply in
                     do {
                         guard let data = reply["audio_block_reply"] as? Data, data.count <= AudioBlock.maximumWireBytes else {
+                            if let self, let control = try? LinkWireFormat.controlReplyMessage(reply),
+                               (try? self.preserveControl(control)) != nil {
+                                self.event(.controlPreserved)
+                                if case .receiverIdentity = control {
+                                    throw AudioBlockTransferError.receiverMismatch
+                                }
+                            }
                             throw AudioBlockTransferError.rejected
                         }
                         let value = try WireJSON.decode(AudioBlockReply.self, from: data)
@@ -140,19 +147,41 @@ extension WatchConnectivityTransport {
     }
 
     nonisolated func receiveBinaryAudioBlock(header: Data, payload: Data, replyHandler: @escaping ([String: Any]) -> Void) {
+        receiveIncomingAudioBlock(byteCount: header.count + payload.count, replyHandler: replyHandler) {
+            try AudioBlock(binaryHeaderData: header, payload: payload)
+        }
+    }
+
+    nonisolated func receiveAudioBlockData(_ data: Data, replyHandler: @escaping ([String: Any]) -> Void) {
+        // Only encoded Data crosses the delegate's actor boundary.
+        receiveIncomingAudioBlock(byteCount: data.count, replyHandler: replyHandler) {
+            let block = try WireJSON.decode(AudioBlock.self, from: data)
+            try block.validate()
+            return block
+        }
+    }
+
+    private nonisolated func receiveIncomingAudioBlock(
+        byteCount: Int,
+        replyHandler: @escaping ([String: Any]) -> Void,
+        decode: @escaping @Sendable () throws -> AudioBlock
+    ) {
         let reply = LinkReplyHandler(replyHandler)
-        guard header.count + payload.count <= AudioBlock.maximumWireBytes, let receiveAudioBlock else {
+        guard byteCount <= AudioBlock.maximumWireBytes, let receiveAudioBlock else {
             reply.send(["audio_block_rejected": true]); return
         }
         Task {
             do {
-                let block = try AudioBlock(binaryHeaderData: header, payload: payload)
+                let block = try decode()
                 let value = try await receiveAudioBlock(block)
                 reply.send(["audio_block_reply": try WireJSON.encode(value)])
                 if block.payload.isEmpty || value.receipt != nil {
                     logger.notice("Audio block reply; chunk=\(block.envelope.manifest.chunkID.uuidString, privacy: .public), offset=\(value.nextOffset), committed=\(value.receipt != nil)")
                 }
                 if value.receipt != nil { event(.audioBlockCommitted(chunkID: block.envelope.manifest.chunkID)) }
+            } catch AudioBlockTransferError.receiverMismatch {
+                reply.send(audioBlockMismatchReplyPayload())
+                event(.controlSubmissionChanged)
             } catch AudioBlockTransferError.rejected {
                 reply.send(["audio_block_rejected": true])
                 event(.controlSubmissionChanged)
@@ -163,30 +192,13 @@ extension WatchConnectivityTransport {
         }
     }
 
-    nonisolated func receiveAudioBlockData(_ data: Data, replyHandler: @escaping ([String: Any]) -> Void) {
-        // Only encoded Data crosses the delegate's actor boundary.
-        let reply = LinkReplyHandler(replyHandler)
-        guard data.count <= AudioBlock.maximumWireBytes, let receiveAudioBlock else {
-            reply.send(["audio_block_rejected": true]); return
+    private nonisolated func audioBlockMismatchReplyPayload() -> [String: Any] {
+        var payload: [String: Any] = ["audio_block_rejected": true]
+        if let receiverIdentity,
+           let control = try? LinkWireFormat.controlMetadata(.receiverIdentity(receiverIdentity)) {
+            payload.merge(control) { _, new in new }
         }
-        Task {
-            do {
-                let block = try WireJSON.decode(AudioBlock.self, from: data)
-                try block.validate()
-                let value = try await receiveAudioBlock(block)
-                reply.send(["audio_block_reply": try WireJSON.encode(value)])
-                if block.payload.isEmpty || value.receipt != nil {
-                    logger.notice("Audio block reply; chunk=\(block.envelope.manifest.chunkID.uuidString, privacy: .public), offset=\(value.nextOffset), committed=\(value.receipt != nil)")
-                }
-                if value.receipt != nil { event(.audioBlockCommitted(chunkID: block.envelope.manifest.chunkID)) }
-            } catch AudioBlockTransferError.rejected {
-                reply.send(["audio_block_rejected": true])
-                event(.controlSubmissionChanged)
-            } catch {
-                reply.send(["audio_block_rejected": true])
-                event(.failed(TransportFailure(error)))
-            }
-        }
+        return payload
     }
 }
 
