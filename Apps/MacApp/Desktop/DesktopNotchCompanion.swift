@@ -15,7 +15,7 @@ final class DesktopNotchCompanion: NSObject {
     let presentation = DesktopNotchPresentation()
     private weak var model: DesktopModel?
     private var undo: DesktopCompanionDismissUndo?
-    private var panel: CompanionPanel?
+    private var panel: DesktopNotchPanel?
     private var host: NSHostingView<DesktopNotchView>?
     private var layout: DesktopNotchLayout?
     private var contentHeight: CGFloat = 180
@@ -37,25 +37,7 @@ final class DesktopNotchCompanion: NSObject {
         self.model = model
         self.undo = undo
         self.layout = layout
-        let panel = CompanionPanel(
-            contentRect: layout.compactFrame,
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
-        )
-        panel.title = "MoMo"
-        panel.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
-        panel.isFloatingPanel = true
-        panel.becomesKeyOnlyIfNeeded = true
-        panel.allowsToolTipsWhenApplicationIsInactive = true
-        panel.hidesOnDeactivate = false
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.hasShadow = false
-        panel.isMovable = false
-        panel.isReleasedWhenClosed = false
-        panel.isExcludedFromWindowsMenu = true
+        let panel = DesktopNotchPanel(contentRect: layout.compactFrame)
         let view = DesktopNotchView(
             model: model,
             presentation: presentation,
@@ -186,24 +168,6 @@ final class DesktopNotchCompanion: NSObject {
         undo = nil
         inside = false
         NSWorkspace.shared.notificationCenter.removeObserver(self)
-    }
-}
-
-private final class CompanionPanel: NSPanel {
-    var onEscape: (() -> Void)?
-    var onUndo: (() -> Bool)?
-    override var canBecomeKey: Bool { true }
-    override var canBecomeMain: Bool { false }
-    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
-    override func cancelOperation(_ sender: Any?) { onEscape?() }
-    override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        if flags == .command,
-           event.charactersIgnoringModifiers?.lowercased() == "z",
-           onUndo?() == true {
-            return true
-        }
-        return super.performKeyEquivalent(with: event)
     }
 }
 
