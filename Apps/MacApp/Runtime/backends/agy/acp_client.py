@@ -68,6 +68,7 @@ _MISSING_SESSION_TOKENS: tuple[str, ...] = (
     "invalid session",
     "corrupt",
     "expired",
+    "failed to read session",
 )
 _PERMANENT_ACP_MARKERS: tuple[str, ...] = (
     "quota",
@@ -842,11 +843,19 @@ class AgyAcpClient:
             "cwd": str((cwd or self._cwd).resolve()),
             "mcpServers": list(mcp_servers),
         }
+        deadline = time.monotonic() + float(timeout)
         try:
             return self._rpc("session/resume", params, timeout=timeout, stop=stop)
         except AcpRpcError as exc:
-            if exc.code == -32601:
-                return self._rpc("session/load", params, timeout=timeout, stop=stop)
+            msg = str(exc.rpc_message or "").lower()
+            if exc.code == -32601 or (exc.code == -32603 and "session/load" in msg):
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    raise AcpTimeoutError(
+                        f"ACP resume_session budget exhausted before session/load ({timeout:.1f}s)",
+                        reason="total_timeout",
+                    ) from exc
+                return self._rpc("session/load", params, timeout=rem, stop=stop)
             raise
 
     def set_model(

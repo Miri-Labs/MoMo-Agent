@@ -3847,6 +3847,62 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
                             for d in gw._cached_decisions
                         )
                     )
+                self.assertEqual(gw._proactive_session_id, saved_sid, "set_model exhaustion must not drop proactive session_id")
+
+                # 4b. Unrecognized -32603 on proactive resume_session drops dead session_id after retry exhaustion.
+                class _AlwaysFailResume32603Client:
+                    alive = True
+                    def resume_session(self, sid, **kwargs):
+                        raise AcpRpcError(-32603, "unrecognized proactive storage fault")
+                    def close(self):
+                        pass
+
+                with patch.object(gw, "_ensure_warm_proactive_client", return_value=(_AlwaysFailResume32603Client(), True)):
+                    _insert_trigger(
+                        "momo:pulse:resume-32603-exhausted",
+                        kind="life_signals",
+                        thread_id="pulse:resume-fail",
+                        source_id="",
+                        text="TRIAGE_REPLY 死会话自愈",
+                        polled_at=None,
+                    )
+                    gw._trigger_wakeup.set()
+                    await _wait_until(
+                        lambda: any(
+                            d.get("triggerId") == "momo:pulse:resume-32603-exhausted" and d.get("decision") == "failed"
+                            for d in gw._cached_decisions
+                        )
+                    )
+                self.assertEqual(gw._proactive_session_id, "")
+                pro_sid_row = gw.bridge.db.execute("SELECT value FROM meta WHERE key='agy_proactive_session_id'").fetchone()
+                self.assertEqual(pro_sid_row["value"], "")
+
+                # 4c. Real agy `-32603: Failed to read session ...; retry, or load it with session/load`
+                # falls back to a fresh session immediately on attempt 1.
+                gw._proactive_session_id = "stale-proactive-sid"
+                gw._reset_warm_proactive_client(drop_session=False)
+                pro_fallback_calls = {"resumes": 0}
+
+                def _stale_proactive_ensure(triage_dir):
+                    cli, _ = orig_ensure(triage_dir)
+                    def _failed_read_resume(sid, **kwargs):
+                        pro_fallback_calls["resumes"] += 1
+                        raise AcpRpcError(-32603, f"Failed to read session {sid}; retry, or load it with session/load")
+                    cli.resume_session = _failed_read_resume  # type: ignore[method-assign]
+                    return cli, True
+
+                with patch.object(gw, "_ensure_warm_proactive_client", side_effect=_stale_proactive_ensure):
+                    _insert_trigger(
+                        "momo:pulse:stale-read-fallback",
+                        kind="life_signals",
+                        thread_id="pulse:stale-fallback",
+                        source_id="",
+                        text="TRIAGE_REPLY 孤立会话立即自愈",
+                        polled_at=None,
+                    )
+                    gw._trigger_wakeup.set()
+                    await _wait_until(lambda: bool(gw._proactive_session_id and gw._proactive_session_id != "stale-proactive-sid"))
+                self.assertEqual(pro_fallback_calls["resumes"], 1)
 
                 # 5. Streaming transcript chunk across `:r2 -> :r3` rotation AND cross-source `life_signals`
                 #    semantic `decision='attach'` both stream directly into the active Worker!
@@ -5120,6 +5176,110 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(row_miss["status"], "completed")
                 self.assertEqual(missing_spawns["count"], 1)
                 self.assertEqual(missing_spawns["new_calls"], 1)
+
+                # 1c2. Real agy `-32603: Failed to read session ...; retry, or load it with session/load`
+                #      falls back immediately to new_session and persists the new session ID.
+                stale_chat_sid = gw._main_chat_session_id
+                gw._reset_warm_chat_client(drop_session=False)
+                read_fail_spawns = {"count": 0, "new_calls": 0}
+
+                def _failed_read_session_factory(cwd: Path):
+                    read_fail_spawns["count"] += 1
+                    real_client = real_factory(cwd)
+
+                    def _failed_read_resume(sid, **kwargs):
+                        raise AcpRpcError(
+                            -32603,
+                            f"Failed to read session {sid}; retry, or load it with session/load",
+                        )
+
+                    orig_new = real_client.new_session
+
+                    def _track_new(**kwargs):
+                        read_fail_spawns["new_calls"] += 1
+                        return orig_new(**kwargs)
+
+                    real_client.resume_session = _failed_read_resume  # type: ignore[method-assign]
+                    real_client.new_session = _track_new  # type: ignore[method-assign]
+                    return real_client
+
+                gw._client_factory = _failed_read_session_factory
+                r_read_fail = await http_client.post(
+                    "/momo/v1/conversation/messages",
+                    headers=headers,
+                    json={"operation_id": str(uuid.uuid4()), "content": "迁移后旧会话不可读测试"},
+                )
+                self.assertEqual(r_read_fail.status, 200, await r_read_fail.text())
+                row_read_fail = await _wait_run((await r_read_fail.json())["run_id"])
+                self.assertEqual(row_read_fail["status"], "completed", f"Expected fallback recovery, got: {row_read_fail}")
+                self.assertEqual(read_fail_spawns["count"], 1)
+                self.assertEqual(read_fail_spawns["new_calls"], 1)
+                self.assertNotEqual(gw._main_chat_session_id, stale_chat_sid)
+                persisted_sid = gw.bridge.db.execute("SELECT value FROM meta WHERE key='agy_chat_session_id'").fetchone()
+                self.assertEqual(persisted_sid["value"], gw._main_chat_session_id)
+
+                # 1c3. Unrecognized -32603 on resume_session retries 3x preserving session, then self-heals via fresh session
+                #      on exhaustion (and preserves session_id if new_session also fails during a real outage).
+                pre_unrec_sid = gw._main_chat_session_id
+                gw._reset_warm_chat_client(drop_session=False)
+                unrec_spawns = {"count": 0, "new_calls": 0}
+
+                def _unrecognized_resume_32603_factory(cwd: Path):
+                    unrec_spawns["count"] += 1
+                    real_client = real_factory(cwd)
+
+                    def _unrec_resume(sid, **kwargs):
+                        raise AcpRpcError(-32603, "unrecognized backend storage glitch")
+
+                    orig_new = real_client.new_session
+
+                    def _track_new(**kwargs):
+                        unrec_spawns["new_calls"] += 1
+                        return orig_new(**kwargs)
+
+                    real_client.resume_session = _unrec_resume  # type: ignore[method-assign]
+                    real_client.new_session = _track_new  # type: ignore[method-assign]
+                    return real_client
+
+                gw._client_factory = _unrecognized_resume_32603_factory
+                r_unrec = await http_client.post(
+                    "/momo/v1/conversation/messages",
+                    headers=headers,
+                    json={"operation_id": str(uuid.uuid4()), "content": "未知32603兜底自愈测试"},
+                )
+                self.assertEqual(r_unrec.status, 200, await r_unrec.text())
+                row_unrec = await _wait_run((await r_unrec.json())["run_id"])
+                self.assertEqual(row_unrec["status"], "completed", f"Expected exhausted-resume fallback, got: {row_unrec}")
+                self.assertEqual(unrec_spawns["count"], 4)
+                self.assertEqual(unrec_spawns["new_calls"], 1)
+                self.assertNotEqual(gw._main_chat_session_id, pre_unrec_sid)
+
+                outage_sid = gw._main_chat_session_id
+                gw._reset_warm_chat_client(drop_session=False)
+
+                def _outage_resume_and_new_factory(cwd: Path):
+                    class _OutageClient:
+                        alive = True
+                        def start(self):
+                            return {}
+                        def resume_session(self, sid, **kwargs):
+                            raise AcpRpcError(-32603, "unrecognized backend storage glitch")
+                        def new_session(self, **kwargs):
+                            raise AcpRpcError(-32603, "backend actually down")
+                        def close(self):
+                            self.alive = False
+                    return _OutageClient()
+
+                gw._client_factory = _outage_resume_and_new_factory
+                r_outage = await http_client.post(
+                    "/momo/v1/conversation/messages",
+                    headers=headers,
+                    json={"operation_id": str(uuid.uuid4()), "content": "服务整体故障保留会话"},
+                )
+                self.assertEqual(r_outage.status, 200, await r_outage.text())
+                row_outage = await _wait_run((await r_outage.json())["run_id"])
+                self.assertEqual(row_outage["status"], "failed")
+                self.assertEqual(gw._main_chat_session_id, outage_sid)
 
                 # 1d. Post-prompt failure MUST NOT replay prompt().
                 gw._reset_warm_chat_client(drop_session=False)

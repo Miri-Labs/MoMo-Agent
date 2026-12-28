@@ -32,6 +32,7 @@ from .acp_client import (
     CHAT_ROUTER_MCP_TOOLS,
     DREAM_MCP_READ_TOOLS,
     AcpError,
+    AcpRpcError,
     AcpTimeoutError,
     AgyAcpClient,
     McpOnlyPolicy,
@@ -590,8 +591,11 @@ class AgyGateway(SuperAgentGateway):
         mcp_servers: list[dict[str, Any]],
         stop: threading.Event,
         label: str,
+        resume_failed: list[bool] | None = None,
     ) -> tuple[AgyAcpClient, str, bool]:
         """Shared warm ACP session lifecycle: optional rollover close -> resume or reuse -> model sync -> fresh fallback."""
+        if resume_failed is not None:
+            resume_failed[0] = False
         client, freshly_started = call_with_optional_stop(ensure_client, cwd, stop=stop)
         active_sid, reused = "", False
         if rollover_sid and not rollover_closed[0]:
@@ -604,6 +608,8 @@ class AgyGateway(SuperAgentGateway):
                     resumed_info = call_with_optional_stop(client.resume_session, target_sid, cwd=cwd, mcp_servers=mcp_servers, stop=stop)
                 except Exception as exc:
                     if is_transient_resume_error(exc):
+                        if resume_failed is not None:
+                            resume_failed[0] = True
                         raise
                     log.warning("AGY failed resuming %s session %s (model=%s); creating fresh session: %s", label, target_sid, desired_model, exc)
                 else:
@@ -1967,20 +1973,34 @@ class AgyGateway(SuperAgentGateway):
                 def _run_router_turn() -> tuple[str, bool, str, str]:
                     nonlocal prompt_started
                     rollover_closed = [False]
-                    client, active_sid, reused = retry_acp_cold_start(
-                        lambda _rem: self._open_or_resume_acp_session(
+                    resume_failed = [False]
+                    try:
+                        client, active_sid, reused = retry_acp_cold_start(
+                            lambda _rem: self._open_or_resume_acp_session(
+                                ensure_client=self._ensure_warm_chat_client, model_attr="_chat_client_model",
+                                cwd=router_dir, target_sid=target_sid,
+                                rollover_sid=self._main_chat_session_id if rollover else "",
+                                rollover_closed=rollover_closed, system_prompt=system_prompt,
+                                desired_model=desired_model, mcp_servers=mcp_servers, stop=stop_ev, label="chat router",
+                                resume_failed=resume_failed,
+                            ),
+                            stop=stop_ev,
+                            on_retry=lambda att, total, wait_s, exc: (
+                                log.warning("agy.chat_cold_start_retry run_id=%s attempt=%d/%d backoff=%.1fs detail=%s", run_id, att, total, wait_s, exc),
+                                self._reset_warm_chat_client(drop_session=False),
+                            ),
+                        )
+                    except AcpRpcError as exc:
+                        if not (target_sid and resume_failed[0] and exc.code == -32603 and not stop_ev.is_set()):
+                            raise
+                        log.warning("agy.chat_resume_exhausted_fallback run_id=%s sid=%s detail=%s", run_id, target_sid, exc)
+                        self._reset_warm_chat_client(drop_session=False)
+                        client, active_sid, reused = self._open_or_resume_acp_session(
                             ensure_client=self._ensure_warm_chat_client, model_attr="_chat_client_model",
-                            cwd=router_dir, target_sid=target_sid,
-                            rollover_sid=self._main_chat_session_id if rollover else "",
-                            rollover_closed=rollover_closed, system_prompt=system_prompt,
+                            cwd=router_dir, target_sid="",
+                            rollover_sid="", rollover_closed=rollover_closed, system_prompt=system_prompt,
                             desired_model=desired_model, mcp_servers=mcp_servers, stop=stop_ev, label="chat router",
-                        ),
-                        stop=stop_ev,
-                        on_retry=lambda att, total, wait_s, exc: (
-                            log.warning("agy.chat_cold_start_retry run_id=%s attempt=%d/%d backoff=%.1fs detail=%s", run_id, att, total, wait_s, exc),
-                            self._reset_warm_chat_client(drop_session=False),
-                        ),
-                    )
+                        )
                     prompt_started = True
                     turn = client.prompt(
                         active_sid, prompt_text,
@@ -2471,6 +2491,7 @@ class AgyGateway(SuperAgentGateway):
                 )
                 triage_runner = AgyTriageRunner(self.data, momo_cli_path=self._momo_cli_path, env=self._acp_env(), add_dirs=(), mcp_servers=mcp_servers, model=desired_model)
                 prompt_started = False
+                resume_failed = [False]
 
                 def _run_orchestrator_turn() -> tuple[str, bool, TriageDecision]:
                     nonlocal prompt_started
@@ -2480,6 +2501,7 @@ class AgyGateway(SuperAgentGateway):
                         rollover_sid=self._proactive_session_id if rollover else "",
                         rollover_closed=[False], system_prompt=sys_prompt,
                         desired_model=desired_model, mcp_servers=mcp_servers, stop=triage_stop, label="proactive",
+                        resume_failed=resume_failed,
                     )
                     prompt_started = True
                     return active_sid, reused, triage_runner.evaluate_in_session(client, active_sid, user_prompt=user_prompt, title=title, stop=triage_stop)
@@ -2497,6 +2519,9 @@ class AgyGateway(SuperAgentGateway):
                         return
                     attempts_used = self._proactive_retry_counts.pop(trig_id, 0)
                     self._proactive_retry_not_before.pop(trig_id, None)
+                    if target_sid and resume_failed[0] and isinstance(exc, AcpRpcError) and exc.code == -32603:
+                        log.warning("agy.triage_resume_exhausted_drop_session trig_id=%s sid=%s detail=%s", trig_id, target_sid, exc)
+                        await asyncio.to_thread(self._reset_warm_proactive_client, drop_session=True)
                     log.warning("agy.triage_failed trig_id=%s kind=%s elapsed_ms=%d attempts=%d error_type=%s detail=%s", trig_id, kind, triage_ms, attempts_used, type(exc).__name__, exc)
                     self._record_provider_issue(exc, provider="agy")
                     self._record_decision({"id": f"dec-{uuid.uuid4().hex[:10]}", "triggerId": trig_id, "kind": kind, "decision": "failed", "title": title[:80], "reason": f"主动评估失败（重试 {attempts_used} 次后放弃）：{str(exc)[:180]}", "at": _iso_now()})
