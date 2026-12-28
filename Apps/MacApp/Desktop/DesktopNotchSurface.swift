@@ -57,11 +57,18 @@ enum DesktopNotchMotion {
     static let contentDisappearAnimation = Animation.easeOut(duration: 0.14)
     static let collapseSettleDuration: Duration = .milliseconds(340)
     static let shrinkCanvasSettleDuration: Duration = .milliseconds(380)
+
+    static func avatarScale(expanded: Bool, hovered: Bool, pressed: Bool, reduced: Bool) -> CGFloat {
+        if reduced { return 1.0 }
+        if pressed { return 0.94 }
+        if !expanded && hovered { return 1.12 }
+        if expanded && hovered { return 1.06 }
+        return 1.0
+    }
 }
 
 struct DesktopNotchSurface<Content: View>: View {
     let expanded: Bool
-    var hovered: Bool = false
     var targetWidth: CGFloat? = nil
     var targetHeight: CGFloat? = nil
     var horizontalOffset: CGFloat = 0
@@ -122,7 +129,7 @@ struct DesktopNotchSurface<Content: View>: View {
                     ),
                     lineWidth: 0.5
                 )
-                .opacity(expanded ? 1 : (hovered ? 0.55 : 0))
+                .opacity(expanded ? 1 : 0)
                 .allowsHitTesting(false)
             }
             .shadow(
