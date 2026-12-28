@@ -20,7 +20,7 @@ enum CompanionStateChecks {
     }
 
     static func main() throws {
-        // Todo partitioning, visible cap, and pending-dismiss exclusion
+        // Todo partitioning without visible cap, and pending-dismiss exclusion
         let items = [
             todo("t1", title: "待办一"),
             todo("t2", title: "待办二"),
@@ -31,9 +31,8 @@ enum CompanionStateChecks {
         ]
         let normal = DesktopCompanionState(prepared: true, online: true, todos: items)
         precondition(normal.openCount == 5 && normal.completedCount == 1 && normal.totalCount == 6)
-        precondition(normal.visibleOpenTodos(showAll: false).map(\.id) == ["t1", "t2", "t3", "t4"])
-        precondition(normal.visibleOpenTodos(showAll: true).count == 5)
-        precondition(normal.hiddenOpenCount() == 1 && normal.hasOverflowOrCompleted())
+        precondition(normal.openTodos.map(\.id) == ["t1", "t2", "t3", "t4", "t5"])
+        precondition(normal.completedTodos.map(\.id) == ["t6"])
         precondition(normal.subtitle == "今日待办 · 剩 5 项（1/6）")
 
         let pendingDismiss = DesktopCompanionState(
@@ -44,8 +43,7 @@ enum CompanionStateChecks {
         )
         precondition(pendingDismiss.openCount == 4 && pendingDismiss.totalCount == 5)
         precondition(!pendingDismiss.openTodos.contains(where: { $0.id == "t2" }))
-        precondition(pendingDismiss.visibleOpenTodos(showAll: false).map(\.id) == ["t1", "t3", "t4", "t5"])
-        precondition(pendingDismiss.hiddenOpenCount() == 0 && pendingDismiss.hasOverflowOrCompleted())
+        precondition(pendingDismiss.openTodos.map(\.id) == ["t1", "t3", "t4", "t5"])
 
         let allDone = DesktopCompanionState(
             prepared: true,
@@ -54,10 +52,9 @@ enum CompanionStateChecks {
         )
         precondition(allDone.openCount == 0 && allDone.completedCount == 2)
         precondition(allDone.subtitle == "今日 2 项已全部完成")
-        precondition(allDone.hasOverflowOrCompleted())
 
         let empty = DesktopCompanionState(prepared: true, online: true, todos: [])
-        precondition(empty.subtitle == "今日暂无待办" && !empty.hasOverflowOrCompleted())
+        precondition(empty.subtitle == "今日暂无待办" && empty.totalCount == 0)
 
         let offlineWithTodos = DesktopCompanionState(prepared: true, online: false, todos: items)
         precondition(offlineWithTodos.openCount == 5 && offlineWithTodos.subtitle == "离线 · 剩 5 项（1/6）")
@@ -125,10 +122,45 @@ enum CompanionStateChecks {
             left: CGRect(x: 0, y: 1162, width: 860, height: 38),
             right: CGRect(x: 1060, y: 1162, width: 860, height: 38)
         )!
-        precondition(notch.notch.width == 200 && notch.compactFrame.midX == 960)
+        precondition(notch.notch.width == 200 && notch.compactWidth == 288 && notch.compactFrame.midX == 960)
         precondition(notch.compactFrame.maxY == screen.maxY && notch.compactFrame.height == 38)
         precondition(notch.expandedFrame(contentHeight: 220).maxY == screen.maxY)
         precondition(notch.expandedFrame(contentHeight: 220).height == 258 && notch.topPadding == 38)
+        let canvas = notch.expandedCanvasFrame(contentHeight: 220)
+        precondition(canvas.maxY == screen.maxY && canvas.midX == notch.notch.midX)
+        precondition(canvas.width == notch.expandedWidth + DesktopNotchLayout.expandedShadowHorizontalPadding * 2)
+        precondition(canvas.height == 258 + DesktopNotchLayout.expandedShadowBottomPadding)
+        precondition(notch.islandHorizontalOffset(expanded: false, inExpandedCanvas: true) == 0)
+        precondition(notch.islandHorizontalOffset(expanded: true, inExpandedCanvas: true) == 0)
+        let visibleInCanvas = notch.visibleFrame(inPanelFrame: canvas, expanded: true, contentHeight: 220)
+        precondition(visibleInCanvas.minX == DesktopNotchLayout.expandedShadowHorizontalPadding)
+        precondition(visibleInCanvas.minY == DesktopNotchLayout.expandedShadowBottomPadding)
+        precondition(visibleInCanvas.width == notch.expandedWidth && visibleInCanvas.height == 258)
+        precondition(visibleInCanvas.contains(CGPoint(x: visibleInCanvas.midX, y: visibleInCanvas.midY)))
+        precondition(!visibleInCanvas.contains(CGPoint(x: 4, y: visibleInCanvas.midY)), "Left shadow margin must be outside visible surface")
+        precondition(!visibleInCanvas.contains(CGPoint(x: canvas.width - 4, y: visibleInCanvas.midY)), "Right shadow margin must be outside visible surface")
+        precondition(!visibleInCanvas.contains(CGPoint(x: visibleInCanvas.midX, y: 8)), "Bottom shadow margin must be outside visible surface")
+
+        // Off-center / near-edge notch: canvas clamps asymmetrically while island offset & hit-test stay pixel-aligned.
+        let nearLeftScreen = CGRect(x: 0, y: 0, width: 1000, height: 800)
+        let nearLeft = DesktopNotchLayout(
+            screen: nearLeftScreen,
+            safeTop: 38,
+            left: CGRect(x: 0, y: 762, width: 90, height: 38),
+            right: CGRect(x: 290, y: 762, width: 710, height: 38)
+        )!
+        let nearLeftCanvas = nearLeft.expandedCanvasFrame(contentHeight: 220)
+        let nearLeftExpanded = nearLeft.expandedFrame(contentHeight: 220)
+        precondition(nearLeftScreen.contains(nearLeftCanvas))
+        precondition(nearLeftCanvas.contains(nearLeft.compactFrame))
+        precondition(nearLeftCanvas.contains(nearLeftExpanded))
+        let compactOffset = nearLeft.islandHorizontalOffset(expanded: false, inExpandedCanvas: true)
+        let expandedOffset = nearLeft.islandHorizontalOffset(expanded: true, inExpandedCanvas: true)
+        precondition(abs((nearLeftCanvas.midX + compactOffset) - nearLeft.compactFrame.midX) < 0.01)
+        precondition(abs((nearLeftCanvas.midX + expandedOffset) - nearLeftExpanded.midX) < 0.01)
+        let nearLeftVisible = nearLeft.visibleFrame(inPanelFrame: nearLeftCanvas, expanded: true, contentHeight: 220)
+        precondition(abs(nearLeftVisible.midX - (nearLeftCanvas.width / 2 + expandedOffset)) < 0.01)
+
         let external = DesktopNotchLayout(screen: CGRect(x: -1920, y: -1080, width: 1920, height: 1080), safeTop: 0, left: nil, right: nil)
         precondition(external == nil, "No physical notch means a native menu-bar item, never a simulated notch")
         precondition(DesktopNotchLayout(screen: screen, safeTop: 38, left: nil, right: nil) == nil)
@@ -140,7 +172,8 @@ enum CompanionStateChecks {
         )!
         precondition(offset.compactFrame.midX == -960 && offset.compactFrame.maxY == 0)
         precondition(offset.screen.contains(offset.expandedFrame(contentHeight: 2000)))
+        precondition(offset.screen.contains(offset.expandedCanvasFrame(contentHeight: 2000)))
         print("Companion state checks passed: today todos, pending dismiss, offline, AI quota ring severities and modes")
-        print("Notch layout checks passed: camera exclusion, expansion anchor, external screen and negative screen origin")
+        print("Notch layout checks passed: camera exclusion, expansion anchor, off-center canvas alignment, external screen and negative screen origin")
     }
 }

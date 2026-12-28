@@ -57,7 +57,8 @@ enum NotchSurfaceChecks {
         }
         window.close()
         checkNotchPanelLevelAndClick()
-        print("Notch surface checks passed: compact header remains at top and notch panel stays above menu bar")
+        checkTransparentCanvasAnchoringAndScrollFitting()
+        print("Notch surface checks passed: compact header remains at top, transparent canvas centers morphing island, and scrollable todo list hugs short content")
     }
 
     @MainActor private static func checkNotchPanelLevelAndClick() {
@@ -121,6 +122,136 @@ enum NotchSurfaceChecks {
         panel.setFrame(CGRect(x: -5000, y: -5200, width: 360, height: 232), display: true)
         precondition(panel.level == DesktopNotchPanel.notchLevel, "Level changed after makeKey/setFrame")
         panel.close()
+    }
+
+    @MainActor private static func checkTransparentCanvasAnchoringAndScrollFitting() {
+        let probe = NSView()
+        let canvasSize = CGSize(width: 416, height: 380)
+        var measuredCardHeight: CGFloat = 0
+
+        let makeMorphView: (Bool, CGFloat, CGFloat, CGFloat) -> AnyView = { expanded, width, height, xOffset in
+            AnyView(
+                DesktopNotchSurface(
+                    expanded: expanded,
+                    hovered: !expanded,
+                    targetWidth: width,
+                    targetHeight: height,
+                    horizontalOffset: xOffset,
+                    showShadow: true
+                ) {
+                    HeaderProbe(view: probe)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 38)
+                    Color.black
+                        .frame(width: 360, height: 300)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { measuredCardHeight = $0 }
+                        .opacity(expanded ? 1 : 0)
+                }
+            )
+        }
+
+        let host = NSHostingView(rootView: makeMorphView(false, 288, 38, 0))
+        host.sizingOptions = []
+        let window = NSWindow(
+            contentRect: CGRect(origin: CGPoint(x: -5000, y: -5000), size: canvasSize),
+            styleMask: .borderless,
+            backing: .buffered,
+            defer: false
+        )
+        window.isOpaque = false
+        window.backgroundColor = .clear
+        window.contentView = host
+        window.isReleasedWhenClosed = false
+        window.displayIfNeeded()
+        host.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+
+        let frameInHost = probe.convert(probe.bounds, to: host)
+        precondition(abs(frameInHost.minY) < 1, "Compact island inside transparent canvas drifted from top: \(frameInHost)")
+        precondition(abs(frameInHost.midX - canvasSize.width / 2) < 1, "Compact island not horizontally centered in canvas: \(frameInHost)")
+        precondition(abs(frameInHost.width - 288) < 1 && abs(frameInHost.height - 38) < 1, "Compact header size mismatch: \(frameInHost)")
+        precondition(abs(measuredCardHeight - 300) < 1, "Mounted hidden card must still measure full height (300pt), got \(measuredCardHeight)")
+
+        // Render-pixel check: while compact (288x38) with a 360x300 card mounted, the area below y=38
+        // must remain clipped & transparent (proving the island morphs from 288x38 rather than snapping to 360x338).
+        let sampleAlpha: (CGFloat, CGFloat) -> CGFloat = { x, yFromTop in
+            host.layoutSubtreeIfNeeded()
+            guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else {
+                preconditionFailure("Failed to allocate bitmap rep for host")
+            }
+            host.cacheDisplay(in: host.bounds, to: rep)
+            let py = Int(max(0, min(CGFloat(rep.pixelsHigh - 1), yFromTop * CGFloat(rep.pixelsHigh) / host.bounds.height)))
+            let px = Int(max(0, min(CGFloat(rep.pixelsWide - 1), x * CGFloat(rep.pixelsWide) / host.bounds.width)))
+            return rep.colorAt(x: px, y: py)?.alphaComponent ?? 0
+        }
+        let compactHeaderAlpha = sampleAlpha(canvasSize.width / 2, 18)
+        let compactBelowAlpha = sampleAlpha(canvasSize.width / 2, 120)
+        precondition(compactHeaderAlpha > 0.9, "Compact island top bar should be opaque, got alpha \(compactHeaderAlpha)")
+        precondition(compactBelowAlpha < 0.05, "Mounted card leaked below compact island height (38pt); alpha at y=120 was \(compactBelowAlpha)")
+
+        // Expand to 360x338 and verify card region is now opaque while outer shadow margin stays clear.
+        host.rootView = makeMorphView(true, 360, 338, 0)
+        host.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        let expandedBodyAlpha = sampleAlpha(canvasSize.width / 2, 120)
+        precondition(expandedBodyAlpha > 0.9, "Expanded island body should be opaque, got alpha \(expandedBodyAlpha)")
+
+        // Verify off-center horizontalOffset shifts header anchor accurately.
+        host.rootView = makeMorphView(false, 288, 38, -10)
+        host.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        let shiftedFrame = probe.convert(probe.bounds, to: host)
+        precondition(abs(shiftedFrame.midX - (canvasSize.width / 2 - 10)) < 1, "Expected horizontalOffset -10 to shift midX, got \(shiftedFrame.midX)")
+        window.close()
+
+        // Verify ViewThatFits + ScrollView + fixedSize(vertical: true) hugs short lists and caps tall lists
+        // even inside a smaller host window (matching both DesktopNotchView and DesktopCompanionMenuBar).
+        struct FittingList: View {
+            let count: Int
+            let maxHeight: CGFloat = 264
+            var body: some View {
+                VStack(spacing: 0) {
+                    Color.clear.frame(height: 60)
+                    ViewThatFits(in: .vertical) {
+                        rows
+                        ScrollView(.vertical) { rows }
+                            .frame(height: maxHeight)
+                    }
+                    .frame(maxHeight: maxHeight)
+                    Color.clear.frame(height: 30)
+                }
+                .frame(width: 360)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            var rows: some View {
+                VStack(spacing: 0) {
+                    ForEach(0..<count, id: \.self) { _ in
+                        Color.clear.frame(height: 36)
+                    }
+                }
+            }
+        }
+
+        for (count, expected): (Int, CGFloat) in [(2, 60 + 72 + 30), (3, 60 + 108 + 30), (14, 60 + 264 + 30)] {
+            var reported: CGFloat = 0
+            let host = NSHostingView(
+                rootView: FittingList(count: count)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { reported = $0 }
+            )
+            let w = NSWindow(
+                contentRect: CGRect(x: -5000, y: -5000, width: 360, height: 140),
+                styleMask: .borderless, backing: .buffered, defer: false
+            )
+            w.contentView = host
+            w.isReleasedWhenClosed = false
+            host.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            let fitHeight = host.fittingSize.height
+            precondition(abs(fitHeight - expected) < 2, "count=\(count): expected fittingSize ~\(expected), got \(fitHeight)")
+            precondition(abs(reported - expected) < 2, "count=\(count): expected onGeometryChange ~\(expected), got \(reported)")
+            w.close()
+        }
     }
 
     @MainActor private static func surface(expanded: Bool, probe: NSView) -> some View {
