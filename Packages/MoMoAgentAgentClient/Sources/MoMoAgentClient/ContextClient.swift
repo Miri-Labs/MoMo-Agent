@@ -121,6 +121,149 @@ public struct SourceTextPage: Decodable, Sendable {
     public let sourceRevision, text: String, offset, end, totalCharacters: Int, nextOffset: Int?
     public let spans: [SourceTextSpan]?, eventWindows: [ContextEventWindow]?, eventsHash: String?, earlyHour: Int?
 }
+public struct SourceTranscriptReadResult: Sendable {
+    public let source: ContextSource
+    public let window: ContextSourceWindow?
+    public let text: String
+    public let spans: [SourceTextSpan]
+    public let page: SourceTextPage?
+}
+
+extension ContextSource {
+    public func resolvedWindow(matching target: ContextSourceWindow) -> ContextSourceWindow {
+        guard let windows, !windows.isEmpty else { return target }
+        if let exact = windows.first(where: { $0.id == target.id }) {
+            return exact
+        }
+        if let targetStart = target.recordedAt {
+            if let matched = windows.first(where: {
+                guard let start = $0.recordedAt else { return false }
+                let end = max(start, $0.endAt ?? start)
+                return abs(start - targetStart) <= 1.0 || (start <= targetStart && targetStart <= end)
+            }) {
+                return matched
+            }
+            let targetEnd = max(targetStart, target.endAt ?? targetStart)
+            if targetEnd > targetStart,
+               let best = windows.compactMap({ candidate -> (ContextSourceWindow, Double)? in
+                   guard let start = candidate.recordedAt else { return nil }
+                   let overlap = min(max(start, candidate.endAt ?? start), targetEnd) - max(start, targetStart)
+                   return overlap > 0 ? (candidate, overlap) : nil
+               }).max(by: { $0.1 < $1.1 })?.0 {
+                return best
+            }
+        }
+        return target
+    }
+
+    public func readBounds(for window: ContextSourceWindow?) -> (start: Int, end: Int) {
+        let clampedTotal = max(0, totalCharacters)
+        let end = min(max(0, window?.end ?? clampedTotal), clampedTotal)
+        let start = min(max(0, window?.offset ?? 0), end)
+        return (start, end)
+    }
+
+    /// Reads paginated transcript pages with automatic 409 `revision_conflict` recovery.
+    /// When `refreshRevisionFirst` is true, fetches the latest source metadata before the first page read.
+    /// Bounds conflict retries by `maxConflictRetries` to prevent infinite retry loops.
+    public static func readTranscriptPages(
+        isolation: isolated (any Actor)? = #isolation,
+        source: ContextSource,
+        window: ContextSourceWindow? = nil,
+        existingPage: SourceTextPage? = nil,
+        existingText: String = "",
+        existingSpans: [SourceTextSpan] = [],
+        refreshRevisionFirst: Bool = false,
+        maxConflictRetries: Int = 3,
+        pageSize: Int = 16_000,
+        retryBackoff: Duration = .milliseconds(150),
+        fetchLatestSource: () async throws -> ContextSource?,
+        fetchPage: (ContextSource, Int, Int) async throws -> SourceTextPage,
+        onCommit: (SourceTranscriptReadResult, Bool) -> Void = { _, _ in }
+    ) async throws -> SourceTranscriptReadResult {
+        var activeSource = source
+        var activeWindow = window.map { activeSource.resolvedWindow(matching: $0) }
+        var conflictRetries = 0
+        let retryLimit = max(0, maxConflictRetries)
+        let effectivePageSize = max(1, pageSize)
+
+        func refreshLatest() async throws -> ContextSource {
+            guard let latest = try await fetchLatestSource() else {
+                throw RecordingCitationError.unavailable
+            }
+            try Task.checkCancellation()
+            activeSource = latest
+            activeWindow = window.map { latest.resolvedWindow(matching: $0) }
+            return latest
+        }
+
+        if refreshRevisionFirst {
+            _ = try await refreshLatest()
+        }
+
+        var restartFromBeginning = existingPage == nil || refreshRevisionFirst || existingPage?.sourceRevision != activeSource.revision
+
+        while true {
+            let bounds = activeSource.readBounds(for: activeWindow)
+            var nextPage = restartFromBeginning ? nil : existingPage
+            var nextText = restartFromBeginning ? "" : existingText
+            var nextSpans = restartFromBeginning ? [] : existingSpans
+            var seenSpanIDs = Set(nextSpans.map(\.id))
+            var pagesFetched = 0
+
+            do {
+                while nextPage == nil || (nextPage?.nextOffset.map { $0 < bounds.end } ?? false) {
+                    let currentOffset = nextPage?.nextOffset ?? bounds.start
+                    let pageLimit = min(effectivePageSize, max(1, bounds.end - currentOffset))
+                    let next = try await fetchPage(activeSource, currentOffset, pageLimit)
+                    try Task.checkCancellation()
+                    guard next.end > currentOffset || next.nextOffset == nil else {
+                        throw URLError(.cannotParseResponse)
+                    }
+                    if !nextText.isEmpty && !next.text.isEmpty && !nextText.hasSuffix("\n") {
+                        nextText += "\n"
+                    }
+                    nextText += next.text
+                    if let incomingSpans = next.spans {
+                        for span in incomingSpans where seenSpanIDs.insert(span.id).inserted {
+                            nextSpans.append(span)
+                        }
+                    }
+                    nextPage = next
+                    pagesFetched += 1
+                    let isLastPage = !(next.nextOffset.map { $0 < bounds.end } ?? false)
+                    if pagesFetched == 1 || isLastPage {
+                        onCommit(
+                            SourceTranscriptReadResult(
+                                source: activeSource,
+                                window: activeWindow,
+                                text: nextText,
+                                spans: nextSpans,
+                                page: next
+                            ),
+                            isLastPage
+                        )
+                    }
+                }
+                return SourceTranscriptReadResult(
+                    source: activeSource,
+                    window: activeWindow,
+                    text: nextText,
+                    spans: nextSpans,
+                    page: nextPage
+                )
+            } catch AgentClientError.http(409, "revision_conflict", _, _) where conflictRetries < retryLimit {
+                conflictRetries += 1
+                let previousRevision = activeSource.revision
+                let latest = try await refreshLatest()
+                restartFromBeginning = true
+                if latest.revision == previousRevision && retryBackoff > .zero {
+                    try await Task.sleep(for: retryBackoff)
+                }
+            }
+        }
+    }
+}
 public struct SourceDeltaPage: Decodable, Sendable {
     public let sourceId, sourceRevision: String, generation, version, afterSeq, nextSeq: Int64
     public let hasMore, resetRequired: Bool, spans: [SourceTextSpan], deletedSpanIds: [String]

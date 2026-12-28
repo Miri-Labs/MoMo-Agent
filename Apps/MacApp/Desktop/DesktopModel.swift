@@ -252,6 +252,8 @@ final class DesktopModel {
     @ObservationIgnored private var lastSourcesWatermark: String?
     @ObservationIgnored private var lastSourcesDayStartHour: Int?
     @ObservationIgnored private var transcriptSnapshotDayHour: Int?
+    @ObservationIgnored private var sourcesFetchSeq: UInt64 = 0
+    @ObservationIgnored private var lastAppliedSourcesFetchSeq: UInt64 = 0
     let repository: URL
     let dataDirectory: URL
     let isLivePreviewClient: Bool
@@ -635,6 +637,8 @@ final class DesktopModel {
             lastMemoryGraphWatermark = nil
             lastSourcesWatermark = nil
             lastSourcesDayStartHour = nil
+            sourcesFetchSeq &+= 1
+            lastAppliedSourcesFetchSeq = sourcesFetchSeq
             lastContextRefreshAt = .distantPast
             lastEmbeddedEndpoint = nil
             embeddedProbeFailures = 0
@@ -1766,6 +1770,7 @@ final class DesktopModel {
                 let workspace = connection.workspaceID
                 let fetchedMemories: (items: [ContextMemory]?, revision: Int64)?
                 let fetchedSources: [ContextSource]?
+                let sourcesFetchSeq = needSources ? nextSourcesFetchSeq() : 0
                 if needMemories && needSources {
                     async let memoriesTask = client.notebookChanges(workspace: workspace, cached: cachedNotes, since: cachedRevision, pageSize: 200)
                     async let sourcesTask = Self.fetchAllSources(client: client)
@@ -1810,21 +1815,7 @@ final class DesktopModel {
                     }
                 }
                 if let recordings = fetchedSources {
-                    lastSourcesWatermark = srcWatermark
-                    lastSourcesDayStartHour = currentStartHour
-                    let prevSources = sources
-                    let hourChanged = transcriptSnapshotDayHour != currentStartHour
-                    let candidateVer = transcriptVersionCounter &+ 1
-                    let builtTranscripts: DesktopTranscriptSnapshot? = await Task.detached(priority: .userInitiated) {
-                        guard hourChanged || prevSources != recordings else { return nil }
-                        return DesktopTranscriptSnapshot.build(sources: recordings, dayStartHour: currentStartHour, version: candidateVer)
-                    }.value
-                    if let builtTranscripts {
-                        transcriptVersionCounter = candidateVer
-                        sources = recordings
-                        transcriptSnapshot = builtTranscripts
-                        transcriptSnapshotDayHour = currentStartHour
-                    }
+                    await applySources(recordings, watermark: srcWatermark, dayStartHour: currentStartHour, fetchSeq: sourcesFetchSeq)
                 }
                 if let fetchedDayContexts = try? await client.timelineDayContexts(limit: 120) {
                     var nextMap: [String: TimelineDayContext] = [:]
@@ -1942,6 +1933,51 @@ final class DesktopModel {
         guard let connection, let url = connection.dataURL else { throw DesktopError.message(String(localized: "Mac 尚未连接。")) }
         _ = try await dataClient(for: connection, url: url).triggerDream()
         await loadContext()
+    }
+
+    private func nextSourcesFetchSeq() -> UInt64 {
+        sourcesFetchSeq &+= 1
+        return sourcesFetchSeq
+    }
+
+    private func applySources(_ recordings: [ContextSource], watermark: String?, dayStartHour currentStartHour: Int, fetchSeq: UInt64) async {
+        while !Task.isCancelled && fetchSeq > lastAppliedSourcesFetchSeq {
+            let prevSources = sources
+            let prevVersion = transcriptSnapshot.version
+            let prevDayHour = transcriptSnapshotDayHour
+            let hourChanged = prevDayHour != currentStartHour
+            transcriptVersionCounter &+= 1
+            let candidateVer = transcriptVersionCounter
+            let builtTranscripts: DesktopTranscriptSnapshot? = await Task.detached(priority: .userInitiated) {
+                guard hourChanged || prevSources != recordings else { return nil }
+                return DesktopTranscriptSnapshot.build(sources: recordings, dayStartHour: currentStartHour, version: candidateVer)
+            }.value
+            guard !Task.isCancelled, fetchSeq > lastAppliedSourcesFetchSeq else { return }
+            if transcriptSnapshot.version != prevVersion || transcriptSnapshotDayHour != prevDayHour {
+                continue
+            }
+            lastAppliedSourcesFetchSeq = fetchSeq
+            if let watermark {
+                lastSourcesWatermark = watermark
+            }
+            lastSourcesDayStartHour = currentStartHour
+            if let builtTranscripts {
+                sources = recordings
+                transcriptSnapshot = builtTranscripts
+                transcriptSnapshotDayHour = currentStartHour
+            }
+            return
+        }
+    }
+
+    func fetchLatestSource(id sourceID: String) async throws -> (source: ContextSource?, apply: @MainActor () async -> Void) {
+        let client = try requireDataClient()
+        let seq = nextSourcesFetchSeq()
+        let recordings = try await Self.fetchAllSources(client: client)
+        return (recordings.first(where: { $0.id == sourceID }), { [weak self] in
+            guard let self else { return }
+            await self.applySources(recordings, watermark: nil, dayStartHour: self.dayStartHour, fetchSeq: seq)
+        })
     }
 
     func readSource(_ source: ContextSource, offset: Int = 0, limit: Int? = nil) async throws -> SourceTextPage {
