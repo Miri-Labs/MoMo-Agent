@@ -6,6 +6,7 @@ macOS system Python before virtualenv preparation.
 from __future__ import annotations
 
 from collections.abc import Callable
+import contextlib
 from datetime import datetime, timezone
 import errno
 import fcntl
@@ -846,41 +847,26 @@ def _clear_machine_local_bridge_sessions(staged: Path) -> int:
     db_path = staged / "superagent/bridge.sqlite"
     if not db_path.is_file() or db_path.is_symlink():
         return 0
-    try:
-        st = db_path.stat()
-    except OSError:
+    st = db_path.stat()
+    if st.st_size == 0:
         return 0
-    if st.st_size == 0 or not _is_within(db_path.resolve(strict=False), staged.resolve()):
-        return 0
-    orig_mode = stat.S_IMODE(st.st_mode)
-    if (orig_mode & 0o200) == 0:
-        os.chmod(db_path, orig_mode | 0o600)
+    if (st.st_mode & 0o200) == 0:
+        os.chmod(db_path, 0o600)
     placeholders = ",".join("?" for _ in EPHEMERAL_BRIDGE_META_KEYS)
-    con: sqlite3.Connection | None = None
     try:
-        con = sqlite3.connect(str(db_path), timeout=5.0)
-        has_meta = con.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'"
-        ).fetchone()
-        if has_meta is None:
-            return 0
-        with con:
-            cur = con.execute(
-                f"DELETE FROM meta WHERE key IN ({placeholders})",
-                EPHEMERAL_BRIDGE_META_KEYS,
-            )
-            deleted = max(0, int(cur.rowcount or 0))
-        if deleted > 0:
-            try:
-                con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            except sqlite3.Error:
-                pass
-        return deleted
+        with contextlib.closing(
+            sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=rw", uri=True, timeout=5.0)
+        ) as con:
+            if con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'").fetchone() is None:
+                return 0
+            with con:
+                cur = con.execute(
+                    f"DELETE FROM meta WHERE key IN ({placeholders})",
+                    EPHEMERAL_BRIDGE_META_KEYS,
+                )
+                return max(0, int(cur.rowcount or 0))
     except sqlite3.Error:
         return 0
-    finally:
-        if con is not None:
-            con.close()
 
 
 def _acquire_runtime_locks(data_dir: Path) -> list[Any]:

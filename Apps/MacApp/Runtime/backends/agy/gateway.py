@@ -591,11 +591,8 @@ class AgyGateway(SuperAgentGateway):
         mcp_servers: list[dict[str, Any]],
         stop: threading.Event,
         label: str,
-        resume_failed: list[bool] | None = None,
     ) -> tuple[AgyAcpClient, str, bool]:
         """Shared warm ACP session lifecycle: optional rollover close -> resume or reuse -> model sync -> fresh fallback."""
-        if resume_failed is not None:
-            resume_failed[0] = False
         client, freshly_started = call_with_optional_stop(ensure_client, cwd, stop=stop)
         active_sid, reused = "", False
         if rollover_sid and not rollover_closed[0]:
@@ -607,9 +604,7 @@ class AgyGateway(SuperAgentGateway):
                 try:
                     resumed_info = call_with_optional_stop(client.resume_session, target_sid, cwd=cwd, mcp_servers=mcp_servers, stop=stop)
                 except Exception as exc:
-                    if is_transient_resume_error(exc):
-                        if resume_failed is not None:
-                            resume_failed[0] = True
+                    if stop.is_set() or not isinstance(exc, AcpRpcError) or is_transient_resume_error(exc):
                         raise
                     log.warning("AGY failed resuming %s session %s (model=%s); creating fresh session: %s", label, target_sid, desired_model, exc)
                 else:
@@ -1751,40 +1746,56 @@ class AgyGateway(SuperAgentGateway):
                 router_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
                 workspace.mkdir(parents=True, exist_ok=True, mode=0o700)
 
-                prompt_prefixes = [self._build_chat_router_board_section()]
+                board_section = self._build_chat_router_board_section()
+                steer_prefix = (
+                    f"[系统提示：主人正在对运行中的后台任务 `{steer_target_ticket_id}`（标题：{(self._active_workers.get(steer_target_ticket_id) or {}).get('title') or '对话任务'}）发起补充/纠偏。"
+                    "若属于同一任务的补充修正，请优先调用 `momo_attach_worker`；若主人要求取消请调用 `momo_manage_worker(op='stop')`；"
+                    "若完全改做新任务请调用 `momo_dispatch_worker` 并传入 `supersedes_ticket_ids`。]"
+                    if steer_target_ticket_id else ""
+                )
+                user_msg_suffix = f"\n\n[用户本轮消息]\n{self._summarize_prompt_for_router(raw_prompt)}"
                 seen_seq_watermark = self._chat_router_last_seen_seq
-                if not target_sid:
-                    seen_seq_watermark = max(seen_seq_watermark, self._latest_message_seq())
+
+                def _build_fresh_prompt() -> tuple[str, int]:
+                    prefixes = [board_section]
+                    latest_seq = max(seen_seq_watermark, self._latest_message_seq())
                     if recent_conv := self._recent_conversation_excerpt(limit=6, exclude_run_id=run_id):
-                        prompt_prefixes.append(f"[近期聊天上下文回顾（供自然承接）]\n{recent_conv}")
+                        prefixes.append(f"[近期聊天上下文回顾（供自然承接）]\n{recent_conv}")
+                    if steer_prefix:
+                        prefixes.append(steer_prefix)
+                    return "\n\n".join(prefixes) + user_msg_suffix, latest_seq
+
+                from app_language import resolve_app_language, session_language_switch_note
+                current_chat_lang = resolve_app_language(data_dir=self.data)
+                if not target_sid:
+                    prompt_text, seen_seq_watermark = _build_fresh_prompt()
+                    fresh_prompt_text, fresh_seen_seq = prompt_text, seen_seq_watermark
+                    self._pending_barge_in_notice = ""
                 else:
+                    prompt_prefixes = [board_section]
                     unseen_msgs, unseen_max_seq = self._unseen_assistant_messages_since(self._chat_router_last_seen_seq)
                     seen_seq_watermark = max(seen_seq_watermark, unseen_max_seq)
                     if unseen_msgs:
                         prompt_prefixes.append("[自上次对话以来后台/主动发给主人的消息（供无缝承接追问，不必重复复述）]\n" + unseen_msgs)
-                if steer_target_ticket_id:
-                    w_title = (self._active_workers.get(steer_target_ticket_id) or {}).get("title") or "对话任务"
-                    prompt_prefixes.append(
-                        f"[系统提示：主人正在对运行中的后台任务 `{steer_target_ticket_id}`（标题：{w_title}）发起补充/纠偏。"
-                        "若属于同一任务的补充修正，请优先调用 `momo_attach_worker`；若主人要求取消请调用 `momo_manage_worker(op='stop')`；"
-                        "若完全改做新任务请调用 `momo_dispatch_worker` 并传入 `supersedes_ticket_ids`。]"
-                    )
-                if target_sid and (resumed_mem_refresh := self._build_resumed_memory_refresh(mem_parts)):
-                    prompt_prefixes.append(f"[系统提示：个人长期记忆与互动偏好已更新，以下为最新分节快照]\n{resumed_mem_refresh}")
-                if target_sid and chat_mode != self._main_chat_mode:
-                    prompt_prefixes.append(
-                        "[系统提示：当前对话已切换为 Creator 模式。主人提出的 MoMo 能力/规则改进请求请派发后台 Worker 落实。]"
-                        if chat_mode == "creator" else "[系统提示：当前对话已切换回标准（standard）模式。]"
-                    )
-                from app_language import resolve_app_language, session_language_switch_note
-                current_chat_lang = resolve_app_language(data_dir=self.data)
-                if target_sid and self._main_chat_language and current_chat_lang != self._main_chat_language:
-                    prompt_prefixes.append(session_language_switch_note(current_chat_lang))
-                if self._pending_barge_in_notice:
-                    if target_sid:
+                    if steer_prefix:
+                        prompt_prefixes.append(steer_prefix)
+                    if resumed_mem_refresh := self._build_resumed_memory_refresh(mem_parts):
+                        prompt_prefixes.append(f"[系统提示：个人长期记忆与互动偏好已更新，以下为最新分节快照]\n{resumed_mem_refresh}")
+                    if chat_mode != self._main_chat_mode:
+                        prompt_prefixes.append(
+                            "[系统提示：当前对话已切换为 Creator 模式。主人提出的 MoMo 能力/规则改进请求请派发后台 Worker 落实。]"
+                            if chat_mode == "creator" else "[系统提示：当前对话已切换回标准（standard）模式。]"
+                        )
+                    if self._main_chat_language and current_chat_lang != self._main_chat_language:
+                        prompt_prefixes.append(session_language_switch_note(current_chat_lang))
+                    if self._pending_barge_in_notice:
                         prompt_prefixes.append(self._pending_barge_in_notice)
-                    self._pending_barge_in_notice = ""
-                prompt_text = "\n\n".join(prompt_prefixes) + f"\n\n[用户本轮消息]\n{self._summarize_prompt_for_router(raw_prompt)}"
+                        self._pending_barge_in_notice = ""
+                    prompt_text = "\n\n".join(prompt_prefixes) + user_msg_suffix
+                    if self._chat_client is None or not self._chat_client.alive:
+                        fresh_prompt_text, fresh_seen_seq = _build_fresh_prompt()
+                    else:
+                        fresh_prompt_text, fresh_seen_seq = prompt_text, seen_seq_watermark
                 system_prompt = self._build_main_chat_system_prompt(memory_snapshot=mem_snapshot, chat_mode=chat_mode, language=current_chat_lang)
                 mcp_servers = self._mcp_servers(router_only=True)
                 desired_model = self.model_name
@@ -1973,37 +1984,23 @@ class AgyGateway(SuperAgentGateway):
                 def _run_router_turn() -> tuple[str, bool, str, str]:
                     nonlocal prompt_started
                     rollover_closed = [False]
-                    resume_failed = [False]
-                    try:
-                        client, active_sid, reused = retry_acp_cold_start(
-                            lambda _rem: self._open_or_resume_acp_session(
-                                ensure_client=self._ensure_warm_chat_client, model_attr="_chat_client_model",
-                                cwd=router_dir, target_sid=target_sid,
-                                rollover_sid=self._main_chat_session_id if rollover else "",
-                                rollover_closed=rollover_closed, system_prompt=system_prompt,
-                                desired_model=desired_model, mcp_servers=mcp_servers, stop=stop_ev, label="chat router",
-                                resume_failed=resume_failed,
-                            ),
-                            stop=stop_ev,
-                            on_retry=lambda att, total, wait_s, exc: (
-                                log.warning("agy.chat_cold_start_retry run_id=%s attempt=%d/%d backoff=%.1fs detail=%s", run_id, att, total, wait_s, exc),
-                                self._reset_warm_chat_client(drop_session=False),
-                            ),
-                        )
-                    except AcpRpcError as exc:
-                        if not (target_sid and resume_failed[0] and exc.code == -32603 and not stop_ev.is_set()):
-                            raise
-                        log.warning("agy.chat_resume_exhausted_fallback run_id=%s sid=%s detail=%s", run_id, target_sid, exc)
-                        self._reset_warm_chat_client(drop_session=False)
-                        client, active_sid, reused = self._open_or_resume_acp_session(
+                    client, active_sid, reused = retry_acp_cold_start(
+                        lambda _rem: self._open_or_resume_acp_session(
                             ensure_client=self._ensure_warm_chat_client, model_attr="_chat_client_model",
-                            cwd=router_dir, target_sid="",
-                            rollover_sid="", rollover_closed=rollover_closed, system_prompt=system_prompt,
+                            cwd=router_dir, target_sid=target_sid,
+                            rollover_sid=self._main_chat_session_id if rollover else "",
+                            rollover_closed=rollover_closed, system_prompt=system_prompt,
                             desired_model=desired_model, mcp_servers=mcp_servers, stop=stop_ev, label="chat router",
-                        )
+                        ),
+                        stop=stop_ev,
+                        on_retry=lambda att, total, wait_s, exc: (
+                            log.warning("agy.chat_cold_start_retry run_id=%s attempt=%d/%d backoff=%.1fs detail=%s", run_id, att, total, wait_s, exc),
+                            self._reset_warm_chat_client(drop_session=False),
+                        ),
+                    )
                     prompt_started = True
                     turn = client.prompt(
-                        active_sid, prompt_text,
+                        active_sid, prompt_text if reused else fresh_prompt_text,
                         policy=router_policy,
                         timeout=self._chat_total_timeout, idle_timeout=self._chat_idle_timeout,
                         stop=stop_ev, on_update=_on_router_update if use_segmented else None,
@@ -2051,7 +2048,10 @@ class AgyGateway(SuperAgentGateway):
                         self._main_chat_session_id, self._main_chat_mode, self._main_chat_language = active_sid, chat_mode, current_chat_lang
                         self._chat_prompt_hash = prompt_hash
                         self._chat_turns_in_session = (self._chat_turns_in_session + 1) if reused_session else 1
-                        self._chat_router_last_seen_seq = max(self._chat_router_last_seen_seq, seen_seq_watermark)
+                        self._chat_router_last_seen_seq = max(
+                            self._chat_router_last_seen_seq,
+                            seen_seq_watermark if reused_session else fresh_seen_seq,
+                        )
                         self._persist_chat_sessions_on_loop()
                     if mem_fp or self._main_mem_fingerprint:
                         self._main_mem_fingerprint, self._main_mem_section_fps = mem_fp, dict(mem_parts["section_fps"])
@@ -2491,7 +2491,6 @@ class AgyGateway(SuperAgentGateway):
                 )
                 triage_runner = AgyTriageRunner(self.data, momo_cli_path=self._momo_cli_path, env=self._acp_env(), add_dirs=(), mcp_servers=mcp_servers, model=desired_model)
                 prompt_started = False
-                resume_failed = [False]
 
                 def _run_orchestrator_turn() -> tuple[str, bool, TriageDecision]:
                     nonlocal prompt_started
@@ -2501,7 +2500,6 @@ class AgyGateway(SuperAgentGateway):
                         rollover_sid=self._proactive_session_id if rollover else "",
                         rollover_closed=[False], system_prompt=sys_prompt,
                         desired_model=desired_model, mcp_servers=mcp_servers, stop=triage_stop, label="proactive",
-                        resume_failed=resume_failed,
                     )
                     prompt_started = True
                     return active_sid, reused, triage_runner.evaluate_in_session(client, active_sid, user_prompt=user_prompt, title=title, stop=triage_stop)
@@ -2519,9 +2517,6 @@ class AgyGateway(SuperAgentGateway):
                         return
                     attempts_used = self._proactive_retry_counts.pop(trig_id, 0)
                     self._proactive_retry_not_before.pop(trig_id, None)
-                    if target_sid and resume_failed[0] and isinstance(exc, AcpRpcError) and exc.code == -32603:
-                        log.warning("agy.triage_resume_exhausted_drop_session trig_id=%s sid=%s detail=%s", trig_id, target_sid, exc)
-                        await asyncio.to_thread(self._reset_warm_proactive_client, drop_session=True)
                     log.warning("agy.triage_failed trig_id=%s kind=%s elapsed_ms=%d attempts=%d error_type=%s detail=%s", trig_id, kind, triage_ms, attempts_used, type(exc).__name__, exc)
                     self._record_provider_issue(exc, provider="agy")
                     self._record_decision({"id": f"dec-{uuid.uuid4().hex[:10]}", "triggerId": trig_id, "kind": kind, "decision": "failed", "title": title[:80], "reason": f"主动评估失败（重试 {attempts_used} 次后放弃）：{str(exc)[:180]}", "at": _iso_now()})

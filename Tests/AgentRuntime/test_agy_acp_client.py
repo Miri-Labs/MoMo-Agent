@@ -774,6 +774,12 @@ class AgyAcpClientTests(unittest.TestCase):
                 AcpRpcError(-32603, "Failed to read session sess-old; retry, or load it with session/load")
             )
         )
+        self.assertFalse(
+            is_transient_resume_error(
+                AcpRpcError(-32603, "Failed to load session sess-old: open backend /tmp/sess-old.db: file is not a database")
+            )
+        )
+        self.assertFalse(is_transient_resume_error(AcpRpcError(-32603, "unrecognized backend storage glitch")))
         self.assertTrue(is_transient_resume_error(AcpRpcError(-32603, "upstream RPC EOF")))
 
         # 2. open_acp_session_with_retry closes poisoned clients BEFORE on_retry/next spawn and succeeds on fresh respawn.
@@ -931,23 +937,27 @@ class AgyAcpClientTests(unittest.TestCase):
         self.assertEqual(resumed["sessionId"], "sess-on-disk")
         self.assertEqual(calls, ["session/resume", "session/load"])
 
-        # 2. Missing session (e.g. post-migration): session/load returns authoritative -32002 Session not found.
-        calls.clear()
+        # 2. Missing or corrupt session: session/load returns authoritative non-transient error.
+        for sid, load_err in (
+            ("sess-missing", AcpRpcError(-32002, "Session not found: sess-missing")),
+            ("sess-corrupt", AcpRpcError(-32603, "Failed to load session sess-corrupt: open backend /tmp/s.db: file is not a database")),
+        ):
+            calls.clear()
 
-        def _rpc_load_not_found(method: str, params: dict, **kwargs) -> dict:
-            calls.append(method)
-            if method == "session/resume":
-                raise AcpRpcError(-32603, f"Failed to read session {params['sessionId']}; retry, or load it with session/load")
-            if method == "session/load":
-                raise AcpRpcError(-32002, f"Session not found: {params['sessionId']}")
-            raise AssertionError(f"unexpected method: {method}")
+            def _rpc_load_fails(method: str, params: dict, _err: AcpRpcError = load_err, **kwargs) -> dict:
+                calls.append(method)
+                if method == "session/resume":
+                    raise AcpRpcError(-32603, f"Failed to read session {params['sessionId']}; retry, or load it with session/load")
+                if method == "session/load":
+                    raise _err
+                raise AssertionError(f"unexpected method: {method}")
 
-        client._rpc = _rpc_load_not_found  # type: ignore[method-assign]
-        with self.assertRaises(AcpRpcError) as not_found_ctx:
-            client.resume_session("sess-missing", cwd=self.worktree)
-        self.assertEqual(calls, ["session/resume", "session/load"])
-        self.assertEqual(not_found_ctx.exception.code, -32002)
-        self.assertFalse(is_transient_resume_error(not_found_ctx.exception))
+            client._rpc = _rpc_load_fails  # type: ignore[method-assign]
+            with self.assertRaises(AcpRpcError) as err_ctx:
+                client.resume_session(sid, cwd=self.worktree)
+            self.assertEqual(calls, ["session/resume", "session/load"])
+            self.assertEqual(err_ctx.exception.code, load_err.code)
+            self.assertFalse(is_transient_resume_error(err_ctx.exception))
 
         # 3. Positive control: transient -32000 auth error must NOT trigger session/load and stays retryable.
         calls.clear()

@@ -754,19 +754,31 @@ class DataMigrationTests(unittest.TestCase):
                 src_con.close()
             self.assertEqual(src_sid, ("52a2df36-b186-4039-808c-ef925aa80961",))
 
-            # Edge cases: absent, 0-byte, and table-less bridge.sqlite return 0 without failing.
+            # Edge cases: absent, 0-byte, table-less, and read-only (0o400) bridge.sqlite.
             empty_stage = root / "edge_stage"
             (empty_stage / "superagent").mkdir(parents=True)
+            edge_db = empty_stage / "superagent/bridge.sqlite"
             self.assertEqual(data_migration._clear_machine_local_bridge_sessions(empty_stage), 0)
-            (empty_stage / "superagent/bridge.sqlite").write_bytes(b"")
+            edge_db.write_bytes(b"")
             self.assertEqual(data_migration._clear_machine_local_bridge_sessions(empty_stage), 0)
-            no_meta_con = sqlite3.connect(str(empty_stage / "superagent/bridge.sqlite"))
+            no_meta_con = sqlite3.connect(str(edge_db))
             try:
                 no_meta_con.execute("CREATE TABLE other(id INT)")
                 no_meta_con.commit()
             finally:
                 no_meta_con.close()
             self.assertEqual(data_migration._clear_machine_local_bridge_sessions(empty_stage), 0)
+
+            ro_con = sqlite3.connect(str(edge_db))
+            try:
+                ro_con.execute("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)")
+                ro_con.execute("INSERT INTO meta VALUES('agy_chat_session_id', 'ro-stale')")
+                ro_con.commit()
+            finally:
+                ro_con.close()
+            os.chmod(edge_db, 0o400)
+            self.assertEqual(data_migration._clear_machine_local_bridge_sessions(empty_stage), 1)
+            self.assertEqual(stat.S_IMODE(edge_db.stat().st_mode), 0o600)
 
 
 if __name__ == "__main__":
