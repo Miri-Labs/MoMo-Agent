@@ -39,8 +39,12 @@ LONGEST_PAUSE_S = 0.25
 PAUSE_FRAME_S = 0.01
 QUIET_LEVEL = 0.04  # of the loudest frame so far, -28 dB
 
-SLICE_S = 0.03
+SLICE_S = 0.04
 SEARCH_S = 0.006  # reaches the next vocal-cord period, down to about 85 Hz
+VOICE_PERIOD_S = (0.0025, 0.0085)  # 400 to 118 Hz
+STEADY_LIKENESS = 0.8  # between a slice and the same slice one period later
+STEADY_CHANGE_DB = 3.0
+CATCH_UP_S = 0.35  # a steady stretch makes up for a passage that kept its own speed within about this time
 
 
 def longest_s(text: str, per_word_s: float = WORD_S) -> float:
@@ -92,55 +96,79 @@ class SpeedChanger:
 
     Overlapping slices are taken closer together than they are played. Each one is moved by a few
     milliseconds to where it best continues the slice before it, so the periods of the voice line up.
+    Consonants and the edges of syllables keep their own speed, because changing it there makes the
+    pitch jump. Steady vowels and pauses change more to make up for it.
     """
 
     def __init__(self, np, sample_rate: int, speed: float) -> None:
         self.np, self.speed = np, speed
         self.hop = int(sample_rate * SLICE_S / 2)  # half a slice is played before the next one starts
         self.search = int(sample_rate * SEARCH_S)
+        self.periods = [int(sample_rate * seconds) for seconds in VOICE_PERIOD_S]
+        self.catch_up = CATCH_UP_S * sample_rate
         self.fade = 0.5 - 0.5 * np.cos(np.pi * (np.arange(2 * self.hop) + 0.5) / self.hop)
         self.audio = np.zeros(self.search, np.float32)
         self.start = -self.search  # where `audio` begins in the clause
-        self.slices = self.fed = self.sent = 0
+        self.slices = self.fed = 0
+        self.planned = 0.0  # where the next slice would be taken without the search
+        self.loudest = 1e-3
         self.previous = None  # where the last slice was taken
         self.tail = None
 
     def feed(self, samples):
         self.fed += len(samples)
         self.audio = self.np.concatenate([self.audio, samples])
-        out = self._play()
-        self.sent += len(out)
-        return out
+        return self._play()
 
     def finish(self):
-        left = max(0, int(self.fed / self.speed) - self.sent)
-        silence = self.np.zeros(4 * self.hop + 2 * self.search, self.np.float32)
+        silence = self.np.zeros(5 * self.hop + 2 * self.search, self.np.float32)
         self.audio = self.np.concatenate([self.audio, silence])
-        return self._play()[:left]
+        return self._play(self.fed)
 
-    def _play(self):
+    def _play(self, end=float("inf")):
         np, hop, size, out = self.np, self.hop, 2 * self.hop, []
-        while True:
-            planned = int(self.slices * hop * self.speed)
+        while self.planned < end:
+            planned = int(self.planned)
             follow_at = planned if self.previous is None else self.previous + hop
-            if max(planned + self.search, follow_at) + size > self.start + len(self.audio):
+            if max(planned, follow_at) + size + hop > self.start + len(self.audio):
                 break
             taken = planned
             if self.previous is not None:
                 follow = self.audio[follow_at - self.start:][:size]
                 area = self.audio[planned - self.search - self.start:][:size + 2 * self.search]
-                energy = np.cumsum(np.concatenate([[0.0], area * area]))
-                likeness = np.correlate(area, follow, "valid") / np.sqrt(energy[size:] - energy[:-size] + 1e-6)
-                taken += int(np.argmax(likeness)) - self.search
+                taken += int(np.argmax(self._likeness(area, follow))) - self.search
             piece = self.audio[taken - self.start:][:size]
             faded = piece * self.fade
             out.append(piece[:hop] if self.tail is None else self.tail + faded[:hop])
             self.tail, self.previous = faded[hop:], taken
             self.slices += 1
-            used = min(int(self.slices * hop * self.speed) - self.search, taken + hop) - self.start
+            self.planned += hop * self._speed_at(self.audio[planned - self.start:][:size + hop])
+            used = min(int(self.planned) - self.search, taken + hop) - self.start
             if used > 0:
                 self.audio, self.start = self.audio[used:], self.start + used
         return np.concatenate(out).astype(np.float32) if out else np.zeros(0, np.float32)
+
+    def _speed_at(self, samples):
+        """Speed for the slice that opens `samples`, which run on for another half slice."""
+        np, size = self.np, 2 * self.hop
+        level, next_level = (float(np.sqrt(np.mean(part * part))) for part in (samples[:size], samples[self.hop:]))
+        self.loudest = max(self.loudest * 0.9995, level)
+        if level > QUIET_LEVEL * self.loudest:
+            low, high = self.periods
+            change_db = abs(20 * np.log10((next_level + 1e-4) / (level + 1e-4)))
+            if change_db >= STEADY_CHANGE_DB or \
+                    self._likeness(samples[low:high + size], samples[:size]).max() <= STEADY_LIKENESS:
+                return 1.0
+        behind = self.slices * self.hop * self.speed - self.planned
+        limits = sorted((1.0, 2 * self.speed - 1))
+        return min(max(self.speed + behind / self.catch_up, limits[0]), limits[1])
+
+    def _likeness(self, area, piece):
+        """How well `piece` matches each place in `area`, 1 being the same."""
+        np, size = self.np, len(piece)
+        energy = np.cumsum(np.concatenate([[0.0], area * area]))
+        scale = np.sqrt((energy[size:] - energy[:-size]) * np.dot(piece, piece) + 1e-9)
+        return np.correlate(area, piece, "valid") / scale
 
 
 class GrowingCache:
