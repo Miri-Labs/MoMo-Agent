@@ -6,8 +6,7 @@ public enum AudioBlockTransferError: Error, Sendable, Equatable, LocalizedError 
     public var errorDescription: String? {
         switch self {
         case .timedOut: String(localized: "原音补传等待手机回复超时，原音已保留。", bundle: AppLanguage.resourceBundle)
-        case .rejected: String(localized: "手机暂未接受原音补传，将保留原音并重试。", bundle: AppLanguage.resourceBundle)
-        case .receiverMismatch: String(localized: "手表与当前手机资料库尚未匹配，正在同步连接身份。", bundle: AppLanguage.resourceBundle)
+        case .rejected, .receiverMismatch: String(localized: "手机暂未接受原音补传，将保留原音并重试。", bundle: AppLanguage.resourceBundle)
         case .noProgress: String(localized: "原音补传的接收偏移未推进，将稍后重新核对。", bundle: AppLanguage.resourceBundle)
         case .invalidSource: String(localized: "待同步原音的文件长度与录音记录不一致。", bundle: AppLanguage.resourceBundle)
         case .budgetExhausted: String(localized: "本轮原音补传已暂停，下次从已保存位置继续。", bundle: AppLanguage.resourceBundle)

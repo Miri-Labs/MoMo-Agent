@@ -82,15 +82,10 @@ extension WatchConnectivityTransport {
                 event(.fileTransportFinished(chunkID: chunkID, failure: failure))
                 return
             }
-            if error as? AudioBlockTransferError == .receiverMismatch {
+            if error as? AudioBlockTransferError == .rejected || error as? AudioBlockTransferError == .receiverMismatch {
                 resumableAudioBlockChunkID = nil
-                audioBlockRetryAt = ProcessInfo.processInfo.systemUptime + 0.5
-            } else {
-                if error as? AudioBlockTransferError == .rejected {
-                    resumableAudioBlockChunkID = nil
-                }
-                audioBlockRetryAt = ProcessInfo.processInfo.systemUptime + audioBlockBackoff.nextDelay()
             }
+            audioBlockRetryAt = ProcessInfo.processInfo.systemUptime + audioBlockBackoff.nextDelay()
             let failure = TransportFailure(error)
             logger.error("Audio block copy paused: \(failure.domain, privacy: .public) / \(failure.code)")
             event(.fileTransportFinished(chunkID: chunkID, failure: failure))
@@ -133,9 +128,9 @@ extension WatchConnectivityTransport {
                 session.sendMessage(message, replyHandler: { @Sendable [weak self] reply in
                     do {
                         guard let data = reply["audio_block_reply"] as? Data, data.count <= AudioBlock.maximumWireBytes else {
-                            if let control = try? LinkWireFormat.controlReplyMessage(reply) {
-                                try? self?.preserveControl(control)
-                                self?.event(.controlPreserved)
+                            if let self, let control = try? LinkWireFormat.controlReplyMessage(reply),
+                               (try? self.preserveControl(control)) != nil {
+                                self.event(.controlPreserved)
                                 if case .receiverIdentity = control {
                                     throw AudioBlockTransferError.receiverMismatch
                                 }

@@ -1438,10 +1438,8 @@ final class AudioUploadCoordinator {
         let meta: AudioChunkUploadMeta
 
         func matchesReceiptSourceID(_ remoteSourceID: String) -> Bool {
-            let normalized = remoteSourceID.lowercased()
-            if normalized == "\(meta.libraryId)/\(meta.sessionId)" { return true }
-            let parts = normalized.split(separator: "/", maxSplits: 1)
-            return parts.count == 2 && UUID(uuidString: String(parts[0])) != nil && String(parts[1]) == meta.sessionId.lowercased()
+            let parts = remoteSourceID.lowercased().split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false)
+            return parts.count == 2 && UUID(uuidString: String(parts[0])) != nil && parts[1] == meta.sessionId.lowercased()
         }
     }
 

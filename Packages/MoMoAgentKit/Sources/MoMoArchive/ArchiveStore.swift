@@ -157,28 +157,6 @@ public actor ArchiveStore {
             let pageSize = try database.rows("PRAGMA page_size").first?.integer(0) ?? 4096
             compactedBytesPendingVacuum = max(1, free * pageSize)
         }
-        // One-time backfill marking pre-existing Mac-restored placeholder rows/sessions explicitly.
-        if try database.rows("SELECT 1 FROM metadata WHERE key='remote_restore_origin_v1' LIMIT 1").isEmpty {
-            try database.transaction {
-                try database.execute("""
-                    UPDATE chunks SET is_remote_placeholder = 1
-                    WHERE retention = 'expired'
-                      AND is_remote_placeholder = 0
-                      AND json_extract(CAST(manifest AS TEXT), '$.sourceBuild') = 'mac-remote-restore'
-                    """)
-                try database.execute("""
-                    UPDATE sessions SET source_device_unbound = 1
-                    WHERE deleted = 0
-                      AND source_kind = 'watch'
-                      AND document_directory IS NULL
-                      AND source_device = ?
-                      AND source_device_unbound = 0
-                      AND NOT EXISTS (SELECT 1 FROM capture_events ce WHERE ce.session_id = sessions.id)
-                      AND NOT EXISTS (SELECT 1 FROM watch_status ws WHERE ws.session_id = sessions.id)
-                    """, [.text(receiverDeviceID.uuidString)])
-                try database.execute("INSERT OR REPLACE INTO metadata(key,value) VALUES('remote_restore_origin_v1','1')")
-            }
-        }
     }
 
     public nonisolated func repairFileProtectionIfNeeded() async {
@@ -477,31 +455,9 @@ public actor ArchiveStore {
                     .double(sealedAtSeconds), .double(wallClockSeconds),
                     .integer(Int64(manifest.timezoneOffset)), .double(manifest.timebaseHz), .integer(speechPriority)
                 ])
-            var shouldEnqueueTranscription = true
-            if let oldPlaceholder = replacingRemotePlaceholder {
-                if oldPlaceholder.epochID != manifest.epochID {
-                    let oldEpoch = SQLValue.text(oldPlaceholder.epochID.uuidString)
-                    // Recomputes min/max for remaining placeholders, or renders the emptied synthetic epoch inert
-                    // without deleting the row (preserving any FK-referenced speaker_feedback_anchors).
-                    try database.execute("""
-                        UPDATE epochs SET
-                          min_chunk_rowid = (SELECT rowid FROM chunks WHERE epoch_id=? ORDER BY start_frame ASC, rowid ASC LIMIT 1),
-                          max_received_end_frame = COALESCE((SELECT MAX(end_frame) FROM chunks WHERE epoch_id=?), 0),
-                          wall_clock_anchor = CASE WHEN EXISTS(SELECT 1 FROM chunks WHERE epoch_id=?) THEN wall_clock_anchor ELSE NULL END
-                        WHERE id=?
-                        """, [oldEpoch, oldEpoch, oldEpoch, oldEpoch])
-                }
-                try remapTranscriptSpansForUpgradedChunk(sessionID: manifest.sessionID, oldManifest: oldPlaceholder, newManifest: manifest)
-                let alreadyPlayableOnMac = !(try database.rows(
-                    "SELECT 1 FROM mac_audio_uploads WHERE chunk_id=? AND upload_state='uploaded' AND COALESCE(remote_sha256,'')<>'' LIMIT 1",
-                    [.text(manifest.chunkID.uuidString)]
-                ).isEmpty)
-                if !alreadyPlayableOnMac {
-                    try database.execute("DELETE FROM mac_audio_uploads WHERE chunk_id=?", [.text(manifest.chunkID.uuidString)])
-                }
-                shouldEnqueueTranscription = !alreadyPlayableOnMac
-                try database.execute("DELETE FROM receipt_outbox WHERE chunk_id=?", [.text(manifest.chunkID.uuidString)])
-            }
+            let shouldEnqueueTranscription = try replacingRemotePlaceholder.map {
+                try finalizePlaceholderUpgrade(oldPlaceholder: $0, newManifest: manifest)
+            } ?? true
             if shouldEnqueueTranscription {
                 try database.execute("INSERT OR REPLACE INTO transcription_jobs(id,chunk_id,generation) VALUES(?,?,?)",
                                      [.text(manifest.chunkID.uuidString), .text(manifest.chunkID.uuidString), .integer(generation)])

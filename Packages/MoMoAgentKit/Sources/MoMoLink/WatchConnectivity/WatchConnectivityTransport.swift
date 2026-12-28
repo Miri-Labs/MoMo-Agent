@@ -334,41 +334,40 @@ private struct FileQueueDiagnostic: Encodable {
         guard session.activationState == .activated else { throw LinkError.notActivated }
         try validateStatusRole(snapshot, fromPeer: false)
         let metadata = try LinkWireFormat.statusMetadata(snapshot)
-        guard canSendBackground || canSendInteractive else { return false }
+        guard canSendToPeer else { return false }
         var next = publishedStatuses
         guard try next.accept(snapshot) else { return false }
-        var sendImmediately = true
         let now = ProcessInfo.processInfo.systemUptime
-        var nextWatchStatus: WatchCaptureStatus?
-        var nextPhoneMetadata: ([String: Any], String)?
-        if case .watch(let report) = snapshot.payload {
-            sendImmediately = lastPublishedWatchStatus?.activity != report.activity
-                || lastPublishedWatchStatus?.sessionID != report.sessionID
-                || lastPublishedWatchStatus?.epochID != report.epochID
-                || lastPublishedWatchStatus?.receiverLibraryInstanceID != report.receiverLibraryInstanceID
-                || report.pendingChunkCount > (lastPublishedWatchStatus?.pendingChunkCount ?? 0)
-                || (!canSendBackground && lastPublishedWatchStatus?.pendingChunkCount != report.pendingChunkCount)
-            nextWatchStatus = report
-        } else if case .phone(let payload) = snapshot.payload {
+        let sendImmediately: Bool
+        let commitState: () -> Void
+        switch snapshot.payload {
+        case .watch(let report):
+            sendImmediately = canSendInteractive && (
+                lastPublishedWatchStatus?.activity != report.activity
+                    || lastPublishedWatchStatus?.sessionID != report.sessionID
+                    || lastPublishedWatchStatus?.epochID != report.epochID
+                    || lastPublishedWatchStatus?.receiverLibraryInstanceID != report.receiverLibraryInstanceID
+                    || report.pendingChunkCount > (lastPublishedWatchStatus?.pendingChunkCount ?? 0)
+                    || (!canSendBackground && lastPublishedWatchStatus?.pendingChunkCount != report.pendingChunkCount)
+            )
+            commitState = { self.lastPublishedWatchStatus = report }
+        case .phone(let payload):
             let localSyncSig = payload.localSync.map { "\($0.baseURLs.joined(separator: ","))|\($0.bearerToken)" } ?? ""
             let receiptBucket = StatusRequestBudget.pendingReceiptBucket(for: payload.pendingReceiptCount)
             let signature = "\(payload.libraryInstanceID.uuidString)|\(payload.audioBlockVersion)|\(payload.binaryAudioBlocks ?? false)|\(receiptBucket)|\(localSyncSig)"
-            nextPhoneMetadata = (metadata, signature)
             sendImmediately = canSendInteractive
                 && statusRequestBudget.shouldPushInteractivePhoneStatus(signature: signature, now: now)
+            commitState = {
+                self.lastPublishedPhoneStatusMetadata = metadata
+                self.lastPublishedPhoneStatusSignature = signature
+            }
         }
-        guard canSendBackground || (sendImmediately && canSendInteractive) else { return false }
-        if canSendBackground {
-            try session.updateApplicationContext(metadata)
-        }
-        if sendImmediately, canSendInteractive {
+        guard canSendBackground || sendImmediately else { return false }
+        if canSendBackground { try session.updateApplicationContext(metadata) }
+        if sendImmediately {
             session.sendMessage(metadata, replyHandler: nil, errorHandler: { @Sendable _ in })
         }
-        if let nextWatchStatus { lastPublishedWatchStatus = nextWatchStatus }
-        if let nextPhoneMetadata {
-            lastPublishedPhoneStatusMetadata = nextPhoneMetadata.0
-            lastPublishedPhoneStatusSignature = nextPhoneMetadata.1
-        }
+        commitState()
         publishedStatuses = next
         return true
     }
@@ -392,6 +391,8 @@ private struct FileQueueDiagnostic: Encodable {
     public var canSendInteractive: Bool {
         session.activationState == .activated && session.isReachable
     }
+
+    public var canSendToPeer: Bool { canSendBackground || canSendInteractive }
 
     /// Refresh the source observation; replaying a cached context cannot establish live recording.
     public func requestPeerStatus(viewing: Bool = false, passive: Bool = false) {
@@ -479,7 +480,7 @@ private struct FileQueueDiagnostic: Encodable {
                 // so we fall back cleanly to transferUserInfo instead of firing directly into WCError 7007.
                 guard self.session.activationState == .activated, self.session.isReachable else {
                     _ = try? self.interactiveControls.didFinish(message, failed: true, channelFailure: true)
-                    if self.session.activationState == .activated, self.peerState == .available,
+                    if self.canSendBackground,
                        (try? self.controlSubmissions.reserve(message)) == .submitted {
                         self.session.transferUserInfo(metadata)
                     } else {
@@ -583,7 +584,7 @@ private struct FileQueueDiagnostic: Encodable {
         if let failure {
             logger.error("Immediate control \(Self.controlKind(message), privacy: .public): \(failure.domain, privacy: .public) / \(failure.code), underlying=\(failure.underlyingDomain ?? "none", privacy: .public) / \(failure.underlyingCode ?? 0), reachable=\(self.session.isReachable)")
         }
-        guard session.activationState == .activated, peerState == .available else {
+        guard canSendBackground else {
             if let failure { event(.controlTransportFinished(message: message, failure: failure)) }
             return
         }

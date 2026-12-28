@@ -1065,13 +1065,12 @@ struct MacAudioUploadStoreTests {
             macVersion: 2
         )
 
-        // Simulate a pre-migration restored DB (columns default 0, migration marker absent) + FK speaker_feedback_anchors + unplayable chunk1.
+        // Simulate a true pre-migration restored DB (columns absent) + FK speaker_feedback_anchors + unplayable chunk1.
         let oldSyntheticEpochID = try #require(
             try await initialStore.database.rows("SELECT epoch_id FROM chunks WHERE id=?", [.text(chunk0ID.uuidString)]).first?.string(0)
         )
-        try await initialStore.database.execute("UPDATE chunks SET is_remote_placeholder=0 WHERE session_id=?", [.text(sessionID.uuidString)])
-        try await initialStore.database.execute("UPDATE sessions SET source_device_unbound=0 WHERE id=?", [.text(sessionID.uuidString)])
-        try await initialStore.database.execute("DELETE FROM metadata WHERE key='remote_restore_origin_v1'")
+        try await initialStore.database.execute("ALTER TABLE chunks DROP COLUMN is_remote_placeholder")
+        try await initialStore.database.execute("ALTER TABLE sessions DROP COLUMN source_device_unbound")
         try await initialStore.database.execute("UPDATE mac_audio_uploads SET remote_sha256=NULL WHERE chunk_id=?", [.text(chunk1ID.uuidString)])
         let anchorID = UUID().uuidString
         try await initialStore.database.execute("""

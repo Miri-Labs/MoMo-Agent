@@ -1435,15 +1435,17 @@ extension ArchiveStore {
     private func loadSessionChunkAnchors(sessionID: UUID) throws -> [SessionChunkAnchor] {
         // Read pre-indexed numeric columns via chunks_session without SQL TEMP B-TREE or manifest JSON decoding.
         let chunkRows = try database.rows("""
-            SELECT id, epoch_id, wall_clock_anchor, start_frame, end_frame, timebase_hz
+            SELECT id, epoch_id, wall_clock_anchor, start_frame, end_frame, timebase_hz, is_remote_placeholder
             FROM chunks
             WHERE session_id = ?
             """, [.text(sessionID.uuidString)])
+        let hasRealChunks = chunkRows.contains { $0.integer(6) == 0 }
         var anchors: [SessionChunkAnchor] = []
         anchors.reserveCapacity(chunkRows.count)
         var isMonotonic = true
         for r in chunkRows {
             guard let cid = try? r.requireUUID(0),
+                  !(hasRealChunks && cid == sessionID && r.integer(6) == 1),
                   let eid = try? r.requireUUID(1),
                   let anchorSec = r.double(2),
                   let startFrame = r.integer(3),
@@ -1853,8 +1855,10 @@ extension ArchiveStore {
             [.text(sessionID.uuidString)]
         ).first else { return .absent }
         if let requiredKind, row.string(1) != requiredKind.rawValue { return .mismatch }
-        if row.string(0) == sourceDeviceID.uuidString { return .owned }
-        guard row.integer(3) == 1, row.integer(2) == 0,
+        if row.integer(3) == 0 {
+            return row.string(0) == sourceDeviceID.uuidString ? .owned : .mismatch
+        }
+        guard row.integer(2) == 0,
               row.string(1) == SourceKind.watch.rawValue,
               sourceDeviceID != receiverDeviceID else { return .mismatch }
         if adoptIfUnbound {
@@ -1910,46 +1914,61 @@ extension ArchiveStore {
         }
     }
 
-    func remapTranscriptSpansForUpgradedChunk(
+    /// Finalizes replacing a Mac-restored placeholder chunk with the real Watch original.
+    /// Returns `true` when transcription/upload should be queued (i.e. Mac does not already hold playable audio).
+    func finalizePlaceholderUpgrade(oldPlaceholder: ChunkManifest, newManifest: ChunkManifest) throws -> Bool {
+        if oldPlaceholder.epochID != newManifest.epochID {
+            let oldEpoch = SQLValue.text(oldPlaceholder.epochID.uuidString)
+            // Recompute bounds for remaining placeholders, or render an emptied synthetic epoch inert
+            // without deleting the row (preserving FK-referenced speaker_feedback_anchors).
+            try database.execute("""
+                UPDATE epochs SET
+                  min_chunk_rowid = (SELECT rowid FROM chunks WHERE epoch_id=? ORDER BY start_frame ASC, rowid ASC LIMIT 1),
+                  max_received_end_frame = COALESCE((SELECT MAX(end_frame) FROM chunks WHERE epoch_id=?), 0),
+                  wall_clock_anchor = CASE WHEN EXISTS(SELECT 1 FROM chunks WHERE epoch_id=?) THEN wall_clock_anchor ELSE NULL END
+                WHERE id=?
+                """, [oldEpoch, oldEpoch, oldEpoch, oldEpoch])
+        }
+        try remapTranscriptSpansForUpgradedChunk(sessionID: newManifest.sessionID, oldManifest: oldPlaceholder, newManifest: newManifest)
+        let chunkKey = SQLValue.text(newManifest.chunkID.uuidString)
+        let playableOnMac = !(try database.rows(
+            "SELECT 1 FROM mac_audio_uploads WHERE chunk_id=? AND upload_state='uploaded' AND COALESCE(remote_sha256,'')<>'' LIMIT 1",
+            [chunkKey]
+        ).isEmpty)
+        if !playableOnMac { try database.execute("DELETE FROM mac_audio_uploads WHERE chunk_id=?", [chunkKey]) }
+        try database.execute("DELETE FROM receipt_outbox WHERE chunk_id=?", [chunkKey])
+        return !playableOnMac
+    }
+
+    private func remapTranscriptSpansForUpgradedChunk(
         sessionID: UUID,
         oldManifest: ChunkManifest,
         newManifest: ChunkManifest
     ) throws {
         guard let doc = try currentTranscriptOrNil(sessionID: sessionID), !doc.spans.isEmpty else { return }
-        let targetChunkID = newManifest.chunkID
+        let targetID = newManifest.chunkID
         let oldHz = oldManifest.timebaseHz > 0 ? oldManifest.timebaseHz : 16_000.0
         let newHz = newManifest.timebaseHz > 0 ? newManifest.timebaseHz : 16_000.0
-        let spaceChanged = oldManifest.wallClockAnchor != newManifest.wallClockAnchor
-            || oldManifest.frames.start != newManifest.frames.start
-            || oldHz != newHz
+        let sameSpace = oldManifest.wallClockAnchor == newManifest.wallClockAnchor
+            && oldManifest.frames.start == newManifest.frames.start && oldHz == newHz
         let newStartDate = newManifest.wallClockAnchor.addingTimeInterval(Double(newManifest.frames.start) / newHz)
-        let remapRange: (FrameRange) throws -> FrameRange = { range in
-            if !spaceChanged && newManifest.frames.contains(range) { return range }
+        let remap: (FrameRange) throws -> FrameRange = { range in
+            if sameSpace && newManifest.frames.contains(range) { return range }
             return try Self.mapWallClockRange(
                 startDate: oldManifest.wallClockAnchor.addingTimeInterval(Double(range.start) / oldHz),
-                durationSeconds: max(0.05, Double(range.count) / oldHz),
-                minimumFrames: 1,
-                onto: newStartDate,
-                frames: newManifest.frames,
-                timebaseHz: newHz
-            )
+                durationSeconds: max(0.05, Double(range.count) / oldHz), minimumFrames: 1,
+                onto: newStartDate, frames: newManifest.frames, timebaseHz: newHz)
         }
         var changed = false
-        let updatedSpans = try doc.spans.map { span -> TranscriptSpan in
-            guard span.chunkID == targetChunkID || span.sourceRanges.contains(where: { $0.chunkID == targetChunkID }) else { return span }
-            let mappedPrimary = span.chunkID == targetChunkID ? try remapRange(span.frames) : span.frames
-            let mappedSources = try span.sourceRanges.map {
-                $0.chunkID == targetChunkID ? TranscriptAudioRange(chunkID: $0.chunkID, frames: try remapRange($0.frames)) : $0
-            }
-            guard mappedPrimary != span.frames || mappedSources != span.sourceRanges else { return span }
+        let updated = try doc.spans.map { span -> TranscriptSpan in
+            guard span.chunkID == targetID || span.sourceRanges.contains(where: { $0.chunkID == targetID }) else { return span }
+            let primary = span.chunkID == targetID ? try remap(span.frames) : span.frames
+            let sources = try span.sourceRanges.map { $0.chunkID == targetID ? TranscriptAudioRange(chunkID: $0.chunkID, frames: try remap($0.frames)) : $0 }
+            guard primary != span.frames || sources != span.sourceRanges else { return span }
             changed = true
-            return TranscriptSpan(
-                id: span.id, chunkID: span.chunkID, frames: mappedPrimary, text: span.text, speaker: span.speaker,
-                sourceRanges: mappedSources, attribution: span.attribution, startsNewSpeakerTurn: span.startsNewSpeakerTurn
-            )
+            return TranscriptSpan(id: span.id, chunkID: span.chunkID, frames: primary, text: span.text, speaker: span.speaker,
+                                  sourceRanges: sources, attribution: span.attribution, startsNewSpeakerTurn: span.startsNewSpeakerTurn)
         }
-        if changed {
-            try rewriteTranscriptSpansInPlace(sessionID: sessionID, previous: doc, spans: updatedSpans)
-        }
+        if changed { try rewriteTranscriptSpansInPlace(sessionID: sessionID, previous: doc, spans: updated) }
     }
 }

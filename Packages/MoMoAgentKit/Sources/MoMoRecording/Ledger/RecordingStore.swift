@@ -25,7 +25,7 @@ public enum RecordingError: Error, Equatable, LocalizedError {
         case .deletedSession: String(localized: "这次录音已被删除，不能继续写入。", bundle: AppLanguage.resourceBundle)
         case .invalidAudio: String(localized: "录音片段未通过完整性检查，原音已保留。", bundle: AppLanguage.resourceBundle)
         case .receiverNotBound: String(localized: "正在等待手机资料库身份，原音已保留。", bundle: AppLanguage.resourceBundle)
-        case .receiverMismatch: String(localized: "手机资料库身份已变化，请先确认接收方。", bundle: AppLanguage.resourceBundle)
+        case .receiverMismatch: String(localized: "手机资料库身份已变化，正在同步当前资料库。", bundle: AppLanguage.resourceBundle)
         case .receiptMismatch: String(localized: "手机回执与录音片段不匹配，原音已保留。", bundle: AppLanguage.resourceBundle)
         case .invalidDirectory: String(localized: "录音目录异常，无法安全读取。", bundle: AppLanguage.resourceBundle)
         case .unsupportedSchema: String(localized: "录音资料由较新版本创建，请更新应用后重试。", bundle: AppLanguage.resourceBundle)

@@ -398,11 +398,27 @@ final class ArchiveDatabase: @unchecked Sendable {
         }
         // Explicit remote-cache boundary columns separating Mac-restored placeholders from local Watch originals.
         let sessionCols = try tableColumns("sessions")
-        if !sessionCols.contains("source_device_unbound") {
-            try execute("ALTER TABLE sessions ADD COLUMN source_device_unbound INTEGER NOT NULL DEFAULT 0")
-        }
-        if !chunkCols.contains("is_remote_placeholder") {
-            try execute("ALTER TABLE chunks ADD COLUMN is_remote_placeholder INTEGER NOT NULL DEFAULT 0")
+        if !chunkCols.contains("is_remote_placeholder") || !sessionCols.contains("source_device_unbound") {
+            try transaction {
+                if !chunkCols.contains("is_remote_placeholder") {
+                    try execute("ALTER TABLE chunks ADD COLUMN is_remote_placeholder INTEGER NOT NULL DEFAULT 0")
+                    try execute("""
+                        UPDATE chunks SET is_remote_placeholder = 1
+                        WHERE retention = 'expired'
+                          AND json_extract(CAST(manifest AS TEXT), '$.sourceBuild') = 'mac-remote-restore'
+                        """)
+                }
+                if !sessionCols.contains("source_device_unbound") {
+                    try execute("ALTER TABLE sessions ADD COLUMN source_device_unbound INTEGER NOT NULL DEFAULT 0")
+                    try execute("""
+                        UPDATE sessions SET source_device_unbound = 1
+                        WHERE deleted = 0 AND source_kind = 'watch' AND document_directory IS NULL
+                          AND EXISTS (SELECT 1 FROM chunks c WHERE c.session_id = sessions.id AND c.is_remote_placeholder = 1)
+                          AND NOT EXISTS (SELECT 1 FROM capture_events ce WHERE ce.session_id = sessions.id)
+                          AND NOT EXISTS (SELECT 1 FROM watch_status ws WHERE ws.session_id = sessions.id)
+                        """)
+                }
+            }
         }
 
         // Prune legacy unbounded reconcile_requests rows via the existing `reconcile_pending(pending, source_device)`

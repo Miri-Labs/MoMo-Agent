@@ -17,6 +17,10 @@ public struct SelectedWatchContext: Sendable, Equatable {
     public var canExchangeLiveStatus: Bool {
         isAvailable || (activation == .activated && peerState == .companionNotInstalled)
     }
+
+    public func canPresentStatus(origin: StatusReceptionOrigin) -> Bool {
+        isAvailable || (origin != .restoredApplicationContext && canExchangeLiveStatus)
+    }
 }
 
 /// Stamp callbacks before leaving WCSession's serial delegate queue. MainActor delivery may reorder them.

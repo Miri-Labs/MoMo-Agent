@@ -482,7 +482,6 @@ def init_audio_pipeline_schema(db: sqlite3.Connection) -> None:
         "CREATE INDEX IF NOT EXISTS idx_audio_chunks_acoustic_pending ON audio_chunks(recorded_at DESC, chunk_seq DESC) WHERE acoustic_status = 'pending'"
     )
     db.execute("CREATE INDEX IF NOT EXISTS idx_audio_chunks_source_time ON audio_chunks(source_id, recorded_at, chunk_seq, chunk_id)")
-    db.execute("DROP INDEX IF EXISTS idx_audio_chunks_session_source")
     db.execute("CREATE INDEX IF NOT EXISTS idx_audio_chunks_session_created ON audio_chunks(session_id, created_at, library_id, source_id)")
     db.execute(
         "CREATE INDEX IF NOT EXISTS idx_audio_chunks_source_acoustic ON audio_chunks(source_id) WHERE acoustic_tags IS NOT NULL"

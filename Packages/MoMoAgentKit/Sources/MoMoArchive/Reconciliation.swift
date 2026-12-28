@@ -123,15 +123,21 @@ extension ArchiveStore {
 
     private func reconcileState(_ item: ReconcileChunkIdentity, sourceDeviceID: UUID) throws -> ReconcileItemState {
         let sessionDeleted = try sessionIsDeleted(item.sessionID)
-        var chunk = try database.rows("SELECT session_id,manifest,manifest_hash,audio_hash,relative_path,retention,is_remote_placeholder FROM chunks WHERE id=?", [.text(item.chunkID.uuidString)]).first
-        let isPlaceholder = chunk?.integer(6) == 1 && chunk?.string(0) == item.sessionID.uuidString
-        if (chunk == nil || isPlaceholder), !sessionDeleted,
+        let loadChunk: () throws -> SQLRow? = {
+            try self.database.rows(
+                "SELECT session_id,manifest,manifest_hash,audio_hash,relative_path,retention,is_remote_placeholder FROM chunks WHERE id=?",
+                [.text(item.chunkID.uuidString)]
+            ).first
+        }
+        let isRemotePlaceholder: (SQLRow?) -> Bool = { $0?.integer(6) == 1 && $0?.string(0) == item.sessionID.uuidString }
+        var chunk = try loadChunk()
+        if (chunk == nil || isRemotePlaceholder(chunk)), !sessionDeleted,
            let pending = inbox.pendingItem(chunkID: item.chunkID) ?? inbox.pendingItem(manifestSHA256: item.manifestSHA256) {
             _ = try? commitReceivedChunk(pending)
-            chunk = try database.rows("SELECT session_id,manifest,manifest_hash,audio_hash,relative_path,retention,is_remote_placeholder FROM chunks WHERE id=?", [.text(item.chunkID.uuidString)]).first
+            chunk = try loadChunk()
         }
         if let chunk {
-            if chunk.integer(6) == 1, chunk.string(0) == item.sessionID.uuidString {
+            if isRemotePlaceholder(chunk) {
                 if sessionDeleted { return try reconciliationDeletion(sessionID: item.sessionID) }
                 // Remote Mac placeholder has no Watch receipt yet; invite Watch to deliver its original chunk.
                 return .unknown

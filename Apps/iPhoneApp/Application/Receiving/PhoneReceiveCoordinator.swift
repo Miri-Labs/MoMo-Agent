@@ -294,7 +294,7 @@ final class PhoneReceiveCoordinator {
         case .selectedWatchStatusReceived(let snapshot, let origin, let context):
             let previousSource = selectedWatchWatermark?.sourceDeviceID
             await selectWatch(context)
-            let mayPresent = (context.isAvailable || (origin != .restoredApplicationContext && context.canExchangeLiveStatus))
+            let mayPresent = context.canPresentStatus(origin: origin)
                 && selectedWatchContext?.epoch == context.epoch
                 && context.sequence > pendingWatchStatusSequence
             if mayPresent { pendingWatchStatusSequence = context.sequence }
@@ -315,7 +315,7 @@ final class PhoneReceiveCoordinator {
         case .selectedWatchStatusFailed(let failure, let context):
             await selectWatch(context)
             logger.error("Watch status decoding failed: \(failure.domain, privacy: .public) / \(failure.code)")
-            guard context.isAvailable, selectedWatchContext?.epoch == context.epoch,
+            guard context.canExchangeLiveStatus, selectedWatchContext?.epoch == context.epoch,
                   context.sequence > pendingWatchStatusSequence else { return }
             pendingWatchStatusSequence = context.sequence
             onStatusFailure(String(localized: "手表状态暂时无法更新，请稍后重试。"))
@@ -419,16 +419,11 @@ final class PhoneReceiveCoordinator {
         } catch ArchiveStatusError.receiverMismatch {
             guard deletionGeneration == statusDeletionGeneration, let context, isPresentable(context, origin: origin) else { return }
             receiverIdentityDispatch.markReplayRequired()
-            var dispatchedIdentity = false
-            do {
-                if active, let transport, transport.canSendBackground || transport.canSendInteractive {
-                    dispatchedIdentity = try dispatchReceiverIdentity(on: transport, allowReplay: true)
-                }
-            } catch {
-                onStatusFailure(String(localized: "手表连接身份尚未发送，请稍后重试。"))
-                return
-            }
-            if !dispatchedIdentity {
+            let dispatched: Bool = {
+                guard active, let transport, transport.canSendToPeer else { return false }
+                return (try? dispatchReceiverIdentity(on: transport, allowReplay: true)) ?? false
+            }()
+            if !dispatched {
                 onStatusFailure(String(localized: "手表连接身份尚未发送，请稍后重试。"))
             }
         } catch {
@@ -472,8 +467,9 @@ final class PhoneReceiveCoordinator {
     }
 
     private func isPresentable(_ context: SelectedWatchContext, origin: StatusReceptionOrigin) -> Bool {
-        guard selectedWatchContext?.epoch == context.epoch, pendingWatchStatusSequence == context.sequence else { return false }
-        return context.isAvailable || (origin != .restoredApplicationContext && context.canExchangeLiveStatus)
+        selectedWatchContext?.epoch == context.epoch
+            && pendingWatchStatusSequence == context.sequence
+            && context.canPresentStatus(origin: origin)
     }
 
     private func setSelectedWatchWatermark(_ snapshot: StatusSnapshot?) {
@@ -615,7 +611,7 @@ final class PhoneReceiveCoordinator {
                 onFailure(String(localized: "本机同步收件尚未核对：\(error.localizedDescription)"))
             }
             do {
-                if active, let transport, transport.canSendBackground || transport.canSendInteractive {
+                if active, let transport, transport.canSendToPeer {
                     let replay = replayPendingControls
                     replayPendingControls = false
                     if replay, !replayReceiptSweep {
@@ -927,12 +923,12 @@ final class PhoneReceiveCoordinator {
             // during a staged Watch update so Watch's `statusRequest` replies carry a live Wi-Fi endpoint.
             localSyncServer?.ensureListening()
         }
-        guard active, let transport, transport.canSendBackground || transport.canSendInteractive else { return }
+        guard active, let transport, transport.canSendToPeer else { return }
         do {
             let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "development"
             let snapshot = try await archive.phoneStatus(sourceBuild: build, sourceDeviceID: selectedWatchWatermark?.sourceDeviceID,
                 localSync: localSyncServer?.currentEndpoint(), refreshObservation: refreshObservation)
-            guard active, transport.canSendBackground || transport.canSendInteractive else { return }
+            guard active, transport.canSendToPeer else { return }
             try transport.updateStatus(snapshot)
         } catch { reportTransportFailure(TransportFailure(error), context: String(localized: "手机处理状态尚未同步")) }
     }
