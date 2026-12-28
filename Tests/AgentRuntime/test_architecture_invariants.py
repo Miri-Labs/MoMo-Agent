@@ -6,8 +6,13 @@ mutations (must go RED) and compliant code (must stay GREEN).
 from __future__ import annotations
 
 import ast
+import contextlib
 import importlib.util
+import io
+import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -287,6 +292,10 @@ final class Bridge {
                 "  - run: python3 -m pip install --quiet aiohttp mcp==2.3.0 psutil\n"
                 "  - run: python3 -B Tests/Support/run-agent-runtime-tests.py\n"
                 "  - run: pnpm --dir Vendor/SuperAgent test\n"
+                "  - run: |\n"
+                "      for f in Tests/Support/*.test.cjs; do\n"
+                "        node \"$f\"\n"
+                "      done\n"
             )
             good_runner = (
                 "from pathlib import Path\n"
@@ -343,6 +352,17 @@ final class Bridge {
             )
             v4 = INV._find_agent_runtime_test_runner_violations(root)
             self.assertTrue(any("missing required AgentRuntime test module 'mcp'" in msg for msg in v4), v4)
+
+            # Mutation 5: CI hardcoding individual .test.cjs files (even with full-line or inline comments) must fail
+            (root / ".github/workflows/ci.yml").write_text(
+                good_ci.replace(
+                    "for f in Tests/Support/*.test.cjs; do\n        node \"$f\"\n      done",
+                    "node Tests/Support/chat-renderer-core.test.cjs # Tests/Support/*.test.cjs",
+                ),
+                encoding="utf-8",
+            )
+            v5 = INV._find_agent_runtime_test_runner_violations(root)
+            self.assertTrue(any("Tests/Support/*.test.cjs" in msg for msg in v5), v5)
 
     def test_uncached_per_request_sqlite_ddl_sweep_catches_direct_and_delegated_ddl(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -476,19 +496,59 @@ final class Bridge {
             res = Path(tmp) / "res"
             (res / "values").mkdir(parents=True)
             (res / "values-zh-rCN").mkdir(parents=True)
+            # Positive control: positional reordering (%s %d -> %2$d %1$s), repeated Java date fields, and translatable="false" pass
             (res / "values/strings.xml").write_text(
-                '<resources><string name="hello">Hi %1$s</string><string name="pad">trailing </string></resources>',
+                '<resources>'
+                '<string name="brand" translatable="false">MoMo</string>'
+                '<string name="summary">%s uploaded %d items</string>'
+                '<string name="date_fmt">%1$tY-%1$tm-%1$td</string>'
+                '</resources>',
                 encoding="utf-8",
             )
             (res / "values-zh-rCN/strings.xml").write_text(
-                '<resources><string name="hello">你好 %1$d</string></resources>',
+                '<resources>'
+                '<string name="summary">共 %2$d 项，来自 %1$s</string>'
+                '<string name="date_fmt">%1$tm月%1$td日</string>'
+                '</resources>',
+                encoding="utf-8",
+            )
+            self.assertEqual(INV._find_android_strings_violations(res), [])
+
+            # Negative mutations: whitespace, missing key, type/order mismatches, mixed/zero/conflicting pos, empty value
+            (res / "values/strings.xml").write_text(
+                '<resources>'
+                '<string name="hello">Hi %1$s</string>'
+                '<string name="pad">trailing </string>'
+                '<string name="pair">%s (%d)</string>'
+                '<string name="mixed">Count %s %d</string>'
+                '<string name="zero_idx">Bad %1$s</string>'
+                '<string name="conflict_pos">Val %1$s</string>'
+                '<string name="empty"></string>'
+                '</resources>',
+                encoding="utf-8",
+            )
+            (res / "values-zh-rCN/strings.xml").write_text(
+                '<resources>'
+                '<string name="hello">你好 %1$d</string>'
+                '<string name="pair">%d (%s)</string>'
+                '<string name="mixed">数量 %1$s %d</string>'
+                '<string name="zero_idx">坏 %0$s</string>'
+                '<string name="conflict_pos">冲突 %1$s %1$d</string>'
+                '<string name="empty"></string>'
+                '</resources>',
                 encoding="utf-8",
             )
             violations = INV._find_android_strings_violations(res)
             joined = "\n".join(violations)
             self.assertIn("unquoted leading/trailing whitespace", joined)
             self.assertIn("missing 1 key(s)", joined)
-            self.assertIn("placeholder mismatch", joined)
+            self.assertIn("empty string value", joined)
+            self.assertIn("invalid printf placeholder (mixed positional and sequential", joined)
+            self.assertIn("invalid positional index %0$", joined)
+            self.assertIn("conflicting specifier for %1$", joined)
+            self.assertIn("printf placeholder mismatch on 2 key(s)", joined)
+            self.assertIn("'hello'", joined)
+            self.assertIn("'pair'", joined)
 
     def test_unsafe_add_dir_guard_tracks_aliases_and_chained_attrs(self) -> None:
         buggy = """
@@ -1707,6 +1767,21 @@ fun renderViaUnsafe(web: WebView, payload: String) {
         "ko": { "stringUnit": { "state": "translated", "value": "%lld개" } }
       }
     },
+    "%@ 上传了 %lld 项": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "%2$lld items from %1$@" } }
+      }
+    },
+    "约 50% (估计), 完成": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "50% (est.), done" } }
+      }
+    },
+    "共 %i 条": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "%1$i items" } }
+      }
+    },
     "items.count": {
       "localizations": {
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "%lld 项" } },
@@ -1744,6 +1819,16 @@ fun renderViaUnsafe(web: WebView, payload: String) {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "%@ notes" } }
       }
+    },
+    "%@ (%lld)": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "%lld (%@)" } }
+      }
+    },
+    "共 %i 条": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "%@ items" } }
+      }
     }
   }
 }"""
@@ -1752,7 +1837,9 @@ fun renderViaUnsafe(web: WebView, payload: String) {
             joined = "\n".join(violations)
             self.assertIn("missing 'en' localization", joined)
             self.assertIn("empty stringUnit value", joined)
-            self.assertIn("printf placeholder mismatch", joined)
+            self.assertIn("printf placeholder mismatch on 3 entry(ies)", joined)
+            self.assertIn("%@ (%lld) [en]", joined)
+            self.assertIn("共 %i 条 [en]", joined)
 
             # Mutation 2: invalid JSON
             cat.write_text("{not-json", encoding="utf-8")
@@ -2697,37 +2784,56 @@ def main() -> int:
         bridge_js = (ROOT / "Apps/AndroidApp/app/src/main/assets/chat/android-bridge.js").read_text(encoding="utf-8")
         chat_screen_kt = (ROOT / "Apps/AndroidApp/app/src/main/java/com/momoagent/android/ui/ChatScreen.kt").read_text(encoding="utf-8")
 
-        # Positive control 1: current origin/main passes cleanly.
+        # Positive control 1: current repo passes cleanly.
         self.assertEqual(INV._find_android_chat_bridge_feature_parity_violations(chat_js, bridge_js, chat_screen_kt), [])
 
-        # Mutation 1 (PR #317 Blocking #1, plus multi-line comma case & char literal inside when(type)):
-        kt_with_reply = chat_screen_kt.replace(
-            '"copy" ->',
-            '"quoteAlias",\n                "replyToMessage"\n                -> { val q = \'"\'; val b = \'{\'; }\n                "copy" ->',
-            1,
-        )
-        v1 = INV._find_android_chat_bridge_feature_parity_violations(chat_js, bridge_js, kt_with_reply)
-        self.assertTrue(any("isActionTriggerEligiblePart" in v for v in v1), v1)
-        self.assertTrue(any("openReactionPopoverFor" in v for v in v1), v1)
-
-        # Positive control 2: enabling Reply in chat.js alongside ChatScreen.kt handler passes, even with
-        # an unrelated !isAndroidPlatform() conditional elsewhere in openReactionPopoverFor.
+        # Canonical enabled & gated variants so mutations stay falsifiable whether repo enables Android Reply or not.
         js_with_android_reply = chat_js.replace(
             "return !isAndroidPlatform() && hasReplyableProse(part?.text || '');",
             "return hasReplyableProse(part?.text || '');",
             1,
         ).replace(
             "const canShowReply = !isAndroidPlatform() && hasReplyableProse(copyText);",
+            "const canShowReply = hasReplyableProse(copyText);",
+            1,
+        )
+        js_gated_off = js_with_android_reply.replace(
+            "return hasReplyableProse(part?.text || '');",
+            "return !isAndroidPlatform() && hasReplyableProse(part?.text || '');",
+            1,
+        ).replace(
+            "const canShowReply = hasReplyableProse(copyText);",
+            "const canShowReply = !isAndroidPlatform() && hasReplyableProse(copyText);",
+            1,
+        )
+        kt_without_reply = chat_screen_kt.replace('"replyToMessage"', '"replyToMessageDisabled"')
+
+        # Mutation 1 (PR #317 Blocking #1, plus multi-line comma case & char literal inside when(type)):
+        kt_with_reply = kt_without_reply.replace(
+            '"copy" ->',
+            '"quoteAlias",\n                "replyToMessage"\n                -> { val q = \'"\'; val b = \'{\'; }\n                "copy" ->',
+            1,
+        )
+        v1 = INV._find_android_chat_bridge_feature_parity_violations(js_gated_off, bridge_js, kt_with_reply)
+        self.assertTrue(any("isActionTriggerEligiblePart" in v for v in v1), v1)
+        self.assertTrue(any("openReactionPopoverFor" in v for v in v1), v1)
+
+        # Positive control 2: enabling Reply in chat.js alongside ChatScreen.kt handler passes, even with
+        # an unrelated !isAndroidPlatform() conditional elsewhere in openReactionPopoverFor.
+        js_with_unrelated_platform_check = js_with_android_reply.replace(
+            "const canShowReply = hasReplyableProse(copyText);",
             "const canShowReply = hasReplyableProse(copyText);\n    const hoverHint = !isAndroidPlatform();",
             1,
         )
         self.assertEqual(
-            INV._find_android_chat_bridge_feature_parity_violations(js_with_android_reply, bridge_js, kt_with_reply),
+            INV._find_android_chat_bridge_feature_parity_violations(
+                js_with_unrelated_platform_check, bridge_js, kt_with_reply
+            ),
             [],
         )
 
         # Mutation 2 (reverse drift): chat.js enables Reply on Android without a ChatScreen.kt handler.
-        v2 = INV._find_android_chat_bridge_feature_parity_violations(js_with_android_reply, bridge_js, chat_screen_kt)
+        v2 = INV._find_android_chat_bridge_feature_parity_violations(js_with_android_reply, bridge_js, kt_without_reply)
         self.assertTrue(any("without a 'replyToMessage' handler" in v for v in v2), v2)
 
         # Mutation 3: android-bridge.js drops an event that ChatScreen.kt handles.
@@ -2824,6 +2930,60 @@ class SuperAgentGateway:
         v3c = INV._find_gateway_shutdown_hygiene_violations(late_stop_bg, agy_src)
         self.assertTrue(any("_bg_thread_call" in v and "_stopping" in v for v in v3c), v3c)
         self.assertTrue(any("on_cleanup" in v and "_stopping" in v for v in v3c), v3c)
+
+    def test_agent_runtime_test_runner_exec_mode_is_falsifiable(self) -> None:
+        runner = INV.ROOT / "Tests/Support/run-agent-runtime-tests.py"
+        spec = importlib.util.spec_from_file_location("run_agent_runtime_tests_under_test", runner)
+        assert spec is not None and spec.loader is not None
+        runner_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(runner_mod)
+
+        for bad_args in (["--exec"], ["--exec", "--"]):
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                self.assertEqual(runner_mod.main(bad_args), 2, bad_args)
+            self.assertIn("--exec", stderr.getvalue())
+
+        # Force fallback via -S (strips site-packages so aiohttp is absent), scrubbed bytecode env, and cwd != ROOT.
+        clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONDONTWRITEBYTECODE"}
+        clean_env["MOMO_TEST_PYTHON"] = sys.executable
+        with tempfile.TemporaryDirectory() as tmp:
+            probe = subprocess.run(
+                [
+                    sys.executable,
+                    "-S",
+                    "-B",
+                    str(runner),
+                    "--exec",
+                    "--",
+                    "-c",
+                    "import aiohttp, os, sys; "
+                    "assert os.environ.get('PYTHONDONTWRITEBYTECODE') == '1'; "
+                    "assert sys.flags.dont_write_bytecode == 1; "
+                    "print(os.path.realpath(os.getcwd()))",
+                ],
+                cwd=tmp,
+                env=clean_env,
+                capture_output=True,
+                text=True,
+            )
+        self.assertEqual(probe.returncode, 0, probe.stderr)
+        self.assertEqual(probe.stdout.strip(), os.path.realpath(INV.ROOT))
+
+        exit_passthrough = subprocess.run(
+            [sys.executable, "-B", str(runner), "--exec", "-c", "import sys; sys.exit(7)"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(exit_passthrough.returncode, 7)
+
+        unittest_catch_help = subprocess.run(
+            [sys.executable, "-B", str(runner), "-c", "-h"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(unittest_catch_help.returncode, 0, unittest_catch_help.stderr)
+        self.assertIn("unittest", unittest_catch_help.stdout.lower())
 
 
 if __name__ == "__main__":

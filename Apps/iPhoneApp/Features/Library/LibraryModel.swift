@@ -252,12 +252,14 @@ final class LibraryModel {
     init(archive: ArchiveStore, configurationFingerprint: String? = nil,
          cachedSummaries: (@MainActor ([String]) -> [String: String])? = nil,
          cachedSummariesByFingerprint: (@MainActor ([String]) -> [String: String])? = nil,
+         cachedSummaryForWindow: (@MainActor (TimelineWindow, String, String) -> TimelineCachedSummary?)? = nil,
          summarize: (@Sendable ([TimelineWindow]) async throws -> [String: String])? = nil) {
         self.archive = archive
         self.configurationFingerprint = configurationFingerprint
         timeline = TimelineModel(archive: archive, configurationFingerprint: configurationFingerprint,
                                  cachedSummaries: cachedSummaries,
                                  cachedSummariesByFingerprint: cachedSummariesByFingerprint,
+                                 cachedSummaryForWindow: cachedSummaryForWindow,
                                  summarize: summarize)
     }
 

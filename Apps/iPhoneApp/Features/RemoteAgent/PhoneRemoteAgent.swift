@@ -99,6 +99,7 @@ final class PhoneRemoteAgent {
 
     func cachedRecordingSummaries(_ revisions: [String]) -> [String: String] { context?.recordingSummaries?.cachedSummaries(for: revisions) ?? [:] }
     func cachedRecordingSummariesByFingerprint(_ fingerprints: [String]) -> [String: String] { context?.recordingSummaries?.cachedSummaries(forFingerprints: fingerprints) ?? [:] }
+    func cachedRecordingSummary(for window: TimelineWindow, revision: String, fingerprint: String) -> TimelineCachedSummary? { context?.recordingSummaries?.cachedSummary(for: window, revision: revision, fingerprint: fingerprint) }
     func summarizeRecordings(_ windows: [TimelineWindow]) async throws -> [String: String] { try await context?.recordingSummaries?.summaries(for: windows) ?? [:] }
 
     func updateWatchStatus(_ observation: WatchStatusObservation?) {

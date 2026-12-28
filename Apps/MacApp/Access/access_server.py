@@ -253,6 +253,13 @@ class AccessService:
             raise web.HTTPUnauthorized()
         if self._is_tailnet_forwarded(request):
             request[TAILNET_AUTHENTICATED] = True
+        if path == '/pair/revoke' and request.method == 'POST' and not request.query_string:
+            # Self-revocation only. Never accept a device identifier from the caller.
+            device_id = self.store.device_id(self.token(request))
+            if not device_id:
+                raise web.HTTPUnauthorized()
+            self.store.revoke(device_id)
+            return web.json_response({'revoked': True})
         if path == '/desktop/v2/offer' and request.method == 'POST' and not request.query_string:
             if request.content_length is None or request.content_length > 147456:
                 raise web.HTTPRequestEntityTooLarge(max_size=147456, actual_size=request.content_length or 0)

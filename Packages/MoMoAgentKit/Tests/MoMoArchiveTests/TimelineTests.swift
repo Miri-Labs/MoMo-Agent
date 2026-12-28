@@ -576,14 +576,16 @@ struct TimelineTests {
         #expect(!missing)
         #expect(try await store.macSyncedEventHashes()["lib/missing"] == nil)
 
-        // Querying with a DIFFERENT local earlyHour (6 or 0) must still apply Mac splits and chapters!
+        // Querying with a DIFFERENT local earlyHour (6 or 0) must still apply Mac splits, chapters, and stable event keys!
         let day = TimelineDay(anchor.addingTimeInterval(28_800), calendar: TimelineDay.calendar)
         for localEarlyHour in [0, 6, 8] {
             let wins = try await store.timelineDay(day, earlyHour: localEarlyHour)
             #expect(wins.count == 2)
             #expect(wins[0].resolvedChapters == [chapter])
             #expect(wins[0].paragraphs.map(\.id) == [s2])
+            #expect(wins[0].macEventKey == TimelineEventKey(sessionID: sessionID, firstSpanID: s2))
             #expect(wins[1].paragraphs.map(\.id) == [s1])
+            #expect(wins[1].macEventKey == TimelineEventKey(sessionID: sessionID, firstSpanID: s1))
         }
     }
 

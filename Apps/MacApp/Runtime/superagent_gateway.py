@@ -747,7 +747,10 @@ class SuperAgentGateway:
         self._reading_cover_backfill_draining: set[asyncio.Task] = set()
         self._reading_cover_backfill_last_attempt: dict[str, float] = {}
         self._today_todos_task: asyncio.Task | None = None
+        self._today_todos_stop: threading.Event | None = None
         self._today_todos_last_attempt: dict[str, float] = {}
+        self._bg_thread_lock = threading.Lock()
+        self._bg_thread_events: set[threading.Event] = set()
         self._today_dynamic_refresh_task: asyncio.Task | None = None
         self._today_dynamic_refresh_last_attempt: dict[str, float] = {}
         self._weekly_wrapped_task: asyncio.Task | None = None
@@ -940,13 +943,34 @@ class SuperAgentGateway:
             self._tasks.append(asyncio.create_task(self._reconcile_dsh_loop()))
 
     async def on_shutdown(self, _: web.Application) -> None:
-        self._stopping = True
+        with self._bg_thread_lock:
+            self._stopping = True
         self.store.events.close()
 
+    def _bg_thread_call(self, fn, *args, **kwargs):
+        if "_bg_thread_lock" not in self.__dict__:
+            self.__dict__.setdefault("_bg_thread_lock", threading.Lock())
+            self.__dict__.setdefault("_bg_thread_events", set())
+            self.__dict__.setdefault("_stopping", False)
+        done = threading.Event()
+        with self._bg_thread_lock:
+            if self._stopping:
+                return None
+            self._bg_thread_events.add(done)
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            done.set()
+            with self._bg_thread_lock:
+                self._bg_thread_events.discard(done)
+
     async def on_cleanup(self, _: web.Application) -> None:
-        self._stopping = True
+        with self._bg_thread_lock:
+            self._stopping = True
         if self._interest_reading_stop is not None:
             self._interest_reading_stop.set()
+        if self._today_todos_stop is not None:
+            self._today_todos_stop.set()
         self._cancel_reading_cover_backfill()
         if self._interest_reading_task is not None and not self._interest_reading_task.done():
             self._interest_reading_task.cancel()
@@ -980,6 +1004,17 @@ class SuperAgentGateway:
             task.cancel()
         if self._tasks:
             await asyncio.gather(*self._tasks, return_exceptions=True)
+        with self._bg_thread_lock:
+            pending_bg = list(self._bg_thread_events)
+        if pending_bg:
+            def _drain_bg() -> None:
+                deadline = time.monotonic() + 5.0
+                for ev in pending_bg:
+                    remaining = deadline - time.monotonic()
+                    if remaining > 0:
+                        ev.wait(remaining)
+
+            await asyncio.to_thread(_drain_bg)
         try:
             self.flush_pending_transcripts(force=True)
         except Exception as exc:
@@ -2876,10 +2911,15 @@ class SuperAgentGateway:
                     oneshot_timeout = 200.0 if is_rich else 105.0
                     oneshot_kwargs = {"stop": stop_briefing, "timeout": oneshot_timeout, "reasoning_effort": "high", "max_tokens": 8192} if is_rich else {"stop": stop_briefing, "timeout": oneshot_timeout, "max_tokens": 1024}
                     try:
-                        generated = await asyncio.wait_for(asyncio.to_thread(self._call_configured_llm_oneshot, prompt, **oneshot_kwargs), timeout=oneshot_timeout * 2.0 + 30.0)
+                        generated = await asyncio.wait_for(
+                            asyncio.to_thread(self._bg_thread_call, self._call_configured_llm_oneshot, prompt, **oneshot_kwargs),
+                            timeout=oneshot_timeout * 2.0 + 30.0,
+                        )
                     finally:
                         stop_briefing.set()
                         _ONESHOT_USAGE_SOURCE.reset(usage_token)
+                    if self._stopping and generated is None:
+                        return None
                     if normalized := morning_briefing.normalize_generated_briefing(day, generated, language=app_lang):
                         markdown, generated_ok = normalized, True
                     else:
@@ -2972,7 +3012,10 @@ class SuperAgentGateway:
             return None
 
         try:
-            facts, clip_map, sticker_map = await asyncio.to_thread(weekly_wrapped.extract_weekly_facts, self.data, start_day, end_day)
+            extracted = await asyncio.to_thread(self._bg_thread_call, weekly_wrapped.extract_weekly_facts, self.data, start_day, end_day)
+            if extracted is None:
+                return None
+            facts, clip_map, sticker_map = extracted
         except Exception:
             log.exception("Weekly wrapped facts extraction failed for %s (%s..%s)", resolved_edition, start_day, end_day)
             return {"ok": False, "error": "extraction_failed"}
@@ -2989,6 +3032,7 @@ class SuperAgentGateway:
             try:
                 raw_output = await asyncio.wait_for(
                     asyncio.to_thread(
+                        self._bg_thread_call,
                         self._call_configured_llm_oneshot, prompt, stop_wrapped,
                         timeout=320.0, reasoning_effort="low", max_tokens=16384,
                         instructions="Strictly honor MoMo's flat high-contrast visual design kit while crafting a genuinely distinct, non-repetitive editorial narrative tailored to this specific week's real data and anti-repetition ledger.",
@@ -2998,13 +3042,18 @@ class SuperAgentGateway:
             finally:
                 stop_wrapped.set()
                 _ONESHOT_USAGE_SOURCE.reset(usage_token)
+            if raw_output is None:
+                return None
         except Exception as exc:
             self._record_provider_issue(exc)
             log.warning("Weekly wrapped LLM generation failed for %s: %s", resolved_edition, type(exc).__name__)
             return {"ok": False, "error": f"llm_failed:{type(exc).__name__}"}
 
         chat_intro, ledger, raw_html = weekly_wrapped.parse_weekly_llm_output(raw_output)
-        final_html, checks = await asyncio.to_thread(weekly_wrapped.hydrate_and_validate_html, raw_html, clip_map, sticker_map)
+        hydrated = await asyncio.to_thread(self._bg_thread_call, weekly_wrapped.hydrate_and_validate_html, raw_html, clip_map, sticker_map)
+        if hydrated is None:
+            return None
+        final_html, checks = hydrated
         if not checks.get("valid"):
             log.warning("Weekly wrapped %s failed validation gate: %s", resolved_edition, checks)
             return {"ok": False, "error": "validation_failed", "checks": checks}
@@ -3118,8 +3167,8 @@ class SuperAgentGateway:
         while not self._stopping:
             try:
                 if not self._background_hold():
-                    due = await asyncio.to_thread(self.scheduled_tasks.claim_due_tasks)
-                    for task, slot_key, work_id in due:
+                    due = await asyncio.to_thread(self._bg_thread_call, self.scheduled_tasks.claim_due_tasks)
+                    for task, slot_key, work_id in (due or ()):
                         if self._stopping:
                             break
                         self._dispatch_scheduled_task(
@@ -3294,6 +3343,7 @@ class SuperAgentGateway:
         async def _probe() -> None:
             try:
                 due = await asyncio.to_thread(
+                    self._bg_thread_call,
                     self._probe_today_dynamic_refresh_due,
                     min_interval_seconds=min_interval_seconds,
                     off_thread=True,
@@ -3390,9 +3440,11 @@ class SuperAgentGateway:
 
         async def _runner() -> list | None:
             stop_todos = threading.Event()
+            self._today_todos_stop = stop_todos
             try:
                 result = await asyncio.wait_for(
                     asyncio.to_thread(
+                        self._bg_thread_call,
                         interest_reading.generate_today_todos,
                         self.data,
                         day=day,
@@ -3475,7 +3527,7 @@ class SuperAgentGateway:
         async def _runner() -> dict | None:
             try:
                 result = await asyncio.wait_for(
-                    asyncio.to_thread(gen_fn, self.data, **gen_kwargs),
+                    asyncio.to_thread(self._bg_thread_call, gen_fn, self.data, **gen_kwargs),
                     timeout=INTEREST_READING_GENERATION_TIMEOUT,
                 )
                 if result is not None:
@@ -3493,8 +3545,13 @@ class SuperAgentGateway:
                     day,
                 )
                 with suppress(Exception):
-                    ed = await asyncio.to_thread(lambda: store.load_edition(day=day, fallback_recent_days=0))
-                    if ed.get("status") == "ready" and float(ed.get("generated_at") or 0.0) >= started_at - 1.0:
+                    ed = await asyncio.to_thread(
+                        self._bg_thread_call,
+                        store.load_edition,
+                        day=day,
+                        fallback_recent_days=0,
+                    )
+                    if isinstance(ed, dict) and ed.get("status") == "ready" and float(ed.get("generated_at") or 0.0) >= started_at - 1.0:
                         self._notify_today_changed()
                         _maybe_schedule_covers(ed)
                 return None
@@ -3553,14 +3610,14 @@ class SuperAgentGateway:
 
             try:
                 filled = await asyncio.wait_for(
-                    asyncio.to_thread(backfill_fn, self.data, **backfill_kwargs),
+                    asyncio.to_thread(self._bg_thread_call, backfill_fn, self.data, **backfill_kwargs),
                     timeout=READING_COVER_BACKFILL_TIMEOUT,
                 )
                 if filled and not stop_evt.is_set() and not self._stopping:
                     log.info("Backfilled %d generated reading cover(s) for %s", filled, target_day)
                     if not notified_incremental.is_set():
                         self._notify_today_changed()
-                return filled
+                return int(filled or 0)
             except asyncio.CancelledError:
                 stop_evt.set()
                 raise
@@ -3706,7 +3763,11 @@ class SuperAgentGateway:
         if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day) or category not in interest_reading.VALID_TODO_CATEGORIES or not title:
             return self._err_json("invalid_request", "Invalid todo payload")
         store = interest_reading.InterestReadingStore(self.data)
-        created = await asyncio.to_thread(store.add_manual_todo, day, category, title, detail=str(payload.get("detail") or ""), due=str(payload.get("due") or ""))
+        created = await asyncio.to_thread(
+            store.add_manual_todo, day, category, title,
+            detail=str(payload.get("detail") or ""), due=str(payload.get("due") or ""),
+            idempotency_key=request.headers.get("Idempotency-Key", ""),
+        )
         self._notify_today_changed()
         return web.json_response({"ok": True, "item": created})
 

@@ -463,7 +463,7 @@ extension ArchiveStore {
                 if applyMacEventCuts && !spanMacEventByID.isEmpty {
                     // Respect Mac canonical event splits even when spans are separated by <= 10s.
                     var macCutFrames: [Int64] = []
-                    var previousKey: MacEventKey?
+                    var previousKey: TimelineEventKey?
                     for span in documentSpans {
                         guard let mapped = spanMacEventByID[span.id] else { continue }
                         if let prev = previousKey, prev != mapped.key {
@@ -1085,7 +1085,7 @@ extension ArchiveStore {
     }
 
     private struct MappedMacEvent {
-        let key: MacEventKey
+        let key: TimelineEventKey
         let scene: String?
         let chapters: [TimelineChapter]
     }
@@ -1104,7 +1104,7 @@ extension ArchiveStore {
         }
         var result: [UUID: MappedMacEvent] = Dictionary(minimumCapacity: spans.count)
         for win in macEvents {
-            let key = MacEventKey(sessionID: sessionID, firstSpanID: win.firstSpanID)
+            let key = TimelineEventKey(sessionID: sessionID, firstSpanID: win.firstSpanID)
             let mapped = MappedMacEvent(key: key, scene: win.scene, chapters: win.chapters)
             let lo = spanIndexByID[win.firstSpanID]
             let hi = spanIndexByID[win.lastSpanID]
@@ -1147,11 +1147,6 @@ extension ArchiveStore {
     }
 }
 
-private struct MacEventKey: Hashable {
-    let sessionID: UUID
-    let firstSpanID: UUID
-}
-
 private struct TimelineBuilder {
     var start: Date
     var end: Date
@@ -1178,7 +1173,7 @@ private struct TimelineBuilder {
     var unavailable = false
     var discarded = false
 
-    mutating func recordMacEvent(_ key: MacEventKey, scene newScene: String?, chapters newChapters: [TimelineChapter]) {
+    mutating func recordMacEvent(_ key: TimelineEventKey, scene newScene: String?, chapters newChapters: [TimelineChapter]) {
         macEventKeysBySession[key.sessionID, default: []].insert(key.firstSpanID)
         if scene == nil { scene = newScene }
         appendUniqueChapters(newChapters)
@@ -1275,6 +1270,13 @@ private struct TimelineBuilder {
             && !sortedText.contains(where: \.hasReadableText)
             && hasSilentPendingChunk
             && !hasNonSilentPendingChunk) ? true : nil
+        let resolvedMacEventKey: TimelineEventKey? = {
+            guard macEventKeysBySession.count == 1,
+                  let (sessionID, firstIDs) = macEventKeysBySession.first,
+                  firstIDs.count == 1,
+                  let firstSpanID = firstIDs.first else { return nil }
+            return TimelineEventKey(sessionID: sessionID, firstSpanID: firstSpanID)
+        }()
         // Appending text elsewhere in the same session must not regenerate an unchanged summary.
         let stableParagraphs = sortedText.map { paragraph in
             TimelineParagraph(source: SourceReference(sessionID: paragraph.source.sessionID, spanID: paragraph.source.spanID,
@@ -1285,12 +1287,12 @@ private struct TimelineBuilder {
         let stable = TimelineWindow(id: id, end: end, sources: sortedSources, paragraphs: stableParagraphs, state: state,
             isFinal: isFinal, isMarked: marked, unavailableAudio: unavailable, revision: "", configurationFingerprint: configurationFingerprint, speechIntervals: intervals,
             discardedTranscription: discarded, issues: sortedIssues, hasUnknownTail: unknownTail, marks: sortedMarks,
-            scene: scene, chapters: optionalChapters, isLikelySilentPending: likelySilentPending)
+            scene: scene, chapters: optionalChapters, isLikelySilentPending: likelySilentPending, macEventKey: resolvedMacEventKey)
         return TimelineWindow(id: id, end: end, sources: sortedSources, paragraphs: sortedText, state: state,
             isFinal: isFinal, isMarked: marked, unavailableAudio: unavailable,
             revision: ContentHash.sha256(try WireJSON.encode(stable)), configurationFingerprint: configurationFingerprint, speechIntervals: intervals,
             discardedTranscription: discarded, issues: sortedIssues, hasUnknownTail: unknownTail, marks: sortedMarks,
-            scene: scene, chapters: optionalChapters, isLikelySilentPending: likelySilentPending)
+            scene: scene, chapters: optionalChapters, isLikelySilentPending: likelySilentPending, macEventKey: resolvedMacEventKey)
     }
 }
 

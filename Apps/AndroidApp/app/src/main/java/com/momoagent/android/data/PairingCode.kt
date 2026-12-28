@@ -70,14 +70,19 @@ object PairingCode {
                     throw PairingCodeException(PairingFailure.InvalidCode)
                 }
             }
-            "relay" -> if (invitation.relayCode.isNullOrEmpty() || invitation.tlsSHA256 != null) {
-                throw PairingCodeException(PairingFailure.InvalidCode)
+            "relay" -> {
+                if ((uri.scheme != "https" && !isLoopback(uri.host)) ||
+                    !RelayCipher.isValidRelayCode(invitation.relayCode) ||
+                    invitation.tlsSHA256 != null
+                ) {
+                    throw PairingCodeException(PairingFailure.InvalidCode)
+                }
             }
             "lan" -> {
                 if (uri.scheme != "https" || !isPrivateIPv4(uri.host)) {
                     throw PairingCodeException(PairingFailure.HttpsRequired)
                 }
-                if (invitation.tlsSHA256?.matches(Regex("[0-9a-f]{64}")) != true) {
+                if (invitation.relayCode != null || invitation.tlsSHA256?.matches(Regex("[0-9a-f]{64}")) != true) {
                     throw PairingCodeException(PairingFailure.InvalidCode)
                 }
             }

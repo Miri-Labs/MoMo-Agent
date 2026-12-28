@@ -4,15 +4,16 @@ Unwritten environment conventions for running Python, Swift, and `Vendor/SuperAg
 
 ## Python `Tests/AgentRuntime/` Suite
 
-Run the unified CI test suite (or any targeted unittest subset) via:
+Run the unified CI test suite, targeted unittest subsets, or ad-hoc runtime probes (`aiohttp` / `mcp`) via:
 
 ```sh
 python3 -B Tests/Support/run-agent-runtime-tests.py
 python3 -B Tests/Support/run-agent-runtime-tests.py Tests/AgentRuntime/test_superagent_runtime.py -k <pattern>
+python3 -B Tests/Support/run-agent-runtime-tests.py --exec -c "import aiohttp; print(aiohttp.__version__)"
 ```
 
 - Auto-selects an interpreter with `aiohttp` installed (active Python on CI/venv, or `~/Library/Application Support/MoMoAgent/Agent/runtime/venv/bin/python3` on macOS; override via `MOMO_TEST_PYTHON`).
-- Sets `PYTHONDONTWRITEBYTECODE=1` and `-B` so test runs stay free of `__pycache__` clutter.
+- Runs with `-B`, `PYTHONDONTWRITEBYTECODE=1`, and `cwd` pinned to the checkout root so test and `--exec` probe runs stay free of `__pycache__` clutter. Pass repo-root-relative or absolute script paths to `--exec` (and `PYTHONPATH=Apps/MacApp/Runtime` / `sys.path.insert(0, 'Apps/MacApp/Runtime')` when importing flat runtime modules); default mode keeps `-c` for `unittest --catch`.
 - Keep `Tests/Support/run-agent-runtime-tests.py` as the single source of truth for CI test coverage (`.github/workflows/ci.yml` delegates to it).
 
 ## Web Chat Renderer & Brand Motion (`node`)
@@ -20,12 +21,10 @@ python3 -B Tests/Support/run-agent-runtime-tests.py Tests/AgentRuntime/test_supe
 Run the zero-dependency Node.js tests covering `Apps/iPhoneApp/Features/Assistant/Rendering/Web/` (`vendor/marked.js`, `chat-core.js`, `chat-localization.js`, `brand-motion.js`, and the `chat.js` raw-HTML / `momo-choices` parser boundary) via:
 
 ```sh
-node Tests/Support/chat-renderer-core.test.cjs
-node Tests/Support/chat-localization.test.cjs
-node Tests/Support/brand-motion.test.cjs
+(set -e; for f in Tests/Support/*.test.cjs; do node "$f"; done)
 ```
 
-- Runs in `<0.3s` with no build step or package install, and executes in `.github/workflows/ci.yml` alongside `Vendor/SuperAgent`.
+- Runs in `<0.3s` with no build step or package install; `.github/workflows/ci.yml` auto-discovers every `Tests/Support/*.test.cjs` suite alongside `Vendor/SuperAgent` (enforced by `check-architecture-invariants.py`).
 
 ## Localization Catalogs (`*.xcstrings` & `chat-localization.js`)
 
@@ -37,6 +36,7 @@ python3 -B Tests/Support/sync-chat-localization.py
 ```
 
 - Modes for `check-localization.py`: `--catalog-only` validates all four languages and placeholder parity cross-platform; omitting it on macOS also extracts keys via `xcrun xcstringstool extract`; `--compiled-directory <DerivedData>` verifies exact compiler-emitted `.stringsdata` keys across architectures (including watchOS `arm64_32`).
+- Android `values*/strings.xml` parity runs in `check-architecture-invariants.py` (see `## Android Client`).
 - Pass `--write` to `sync-chat-localization.py` after editing `Chat renderer UI` keys in `Localizable.xcstrings`.
 
 ## `Vendor/SuperAgent` in a Fresh Worktree
