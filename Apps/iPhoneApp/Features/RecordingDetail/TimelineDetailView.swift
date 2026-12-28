@@ -37,6 +37,7 @@ struct TimelineDetailView: View {
     @State private var readyReadingRestore: ReadingRestorationRequest<TimelineReadingLayoutToken>?
     @State private var viewport = TimelineReadingViewport()
     @State private var playbackScope = TimelineDetailPlaybackScope()
+    @State private var export = ArchiveExportController()
 
     private var loadIdentity: TimelineDetailLoadIdentity {
         TimelineDetailLoadIdentity(id: id, revisions: library.timeline.snapshots[id.day, default: []].map(\.revision),
@@ -53,6 +54,12 @@ struct TimelineDetailView: View {
     }
 
     private var selectedMark: TimelineMark? { window?.marks.first { $0.id == selectedMarkID } }
+
+    private var hasPendingSpeakerEdit: Bool {
+        guard let window, !library.pendingSpeakerOverrides.isEmpty else { return false }
+        let sessions = Set(window.sources.map(\.sessionID))
+        return library.pendingSpeakerOverrides.contains { sessions.contains($0.sessionID) }
+    }
 
     var body: some View {
         let renderedLayout = readingLayout
@@ -208,6 +215,47 @@ struct TimelineDetailView: View {
         .phonePageSurface()
         .watchStatusRefresh(requestWatchStatus, initialViewing: false, continuousViewing: false, intervalSeconds: 20)
         .navigationTitle("转录详情").navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    guard let window else { return }
+                    let summary = library.timeline.displaySummary(for: window)
+                    export.start(
+                        scope: .window(window, summary: summary),
+                        configurationFingerprint: window.configurationFingerprint,
+                        archive: library.archive
+                    )
+                } label: {
+                    if export.preparing {
+                        ProgressView()
+                    } else {
+                        Image(systemName: "square.and.arrow.up")
+                    }
+                }
+                .disabled(window == nil || references.isEmpty || export.busy || hasPendingSpeakerEdit)
+                .accessibilityLabel("分享")
+                .accessibilityIdentifier("timeline.detail.share")
+            }
+        }
+        .background {
+            ArchiveSharePresenter(
+                artifact: export.presented,
+                onCompleted: { [export] id, completed, error in
+                    export.activityCompleted(id: id, completed: completed, errorMessage: error)
+                },
+                onDismissed: { [export] id in
+                    export.presentationDismissed(id: id)
+                }
+            )
+            .frame(width: 0, height: 0)
+        }
+        .alert("分享未完成", isPresented: Binding(get: { export.failure != nil }, set: { if !$0 { export.failure = nil } })) {
+            if export.cleanupNeeded {
+                Button("重试清理临时文件") { export.retryCleanup() }
+            }
+            Button("好", role: .cancel) { export.failure = nil }
+        } message: { Text(export.failure ?? "") }
+        .onDisappear { export.hostDidClose() }
         .safeAreaInset(edge: .bottom) {
             if let window, !references.isEmpty {
                 TranscriptDiscussAction(title: String(localized: "围绕这段时间提问"), enabled: canDiscuss) { discuss(references, window) }

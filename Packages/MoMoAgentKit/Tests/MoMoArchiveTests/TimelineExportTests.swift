@@ -76,6 +76,97 @@ struct TimelineExportTests {
         }
     }
 
+    @Test func windowScopeExportsOnlySelectedWindowWithSummaryAndValidatesSource() async throws {
+        let f = try Fixture(); defer { f.remove() }
+        let store = try f.store()
+        let firstTime = boundary.addingTimeInterval(3600) // 01:00 +08:00
+        let secondTime = boundary.addingTimeInterval(7200) // 02:00 +08:00 (distinct window)
+        _ = try await receive(f, store: store, at: firstTime, text: "第一场对话内容")
+        let second = try await receive(f, store: store, at: secondTime, text: "第二场对话 **原样**")
+        let day = TimelineDay(firstTime.addingTimeInterval(28_800), calendar: TimelineDay.calendar)
+        let windows = try await store.timelineDay(day)
+        #expect(windows.count == 2)
+        let targetWindow = try #require(windows.first { window in
+            window.paragraphs.contains { $0.source.sessionID == second.manifest.sessionID }
+        })
+
+        let artifact = try await store.prepareTimelineExport(
+            scope: .window(targetWindow, summary: "访谈总结\n\n### 要点\n- 确认本周测试")
+        )
+        #expect(artifact.fileURLs.count == 1)
+        #expect(artifact.fileURLs[0].lastPathComponent == "2026-10-20_02-00_02-00.md")
+        let markdown = try String(contentsOf: artifact.fileURLs[0], encoding: .utf8)
+        #expect(markdown.contains("# 2026-10-20 02:00–02:00 +08:00"))
+        #expect(markdown.contains("### 要点\n- 确认本周测试"))
+        #expect(markdown.contains("### 2026-10-20 02:00:00 +08:00"))
+        #expect(markdown.contains("第二场对话 \\*\\*原样\\*\\*"))
+        #expect(!markdown.contains("第一场对话内容"))
+        try await store.validateExportSource(artifact)
+
+        let span = second.document.spans[0]
+        _ = try await store.reviseTranscript(
+            sessionID: second.manifest.sessionID,
+            expectedVersion: second.document.version,
+            spans: [TranscriptSpan(id: span.id, chunkID: span.chunkID, frames: span.frames, text: "更正后的对话")]
+        )
+        await #expect(throws: ArchiveExportError.sourceChanged) {
+            try await store.validateExportSource(artifact)
+        }
+        try await store.removeExport(artifact)
+        #expect(try await store.storageUsage(modelDirectory: nil).temporaryBytes == 0)
+    }
+
+    @Test func windowScopeWithoutSummaryCrossMidnightAndInvalidBounds() async throws {
+        let f = try Fixture(); defer { f.remove() }
+        let store = try f.store()
+        let lateNight = boundary.addingTimeInterval(-300) // 2026-10-19 23:55 +08:00
+        _ = try await receive(f, store: store, at: lateNight, text: "跨午夜讨论")
+        let day = TimelineDay(lateNight.addingTimeInterval(28_800), calendar: TimelineDay.calendar)
+        let baseWindow = try #require(try await store.timelineDay(day).first)
+        func copy(_ window: TimelineWindow, end: Date? = nil, paragraphs: [TimelineParagraph]? = nil) -> TimelineWindow {
+            TimelineWindow(
+                id: window.id,
+                end: end ?? window.end,
+                sources: window.sources,
+                paragraphs: paragraphs ?? window.paragraphs,
+                state: window.state,
+                isFinal: window.isFinal,
+                isMarked: window.isMarked,
+                unavailableAudio: window.unavailableAudio,
+                revision: window.revision,
+                configurationFingerprint: window.configurationFingerprint,
+                speechIntervals: window.speechIntervals
+            )
+        }
+
+        let crossMidnightWindow = copy(baseWindow, end: boundary.addingTimeInterval(600)) // 2026-10-20 00:10 +08:00
+        let artifact = try await store.prepareTimelineExport(scope: .window(crossMidnightWindow, summary: "   \n  "))
+        #expect(artifact.fileURLs[0].lastPathComponent == "2026-10-19_23-55_2026-10-20_00-10.md")
+        let markdown = try String(contentsOf: artifact.fileURLs[0], encoding: .utf8)
+        #expect(markdown.contains("# 2026-10-19 23:55 – 2026-10-20 00:10 +08:00"))
+        #expect(markdown.contains("## 2026-10-19 23:55:00 +08:00"))
+        #expect(markdown.contains("跨午夜讨论"))
+        try await store.removeExport(artifact)
+
+        let reversedBounds = copy(baseWindow, end: baseWindow.id.start.addingTimeInterval(-600))
+        let clamped = try await store.prepareTimelineExport(scope: .window(reversedBounds))
+        #expect(clamped.fileURLs[0].lastPathComponent == "2026-10-19_23-55_23-55.md")
+        let clampedMarkdown = try String(contentsOf: clamped.fileURLs[0], encoding: .utf8)
+        #expect(clampedMarkdown.contains("# 2026-10-19 23:55–23:55 +08:00"))
+        try await store.removeExport(clamped)
+
+        let nonFiniteBounds = copy(baseWindow, end: Date(timeIntervalSince1970: .nan))
+        await #expect(throws: ArchiveError.invalidQuery) {
+            try await store.prepareTimelineExport(scope: .window(nonFiniteBounds))
+        }
+
+        let emptyWindow = copy(baseWindow, paragraphs: [])
+        await #expect(throws: ArchiveExportError.noTranscriptInRange) {
+            try await store.prepareTimelineExport(scope: .window(emptyWindow, summary: "不应在无正文时导出"))
+        }
+        #expect(try await store.storageUsage(modelDirectory: nil).temporaryBytes == 0)
+    }
+
     private func receive(_ f: Fixture, store: ArchiveStore, at date: Date, text: String) async throws
         -> (manifest: ChunkManifest, document: TranscriptDocument) {
         let manifest = try ChunkManifest(sessionID: UUID(), epochID: UUID(), chunkID: UUID(), sourceDeviceID: f.deviceID,
