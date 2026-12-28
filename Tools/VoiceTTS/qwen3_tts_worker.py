@@ -39,6 +39,9 @@ LONGEST_PAUSE_S = 0.25
 PAUSE_FRAME_S = 0.01
 QUIET_LEVEL = 0.04  # of the loudest frame so far, -28 dB
 
+SLICE_S = 0.03
+SEARCH_S = 0.006  # reaches the next vocal-cord period, down to about 85 Hz
+
 
 def longest_s(text: str, per_word_s: float = WORD_S) -> float:
     """Longest believable speech for `text`; normal readings stay below it."""
@@ -82,6 +85,62 @@ class PauseLimiter:
         if len(self.pause) <= 2 * self.keep_after:
             return self.pause
         return self.pause[:self.keep_after] + self.pause[-self.keep_after:]
+
+
+class SpeedChanger:
+    """Makes streamed speech slower or faster and keeps its pitch (WSOLA).
+
+    Overlapping slices are taken closer together than they are played. Each one is moved by a few
+    milliseconds to where it best continues the slice before it, so the periods of the voice line up.
+    """
+
+    def __init__(self, np, sample_rate: int, speed: float) -> None:
+        self.np, self.speed = np, speed
+        self.hop = int(sample_rate * SLICE_S / 2)  # half a slice is played before the next one starts
+        self.search = int(sample_rate * SEARCH_S)
+        self.fade = 0.5 - 0.5 * np.cos(np.pi * (np.arange(2 * self.hop) + 0.5) / self.hop)
+        self.audio = np.zeros(self.search, np.float32)
+        self.start = -self.search  # where `audio` begins in the clause
+        self.slices = self.fed = self.sent = 0
+        self.previous = None  # where the last slice was taken
+        self.tail = None
+
+    def feed(self, samples):
+        self.fed += len(samples)
+        self.audio = self.np.concatenate([self.audio, samples])
+        out = self._play()
+        self.sent += len(out)
+        return out
+
+    def finish(self):
+        left = max(0, int(self.fed / self.speed) - self.sent)
+        silence = self.np.zeros(4 * self.hop + 2 * self.search, self.np.float32)
+        self.audio = self.np.concatenate([self.audio, silence])
+        return self._play()[:left]
+
+    def _play(self):
+        np, hop, size, out = self.np, self.hop, 2 * self.hop, []
+        while True:
+            planned = int(self.slices * hop * self.speed)
+            follow_at = planned if self.previous is None else self.previous + hop
+            if max(planned + self.search, follow_at) + size > self.start + len(self.audio):
+                break
+            taken = planned
+            if self.previous is not None:
+                follow = self.audio[follow_at - self.start:][:size]
+                area = self.audio[planned - self.search - self.start:][:size + 2 * self.search]
+                energy = np.cumsum(np.concatenate([[0.0], area * area]))
+                likeness = np.correlate(area, follow, "valid") / np.sqrt(energy[size:] - energy[:-size] + 1e-6)
+                taken += int(np.argmax(likeness)) - self.search
+            piece = self.audio[taken - self.start:][:size]
+            faded = piece * self.fade
+            out.append(piece[:hop] if self.tail is None else self.tail + faded[:hop])
+            self.tail, self.previous = faded[hop:], taken
+            self.slices += 1
+            used = min(int(self.slices * hop * self.speed) - self.search, taken + hop) - self.start
+            if used > 0:
+                self.audio, self.start = self.audio[used:], self.start + used
+        return np.concatenate(out).astype(np.float32) if out else np.zeros(0, np.float32)
 
 
 class GrowingCache:
@@ -162,6 +221,7 @@ def main() -> int:
     parser.add_argument("--reference-text")
     parser.add_argument("--model", help="override the model id for the chosen mode")
     parser.add_argument("--temperature", type=float, default=0.9, help="lower is steadier, higher is livelier")
+    parser.add_argument("--speed", type=float, default=1.0, help="below 1 speaks slower, at the same pitch")
     parser.add_argument("--interval", type=float, default=0.5, help="seconds of audio per chunk")
     args = parser.parse_args()
     if args.mode == "clone" and not (args.reference_audio and args.reference_text):
@@ -214,6 +274,9 @@ def main() -> int:
         generate_trained = trained_speech(model, mx, args.language, args.temperature, args.interval)
     word_s = TRAINED_WORD_S if trained else WORD_S
 
+    def to_pcm(samples) -> bytes:
+        return (np.clip(samples, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
+
     def synthesise(text: str):
         limit = int(longest_s(text, word_s) * CODEC_TOKENS_PER_S)
         if trained:
@@ -221,16 +284,22 @@ def main() -> int:
         else:
             chunks = ((result.sample_rate, result.audio) for result in model.generate(
                 text=text, stream=True, streaming_interval=args.interval, max_tokens=limit, **voice))
-        limiter = None
+        limiter = changer = None
         for rate, audio in chunks:
             samples = np.clip(np.array(audio).reshape(-1), -1.0, 1.0)
             if trained:
                 limiter = limiter or PauseLimiter(np, rate)
                 samples = limiter.feed(samples)
+            if args.speed != 1:
+                changer = changer or SpeedChanger(np, rate, args.speed)
+                samples = changer.feed(samples)
             if len(samples):
-                yield rate, (samples * 32767.0).astype("<i2").tobytes()
-        if limiter:
-            yield rate, (limiter.finish() * 32767.0).astype("<i2").tobytes()
+                yield rate, to_pcm(samples)
+        rest = limiter.finish() if limiter else np.zeros(0, np.float32)
+        if changer:
+            rest = np.concatenate([changer.feed(rest), changer.finish()])
+        if len(rest):
+            yield rate, to_pcm(rest)
 
     def speak(text: str, is_cancelled):
         """Long clauses stream; a short one is finished first, and read again when it ran on.
@@ -250,7 +319,7 @@ def main() -> int:
                 pcm += chunk
             if best is None or len(pcm) < len(best):
                 best = pcm
-            if len(pcm) / 2 / rate < longest_s(text, word_s) - 0.2:
+            if len(pcm) / 2 / rate * args.speed < longest_s(text, word_s) - 0.2:
                 break
         yield best
 

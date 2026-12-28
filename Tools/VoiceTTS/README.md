@@ -62,6 +62,10 @@ A Base model fine-tuned on one person speaks in that person's voice without a re
 
 The folder holds the model converted for MLX plus `voice.npy`, the speaker vector used in training.
 
+`"speed": "0.8"` in `engine_options` speaks a fifth slower at the same pitch. Training on slower
+sentences instead moves the voice away from the person: likeness fell from 0.78 to 0.74, while
+slowing the finished speech down kept it. It costs about a thousandth of the playing time.
+
 A 1.7B model at 8 bit leaves little spare time on a base M4. Quantising only
 `talker.code_predictor` to 4 bit makes it about a sixth faster; per-layer bits go into
 `quantization` in `config.json`.
