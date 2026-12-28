@@ -51,6 +51,20 @@ internal fun <T> retryInvalidatedKey(reset: () -> Unit, operation: () -> T): T =
     operation()
 }
 
+internal fun commitAndDeleteBlobs(
+    commitSync: Boolean,
+    obsoleteBlobs: List<File>,
+    commitPrefs: (Boolean) -> Boolean,
+): Boolean {
+    // When deleting any @blob: sidecar file, flush the SharedPreferences update synchronously first
+    // so a crash cannot leave a persisted @blob: pointer referencing an unlinked file.
+    val committed = commitPrefs(commitSync || obsoleteBlobs.isNotEmpty())
+    if (committed) {
+        obsoleteBlobs.forEach { file -> runCatching { file.delete() } }
+    }
+    return committed
+}
+
 /** Each encrypted value binds its preference key as AAD. The activity and capture
  * service share a lock and key so neither can keep writing with a rotated key. */
 class KeystoreVault(context: Context) : VaultStorage {
@@ -156,11 +170,7 @@ class KeystoreVault(context: Context) : VaultStorage {
                         editor.putString(key, seal(key, value))
                     }
                 }
-                val committed = editor.finish(commitSync)
-                if (committed) {
-                    obsoleteBlobs.forEach { file -> runCatching { file.delete() } }
-                }
-                committed
+                commitAndDeleteBlobs(commitSync, obsoleteBlobs) { sync -> editor.finish(sync) }
             }
         } catch (error: Exception) {
             Log.w("KeystoreVault", "Vault write failed: ${error.javaClass.simpleName}")
@@ -177,11 +187,9 @@ class KeystoreVault(context: Context) : VaultStorage {
     }
 
     override fun remove(key: String, commitSync: Boolean): Boolean = synchronized(lock) {
-        val removed = prefs.edit().remove(key).finish(commitSync)
-        if (removed) {
-            runCatching { File(blobDir(), blobNameFor(key)).delete() }
-        }
-        removed
+        val blobFile = File(blobDir(), blobNameFor(key))
+        val obsoleteBlobs = if (blobFile.exists()) listOf(blobFile) else emptyList()
+        commitAndDeleteBlobs(commitSync, obsoleteBlobs) { sync -> prefs.edit().remove(key).finish(sync) }
     }
 
     private fun SharedPreferences.Editor.finish(sync: Boolean): Boolean {
