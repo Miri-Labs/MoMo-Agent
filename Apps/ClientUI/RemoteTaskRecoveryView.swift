@@ -788,11 +788,11 @@ struct AgentActiveTasksSheet: View {
             VStack(spacing: 0) {
                 headerBar
                 #if os(macOS)
-                Divider().overlay(MoMoPalette.line)
+                Rectangle().fill(MoMoPalette.borderSubtle).frame(height: 0.5)
                 #endif
             }
         }
-        .phonePageSurface()
+        .phonePageSurface(background: isPopover ? MoMoPalette.pane : MoMoPalette.canvas)
         .task(id: store.map(ObjectIdentifier.init)) {
             overviewFailed = false
             guard let store else { return }
@@ -1480,11 +1480,11 @@ private struct AgentTaskDetailView: View {
             VStack(spacing: 0) {
                 detailHeaderBar
                 #if os(macOS)
-                Divider().overlay(MoMoPalette.line)
+                Rectangle().fill(MoMoPalette.borderSubtle).frame(height: 0.5)
                 #endif
             }
         }
-        .phonePageSurface()
+        .phonePageSurface(background: isPopover ? MoMoPalette.pane : MoMoPalette.canvas)
         .clientAttachmentPreviewPresenter($previewAttachment) { item in
             guard let store else { return item }
             return try await store.resolveAttachment(item)
@@ -2101,11 +2101,11 @@ private struct ScheduledTaskDetailView: View {
             VStack(spacing: 0) {
                 detailHeaderBar
                 #if os(macOS)
-                Divider().overlay(MoMoPalette.line)
+                Rectangle().fill(MoMoPalette.borderSubtle).frame(height: 0.5)
                 #endif
             }
         }
-        .phonePageSurface()
+        .phonePageSurface(background: isPopover ? MoMoPalette.pane : MoMoPalette.canvas)
         .confirmationDialog("删除这条定时任务？", isPresented: $confirmDelete, titleVisibility: .visible) {
             Button("删除", role: .destructive) {
                 guard let store else { return }

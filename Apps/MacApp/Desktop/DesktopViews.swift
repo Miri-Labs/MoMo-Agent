@@ -117,9 +117,7 @@ struct DesktopRoot: View {
                         .padding(.horizontal, 18)
                         .padding(.vertical, 10)
                         .background(MoMoPalette.failureBackground)
-                        .overlay(alignment: .bottom) {
-                            Rectangle().fill(MoMoPalette.borderSubtle).frame(height: 0.5)
-                        }
+                        .desktopShellBannerCard()
                         .accessibilityIdentifier("desktop.failure")
                     }
 
@@ -133,6 +131,7 @@ struct DesktopRoot: View {
                             },
                             onDismiss: { speechBannerDismissed = true }
                         )
+                        .desktopShellBannerCard()
                     }
 
                     // Lazily mount each workspace tab once and hide inactive tabs via AppKit `NSView.isHidden`
@@ -209,6 +208,7 @@ struct DesktopRoot: View {
                                         await model.loadContext(silent: true)
                                     }
                                 )
+                                .sandInsetStage(cornerRadius: 16, fill: MoMoPalette.pane)
                             }
                             .accessibilityHidden(!active)
                             .zIndex(active ? 1 : 0)
@@ -246,7 +246,6 @@ struct DesktopRoot: View {
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .sandInsetStage(cornerRadius: 16, fill: MoMoPalette.pane)
                 .overlay(alignment: .bottomTrailing) {
                     DesktopFloatingUpdateCard(updater: model.updater) {
                         model.prepareForUpdateRestart()
@@ -366,6 +365,8 @@ private struct DesktopKeepAliveTabHost<Content: View>: NSViewRepresentable {
         init(rootView: BridgedContent) {
             self.hostingView = NSHostingView(rootView: rootView)
             super.init(frame: .zero)
+            clipsToBounds = false
+            hostingView.clipsToBounds = false
             hostingView.sizingOptions = []
             hostingView.translatesAutoresizingMaskIntoConstraints = true
             hostingView.autoresizingMask = []
@@ -455,8 +456,12 @@ private struct DesktopTopChromeBar: View {
 
                     if model.selection != "today" {
                         DesktopRightPanelToggleButton(isOpen: activeDetailOpen) {
-                            withAnimation(reducedMotion ? nil : DesktopRightInspectorContainer<EmptyView>.toggleAnimation) {
+                            if model.selection == "chat" || reducedMotion {
                                 activeDetailOpen.toggle()
+                            } else {
+                                withAnimation(DesktopRightInspectorContainer<EmptyView>.toggleAnimation) {
+                                    activeDetailOpen.toggle()
+                                }
                             }
                         }
                     }
@@ -468,109 +473,154 @@ private struct DesktopTopChromeBar: View {
     }
 }
 
-/// Codex-aligned collapsible right inspector (`E.m9` spring 0.5s bounce 0.1, fixed inner frame so content never squishes during reveal, leading 0.5pt border + subtle elevation shadow, 320–520pt drag resize with 160pt collapse hysteresis).
+/// Collapsible floating right inspector card separated from the main stage by an 8pt shell gutter resize handle.
+/// Set `animateLayoutWidth: false` when the host pane contains a `WKWebView` (e.g. `DesktopChat`) so toggling never
+/// triggers 30–60 frame-by-frame WebKit reflows; instead the split width settles in one pass while the inspector card
+/// glides in on the GPU.
 struct DesktopRightInspectorContainer<Content: View>: View {
-    static var toggleAnimation: Animation { .spring(duration: 0.5, bounce: 0.1) }
+    static var toggleAnimation: Animation { .spring(duration: 0.34, bounce: 0.0) }
+    private static var revealAnimation: Animation { .easeOut(duration: 0.18) }
+    private static var gutterWidth: CGFloat { 8 }
     private static var minWidth: CGFloat { 320 }
     private static var maxWidth: CGFloat { 520 }
     private static var collapseThreshold: CGFloat { 160 } // Codex B7: 0.5 * 320
 
     @Binding var isOpen: Bool
     @Binding var width: CGFloat
+    var animateLayoutWidth: Bool = true
     @ViewBuilder var content: () -> Content
     @State private var keepContentMounted = false
+    @State private var cardRevealed = false
     @State private var dragStartWidth: CGFloat?
     @State private var dragCollapsePreview = false
     @State private var handleHovered = false
-    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reducedMotion
 
     var body: some View {
         let clampedWidth = min(Self.maxWidth, max(Self.minWidth, width))
-        let visibleWidth: CGFloat = isOpen ? clampedWidth : 0
-        let shouldRenderContent = isOpen || keepContentMounted
+        let totalExpandedWidth = clampedWidth + Self.gutterWidth
+        let visibleWidth: CGFloat = isOpen ? totalExpandedWidth : 0
+        let shouldRenderContent = isOpen || (animateLayoutWidth && keepContentMounted)
+        let cardOpacity: Double = (animateLayoutWidth || reducedMotion) ? 1 : (cardRevealed ? 1 : 0)
+        let cardOffsetX: CGFloat = (animateLayoutWidth || reducedMotion) ? 0 : (cardRevealed ? 0 : 8)
 
         ZStack(alignment: .leading) {
             if shouldRenderContent {
-                content()
-                    .frame(width: clampedWidth)
-                    .frame(maxHeight: .infinity)
-                    .background(MoMoPalette.pane)
+                HStack(spacing: 0) {
+                    resizeGutter(clampedWidth: clampedWidth)
+
+                    content()
+                        .frame(width: clampedWidth)
+                        .frame(maxHeight: .infinity)
+                        .sandInsetStage(cornerRadius: 16, fill: MoMoPalette.pane)
+                        .opacity(cardOpacity)
+                        .offset(x: cardOffsetX)
+                }
+                .frame(width: totalExpandedWidth, alignment: .leading)
+                .frame(maxHeight: .infinity)
             }
         }
         .frame(width: visibleWidth, alignment: .leading)
         .frame(maxHeight: .infinity)
-        .clipped()
+        .clipShape(HorizontalRevealClip(active: animateLayoutWidth))
         .allowsHitTesting(isOpen)
         .accessibilityHidden(!isOpen)
         .task(id: isOpen) {
             if isOpen {
-                keepContentMounted = true
-            } else if keepContentMounted {
-                if !reducedMotion {
-                    try? await Task.sleep(for: .milliseconds(550))
+                if animateLayoutWidth {
+                    keepContentMounted = true
+                } else if !reducedMotion {
+                    cardRevealed = false
+                    withAnimation(Self.revealAnimation) {
+                        cardRevealed = true
+                    }
                 }
-                if !Task.isCancelled && !isOpen {
-                    keepContentMounted = false
+            } else {
+                cardRevealed = false
+                if animateLayoutWidth && keepContentMounted {
+                    if !reducedMotion {
+                        try? await Task.sleep(for: .milliseconds(380))
+                    }
+                    if !Task.isCancelled && !isOpen {
+                        keepContentMounted = false
+                    }
                 }
             }
         }
-        .overlay(alignment: .leading) {
-            if isOpen {
-                ZStack(alignment: .leading) {
-                    Rectangle()
-                        .fill(Color.clear)
-                        .frame(width: 1)
-                        .shadow(
-                            color: Color.black.opacity(colorScheme == .dark ? 0.30 : 0.08),
-                            radius: 8,
-                            x: -4,
-                            y: 0
-                        )
-                        .allowsHitTesting(false)
+        .animation(
+            (!animateLayoutWidth || dragStartWidth != nil || reducedMotion) ? nil : Self.toggleAnimation,
+            value: isOpen
+        )
+    }
 
-                    Rectangle()
-                        .fill(handleHovered || dragStartWidth != nil ? MoMoPalette.borderFocus : MoMoPalette.borderSubtle)
-                        .frame(width: handleHovered || dragStartWidth != nil ? 1.0 : 0.5)
-                        .allowsHitTesting(false)
+    /// Clips strictly along the horizontal reveal width while preserving vertical ambient shadows;
+    /// when `active` is false (static width), expands beyond the card bounds so all floating shadows stay intact.
+    private struct HorizontalRevealClip: Shape {
+        let active: Bool
+        func path(in rect: CGRect) -> Path {
+            let shadowBleed: CGFloat = 24
+            let bounds = active
+                ? CGRect(x: rect.minX, y: rect.minY - shadowBleed, width: rect.width, height: rect.height + shadowBleed * 2)
+                : rect.insetBy(dx: -shadowBleed, dy: -shadowBleed)
+            return Path(bounds)
+        }
+    }
 
-                    Color.clear
-                        .frame(width: 7)
-                        .contentShape(Rectangle())
-                        .onHover { inside in
-                            handleHovered = inside
-                            if inside { NSCursor.resizeLeftRight.push() }
-                            else { NSCursor.pop() }
+    private func resizeGutter(clampedWidth: CGFloat) -> some View {
+        let active = handleHovered || dragStartWidth != nil
+        return ZStack {
+            Color.clear
+            Capsule(style: .continuous)
+                .fill(MoMoPalette.borderFocus)
+                .frame(width: 3, height: active ? 40 : 28)
+                .opacity(active ? 0.9 : 0)
+                .animation(reducedMotion ? nil : .easeOut(duration: 0.14), value: active)
+                .allowsHitTesting(false)
+        }
+        .frame(width: Self.gutterWidth)
+        .frame(maxHeight: .infinity)
+        .contentShape(Rectangle())
+        .onHover { inside in
+            guard inside != handleHovered else { return }
+            handleHovered = inside
+            if inside { NSCursor.resizeLeftRight.push() }
+            else { NSCursor.pop() }
+        }
+        .onDisappear {
+            if handleHovered {
+                handleHovered = false
+                NSCursor.pop()
+            }
+        }
+        .gesture(
+            DragGesture(minimumDistance: 2, coordinateSpace: .global)
+                .onChanged { value in
+                    let base = dragStartWidth ?? clampedWidth
+                    if dragStartWidth == nil { dragStartWidth = base }
+                    let proposed = base - value.translation.width
+                    if proposed < Self.collapseThreshold {
+                        dragCollapsePreview = true
+                    } else {
+                        dragCollapsePreview = false
+                        width = min(Self.maxWidth, max(Self.minWidth, proposed))
+                    }
+                }
+                .onEnded { _ in
+                    let shouldCollapse = dragCollapsePreview
+                    dragStartWidth = nil
+                    dragCollapsePreview = false
+                    if shouldCollapse {
+                        if !animateLayoutWidth || reducedMotion {
+                            isOpen = false
+                        } else {
+                            withAnimation(Self.toggleAnimation) {
+                                isOpen = false
+                            }
                         }
-                        .gesture(
-                            DragGesture(minimumDistance: 2, coordinateSpace: .global)
-                                .onChanged { value in
-                                    let base = dragStartWidth ?? clampedWidth
-                                    if dragStartWidth == nil { dragStartWidth = base }
-                                    let proposed = base - value.translation.width
-                                    if proposed < Self.collapseThreshold {
-                                        dragCollapsePreview = true
-                                    } else {
-                                        dragCollapsePreview = false
-                                        width = min(Self.maxWidth, max(Self.minWidth, proposed))
-                                    }
-                                }
-                                .onEnded { _ in
-                                    let shouldCollapse = dragCollapsePreview
-                                    dragStartWidth = nil
-                                    dragCollapsePreview = false
-                                    if shouldCollapse {
-                                        withAnimation(reducedMotion ? nil : Self.toggleAnimation) {
-                                            isOpen = false
-                                        }
-                                    }
-                                }
-                        )
+                    }
                 }
-                .accessibilityHidden(true)
-            }
-        }
-        .animation(dragStartWidth != nil || reducedMotion ? nil : Self.toggleAnimation, value: isOpen)
+        )
+        .accessibilityHidden(true)
     }
 }
 
@@ -1946,7 +1996,6 @@ struct DesktopChat: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(MoMoPalette.pane)
             .overlay {
                 if model.taskStore != nil {
                     MacComposerDropOverlay(
@@ -1959,8 +2008,9 @@ struct DesktopChat: View {
                     }
                 }
             }
+            .sandInsetStage(cornerRadius: 16, fill: MoMoPalette.pane)
 
-            DesktopRightInspectorContainer(isOpen: $detailOpen, width: $inspectorWidth) {
+            DesktopRightInspectorContainer(isOpen: $detailOpen, width: $inspectorWidth, animateLayoutWidth: false) {
                 if let noteID, let note = model.vaultSnapshot.byID[noteID] {
                     VStack(alignment: .leading) {
                         HStack {
@@ -1990,9 +2040,7 @@ struct DesktopChat: View {
                                     .foregroundStyle(MoMoPalette.muted)
                             }
                             Button {
-                                withAnimation(reduced ? nil : DesktopRightInspectorContainer<EmptyView>.toggleAnimation) {
-                                    detailOpen = false
-                                }
+                                detailOpen = false
                             } label: {
                                 Image(systemName: "xmark")
                                     .font(.system(size: 11.5, weight: .medium))
@@ -2006,10 +2054,8 @@ struct DesktopChat: View {
                         }
                         .padding(.leading, 16)
                         .padding(.trailing, 10)
-                        .frame(height: 44)
-                        .overlay(alignment: .bottom) {
-                            Rectangle().fill(MoMoPalette.borderSubtle).frame(height: 0.5)
-                        }
+                        .padding(.top, 10)
+                        .frame(height: 38)
 
                         AgentActiveTasksSheet(
                             store: model.taskStore,
@@ -2024,7 +2070,6 @@ struct DesktopChat: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(MoMoPalette.pane)
         .task {
             if model.memories.isEmpty {
                 await model.loadContextIfStale(maxAge: 15)
@@ -2422,14 +2467,11 @@ private struct DesktopActiveTasksBadgeButton: View {
     let store: RemoteTaskStore?
     @Binding var showingActiveTasks: Bool
     @State private var hovered = false
-    @Environment(\.accessibilityReduceMotion) private var reducedMotion
 
     var body: some View {
         let tasksSnap = AgentActiveTasksSnapshot(store: store)
         Button {
-            withAnimation(reducedMotion ? nil : DesktopRightInspectorContainer<EmptyView>.toggleAnimation) {
-                showingActiveTasks.toggle()
-            }
+            showingActiveTasks.toggle()
         } label: {
             HStack(spacing: 6) {
                 if tasksSnap.count > 0 {
@@ -3372,14 +3414,24 @@ private struct DesktopSpeechModelBanner: View {
         .padding(.horizontal, 18)
         .padding(.vertical, 9)
         .background(isFailure ? MoMoPalette.failureBackground : MoMoPalette.surface)
-        .overlay(alignment: .bottom) {
-            Rectangle().fill(MoMoPalette.borderSubtle).frame(height: 0.5)
-        }
         .accessibilityIdentifier("desktop.speechModelBanner")
     }
 
     private static func formatBytes(_ bytes: Int64) -> String {
         ByteCountFormatter.string(fromByteCount: max(0, bytes), countStyle: .file)
+    }
+}
+
+private extension View {
+    func desktopShellBannerCard() -> some View {
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        return clipShape(shape)
+            .overlay {
+                shape
+                    .strokeBorder(MoMoPalette.borderSubtle, lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            }
+            .padding(.bottom, 8)
     }
 }
 

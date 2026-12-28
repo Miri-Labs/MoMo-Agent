@@ -163,7 +163,7 @@ struct ChatRendererView: View {
                 }
             }
         }
-        .background(MoMoPalette.canvas)
+        .background(MoMoPalette.pane)
         .phoneSoftTopEdge()
         .onChange(of: isChatSelected) { _, selected in
             if selected { scrollRequest = ChatScrollRequest(destination: .resumeTab) }
@@ -490,7 +490,9 @@ private struct ChatWebSurface: NSViewRepresentable {
     private func configureBackground(_ web: WKWebView, coordinator: ChatWebCoordinator? = nil) {
         coordinator?.lastAppliedDark = dark
         web.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
-        web.underPageBackgroundColor = NSColor(white: dark ? 18 / 255.0 : 252 / 255.0, alpha: 1)
+        web.underPageBackgroundColor = dark
+            ? NSColor(srgbRed: 23.0 / 255.0, green: 23.0 / 255.0, blue: 25.0 / 255.0, alpha: 1)
+            : .white
     }
 
     static func dismantleNSView(_ web: WKWebView, coordinator: ChatWebCoordinator) {
