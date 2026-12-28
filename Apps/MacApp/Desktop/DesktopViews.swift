@@ -53,7 +53,9 @@ struct DesktopRoot: View {
             DesktopTopChromeBar(
                 model: model,
                 chatDetailOpen: $chatDetailOpen,
-                activeDetailOpen: activeDetailBinding
+                activeDetailOpen: activeDetailBinding,
+                inspectorWidth: inspectorWidth,
+                onOpenSettings: { openWindow(id: MoMoAgentMacApp.settingsID) }
             )
 
             HStack(spacing: 0) {
@@ -88,7 +90,7 @@ struct DesktopRoot: View {
                         openWindow(id: MoMoAgentMacApp.settingsID)
                     }
                 )
-                .frame(width: 74)
+                .frame(width: DesktopTopChromeLayout.leadingRailWidth)
 
                 // Floating white workspace card framed against the outer gray shell (#F2F2F4 / #0D0D0F).
                 VStack(spacing: 0) {
@@ -254,7 +256,7 @@ struct DesktopRoot: View {
                     .padding(.bottom, 18)
                 }
                 .animation(.easeOut(duration: 0.18), value: model.updater.isFloatingCardVisible)
-                .padding(.trailing, 8)
+                .padding(.trailing, DesktopTopChromeLayout.stageTrailingMargin)
                 .padding(.bottom, 8)
             }
         }
@@ -429,47 +431,138 @@ private struct DesktopKeepAliveTabHost<Content: View>: NSViewRepresentable {
     }
 }
 
-/// Unified 44pt top gray chrome bar housing traffic lights clearance and right-aligned toolbar controls.
+/// Unified 44pt top gray chrome bar housing traffic lights clearance, compact chat identity (when chat is non-empty),
+/// and right-aligned toolbar controls.
 private struct DesktopTopChromeBar: View {
     @Bindable var model: DesktopModel
     @Binding var chatDetailOpen: Bool
     @Binding var activeDetailOpen: Bool
+    let inspectorWidth: CGFloat
+    let onOpenSettings: () -> Void
+    @State private var trailingControlsWidth: CGFloat = DesktopTopChromeLayout.defaultTrailingControlsWidth
+    @State private var measuredFullIdentityWidth: CGFloat = DesktopTopChromeLayout.defaultFullIdentityWidth
+    @State private var measuredCompactIdentityWidth: CGFloat = DesktopTopChromeLayout.defaultCompactIdentityWidth
     @Environment(\.accessibilityReduceMotion) private var reducedMotion
 
     var body: some View {
+        let chatStore = model.selection == "chat" ? model.taskStore : nil
+        let showCompactIdentity = chatStore.map { !$0.isEmpty } ?? false
+
         ZStack {
             DesktopWindowDragRegion()
 
-            HStack(spacing: 0) {
-                // Keep clear of native traffic lights (~70pt) and the B2 ceramic rail width.
-                Color.clear
-                    .frame(width: 74)
-                    .allowsHitTesting(false)
-
-                Spacer(minLength: 12)
-
-                HStack(spacing: 6) {
-                    if model.selection == "chat", let store = model.taskStore {
-                        DesktopChatModeCapsule(store: store)
-                        DesktopActiveTasksBadgeButton(store: store, showingActiveTasks: $chatDetailOpen)
-                    }
-
-                    if model.selection != "today" {
-                        DesktopRightPanelToggleButton(isOpen: activeDetailOpen) {
-                            if model.selection == "chat" || reducedMotion {
-                                activeDetailOpen.toggle()
-                            } else {
-                                withAnimation(DesktopRightInspectorContainer<EmptyView>.toggleAnimation) {
-                                    activeDetailOpen.toggle()
+            // Independent identity layer so fade/centering transitions never shift or squeeze trailing controls.
+            ZStack(alignment: .leading) {
+                if showCompactIdentity, let store = chatStore {
+                    GeometryReader { proxy in
+                        let placement = DesktopTopChromeLayout.resolve(
+                            barWidth: proxy.size.width,
+                            inspectorOpen: chatDetailOpen,
+                            inspectorWidth: inspectorWidth,
+                            trailingControlsWidth: trailingControlsWidth,
+                            fullIdentityWidth: measuredFullIdentityWidth,
+                            compactIdentityWidth: measuredCompactIdentityWidth
+                        )
+                        if placement.presentation != .hidden {
+                            let showsWordmark = placement.presentation == .full
+                            DesktopChatChromeIdentity(
+                                model: model,
+                                store: store,
+                                showsWordmark: showsWordmark,
+                                onOpenSettings: onOpenSettings
+                            )
+                            .fixedSize()
+                            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
+                                guard width > 0 else { return }
+                                if showsWordmark {
+                                    if abs(measuredFullIdentityWidth - width) > 0.5 {
+                                        measuredFullIdentityWidth = width
+                                    }
+                                } else if abs(measuredCompactIdentityWidth - width) > 0.5 {
+                                    measuredCompactIdentityWidth = width
                                 }
+                            }
+                            .frame(maxHeight: .infinity, alignment: .center)
+                            .padding(.leading, placement.minX)
+                            .animation(reducedMotion ? nil : .easeOut(duration: 0.18), value: chatDetailOpen)
+                        }
+                    }
+                    .transition(.opacity)
+                }
+            }
+            .animation(reducedMotion ? nil : .easeOut(duration: 0.18), value: showCompactIdentity)
+
+            HStack(spacing: 6) {
+                if let store = chatStore {
+                    DesktopChatModeCapsule(store: store)
+                    DesktopActiveTasksBadgeButton(store: store, showingActiveTasks: $chatDetailOpen)
+                }
+
+                if model.selection != "today" {
+                    DesktopRightPanelToggleButton(isOpen: activeDetailOpen) {
+                        if model.selection == "chat" || reducedMotion {
+                            activeDetailOpen.toggle()
+                        } else {
+                            withAnimation(DesktopRightInspectorContainer<EmptyView>.toggleAnimation) {
+                                activeDetailOpen.toggle()
                             }
                         }
                     }
                 }
-                .padding(.trailing, 12)
+            }
+            .padding(.trailing, DesktopTopChromeLayout.trailingInset)
+            .fixedSize()
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
+                guard chatStore != nil, width > 0 else { return }
+                if abs(trailingControlsWidth - width) > 0.5 {
+                    trailingControlsWidth = width
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
+        }
+        .frame(height: DesktopTopChromeLayout.barHeight)
+    }
+}
+
+/// Compact horizontal MoMo live mascot, status indicator, and optional wordmark hosted in the 44pt top chrome bar
+/// while the chat transcript is non-empty. Keeps a single `PersonalAgentSlot` mounted across wordmark hide/show transitions.
+private struct DesktopChatChromeIdentity: View {
+    let model: DesktopModel
+    let store: RemoteTaskStore
+    let showsWordmark: Bool
+    let onOpenSettings: () -> Void
+
+    var body: some View {
+        HStack(spacing: 7) {
+            ZStack(alignment: .bottomTrailing) {
+                PersonalAgentSlot(
+                    size: 24,
+                    active: store.hasActiveTask,
+                    playful: false,
+                    expression: store.hasActiveTask ? .thinking : .present
+                )
+                DesktopMascotStatusAnchor(
+                    model: model,
+                    online: model.isAgentOnline,
+                    busy: store.hasActiveTask,
+                    style: .compactChrome,
+                    onOpenSettings: {
+                        model.managingConnection = true
+                        onOpenSettings()
+                    }
+                )
+                .offset(x: 4, y: 4)
+            }
+            .zIndex(2)
+
+            if showsWordmark {
+                PhoneBrandWordmark(.momo, size: 11.5)
             }
         }
-        .frame(height: 44)
+        .padding(.leading, 4)
+        .padding(.trailing, 6)
+        .padding(.vertical, 4)
+        .accessibilityIdentifier("desktop.chatChromeIdentity")
     }
 }
 
@@ -480,9 +573,7 @@ private struct DesktopTopChromeBar: View {
 struct DesktopRightInspectorContainer<Content: View>: View {
     static var toggleAnimation: Animation { .spring(duration: 0.34, bounce: 0.0) }
     private static var revealAnimation: Animation { .easeOut(duration: 0.18) }
-    private static var gutterWidth: CGFloat { 8 }
-    private static var minWidth: CGFloat { 320 }
-    private static var maxWidth: CGFloat { 520 }
+    private static var gutterWidth: CGFloat { DesktopTopChromeLayout.inspectorGutterWidth }
     private static var collapseThreshold: CGFloat { 160 } // Codex B7: 0.5 * 320
 
     @Binding var isOpen: Bool
@@ -497,7 +588,7 @@ struct DesktopRightInspectorContainer<Content: View>: View {
     @Environment(\.accessibilityReduceMotion) private var reducedMotion
 
     var body: some View {
-        let clampedWidth = min(Self.maxWidth, max(Self.minWidth, width))
+        let clampedWidth = DesktopTopChromeLayout.clampedInspectorWidth(width)
         let totalExpandedWidth = clampedWidth + Self.gutterWidth
         let visibleWidth: CGFloat = isOpen ? totalExpandedWidth : 0
         let shouldRenderContent = isOpen || (animateLayoutWidth && keepContentMounted)
@@ -602,7 +693,7 @@ struct DesktopRightInspectorContainer<Content: View>: View {
                         dragCollapsePreview = true
                     } else {
                         dragCollapsePreview = false
-                        width = min(Self.maxWidth, max(Self.minWidth, proposed))
+                        width = DesktopTopChromeLayout.clampedInspectorWidth(proposed)
                     }
                 }
                 .onEnded { _ in
@@ -1841,7 +1932,6 @@ struct PairingQRCode: View {
 }
 
 struct DesktopChat: View {
-    private let headerInset: CGFloat = 12
     @Bindable var model: DesktopModel
     var isActive: Bool = true
     var composerFocusToken: UInt64 = 0
@@ -1867,44 +1957,38 @@ struct DesktopChat: View {
                 if let store = model.taskStore {
                     let isEmpty = store.isEmpty
 
-                    // Iconic centered MoMo live mascot header with independent status dot & hover card.
-                    VStack(spacing: isEmpty ? 18 : 6) {
-                        ZStack(alignment: .bottomTrailing) {
-                            PersonalAgentSlot(
-                                size: isEmpty ? 136 : 54,
-                                active: isActive && (isEmpty || store.hasActiveTask),
-                                playful: isEmpty,
-                                expression: store.hasActiveTask ? .thinking : .present
-                            )
-                            DesktopMascotStatusAnchor(
-                                model: model,
-                                online: model.isAgentOnline,
-                                busy: store.hasActiveTask,
-                                isLarge: isEmpty,
-                                onOpenSettings: {
-                                    model.managingConnection = true
-                                    onOpenSettings()
-                                }
-                            )
-                            .offset(x: isEmpty ? -18 : -2, y: isEmpty ? -22 : -4)
+                    if isEmpty {
+                        // Empty conversation keeps the iconic large centered MoMo mascot inside the white card.
+                        VStack(spacing: 18) {
+                            ZStack(alignment: .bottomTrailing) {
+                                PersonalAgentSlot(
+                                    size: 136,
+                                    active: isActive,
+                                    playful: true,
+                                    expression: store.hasActiveTask ? .thinking : .present
+                                )
+                                DesktopMascotStatusAnchor(
+                                    model: model,
+                                    online: model.isAgentOnline,
+                                    busy: store.hasActiveTask,
+                                    style: .large,
+                                    onOpenSettings: {
+                                        model.managingConnection = true
+                                        onOpenSettings()
+                                    }
+                                )
+                                .offset(x: -18, y: -22)
+                            }
+                            .zIndex(20)
+                            PhoneBrandWordmark(.momo, size: 22)
                         }
-                        .zIndex(20)
-                        PhoneBrandWordmark(.momo, size: isEmpty ? 22 : 12)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .frame(maxHeight: isEmpty ? .infinity : nil)
-                    .padding(.top, isEmpty ? 0 : 18)
-                    // Keep the header above the WKWebView transcript (never negative-padded underneath it) so the
-                    // transcript's opaque top fade never paints over the bottom of the MoMo wordmark.
-                    .padding(.bottom, isEmpty ? 0 : 4)
-
-                    if !isEmpty {
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
                         // Isolated transcript host: never re-evaluates or rebuilds 400+ message snapshot when typing in draft!
                         DesktopChatTranscriptStage(
                             store: store,
                             readingPosition: model.readingPosition,
                             composerScroll: composerScroll,
-                            headerInset: headerInset,
                             isChatVisible: isActive && previewAttachment == nil,
                             isChatSelected: isActive,
                             onReadingPosition: model.rememberReadingPosition,
@@ -1971,7 +2055,7 @@ struct DesktopChat: View {
                             model: model,
                             online: false,
                             busy: false,
-                            isLarge: true,
+                            style: .large,
                             onOpenSettings: {
                                 model.managingConnection = true
                                 onOpenSettings()
@@ -2089,15 +2173,30 @@ struct DesktopChat: View {
 /// Independent green/red status dot placed at the bottom-right of the Chat MoMo avatar.
 /// Hovering (or clicking) the dot reveals a compact non-wrapping status popover; when offline, includes a direct link to Settings.
 private struct DesktopMascotStatusAnchor: View {
+    enum Style {
+        case large, compactChrome
+        var dotSize: CGFloat { self == .large ? 16 : 8 }
+        var ringWidth: CGFloat { self == .large ? 3 : 1.8 }
+        var ringColor: Color { self == .large ? MoMoPalette.pane : MoMoPalette.sidebar }
+        var hitPadding: CGFloat { self == .large ? 5 : 3 }
+    }
+
     let model: DesktopModel
     let online: Bool
     let busy: Bool
-    let isLarge: Bool
+    let style: Style
     let onOpenSettings: () -> Void
     @State private var dotHovered = false
     @State private var popoverHovered = false
     @State private var showingPopover = false
+    @State private var busyPulsing = false
     @State private var closeTask: Task<Void, Never>?
+    @Environment(\.accessibilityReduceMotion) private var reducedMotion
+    @Environment(\.scenePhase) private var scenePhase
+
+    private var shouldPulse: Bool {
+        online && busy && !reducedMotion && scenePhase == .active
+    }
 
     private var dotColor: Color {
         online
@@ -2128,8 +2227,8 @@ private struct DesktopMascotStatusAnchor: View {
     }
 
     var body: some View {
-        let dotSize: CGFloat = isLarge ? 16 : 11
-        let ringWidth: CGFloat = isLarge ? 3 : 2.2
+        let dotSize = style.dotSize
+        let ringWidth = style.ringWidth
 
         Button {
             closeTask?.cancel()
@@ -2138,12 +2237,20 @@ private struct DesktopMascotStatusAnchor: View {
             Circle()
                 .fill(dotColor)
                 .frame(width: dotSize, height: dotSize)
+                .background {
+                    if shouldPulse {
+                        Circle()
+                            .fill(dotColor.opacity(busyPulsing ? 0.0 : 0.42))
+                            .scaleEffect(busyPulsing ? 1.9 : 1.0)
+                            .allowsHitTesting(false)
+                    }
+                }
                 .overlay {
-                    Circle().stroke(MoMoPalette.pane, lineWidth: ringWidth)
+                    Circle().stroke(style.ringColor, lineWidth: ringWidth)
                 }
                 .shadow(color: Color.black.opacity(0.14), radius: 2, x: 0, y: 1)
                 .scaleEffect(dotHovered ? 1.15 : 1.0)
-                .padding(5)
+                .padding(style.hitPadding)
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)
@@ -2218,7 +2325,18 @@ private struct DesktopMascotStatusAnchor: View {
                 }
             }
         }
-        .onDisappear { closeTask?.cancel() }
+        .task(id: shouldPulse) {
+            var reset = Transaction()
+            reset.disablesAnimations = true
+            withTransaction(reset) { busyPulsing = false }
+            guard shouldPulse else { return }
+            await Task.yield()
+            guard !Task.isCancelled, shouldPulse else { return }
+            withAnimation(.easeInOut(duration: 1.4).repeatForever(autoreverses: true)) {
+                busyPulsing = true
+            }
+        }
+        .onDisappear { busyPulsing = false; closeTask?.cancel() }
         .accessibilityLabel(statusTitle)
     }
 }
@@ -2228,7 +2346,6 @@ private struct DesktopChatTranscriptStage: View {
     let store: RemoteTaskStore
     let readingPosition: ChatReadingPosition?
     let composerScroll: ComposerScroll
-    let headerInset: CGFloat
     let isChatVisible: Bool
     let isChatSelected: Bool
     let onReadingPosition: (ChatReadingPosition) -> Void
@@ -2246,7 +2363,6 @@ private struct DesktopChatTranscriptStage: View {
             composerScroll: composerScroll,
             isChatVisible: isChatVisible,
             isChatSelected: isChatSelected,
-            headerInset: headerInset,
             onReadingPosition: onReadingPosition,
             onAttachment: { id in
                 if let att = store.attachment(id: id) {
