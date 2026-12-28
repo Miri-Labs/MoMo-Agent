@@ -66,9 +66,10 @@ EXCLUDED_REL_FILES: frozenset[str] = frozenset({
 })
 
 # User-authored content roots where generic .lock/.log/.tmp suffixes must never be dropped.
-USER_CONTENT_ROOTS: tuple[str, ...] = ("workspace", "memories")
+USER_CONTENT_ROOTS: tuple[str, ...] = ("workspace", "memories", "hermes/memories", "profile/memories")
 EXCLUDED_BASENAMES: frozenset[str] = frozenset({".DS_Store"})
 RUNTIME_EXCLUDED_SUFFIXES: tuple[str, ...] = (".pid", ".lock", ".log", ".tmp", ".new")
+SQLITE_CANDIDATE_SUFFIXES: tuple[str, ...] = (".sqlite", ".sqlite3", ".db")
 SQLITE_SIDECAR_SUFFIXES: tuple[str, ...] = ("-wal", "-shm", "-journal")
 CRITICAL_REL_FILES: frozenset[str] = frozenset({"connection.json", "api-key", "profile/config.yaml", "hermes/config.yaml"})
 
@@ -133,9 +134,11 @@ def _is_sqlite_sidecar(path: Path) -> bool:
     name = path.name
     for sfx in SQLITE_SIDECAR_SUFFIXES:
         if name.endswith(sfx) and len(name) > len(sfx):
-            base = path.with_name(name[:-len(sfx)])
-            if base.is_file() and _is_sqlite_file(base):
-                return True
+            base_name = name[:-len(sfx)]
+            if base_name.lower().endswith(SQLITE_CANDIDATE_SUFFIXES):
+                base = path.with_name(base_name)
+                if base.is_file() and _is_sqlite_file(base):
+                    return True
     return False
 
 
@@ -253,16 +256,20 @@ def _read_model_summary(data_dir: Path) -> tuple[str, str]:
 
 
 def _read_day_start_hour(data_dir: Path) -> int | None:
-    cfg = data_dir / "runtime/transcript-reading.json"
-    if not cfg.is_file():
-        return None
-    try:
-        parsed = json.loads(cfg.read_text(encoding="utf-8"))
-        hour = parsed.get("early_transcript_hour")
-        if type(hour) is int and 0 <= hour <= 12:
-            return hour
-    except (OSError, json.JSONDecodeError, AttributeError):
-        pass
+    for rel, key in (
+        ("runtime/transcript-reading.json", "early_transcript_hour"),
+        ("runtime/day-boundary.json", "day_start_hour"),
+    ):
+        cfg = data_dir / rel
+        if not cfg.is_file():
+            continue
+        try:
+            parsed = json.loads(cfg.read_text(encoding="utf-8"))
+            hour = parsed.get(key)
+            if type(hour) is int and 0 <= hour <= 23:
+                return hour
+        except (OSError, ValueError, AttributeError):
+            pass
     return None
 
 
@@ -311,7 +318,7 @@ def _collect_entries(
                 continue
             est_size = st.st_size
             kind = "file"
-            if est_size >= len(SQLITE_MAGIC) and _is_sqlite_file(fpath):
+            if est_size >= len(SQLITE_MAGIC) and fname.lower().endswith(SQLITE_CANDIDATE_SUFFIXES) and _is_sqlite_file(fpath):
                 kind = "sqlite"
                 wal = Path(str(fpath) + "-wal")
                 try:
@@ -476,7 +483,7 @@ def export_backup(
     _check_free_space(dest.parent, total_bytes + EXPORT_HEADROOM_BYTES, "目标位置")
 
     provider, model_name = _read_model_summary(root)
-    resolved_day_hour = day_start_hour if type(day_start_hour) is int and 0 <= day_start_hour <= 12 else _read_day_start_hour(root)
+    resolved_day_hour = day_start_hour if type(day_start_hour) is int and 0 <= day_start_hour <= 23 else _read_day_start_hour(root)
     exported_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
     manifest = {
         "schema_version": SCHEMA_VERSION,
@@ -831,7 +838,7 @@ def _has_paired_devices(data_dir: Path) -> bool:
     if not db.is_file():
         return False
     try:
-        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        con = sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro&immutable=1", uri=True)
         try:
             row = con.execute("SELECT 1 FROM devices WHERE state='approved' LIMIT 1").fetchone()
             return row is not None
@@ -1116,7 +1123,7 @@ def import_backup(
 
         provider, model_name = _read_model_summary(target)
         restored_day_hour = manifest.get("day_start_hour")
-        if type(restored_day_hour) is not int or not (0 <= restored_day_hour <= 12):
+        if type(restored_day_hour) is not int or not (0 <= restored_day_hour <= 23):
             restored_day_hour = _read_day_start_hour(target)
         _emit(progress, {
             "phase": "done",

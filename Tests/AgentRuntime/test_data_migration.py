@@ -62,6 +62,8 @@ def _make_sample_agent_dir(base: Path, *, config_as_yaml: bool = False) -> Path:
     os.chmod(hermes / ".env", 0o600)
     (hermes / "memories").mkdir(parents=True, exist_ok=True)
     (hermes / "memories/MEMORY.md").write_text("# Memory\nUser prefers tea.\n", encoding="utf-8")
+    (hermes / "memories/daily.log").write_text("user memory note\n", encoding="utf-8")
+    os.symlink("hermes/memories", data / "memories")
     (hermes / "cache").mkdir(parents=True, exist_ok=True)
     (hermes / "cache/stale.bin").write_bytes(b"cache-bytes")
     (hermes / "logs").mkdir(parents=True, exist_ok=True)
@@ -208,12 +210,17 @@ class DataMigrationTests(unittest.TestCase):
             self.assertEqual((dst / "context/audio/clip1.m4a").read_bytes(), b"FAKEAUDIO" * 128)
             self.assertEqual((dst / "models/speech-coreml-v1/weights.bin").read_bytes(), b"MODELDATA" * 64)
 
-            # User files inside workspace/ (.lock, .log, .tmp, -journal, fake sqlite) must ALL survive.
+            # User files inside workspace/ and hermes/memories/ (.lock, .log, .tmp, -journal, fake sqlite) must ALL survive.
             self.assertEqual((dst / "workspace/uv.lock").read_text(encoding="utf-8"), "version = 1\n")
             self.assertEqual((dst / "workspace/build.log").read_text(encoding="utf-8"), "ok\n")
             self.assertEqual((dst / "workspace/notes.tmp").read_text(encoding="utf-8"), "draft\n")
             self.assertEqual((dst / "workspace/travel-journal").read_text(encoding="utf-8"), "day 1\n")
             self.assertEqual((dst / "workspace/corrupt_fixture.sqlite").read_bytes(), b"SQLite format 3\x00not-a-valid-db")
+            self.assertEqual((dst / "hermes/memories/daily.log").read_text(encoding="utf-8"), "user memory note\n")
+            self.assertTrue((dst / "memories").is_symlink())
+            self.assertEqual(os.readlink(dst / "memories"), "hermes/memories")
+            self.assertFalse((dst / "access/devices.sqlite3-wal").exists())
+            self.assertFalse((dst / "access/devices.sqlite3-shm").exists())
 
             # Live WAL row survived without needing -wal/-shm sidecars.
             self.assertFalse((dst / "context/context.sqlite-wal").exists())
@@ -294,6 +301,24 @@ class DataMigrationTests(unittest.TestCase):
             self.assertFalse((dst / "context/audio").exists())
             self.assertFalse((dst / "models").exists())
             self.assertTrue((dst / "hermes/memories/MEMORY.md").is_file())
+
+    def test_day_boundary_json_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = _make_sample_agent_dir(root / "src")
+            (src / "runtime/transcript-reading.json").unlink()
+            (src / "runtime/day-boundary.json").write_text('{"day_start_hour": 18}\n', encoding="utf-8")
+            archive = root / "dayboundary.momobackup"
+            data_migration.export_backup(src, archive, include_audio=False, include_models=False)
+            self.assertEqual(data_migration.inspect_backup(archive)["day_start_hour"], 18)
+            res = data_migration.import_backup(root / "dst/Agent", archive)
+            self.assertEqual(res["day_start_hour"], 18)
+
+            # Explicit transcript-reading.json (hour > 12) takes precedence over legacy day-boundary.json.
+            (src / "runtime/transcript-reading.json").write_text('{"early_transcript_hour": 14}\n', encoding="utf-8")
+            archive2 = root / "reading-precedence.momobackup"
+            data_migration.export_backup(src, archive2, include_audio=False, include_models=False)
+            self.assertEqual(data_migration.inspect_backup(archive2)["day_start_hour"], 14)
 
     def test_yaml_multi_section_summary_unquoted_relocation_readonly_and_no_double_prefix(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
