@@ -45,8 +45,10 @@ final class PhoneAccessibilityJourneyTests: XCTestCase {
         app.launchArguments = ["-iphone.firstUse.completed", "YES", "-AppleLanguages", "(zh-Hans)"]
         app.launch()
         defer { app.terminate() }
+        let skip = app.buttons["welcome.skip"]
+        if skip.waitForExistence(timeout: 15) { skip.tap() }
         let start = app.buttons["welcome.start"]
-        XCTAssertTrue(start.waitForExistence(timeout: 40))
+        XCTAssertTrue(start.waitForExistence(timeout: 15))
         start.tap()
         let later = app.buttons["稍后配对"]
         XCTAssertTrue(later.waitForExistence(timeout: 5))

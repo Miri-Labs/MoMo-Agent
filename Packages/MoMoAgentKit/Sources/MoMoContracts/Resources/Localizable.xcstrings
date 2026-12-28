@@ -107719,6 +107719,1050 @@
           }
         }
       }
+    },
+    "%@（%lld/%lld）": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@（%2$lld/%3$lld）"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ (%2$lld/%3$lld)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@（%2$lld/%3$lld）"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ (%2$lld/%3$lld)"
+          }
+        }
+      }
+    },
+    "抬手录下日常，听懂临场改口": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "抬手录下日常，听懂临场改口"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Capture the talk. Catch the change."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "日常を静かに記録し、急な変更も逃さない"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "일상을 조용히 기록하고, 즉석 변경까지 포착"
+          }
+        }
+      }
+    },
+    "回到工位，不用开口就已备好": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "回到工位，不用开口就已备好"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Back at your desk. Ready before you ask."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "デスクに戻る頃には、次の一手が準備済み"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "자리에 돌아오면 말하기도 전에 준비 완료"
+          }
+        }
+      }
+    },
+    "无感捕捉": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无感捕捉"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Quiet Capture"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自然な記録"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "자연스러운 기록"
+          }
+        }
+      }
+    },
+    "转写与记忆": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "转写与记忆"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Transcript & Memory"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "文字起こしと記憶"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "전사와 기억"
+          }
+        }
+      }
+    },
+    "主动推进": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "主动推进"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Proactive Follow-Up"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "先回り提案"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "선제적 진행"
+          }
+        }
+      }
+    },
+    "上一步": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "上一步"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Back"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "戻る"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "이전"
+          }
+        }
+      }
+    },
+    "下一步": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "下一步"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Next"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "次へ"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "다음"
+          }
+        }
+      }
+    },
+    "和陈总喝咖啡": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "和陈总喝咖啡"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Coffee with Alex"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "陳さんとコーヒー"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "알렉스와 커피 미팅"
+          }
+        }
+      }
+    },
+    "周四 10:00": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "周四 10:00"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Thu 10:00"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "木曜 10:00"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "목요일 10:00"
+          }
+        }
+      }
+    },
+    "Mac 本地转写": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mac 本地转写"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "On-Mac Core ML"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Macローカル処理"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mac 로컬 전사"
+          }
+        }
+      }
+    },
+    "发秋季合作报价单并约会议": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "发秋季合作报价单并约会议"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Email Q4 proposal & send invite"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "秋季見積書を送付して会議を予約"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Q4 제안서 발송 및 미팅 초대"
+          }
+        }
+      }
+    },
+    "记忆 · 秋季合作项目": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "记忆 · 秋季合作项目"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Memory · Q4 Partnership"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "記憶 · 秋季提携プロジェクト"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "기억 · Q4 제휴 프로젝트"
+          }
+        }
+      }
+    },
+    "12:18 原音": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "12:18 原音"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "12:18 Audio"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "12:18 音声"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "12:18 원음"
+          }
+        }
+      }
+    },
+    "回到工位 · 无需重新交代背景": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "回到工位 · 无需重新交代背景"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Back at desk · Zero re-explaining"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "デスク復帰 · 背景の再説明は不要"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "자리 복귀 · 배경 재설명 불필요"
+          }
+        }
+      }
+    },
+    "午后回到 Mac": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "午后回到 Mac"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Returning to your Mac"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "午後にMacへ戻る"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "오후에 Mac으로 복귀"
+          }
+        }
+      }
+    },
+    "要发送邮件并约好周四会议吗？": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "要发送邮件并约好周四会议吗？"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Send the email and Thursday invite?"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "メール送信と木曜の会議予約を進めますか？"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "이메일을 보내고 목요일 회의를 예약할까요?"
+          }
+        }
+      }
+    },
+    "报价单.pdf · 抄送林总监 · 日历：周四 10:00": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "报价单.pdf · 抄送林总监 · 日历：周四 10:00"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Q4-Proposal.pdf · CC Claire · Thu 10:00"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "見積書.pdf · CC 林部長 · 木曜 10:00"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Q4-제안서.pdf · 참조 클레어 · 목 10:00"
+          }
+        }
+      }
+    },
+    "发送并预约": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "发送并预约"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Send & Invite"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "送信して予約"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "보내고 예약"
+          }
+        }
+      }
+    },
+    "演示：Apple Watch 在咖啡谈话中静静录音，并捕捉到会议从周二临时改到周四上午十点、抄送林总监的最终决定。": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "演示：Apple Watch 在咖啡谈话中静静录音，并捕捉到会议从周二临时改到周四上午十点、抄送林总监的最终决定。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Demo: Apple Watch quietly records a coffee conversation and captures the last-minute reschedule from Tuesday to Thursday at 10:00 AM with Claire on CC."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "デモ：Apple Watchがカフェでの会話を静かに記録し、会議が火曜から木曜午前10時へ変更され林部長をCCにする最終決定を捉えます。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "데모: Apple Watch가 커피 대화를 조용히 기록하고 화요일에서 목요일 오전 10시로 변경되며 클레어를 참조하기로 한 최종 결정을 포착합니다."
+          }
+        }
+      }
+    },
+    "「报价单发一版，改到周四上午十点，抄送林总监。」": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「报价单发一版，改到周四上午十点，抄送林总监。」"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "“Send the Q4 proposal; move to Thu 10 AM, CC Claire.”"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「見積書を送付、木曜10:00に変更して林部長をCC。」"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "“제안서 보내고 목요일 오전 10시로 변경, 클레어 참조.”"
+          }
+        }
+      }
+    },
+    "手表或耳机随手记录，记住最终拍板的细节。": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "手表或耳机随手记录，记住最终拍板的细节。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Record with Watch or earphones, keeping what you actually decided."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Watchやイヤホンで記録し、最後に決めた内容を覚えておきます。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "워치나 이어폰으로 기록하고 최종 결정 사항을 정확히 기억합니다."
+          }
+        }
+      }
+    },
+    "本地转写，沉淀成待办与记忆": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本地转写，沉淀成待办与记忆"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Local transcription into todos and memory"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ローカル文字起こしから、ToDoと記憶へ"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "로컬 전사에서 할 일과 기억으로"
+          }
+        }
+      }
+    },
+    "手表记录，Mac 本地运行，行动由你确认。": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "手表记录，Mac 本地运行，行动由你确认。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Captured on Watch. Run locally on Mac. Approved by you."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Watchで記録、Macでローカル動作、実行はあなたの確認後。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "워치로 기록하고 Mac에서 로컬 실행, 모든 실행은 직접 확인."
+          }
+        }
+      }
+    },
+    "「秋季报价单发我一版，约周二过一下？」": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「秋季报价单发我一版，约周二过一下？」"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "“Send over the Q4 proposal and book Tuesday to review?”"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「秋季見積書を送って、火曜に確認しようか？」"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "“Q4 제안서 보내주고 화요일에 검토할까요?”"
+          }
+        }
+      }
+    },
+    "「周二出差，改周四上午十点，顺便抄送林总监。」": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「周二出差，改周四上午十点，顺便抄送林总监。」"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "“Flying Tuesday — let’s move to Thu 10 AM and CC Claire.”"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「火曜は出張だから木曜10時に変更して、林部長もCCで。」"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "“화요일 출장이라 목요일 10시로 바꾸고 클레어도 참조해 주세요.”"
+          }
+        }
+      }
+    },
+    "周四 10:00 · 抄送林总监": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "周四 10:00 · 抄送林总监"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Thu 10:00 · CC Claire"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "木曜 10:00 · CC 林部長"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "목 10:00 · 참조 클레어"
+          }
+        }
+      }
+    },
+    "· 抄送林总监": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "· 抄送林总监"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "· CC Claire"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "· CC 林部長"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "· 참조 클레어"
+          }
+        }
+      }
+    },
+    "报价单发陈总，抄送林总监": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "报价单发陈总，抄送林总监"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Email proposal to Alex, CC Claire"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "見積書を陳さんへ送付（CC 林部長）"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "제안서를 알렉스에게 발송 (클레어 참조)"
+          }
+        }
+      }
+    },
+    "评审改至周四 10:00": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "评审改至周四 10:00"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Review moved to Thu 10:00"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "レビューを木曜 10:00 へ変更"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "검토 일정 목요일 10:00로 변경"
+          }
+        }
+      }
+    },
+    "已发出并加入日历": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已发出并加入日历"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sent & added to Calendar"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "送信してカレンダーに追加済み"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "발송 및 캘린더 추가 완료"
+          }
+        }
+      }
+    },
+    "演示：12:18 录音在 Mac 本地转写为原音波形，自动生成今日待办并沉淀入秋季合作记忆，可随时回听 12:18 原音。": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "演示：12:18 录音在 Mac 本地转写为原音波形，自动生成今日待办并沉淀入秋季合作记忆，可随时回听 12:18 原音。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Demo: The 12:18 audio transcribes locally on Mac into a waveform, creating a Today todo and Q4 Partnership memory linked to the 12:18 audio."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "デモ：12:18の録音をMacでローカル文字起こしし、今日のToDoと秋季提携の記憶を生成。12:18の元音声も聞き返せます。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "데모: 12:18 녹음을 Mac에서 로컬 전사해 파형으로 정리하고 오늘 할 일과 Q4 제휴 기억을 생성하며 12:18 원음으로 연결합니다."
+          }
+        }
+      }
+    },
+    "演示：下午 14:48 回到工位，MoMo 在空白聊天里主动备好已附报价单、抄送林总监并改至周四十点的邮件与日程确认卡，点击发送并预约后完成。": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "演示：下午 14:48 回到工位，MoMo 在空白聊天里主动备好已附报价单、抄送林总监并改至周四十点的邮件与日程确认卡，点击发送并预约后完成。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Demo: Back at your desk at 2:48 PM, MoMo proactively opens a ready email and Thursday 10:00 AM invite card with the PDF attached and Claire on CC, completing after approval."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "デモ：14:48にデスクへ戻ると、MoMoが空白のチャットに見積書PDF添付・林部長CC・木曜10:00の招待カードを提示し、承認すると完了します。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "데모: 오후 2시 48분 자리에 돌아오면 MoMo가 빈 채팅에 제안서 PDF 첨부·클레어 참조·목요일 10시 초대 카드를 먼저 띄우고 승인하면 완료합니다."
+          }
+        }
+      }
+    },
+    "在 Mac 本地转写，待办与记忆皆可回听原音。": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在 Mac 本地转写，待办与记忆皆可回听原音。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Transcribed locally on Mac — every note links back to audio."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Macでローカル文字起こし。ToDoも記憶も元音声から確認。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mac에서 로컬 전사되며 모든 할 일과 기억에서 원음을 확인합니다."
+          }
+        }
+      }
+    },
+    "MoMo 提前备好邮件与日程，确认后一键推进。": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "MoMo 提前备好邮件与日程，确认后一键推进。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "MoMo prepares the email and invite — approve with one tap."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "MoMoがメールと予定を準備。確認してワンタップで完了。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "MoMo가 이메일과 일정을 미리 준비합니다. 확인 후 한 번에 진행하세요."
+          }
+        }
+      }
+    },
+    "中午答应陈总的报价单与周四会议，都已备好。": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "中午答应陈总的报价单与周四会议，都已备好。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "I prepared the Q4 proposal email and Thursday invite for Alex."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "陳さんとの見積書メールと木曜の会議招待を準備しました。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "알렉스와의 제안서 메일과 목요일 회의 초대를 준비해 두었어요."
+          }
+        }
+      }
     }
   },
   "version": "1.0"
