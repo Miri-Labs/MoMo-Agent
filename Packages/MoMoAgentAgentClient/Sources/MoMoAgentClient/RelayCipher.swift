@@ -182,13 +182,17 @@ func relayValidateEndpoint(_ endpoint: URL, code: String, allowInsecureLoopback:
           Data(relayBase64URL: code)?.count == 32 else { throw RelayError.invalidConfiguration }
 }
 
-/// Thread-safe 2-class priority FIFO async serializer with permanent `drain()` shutdown, shared by `NativeRelayHost` and `RelayTransport`.
+/// Thread-safe bounded-fairness 2-class priority FIFO async serializer with permanent `drain()` shutdown, shared by `NativeRelayHost` and `RelayTransport`.
 final class RelayAsyncLock: @unchecked Sendable {
     private let mu = NSLock()
+    private let maxConsecutiveHigh: Int
     private var held = false
     private var closed = false
+    private var consecutiveHigh = 0
     private var highWaiters: [CheckedContinuation<Void, Never>] = []
     private var lowWaiters: [CheckedContinuation<Void, Never>] = []
+
+    init(maxConsecutiveHigh: Int = 8) { self.maxConsecutiveHigh = max(1, maxConsecutiveHigh) }
 
     func acquire(highPriority: Bool = true) async {
         let immediate: Bool = mu.withLock {
@@ -211,13 +215,20 @@ final class RelayAsyncLock: @unchecked Sendable {
     func release() {
         let toResume: [CheckedContinuation<Void, Never>] = mu.withLock {
             if closed {
-                held = false
+                held = false; consecutiveHigh = 0
                 let pending = highWaiters + lowWaiters
                 highWaiters.removeAll(); lowWaiters.removeAll()
                 return pending
             }
-            if !highWaiters.isEmpty { return [highWaiters.removeFirst()] }
-            if !lowWaiters.isEmpty { return [lowWaiters.removeFirst()] }
+            if !highWaiters.isEmpty && (lowWaiters.isEmpty || consecutiveHigh < maxConsecutiveHigh) {
+                consecutiveHigh = lowWaiters.isEmpty ? 0 : consecutiveHigh + 1
+                return [highWaiters.removeFirst()]
+            }
+            if !lowWaiters.isEmpty {
+                consecutiveHigh = 0
+                return [lowWaiters.removeFirst()]
+            }
+            consecutiveHigh = 0
             held = false
             return []
         }
@@ -226,8 +237,7 @@ final class RelayAsyncLock: @unchecked Sendable {
 
     func drain() {
         let toResume: [CheckedContinuation<Void, Never>] = mu.withLock {
-            closed = true
-            held = false
+            closed = true; held = false; consecutiveHigh = 0
             let pending = highWaiters + lowWaiters
             highWaiters.removeAll(); lowWaiters.removeAll()
             return pending

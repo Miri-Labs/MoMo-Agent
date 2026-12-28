@@ -71,14 +71,19 @@ final class RelayTests: XCTestCase {
         bulkReq.httpMethod = "POST"
         let bulkPayload = Data((0..<(128 * 1024 + 19)).map { UInt8(($0 * 7) & 0xFF) })
         bulkReq.httpBody = bulkPayload
-        let bulkFrames = Array(RelayTransport.lazyRequestFrames(for: bulkReq, id: "bulk-1", singleFrameLimit: 64 * 1024, chunkSize: 32 * 1024))
+        let bulkFrames = Array(RelayTransport.lazyRequestFrames(
+            for: bulkReq, id: "bulk-1",
+            singleFrameLimit: RelayTransport.bulkSingleFrameBodyLimit,
+            chunkSize: RelayTransport.bulkRequestChunkSize
+        ))
         XCTAssertEqual(bulkFrames.first?.t, "hreq_start")
         XCTAssertEqual(bulkFrames.last?.t, "hreq_end")
         let bulkChunks = bulkFrames.dropFirst().dropLast()
         XCTAssertEqual(bulkChunks.count, 5)
+        XCTAssertTrue(bulkChunks.allSatisfy { $0.t == "hreq_chunk" })
         let bulkReassembled = bulkChunks.reduce(into: Data()) { acc, frame in
             if let b = frame.b, let raw = Data(base64Encoded: b) {
-                XCTAssertLessThanOrEqual(raw.count, 32 * 1024)
+                XCTAssertLessThanOrEqual(raw.count, RelayTransport.bulkRequestChunkSize)
                 acc.append(raw)
             }
         }
@@ -342,6 +347,7 @@ final class RelayTests: XCTestCase {
                         "ok": True,
                         "host": "native-swift",
                         "lang": self.headers.get("X-MoMo-Language"),
+                        "prefetch": self.headers.get("X-MoMo-Prefetch"),
                         "evil": self.headers.get("X-Evil-Header"),
                     }).encode()
                     self.send_response(200)
@@ -425,7 +431,8 @@ final class RelayTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(50))
         }
 
-        let client = try RelayTransport(endpoint: relayEndpoint, code: code, allowInsecureLoopback: true)
+        let gate = TransportPriorityGate(maxHold: .seconds(5))
+        let client = try RelayTransport(endpoint: relayEndpoint, code: code, allowInsecureLoopback: true, priorityGate: gate)
         defer { Task { await client.suspend() } }
         func openStream(_ req: URLRequest) async throws -> AgentByteStream {
             let opened = try await client.open(req)
@@ -477,6 +484,33 @@ final class RelayTests: XCTestCase {
         let roomsAfterBulk = (await host.currentSnapshot()).activeRooms
         XCTAssertEqual(roomsAfterBulk, 2, "Deferrable /context/* bulk upload must isolate onto a separate Relay room")
 
+        // B2. X-MoMo-Prefetch: 1 must pass through NativeRelayHost allowlist and route via bulk lane,
+        //     and a paused bulk upload cancelled mid-gate must NOT fence bulkPool.
+        var prefetchReq = URLRequest(url: relayEndpoint.appendingPathComponent("v1/capabilities"))
+        prefetchReq.setValue("1", forHTTPHeaderField: "X-MoMo-Prefetch")
+        let prefetchStream = try await openStream(prefetchReq)
+        XCTAssertEqual(prefetchStream.status, 200)
+        var prefetchData = Data()
+        for try await chunk in prefetchStream.chunks { prefetchData.append(chunk) }
+        let prefetchJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: prefetchData) as? [String: Any])
+        XCTAssertEqual(prefetchJSON["prefetch"] as? String, "1", "NativeRelayHost must preserve X-MoMo-Prefetch header")
+
+        await gate.setForegroundChatSyncActive(true)
+        var gatedUpload = URLRequest(url: relayEndpoint.appendingPathComponent("context/v1/audio/chunks/batch"))
+        gatedUpload.httpMethod = "POST"
+        gatedUpload.httpBody = Data(repeating: 0x33, count: 128 * 1024)
+        gatedUpload.setValue("idem-cancel-gated", forHTTPHeaderField: "Idempotency-Key")
+        let gatedTask = Task { try await client.open(gatedUpload) }
+        try await Task.sleep(for: .milliseconds(80))
+        gatedTask.cancel()
+        do { _ = try await gatedTask.value; XCTFail("Cancelled gated upload must throw") }
+        catch { XCTAssertTrue(error is CancellationError) }
+        await gate.setForegroundChatSyncActive(false)
+        // Verify bulkPool remained healthy (not fenced) after single-request cancellation while gated.
+        let postCancelPrefetch = try await openStream(prefetchReq)
+        XCTAssertEqual(postCancelPrefetch.status, 200)
+        postCancelPrefetch.cancel()
+
         // C. Incremental SSE stream through NativeRelayHost.
         let sseReq = URLRequest(url: URL(string: "\(relayEndpoint.absoluteString)/momo/v1/conversation/subscribe?after=0")!)
         let sseStream = try await openStream(sseReq)
@@ -500,6 +534,8 @@ final class RelayTests: XCTestCase {
         let afterWake = try await openStream(capReq)
         XCTAssertEqual(afterWake.status, 200)
         afterWake.cancel()
+        let roomsAfterWakeReset = (await host.currentSnapshot()).activeRooms
+        XCTAssertEqual(roomsAfterWakeReset, 1, "handleNetworkPathChange(shouldReset: true) must reset bulkPool too")
 
         // E. 1.5 MiB bursty loopback download (375+ small writes > old 256 cap) exercises LoopbackHTTPBridge backpressure.
         let largeReq = URLRequest(url: relayEndpoint.appendingPathComponent("v1/large-download"))
@@ -644,6 +680,32 @@ final class RelayTests: XCTestCase {
         let prioSnap = prioTracker.snapshot()
         XCTAssertEqual(prioSnap.maxConcurrent, 1)
         XCTAssertEqual(prioSnap.order, [1, 2, 10, 11], "High-priority waiters must drain FIFO ahead of low-priority waiters")
+
+        // 4. Bounded fairness: sustained high-priority arrivals must yield 1 slot to low-priority waiters after maxConsecutiveHigh,
+        //    and drain() must unblock both highWaiters and lowWaiters cleanly.
+        let fairLock = RelayAsyncLock(maxConsecutiveHigh: 2)
+        let fairTracker = Tracker()
+        await fairLock.acquire()
+        let fLow = Task { await fairLock.acquire(highPriority: false); fairTracker.enter(99); fairTracker.leave(); fairLock.release() }
+        try await Task.sleep(for: .milliseconds(10))
+        let fH1 = Task { await fairLock.acquire(highPriority: true); fairTracker.enter(1); fairTracker.leave(); fairLock.release() }
+        let fH2 = Task { await fairLock.acquire(highPriority: true); fairTracker.enter(2); fairTracker.leave(); fairLock.release() }
+        let fH3 = Task { await fairLock.acquire(highPriority: true); fairTracker.enter(3); fairTracker.leave(); fairLock.release() }
+        try await Task.sleep(for: .milliseconds(15))
+        fairLock.release()
+        await fLow.value; await fH1.value; await fH2.value; await fH3.value
+        let fairOrder = fairTracker.snapshot().order
+        XCTAssertEqual(fairOrder.count, 4)
+        XCTAssertEqual(fairOrder[2], 99, "Low-priority waiter must be granted after maxConsecutiveHigh=2 high grants (got \(fairOrder))")
+
+        let dualDrain = RelayAsyncLock()
+        await dualDrain.acquire()
+        let dHigh = Task { await dualDrain.acquire(highPriority: true); return 1 }
+        let dLow = Task { await dualDrain.acquire(highPriority: false); return 2 }
+        try await Task.sleep(for: .milliseconds(15))
+        dualDrain.drain()
+        let drained = [await dHigh.value, await dLow.value].sorted()
+        XCTAssertEqual(drained, [1, 2], "drain() must unblock both highWaiters and lowWaiters")
     }
 
     #if os(macOS)

@@ -5,6 +5,7 @@ public struct RelayTransport: AgentTransport, Sendable {
     public static let maxRequestBodyBytes = 8 * 1024 * 1024
     public static let maxAttachmentRequestBodyBytes = 50 * 1024 * 1024
     static let singleFrameBodyLimit = 256 * 1024, requestChunkSize = 48 * 1024
+    static let bulkSingleFrameBodyLimit = 64 * 1024, bulkRequestChunkSize = 32 * 1024
 
     static func maxRequestBodyBytes(for request: URLRequest) -> Int {
         ((request.httpMethod ?? "GET").uppercased() == "POST" && request.url?.path == "/momo/v1/conversation/attachments")
@@ -24,7 +25,7 @@ public struct RelayTransport: AgentTransport, Sendable {
         self.pool = RelaySessionPool(endpoint: endpoint, code: code, maxConcurrentStreams: 24,
                                      chunkThreshold: Self.singleFrameBodyLimit, chunkSize: Self.requestChunkSize, priorityGate: nil)
         self.bulkPool = RelaySessionPool(endpoint: endpoint, code: code, maxConcurrentStreams: 2,
-                                         chunkThreshold: 64 * 1024, chunkSize: 32 * 1024, priorityGate: priorityGate)
+                                         chunkThreshold: Self.bulkSingleFrameBodyLimit, chunkSize: Self.bulkRequestChunkSize, priorityGate: priorityGate)
     }
 
     public func open(_ request: URLRequest) async throws -> AgentByteStream? {
@@ -33,7 +34,6 @@ public struct RelayTransport: AgentTransport, Sendable {
               request.httpBodyStream == nil else { throw RelayError.invalidConfiguration }
         guard (request.httpBody?.count ?? 0) <= Self.maxRequestBodyBytes(for: request) else { throw RelayError.requestTooLarge }
         if TransportPriorityGate.isDeferrableBackgroundRequest(request) {
-            if let gate = priorityGate { try await gate.waitForBackgroundSlot() }
             return try await bulkPool.open(request)
         }
         if let gate = priorityGate, TransportPriorityGate.isCriticalChatRequest(request) {
@@ -45,9 +45,9 @@ public struct RelayTransport: AgentTransport, Sendable {
     }
 
     public func suspend() async { await pool.suspend(); await bulkPool.suspend() }
-    public func resetConnection() async { await pool.suspend(); await bulkPool.suspend() }
+    public func resetConnection() async { await suspend() }
     public func markNeedsReset() { pool.markNeedsReset(); bulkPool.markNeedsReset() }
-    public func handleNetworkPathChange(shouldReset: Bool) async { if shouldReset { await pool.suspend(); await bulkPool.suspend() } }
+    public func handleNetworkPathChange(shouldReset: Bool) async { if shouldReset { await suspend() } }
     var hasWarmSession: Bool { get async { if await pool.hasWarmSession { return true }; return await bulkPool.hasWarmSession } }
 
     struct LazyRequestFrames: Sequence, IteratorProtocol, Sendable {
@@ -137,8 +137,7 @@ private actor RelaySessionPool {
     private var appliedResetVersion: UInt64 = 0, active: ActiveSession?, connecting: Task<Void, Never>?, connectingID: UUID?
     private var connectWaiters: [UUID: CheckedContinuation<ActiveSession, Error>] = [:], poolGeneration: UInt64 = 0
 
-    init(endpoint: URL, code: String, maxConcurrentStreams: Int = 24, chunkThreshold: Int = RelayTransport.singleFrameBodyLimit,
-         chunkSize: Int = RelayTransport.requestChunkSize, priorityGate: TransportPriorityGate? = nil) {
+    init(endpoint: URL, code: String, maxConcurrentStreams: Int, chunkThreshold: Int, chunkSize: Int, priorityGate: TransportPriorityGate?) {
         self.endpoint = endpoint; self.code = code; self.maxConcurrentStreams = maxConcurrentStreams
         self.chunkThreshold = chunkThreshold; self.chunkSize = chunkSize; self.priorityGate = priorityGate
     }
@@ -166,6 +165,7 @@ private actor RelaySessionPool {
         let hsTimeout = request.timeoutInterval > 0 ? min(max(request.timeoutInterval, 2), Self.handshakeTimeoutSeconds) : Self.handshakeTimeoutSeconds
         let hadExisting = active != nil; var attempted: ActiveSession?
         do {
+            if let gate = priorityGate { try await gate.waitForBackgroundSlot() }
             let conn = try await ensureSession(handshakeTimeout: hsTimeout); attempted = conn
             return try await dispatch(request, on: conn)
         } catch {
@@ -175,6 +175,7 @@ private actor RelaySessionPool {
                (error as? URLError)?.code == .timedOut || AgentTransportFailure.isSocketOrLinkFailure(error) || (error as? RelayError) == .unavailable {
                 fence(failed, error: error)
             }
+            if let gate = priorityGate { try await gate.waitForBackgroundSlot() }
             return try await dispatch(request, on: try await ensureSession(handshakeTimeout: hsTimeout))
         }
     }
@@ -254,9 +255,18 @@ private actor RelaySessionPool {
     }
 
     private func acquireSlot(on conn: ActiveSession) async throws {
-        while conn.pending.count >= maxConcurrentStreams {
+        while true {
             guard !conn.fenced else { throw RelayError.unavailable }
             try Task.checkCancellation()
+            if conn.pending.count < maxConcurrentStreams {
+                if let gate = priorityGate {
+                    try await gate.waitForBackgroundSlot()
+                    guard !conn.fenced else { throw RelayError.unavailable }
+                    if conn.pending.count < maxConcurrentStreams { return }
+                    continue
+                }
+                return
+            }
             let wid = UUID()
             do {
                 try await withTaskCancellationHandler {
@@ -269,6 +279,14 @@ private actor RelaySessionPool {
                 } onCancel: { Task { await self.cancelSlotWaiter(wid, on: conn) } }
                 if Task.isCancelled { wakeNextSlot(on: conn); throw CancellationError() }
             } catch { wakeNextSlot(on: conn); throw error }
+        }
+    }
+
+    private func setHeaderDeadline(id: String, gen: UUID, timeout: Double?) {
+        guard let conn = active, conn.generation == gen, let item = conn.pending[id], !item.receivedHead else { return }
+        item.headerDeadline?.cancel(); item.headerDeadline = nil
+        if let timeout {
+            item.headerDeadline = Task { [weak self] in do { try await Task.sleep(for: .seconds(timeout)) } catch { return }; await self?.failRequest(id: id, gen: gen, error: URLError(.timedOut)) }
         }
     }
 
@@ -292,14 +310,18 @@ private actor RelaySessionPool {
             try Task.checkCancellation()
             return try await withCheckedThrowingContinuation { cont in
                 let item = PendingRequest(); item.header = cont
-                item.headerDeadline = Task { [weak self] in do { try await Task.sleep(for: .seconds(timeout)) } catch { return }; await self?.failRequest(id: id, gen: gen, error: URLError(.timedOut)) }
                 conn.pending[id] = item
+                setHeaderDeadline(id: id, gen: gen, timeout: timeout)
                 item.senderTask = Task { [weak self] in
                     guard let self else { return }
                     do {
                         for f in frames {
                             if Task.isCancelled { return }
-                            if let gate, f.t == "hreq_chunk" { try await gate.waitForBackgroundSlot() }
+                            if let gate, f.t == "hreq_chunk" {
+                                await self.setHeaderDeadline(id: id, gen: gen, timeout: nil)
+                                try await gate.waitForBackgroundSlot()
+                                await self.setHeaderDeadline(id: id, gen: gen, timeout: timeout)
+                            }
                             if !(try await self.sendSealed(f, on: conn, requirePendingID: id)) { return }
                         }
                     } catch is CancellationError { return }

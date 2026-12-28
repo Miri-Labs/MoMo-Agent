@@ -24,7 +24,7 @@ UPLOAD_ERROR = web.RequestKey('audio-upload-error', str)
 
 _PASSTHROUGH_HEADERS = (
     'Idempotency-Key', 'Content-Type', 'Range', 'X-MoMo-Chunk-Meta',
-    'X-MoMo-Filename', 'X-MoMo-Device-Kind', 'X-MoMo-Language',
+    'X-MoMo-Filename', 'X-MoMo-Device-Kind', 'X-MoMo-Language', 'X-MoMo-Prefetch',
     'X-MoMo-Upload-SHA256', 'X-MoMo-Upload-Offset', 'X-MoMo-Upload-Total',
 )
 _COMPRESSIBLE_PATHS = frozenset({
