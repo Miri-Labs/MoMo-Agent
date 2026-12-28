@@ -355,6 +355,7 @@ class DataMigrationTests(unittest.TestCase):
             self.assertEqual(data_migration.inspect_backup(archive2)["day_start_hour"], 14)
 
     def test_case_mismatched_workspace_wal_sidecar_is_sorted_and_skipped_via_inode(self) -> None:
+        self.assertEqual(data_migration._sqlite_sidecar_base("workspace/Bar.sqlite-WAL"), "workspace/Bar.sqlite")
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             src = _make_sample_agent_dir(root / "src")
@@ -363,8 +364,15 @@ class DataMigrationTests(unittest.TestCase):
             con = sqlite3.connect(str(lower_db))
             con.executescript("PRAGMA journal_mode=WAL; CREATE TABLE t(v TEXT); INSERT INTO t VALUES('v1');")
             con.close()
-            # Re-open using uppercase casing on case-insensitive APFS to produce Bar.sqlite-wal.
             upper_db = ws_dir / "Bar.sqlite"
+            if not (upper_db.exists() and os.path.samefile(lower_db, upper_db)):
+                # Case-sensitive Linux filesystems do not alias Bar.sqlite to bar.sqlite; still verify sort order.
+                (ws_dir / "Bar.sqlite-wal").write_bytes(b"placeholder")
+                ordered = [rel for rel, _, _, _ in data_migration._collect_entries(src, include_audio=False, include_models=False)]
+                self.assertLess(ordered.index("workspace/bar.sqlite"), ordered.index("workspace/Bar.sqlite-wal"))
+                return
+
+            # Case-insensitive APFS: opening via uppercase casing produces Bar.sqlite-wal alongside bar.sqlite.
             live = sqlite3.connect(str(upper_db))
             live.execute("PRAGMA wal_autocheckpoint=0")
             live.execute("INSERT INTO t VALUES('v2-upper-wal')")
