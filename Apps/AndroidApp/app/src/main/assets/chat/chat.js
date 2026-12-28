@@ -498,25 +498,32 @@
     if (!stack || !wrap) return;
     const wrapRect = wrap.getBoundingClientRect();
     const stackRect = stack.getBoundingClientRect();
-    const pillWidth = Math.max(196, stackRect.width || 0);
-    const stackHeight = Math.max(92, stackRect.height || 0);
-    stack.classList.toggle('align-left', (wrapRect.right - 6 - pillWidth) < 12);
+    const hasPill = Boolean(stack.querySelector?.('.momo-pill-bar'));
+    const itemCount = stack.querySelectorAll?.('.momo-action-card .menu-item')?.length
+      || (stack.querySelector?.('.momo-action-card') ? 1 : 0);
+    const pillWidth = Math.max(!hasPill && itemCount ? 132 : 196, stack.offsetWidth || 0, stackRect.width || 0);
+    const measuredHeight = Math.max(stack.offsetHeight || 0, stackRect.height || 0);
+    const fallbackHeight = (hasPill ? 42 : 0) + (itemCount ? (hasPill ? 6 : 0) + 8 + itemCount * 32 : 0) || 44;
+    const stackHeight = measuredHeight > 0 ? measuredHeight : fallbackHeight;
+    stack.classList.toggle('align-left', (wrapRect.right - 8 - pillWidth) < 12);
     const visBottom = visibleViewportBottom();
     const visTop = headerInset() + 8;
-    const spaceBelow = visBottom - (wrapRect.bottom - 10);
-    const spaceAbove = (wrapRect.top + 10) - visTop;
-    if (spaceBelow < stackHeight + 10 && spaceAbove >= spaceBelow) {
-      stack.classList.add('flip-up');
-      if (wrapRect.bottom > visBottom - 8) {
-        const extraBottom = Math.min(Math.max(8, wrapRect.height - 44), Math.round(wrapRect.bottom - visBottom + 14));
-        stack.style.bottom = `${extraBottom}px`;
-      } else {
-        stack.style.bottom = '';
-      }
-    } else {
+    const safeBottom = visBottom - 10;
+    const downTop = wrapRect.bottom - 10;
+    const downBottom = downTop + stackHeight;
+    if (downBottom <= safeBottom && downTop >= visTop) {
       stack.classList.remove('flip-up');
       stack.style.bottom = '';
+      return;
     }
+    stack.classList.add('flip-up');
+    // `.flip-up` anchors the stack upward from `wrapRect.bottom - bottomOffset`, not above `wrapRect.top`.
+    const minBottom = Math.ceil(wrapRect.bottom - safeBottom);
+    const maxBottom = Math.floor(wrapRect.bottom - visTop - stackHeight);
+    const targetBottom = minBottom <= maxBottom
+      ? Math.min(maxBottom, Math.max(minBottom, 8))
+      : maxBottom;
+    stack.style.bottom = targetBottom === 8 ? '' : `${targetBottom}px`;
   }
   function syncOpenPopoverSelection(messageID, currentReaction) {
     if (!openReactionPopover || openReactionPopover.messageID !== messageID) return;
@@ -1512,6 +1519,7 @@
         pin.top = window.scrollY;
         if (jumpMotion) { follow(); return; }
       }
+      if (openReactionPopover) positionReactionPopover(openReactionPopover.node, openReactionPopover.wrap);
       updateJump();
       scheduleReadingPosition();
       syncBubbleRegions();
@@ -1531,6 +1539,7 @@
       internalScrollTo(maximumScrollTop());
       pin.top = window.scrollY;
     }
+    if (openReactionPopover) positionReactionPopover(openReactionPopover.node, openReactionPopover.wrap);
     updateJump();
   }
   function currentScrollHeight() {
@@ -2715,6 +2724,7 @@
   });
   function handleViewportResize() {
     cachedScrollHeight = 0;
+    if (openReactionPopover) positionReactionPopover(openReactionPopover.node, openReactionPopover.wrap);
     if (frame === null) {
       frame = requestAnimationFrame(() => {
         frame = null;
@@ -2723,6 +2733,7 @@
           internalScrollTo(maximumScrollTop());
           pin.top = window.scrollY;
         }
+        if (openReactionPopover) positionReactionPopover(openReactionPopover.node, openReactionPopover.wrap);
         updateJump();
         scheduleReadingPosition();
         // Coalesce bubble-region IPC until keyboard animation settles instead of posting every frame.
