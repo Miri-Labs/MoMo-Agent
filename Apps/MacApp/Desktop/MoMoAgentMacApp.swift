@@ -36,6 +36,11 @@ struct MoMoAgentMacApp: App {
                     }
                 }
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in companion.remove(); model.shutdown() }
+                .sheet(item: $model.mainMigrationSheet) { sheet in
+                    DesktopMigrationSheetView(model: model, sheet: sheet) {
+                        model.mainMigrationSheet = nil
+                    }
+                }
         }
         .defaultSize(width: 980, height: 740)
         .windowStyle(.hiddenTitleBar)

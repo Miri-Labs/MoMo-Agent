@@ -2683,6 +2683,11 @@ struct DesktopSettings: View {
         .sheet(isPresented: $showingProactivePromptEditor) {
             DesktopProactivePromptEditorSheet(model: model)
         }
+        .sheet(item: $model.settingsMigrationSheet) { sheet in
+            DesktopMigrationSheetView(model: model, sheet: sheet) {
+                model.settingsMigrationSheet = nil
+            }
+        }
         .onChange(of: model.managingConnection) { _, show in
             if show { open(.devices); model.managingConnection = false }
         }
@@ -2730,7 +2735,7 @@ struct DesktopSettings: View {
             case .devices:
                 terms = [String(localized: "设备与权限"), String(localized: "设备"), String(localized: "配对手机"), String(localized: "网络代理"), "Tailscale", String(localized: "远程访问"), String(localized: "电脑控制"), String(localized: "屏幕录制与辅助功能"), String(localized: "权限")]
             case .advanced:
-                terms = [String(localized: "高级与诊断"), String(localized: "运行环境"), String(localized: "智能体引擎"), String(localized: "本地数据文件夹"), String(localized: "结果文件夹"), String(localized: "问题诊断"), String(localized: "诊断日志"), String(localized: "上传日志"), String(localized: "导出日志"), "Diagnostics", "Logs", "DeepSeek Harness", "SuperAgent", "Antigravity", "ACP"]
+                terms = [String(localized: "高级与诊断"), String(localized: "运行环境"), String(localized: "智能体引擎"), String(localized: "本地数据文件夹"), String(localized: "结果文件夹"), String(localized: "导出迁移包"), String(localized: "导入迁移包"), String(localized: "数据迁移"), String(localized: "备份"), String(localized: "问题诊断"), String(localized: "诊断日志"), String(localized: "上传日志"), String(localized: "导出日志"), "Migration", "Export", "Import", "Backup", "Diagnostics", "Logs", "DeepSeek Harness", "SuperAgent", "Antigravity", "ACP"]
             }
             return terms.contains { $0.localizedStandardContains(query) }
         }
@@ -3026,6 +3031,32 @@ struct DesktopSettings: View {
                 Button("打开") { model.showFiles() }
                     .buttonStyle(.bordered)
                     .accessibilityIdentifier("settings.openResults")
+            }
+            if !model.isLivePreviewClient {
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("导出迁移包").font(.system(size: 14))
+                        Text("将聊天、录音、记忆与连接配置打包为单个文件，方便搬到另一台 Mac 或备份。")
+                            .font(.system(size: 12)).foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 16)
+                    Button("导出…") { model.presentExportMigrationSheet() }
+                        .buttonStyle(.bordered)
+                        .disabled(!model.hasExistingDataForMigration || model.busy != nil || model.isMigrating)
+                        .accessibilityIdentifier("settings.exportMigration")
+                }
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("导入迁移包").font(.system(size: 14))
+                        Text("从另一台 Mac 导出的 .momobackup 恢复数据；当前数据会先自动备份。")
+                            .font(.system(size: 12)).foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 16)
+                    Button("导入…") { model.presentImportMigrationPicker(fromMainWindow: false) }
+                        .buttonStyle(.bordered)
+                        .disabled(model.busy != nil || model.isMigrating)
+                        .accessibilityIdentifier("settings.importMigration")
+                }
             }
             if !model.hasBundledRuntime {
                 settingsAction("运行组件", action: "准备", id: "settings.prepareRuntime", disabled: model.busy != nil) {

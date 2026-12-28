@@ -88,6 +88,11 @@ final class DesktopModel {
     var managingSpeech = false
     var managingDiagnostics = false
     var isPairingDevice = false
+    var isMigrating = false
+    var pausedForMigration = false
+    var mainMigrationSheet: DesktopMigrationSheet?
+    var settingsMigrationSheet: DesktopMigrationSheet?
+    @ObservationIgnored var activeMigrationProcessBox: DesktopMigrationProcessBox?
     var isPrepared: Bool { connection != nil }
     var hasBundledRuntime: Bool { FileManager.default.fileExists(atPath: repository.appendingPathComponent("runtime-manifest.json").path) }
     var hasBundledSuperAgent: Bool {
@@ -275,7 +280,7 @@ final class DesktopModel {
     @ObservationIgnored private var lastAgentLaunchAttempt = Date.distantPast
     @ObservationIgnored private var cachedBaseClient: (url: URL, key: String, assistantID: UUID, client: AgentClient)?
     @ObservationIgnored private var cachedDataClient: (url: URL, key: String, assistantID: UUID, client: AgentClient)?
-    private var resumeKey: String { "agent.resume." + dataDirectory.path }
+    var resumeKey: String { "agent.resume." + dataDirectory.path }
     @ObservationIgnored private let controlSession = URLSession(configuration: .ephemeral)
 
     init() {
@@ -458,23 +463,7 @@ final class DesktopModel {
             }
         } else if FileManager.default.fileExists(atPath: dataDirectory.appendingPathComponent("connection.json").path) {
             do {
-                try await reclaimStaleRuntimeProcesses()
-                try loadConnection()
-                let pythonPath = runtimePython.path
-                let needsPythonPrep = !FileManager.default.isExecutableFile(atPath: pythonPath)
-                let needsSuperAgentPrep = activeModelProvider != .agy && !isSuperAgentPreparedAndCurrent()
-                if needsPythonPrep || needsSuperAgentPrep {
-                    try await prepareRuntime()
-                }
-                do { try startAccess() } catch { try await prepareRuntime(); try startAccess() }
-                for _ in 0..<12 {
-                    await refresh()
-                    if status != nil { break }
-                    try? await Task.sleep(for: .milliseconds(150))
-                }
-                if UserDefaults.standard.bool(forKey: resumeKey), status?.agentOnline != true {
-                    try launchAgent()
-                }
+                try await bootLocalRuntime(startAgent: UserDefaults.standard.bool(forKey: resumeKey))
             } catch { failure = error.localizedDescription }
         }
         if !isLivePreviewClient, backgroundActivity == nil {
@@ -494,7 +483,7 @@ final class DesktopModel {
                 forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
             ) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    guard let self, !self.shuttingDown else { return }
+                    guard let self, !self.shuttingDown, !self.isMigrating, !self.pausedForMigration else { return }
                     self.embeddedProbeFailures = 0
                     self.servedEmbeddedNode = nil
                     self.embeddedHealth = EmbeddedAccessHealth()
@@ -515,13 +504,42 @@ final class DesktopModel {
                 forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
             ) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    guard let self, !self.shuttingDown else { return }
+                    guard let self, !self.shuttingDown, !self.isMigrating, !self.pausedForMigration else { return }
                     if Date().timeIntervalSince(self.lastStatusRefreshAt) >= 1.5 {
                         await self.refresh()
                     }
                 }
             }
         }
+        startRefreshLoop()
+        if connection != nil {
+            Task { [weak self] in
+                await self?.loadContext(silent: true)
+            }
+        }
+    }
+
+    private func bootLocalRuntime(startAgent: Bool) async throws {
+        try await reclaimStaleRuntimeProcesses()
+        try loadConnection()
+        let needsPythonPrep = !FileManager.default.isExecutableFile(atPath: runtimePython.path)
+        let needsSuperAgentPrep = activeModelProvider != .agy && !isSuperAgentPreparedAndCurrent()
+        if needsPythonPrep || needsSuperAgentPrep {
+            try await prepareRuntime()
+        }
+        do { try startAccess() } catch { try await prepareRuntime(); try startAccess() }
+        for _ in 0..<12 {
+            await refresh()
+            if status != nil { break }
+            try? await Task.sleep(for: .milliseconds(150))
+        }
+        if startAgent, status?.agentOnline != true {
+            try launchAgent()
+        }
+    }
+
+    func startRefreshLoop() {
+        timer?.cancel()
         timer = Task { [weak self] in
             while !Task.isCancelled {
                 await self?.refresh()
@@ -538,11 +556,126 @@ final class DesktopModel {
                 do { try await Task.sleep(for: interval) } catch { break }
             }
         }
+    }
+
+    func stopServicesForMigration(clearResume: Bool, clearLoadedState: Bool) async {
+        if clearResume {
+            UserDefaults.standard.set(false, forKey: resumeKey)
+        }
+        timer?.cancel()
+        timer = nil
+        memoryGraphTask?.cancel()
+        memoryGraphTask = nil
+        modelAccountRefreshTask?.cancel()
+        modelAccountRefreshTask = nil
+        for task in relayReportTasks.values { task.cancel() }
+        relayReportTasks.removeAll()
+        pendingRelayReports.removeAll()
+        cancelModelConnection()
+        cancelModelQuotaRefresh()
+        taskStore?.background()
+        speechHost.stop()
+        desktopHost?.stop()
+        desktopHost = nil
+        servedEmbeddedNode = nil
+        embeddedHealth = EmbeddedAccessHealth()
+        if clearLoadedState {
+            lifeIllustrations.resetForMigration()
+            await interestReading.resetForMigration()
+        }
+        let tailnetRef = tailnet
+        let relayRef = relayCoordinator
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask { await tailnetRef.close() }
+            group.addTask { await relayRef.stopAll() }
+        }
+        let runningAgent = agentProcess
+        let runningAccess = accessProcess
+        runningAgent?.terminate()
+        runningAccess?.terminate()
+        for _ in 0..<80 where (runningAgent?.isRunning == true || runningAccess?.isRunning == true) {
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        if runningAgent?.isRunning == true, let pid = runningAgent?.processIdentifier {
+            kill(pid, SIGKILL)
+        }
+        if runningAccess?.isRunning == true, let pid = runningAccess?.processIdentifier {
+            kill(pid, SIGKILL)
+        }
+        for _ in 0..<40 where (runningAgent?.isRunning == true || runningAccess?.isRunning == true) {
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        agentProcess = nil
+        accessProcess = nil
+        try? await reclaimStaleRuntimeProcesses()
+        updateStatus(nil)
+        if clearLoadedState {
+            connection = nil
+            key = ""
+            taskStore = nil
+            cachedBaseClient = nil
+            cachedDataClient = nil
+            activeModel = nil
+            activeWorkspaceID = nil
+            sources = []
+            memories = []
+            dayContexts = [:]
+            vaultSnapshot = .empty
+            memoryGraph = nil
+            isRefreshingMemoryGraph = false
+            memoryGraphFailure = nil
+            memoryGraphGeneration = UUID()
+            transcriptSnapshot = .empty
+            transcriptSnapshotDayHour = nil
+            memoryError = nil
+            memoryReviewStatus = nil
+            transcriptMemoryNeedsReview = 0
+            notebookRevision = nil
+            lastMemoriesWatermark = nil
+            lastMemoryGraphWatermark = nil
+            lastSourcesWatermark = nil
+            lastSourcesDayStartHour = nil
+            lastContextRefreshAt = .distantPast
+            lastEmbeddedEndpoint = nil
+            embeddedProbeFailures = 0
+            tailnetAccessError = nil
+            proactiveSnapshot = nil
+            modelQuota = nil
+            modelQuotaError = nil
+            modelQuotaCheckedAt = nil
+            failure = nil
+        }
+    }
+
+    @discardableResult
+    func reloadAfterMigration(startAgent: Bool, dayStartHour restoredDayStartHour: Int?) async -> String? {
+        pausedForMigration = false
+        tailnet.reloadAfterMigration()
+        if let restoredDayStartHour, TranscriptReadingBoundary.hourRange.contains(restoredDayStartHour) {
+            UserDefaults.standard.set(restoredDayStartHour, forKey: TranscriptReadingBoundary.defaultsKey)
+            dayStartHour = restoredDayStartHour
+        }
+        var startupError: String?
+        do {
+            try await bootLocalRuntime(startAgent: startAgent)
+            loadLifePulseConfiguration()
+            loadCachedDayContexts()
+            if startAgent {
+                UserDefaults.standard.set(true, forKey: resumeKey)
+                advanceSetup(.completed)
+            }
+            failure = nil
+        } catch {
+            startupError = error.localizedDescription
+            failure = startupError
+        }
+        startRefreshLoop()
         if connection != nil {
             Task { [weak self] in
                 await self?.loadContext(silent: true)
             }
         }
+        return startupError
     }
 
     private static func openTaskStore(file: URL, connection: AgentConnection, client: AgentClient) throws -> RemoteTaskStore {
@@ -735,12 +868,14 @@ final class DesktopModel {
 
     func prepare() async {
         guard busy == nil else { return }
+        pausedForMigration = false
         busy = hasBundledRuntime ? String(localized: "正在准备 MoMo…") : String(localized: "正在下载运行组件…"); failure = nil; preparationPhase = hasBundledRuntime ? .ready : .python; preparationDownload = nil
         defer { busy = nil; preparationPhase = nil; preparationDownload = nil }
         do {
             try await prepareRuntime()
             try loadConnection()
             try startAccess()
+            if timer == nil { startRefreshLoop() }
             await refresh()
         } catch { failure = error.localizedDescription }
     }
@@ -777,12 +912,20 @@ final class DesktopModel {
     }
 
     func connectService() async {
-        do { try await prepareRuntime(); try loadConnection(); try startAccess(); failure = nil } catch { failure = error.localizedDescription }
+        pausedForMigration = false
+        do {
+            try await prepareRuntime()
+            try loadConnection()
+            try startAccess()
+            if timer == nil { startRefreshLoop() }
+            failure = nil
+        } catch { failure = error.localizedDescription }
         await refresh()
     }
 
     func startAgent() async {
         guard busy == nil else { return }
+        pausedForMigration = false
         let wasRunning = agentProcess?.isRunning == true || status?.agentOnline == true
         if wasRunning, !ownsAgent {
             failure = String(localized: "当前 MoMo 进程由外部启动，请先停止后再切换。")
@@ -844,9 +987,13 @@ final class DesktopModel {
             if activeModelProvider != .agy && !isSuperAgentPreparedAndCurrent() {
                 try await prepareRuntime()
             }
+            if desktopHost == nil, !isLivePreviewClient {
+                prepareDesktop()
+            }
             try startAccess()
             try launchAgent()
             UserDefaults.standard.set(true, forKey: resumeKey)
+            if timer == nil { startRefreshLoop() }
             await refresh()
             modelQuotaCheckedAt = nil
             Task { [weak self] in await self?.refreshModelQuota(force: true) }
@@ -1011,7 +1158,7 @@ final class DesktopModel {
             Task { @MainActor [weak self] in
                 guard let self, self.agentProcess === process else { return }
                 self.agentProcess = nil
-                if !self.shuttingDown, UserDefaults.standard.bool(forKey: self.resumeKey) {
+                if !self.shuttingDown, !self.isMigrating, UserDefaults.standard.bool(forKey: self.resumeKey) {
                     self.failure = String(localized: "MoMo 已停止，任务记录仍保留。请重新启动；运行详情见 desktop-momo_agent.log。")
                 }
                 await self.refresh()
@@ -1254,7 +1401,7 @@ final class DesktopModel {
     }
 
     func refresh() async {
-        guard connection != nil, !refreshing else { return }
+        guard connection != nil, !refreshing, !isMigrating, !pausedForMigration else { return }
         refreshing = true; defer { refreshing = false }
         lastStatusRefreshAt = Date()
         let wasAgentOnline = status?.agentOnline == true
@@ -2040,6 +2187,7 @@ final class DesktopModel {
         }
         speechHost.stop()
         desktopHost?.stop(); desktopHost = nil
+        cancelActiveMigration()
         cancelModelConnection()
         timer?.cancel(); taskStore?.background(); accessProcess?.terminate(); agentProcess?.terminate()
         controlSession.finishTasksAndInvalidate()

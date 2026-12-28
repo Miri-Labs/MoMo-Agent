@@ -57,6 +57,8 @@ struct WelcomeExperienceView: View {
     let finish: () -> Void
     var greet: () -> Void = {}
     var closePreview: (() -> Void)? = nil
+    var secondaryTitle: LocalizedStringKey? = nil
+    var secondaryAction: (() -> Void)? = nil
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
@@ -296,6 +298,16 @@ struct WelcomeExperienceView: View {
                         .background(MoMoPalette.ink, in: Capsule())
                 }
                 .accessibilityIdentifier("welcome.start")
+                if let secondaryTitle, let secondaryAction {
+                    Button(action: secondaryAction) {
+                        Text(secondaryTitle).phoneText(.body)
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                            .foregroundStyle(MoMoPalette.ink)
+                            .background(MoMoPalette.paper, in: Capsule())
+                            .overlay(Capsule().strokeBorder(MoMoPalette.ink.opacity(0.14), lineWidth: 0.5))
+                    }
+                    .accessibilityIdentifier("welcome.secondary")
+                }
                 Button {
                     showingSafetyPolicy = true
                 } label: {

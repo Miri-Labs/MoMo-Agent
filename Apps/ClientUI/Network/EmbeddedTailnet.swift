@@ -182,6 +182,15 @@ final class EmbeddedTailnet {
         proxySettings = validated; proxySettingsError = nil; await close()
     }
 
+    func reloadAfterMigration() {
+        signedOut = false
+        signingOut = false
+        message = nil
+        proxySettingsError = nil
+        do { proxySettings = try TailnetProxySettings.read(from: directory) }
+        catch { proxySettingsError = String(localized: "无法读取网络代理设置，请在设置中重新保存。") }
+    }
+
     func close() async {
         if let closing { await closing.value; return }
         diagnostics.recordLink("node", "closing")
