@@ -12,19 +12,9 @@ extension ArchiveStore {
         let root = inbox.rootURL.deletingLastPathComponent().appendingPathComponent("AudioBlockInbox", isDirectory: true)
         let directory = root.appendingPathComponent(manifest.chunkID.uuidString, isDirectory: true)
         guard try !sessionIsDeleted(manifest.sessionID) else { throw ArchiveError.sessionDeleted(manifest.sessionID) }
-        if let row = try database.rows("SELECT manifest_hash,audio_hash,relative_path,retention FROM chunks WHERE id=?",
-                                       [.text(manifest.chunkID.uuidString)]).first {
-            guard row.string(0) == envelope.manifestSHA256, row.string(1) == manifest.audioSHA256 else {
-                throw ArchiveError.conflictingChunk(manifest.chunkID)
-            }
-            if row.string(3) == "expired" || row.string(3) == "expiry_pending" { throw ArchiveError.staleSource }
-            if row.string(3) == "present",
-               try validStoredAudio(rootURL.appendingPathComponent(row.requireString(2)), envelope: envelope) {
-                let receipt = try receiptForChunk(manifest.chunkID)
-                try database.execute("UPDATE receipt_outbox SET sent=0 WHERE chunk_id=?", [.text(manifest.chunkID.uuidString)])
-                if files.fileExists(atPath: directory.path) { try files.removeItem(at: directory) }
-                return AudioBlockReply(block: block, nextOffset: manifest.byteCount, receipt: receipt)
-            }
+        if let receipt = try existingValidReceiptOrValidateIncomingChunk(envelope: envelope) {
+            if files.fileExists(atPath: directory.path) { try files.removeItem(at: directory) }
+            return AudioBlockReply(block: block, nextOffset: manifest.byteCount, receipt: receipt)
         }
 
         try ArchiveFilePolicy.prepareDirectory(root)

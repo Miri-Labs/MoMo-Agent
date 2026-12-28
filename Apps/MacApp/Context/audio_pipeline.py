@@ -482,6 +482,8 @@ def init_audio_pipeline_schema(db: sqlite3.Connection) -> None:
         "CREATE INDEX IF NOT EXISTS idx_audio_chunks_acoustic_pending ON audio_chunks(recorded_at DESC, chunk_seq DESC) WHERE acoustic_status = 'pending'"
     )
     db.execute("CREATE INDEX IF NOT EXISTS idx_audio_chunks_source_time ON audio_chunks(source_id, recorded_at, chunk_seq, chunk_id)")
+    db.execute("DROP INDEX IF EXISTS idx_audio_chunks_session_source")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_audio_chunks_session_created ON audio_chunks(session_id, created_at, library_id, source_id)")
     db.execute(
         "CREATE INDEX IF NOT EXISTS idx_audio_chunks_source_acoustic ON audio_chunks(source_id) WHERE acoustic_tags IS NOT NULL"
     )
@@ -889,17 +891,49 @@ class AudioPipeline:
         except OSError:
             return False
 
+    def _resolve_canonical_session_source(self, *, library_id: str, session_id: str) -> tuple[str, str]:
+        """Anchor every recording canonically on `session_id` so iPhone reinstalls never split a session."""
+        row = self.db.execute(
+            "SELECT library_id, source_id FROM audio_chunks WHERE session_id=? ORDER BY created_at ASC LIMIT 1",
+            (session_id,),
+        ).fetchone()
+        if row:
+            existing_lib = str(row["library_id"] or "").strip().lower()
+            existing_src = str(row["source_id"] or "").strip().lower()
+            if existing_lib and existing_src == f"{existing_lib}/{session_id}":
+                return existing_lib, existing_src
+        src_row = self.db.execute(
+            "SELECT id FROM sources WHERE deleted=0 AND id LIKE ? ORDER BY updated ASC LIMIT 1",
+            (f"%/{session_id}",),
+        ).fetchone()
+        if src_row:
+            existing_src = str(src_row["id"] or "").strip().lower()
+            parts = existing_src.split("/", 1)
+            if len(parts) == 2 and parts[1] == session_id:
+                try:
+                    canonical_lib = str(uuid.UUID(parts[0])).lower()
+                    return canonical_lib, f"{canonical_lib}/{session_id}"
+                except ValueError:
+                    pass
+        return library_id, f"{library_id}/{session_id}"
+
     def _verify_or_repair_existing_chunk(
         self,
         *,
         existing: sqlite3.Row,
+        session_id: str,
         source_id: str,
         actual_sha: str,
         audio_bytes: bytes,
     ) -> dict[str, Any]:
         chunk_id = existing["chunk_id"]
-        if existing["source_id"] != source_id:
-            raise ValueError("Chunk already belongs to another source")
+        existing_source_id = existing["source_id"]
+        if existing_source_id != source_id:
+            # Allow deduplication across pre-existing split sources strictly within the same session_id,
+            # while still rejecting cross-session chunk_id collisions.
+            if str(existing["session_id"] or "").strip().lower() != session_id:
+                raise ValueError("Chunk already belongs to another source")
+            source_id = existing_source_id
         if existing["sha256"] != actual_sha:
             raise ValueError(
                 f"Conflicting audio payload for chunk_id {chunk_id}: "
@@ -1036,14 +1070,19 @@ class AudioPipeline:
         audio_bytes: bytes,
     ) -> dict[str, Any]:
         item = self._parse_audio_chunk_payload(meta, audio_bytes)
-        cid, source_id, actual_sha = item["chunk_id"], item["source_id"], item["actual_sha"]
+        item["library_id"], item["source_id"] = self._resolve_canonical_session_source(
+            library_id=item["library_id"], session_id=item["session_id"]
+        )
+        cid, session_id, source_id, actual_sha = item["chunk_id"], item["session_id"], item["source_id"], item["actual_sha"]
         # Identify chunks strictly by immutable chunk_id so out-of-order Watch delivery never overwrites another chunk.
         existing = self.db.execute(
-            "SELECT chunk_id, source_id, sha256, vad_status, transcription_status, relative_path, error FROM audio_chunks WHERE chunk_id=?",
+            "SELECT chunk_id, session_id, source_id, sha256, vad_status, transcription_status, relative_path, error FROM audio_chunks WHERE chunk_id=?",
             (cid,),
         ).fetchone()
         if existing:
-            return self._verify_or_repair_existing_chunk(existing=existing, source_id=source_id, actual_sha=actual_sha, audio_bytes=audio_bytes)
+            return self._verify_or_repair_existing_chunk(
+                existing=existing, session_id=session_id, source_id=source_id, actual_sha=actual_sha, audio_bytes=audio_bytes
+            )
 
         rel_path = self._stage_audio_chunk_file(item)
         now = time.time()
@@ -1052,7 +1091,7 @@ class AudioPipeline:
                 self._insert_audio_chunk_row(item, rel_path, now, or_ignore=False)
                 # Ensure a source stub exists so Mac UI / iPhone immediately know this recording is being processed
                 self._ensure_source_stub(
-                    source_id=source_id, library_id=item["library_id"], session_id=item["session_id"],
+                    source_id=source_id, library_id=item["library_id"], session_id=session_id,
                     device_id=item["device_id"], recorded_at=item["recorded_at"],
                     end_at=item["recorded_at"] + item["duration_sec"], timezone_offset=item["tz_offset"],
                 )
@@ -1060,11 +1099,13 @@ class AudioPipeline:
         except sqlite3.IntegrityError:
             # Concurrent duplicate upload raced past the pre-check; fall back to verify/repair instead of HTTP 500.
             raced = self.db.execute(
-                "SELECT chunk_id, source_id, sha256, vad_status, transcription_status, relative_path, error FROM audio_chunks WHERE chunk_id=?",
+                "SELECT chunk_id, session_id, source_id, sha256, vad_status, transcription_status, relative_path, error FROM audio_chunks WHERE chunk_id=?",
                 (cid,),
             ).fetchone()
             if raced:
-                return self._verify_or_repair_existing_chunk(existing=raced, source_id=source_id, actual_sha=actual_sha, audio_bytes=audio_bytes)
+                return self._verify_or_repair_existing_chunk(
+                    existing=raced, session_id=session_id, source_id=source_id, actual_sha=actual_sha, audio_bytes=audio_bytes
+                )
             raise
 
         return self._chunk_accepted_result(item, deduplicated=False)
@@ -1085,11 +1126,18 @@ class AudioPipeline:
         parsed: list[dict[str, Any] | None] = [None] * len(items)
         results: list[dict[str, Any] | None] = [None] * len(items)
         candidate_ids: list[str] = []
+        canonical_by_session: dict[str, tuple[str, str]] = {}
 
         for idx, (meta, audio_bytes) in enumerate(items):
             raw_cid = str((meta or {}).get("chunk_id") or "").strip().lower()
             try:
                 item = self._parse_audio_chunk_payload(meta, audio_bytes)
+                sid = item["session_id"]
+                canonical = canonical_by_session.get(sid)
+                if canonical is None:
+                    canonical = self._resolve_canonical_session_source(library_id=item["library_id"], session_id=sid)
+                    canonical_by_session[sid] = canonical
+                item["library_id"], item["source_id"] = canonical
                 item["idx"] = idx
                 parsed[idx] = item
                 candidate_ids.append(item["chunk_id"])
@@ -1101,7 +1149,7 @@ class AudioPipeline:
             uniq_ids = list(dict.fromkeys(candidate_ids))
             placeholders = ",".join("?" for _ in uniq_ids)
             for row in self.db.execute(
-                f"SELECT chunk_id, source_id, sha256, vad_status, transcription_status, relative_path, error "
+                f"SELECT chunk_id, session_id, source_id, sha256, vad_status, transcription_status, relative_path, error "
                 f"FROM audio_chunks WHERE chunk_id IN ({placeholders})",
                 tuple(uniq_ids),
             ).fetchall():
@@ -1117,7 +1165,7 @@ class AudioPipeline:
             if cid in existing_map:
                 try:
                     results[idx] = self._verify_or_repair_existing_chunk(
-                        existing=existing_map[cid], source_id=item["source_id"],
+                        existing=existing_map[cid], session_id=item["session_id"], source_id=item["source_id"],
                         actual_sha=item["actual_sha"], audio_bytes=item["audio_bytes"],
                     )
                 except ValueError as exc:
@@ -1162,13 +1210,13 @@ class AudioPipeline:
 
             for item in raced_items:
                 raced = self.db.execute(
-                    "SELECT chunk_id, source_id, sha256, vad_status, transcription_status, relative_path, error FROM audio_chunks WHERE chunk_id=?",
+                    "SELECT chunk_id, session_id, source_id, sha256, vad_status, transcription_status, relative_path, error FROM audio_chunks WHERE chunk_id=?",
                     (item["chunk_id"],),
                 ).fetchone()
                 if raced:
                     try:
                         results[item["idx"]] = self._verify_or_repair_existing_chunk(
-                            existing=raced, source_id=item["source_id"],
+                            existing=raced, session_id=item["session_id"], source_id=item["source_id"],
                             actual_sha=item["actual_sha"], audio_bytes=item["audio_bytes"],
                         )
                     except ValueError as exc:

@@ -396,6 +396,14 @@ final class ArchiveDatabase: @unchecked Sendable {
         if !chunkCols.contains("speech_priority") {
             try execute("ALTER TABLE chunks ADD COLUMN speech_priority INTEGER NOT NULL DEFAULT 0")
         }
+        // Explicit remote-cache boundary columns separating Mac-restored placeholders from local Watch originals.
+        let sessionCols = try tableColumns("sessions")
+        if !sessionCols.contains("source_device_unbound") {
+            try execute("ALTER TABLE sessions ADD COLUMN source_device_unbound INTEGER NOT NULL DEFAULT 0")
+        }
+        if !chunkCols.contains("is_remote_placeholder") {
+            try execute("ALTER TABLE chunks ADD COLUMN is_remote_placeholder INTEGER NOT NULL DEFAULT 0")
+        }
 
         // Prune legacy unbounded reconcile_requests rows via the existing `reconcile_pending(pending, source_device)`
         // covering index BEFORE creating `reconcile_requests_response_id`, so upgrading a multi-GB database

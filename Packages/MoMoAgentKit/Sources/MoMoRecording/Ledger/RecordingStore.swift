@@ -138,6 +138,7 @@ public actor RecordingStore {
         try db.execute("CREATE INDEX IF NOT EXISTS idx_receipts_application_id ON receipts(application_id)")
         try db.execute("CREATE INDEX IF NOT EXISTS idx_chunks_state ON chunks(state)")
         try db.execute("CREATE INDEX IF NOT EXISTS idx_chunks_session ON chunks(session_id)")
+        try db.execute("CREATE TABLE IF NOT EXISTS retired_receiver_libraries (library_id TEXT PRIMARY KEY)")
         let chunkColumns = Set(try db.rows("PRAGMA table_info(chunks)") { RecordingDatabase.text($0, 1) })
         if !chunkColumns.contains("epoch_id") || !chunkColumns.contains("frame_end") || !chunkColumns.contains("byte_count") || !chunkColumns.contains("speech_priority") {
             try db.transaction {
@@ -288,6 +289,13 @@ public actor RecordingStore {
         return seconds
     }
 
+    public enum ReceiverBindingOutcome: Sendable, Equatable {
+        case matched
+        case boundFirstTime
+        case rotated(previousLibraryID: UUID)
+        case ignoredRetiredLibrary
+    }
+
     public func bindReceiver(deviceID: UUID, libraryInstanceID: UUID) throws {
         if let bound = try boundReceiver() {
             guard bound.0 == deviceID, bound.1 == libraryInstanceID else { throw RecordingError.receiverMismatch }
@@ -296,10 +304,27 @@ public actor RecordingStore {
         try database.execute("INSERT INTO receiver(id, device_id, library_id) VALUES (1, ?, ?)", [.text(deviceID.uuidString), .text(libraryInstanceID.uuidString)])
     }
 
-    /// Only a user-confirmed pairing change may replace the receiver. Old receipts cannot authorize cleanup.
-    public func replaceReceiverAfterUserConfirmation(deviceID: UUID, libraryInstanceID: UUID) throws {
-        if let bound = try boundReceiver(), bound.0 == deviceID, bound.1 == libraryInstanceID { return }
+    /// Monotonically reconciles a live receiver identity from the sole paired iPhone over WCSession:
+    /// retired old libraries are ignored cleanly; any fresh library rotates immediately while retiring
+    /// the prior library and restoring uncleaned chunks to `ready` so Watch audio is never lost.
+    @discardableResult
+    public func reconcileObservedReceiver(deviceID: UUID, libraryInstanceID: UUID) throws -> ReceiverBindingOutcome {
+        let bound = try boundReceiver()
+        if let bound, bound.deviceID == deviceID, bound.libraryInstanceID == libraryInstanceID {
+            return .matched
+        }
+        let retired = try database.rows("SELECT 1 FROM retired_receiver_libraries WHERE library_id=? LIMIT 1", [.text(libraryInstanceID.uuidString)]) { _ in 1 }
+        if !retired.isEmpty {
+            return .ignoredRetiredLibrary
+        }
+        guard let bound else {
+            try database.execute("INSERT INTO receiver(id, device_id, library_id) VALUES (1, ?, ?)", [.text(deviceID.uuidString), .text(libraryInstanceID.uuidString)])
+            return .boundFirstTime
+        }
         try database.transaction {
+            if bound.libraryInstanceID != libraryInstanceID {
+                try database.execute("INSERT OR IGNORE INTO retired_receiver_libraries(library_id) VALUES (?)", [.text(bound.libraryInstanceID.uuidString)])
+            }
             try database.execute("DELETE FROM receipts")
             try database.execute("DELETE FROM reconciliation_requests")
             try database.execute("DELETE FROM reconciliation_round")
@@ -310,6 +335,7 @@ public actor RecordingStore {
             try database.execute("UPDATE chunks SET state='ready' WHERE state='acknowledged'")
             try database.execute("INSERT INTO receiver(id, device_id, library_id) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET device_id=excluded.device_id, library_id=excluded.library_id", [.text(deviceID.uuidString), .text(libraryInstanceID.uuidString)])
         }
+        return .rotated(previousLibraryID: bound.libraryInstanceID)
     }
 
     public func boundReceiver() throws -> (deviceID: UUID, libraryInstanceID: UUID)? {

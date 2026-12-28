@@ -2128,4 +2128,76 @@ final class MacAudioTransferRobustnessTests: XCTestCase {
         await drainTask.value
         XCTAssertEqual(hits.value, 1, "Audio upload must resume promptly once chat outbox upload finishes")
     }
+
+    func testReinstalledPhoneAcceptsCanonicalMacSourceReceiptAndSyncsHistoricalTranscriptAfterUpload() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("MoMoReinstallUpload-\(UUID())", isDirectory: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let device = UUID(), oldLib = UUID(), session = UUID(), wrongSession = UUID(), spanID = UUID().uuidString.lowercased()
+        let archive = try ArchiveStore(rootURL: root, receiverDeviceID: device)
+        let now = Date()
+        let staged = try await stagePCMChunk(in: archive, root: root, sessionID: session, seconds: 1, wallClock: now)
+        let chunkID = staged.chunkID
+        let canonicalSource = "\(oldLib.uuidString.lowercased())/\(session.uuidString.lowercased())"
+
+        final class Mode: @unchecked Sendable {
+            private let lock = NSLock()
+            var returnWrongSession = true
+            func set(_ v: Bool) { lock.withLock { returnWrongSession = v } }
+            var value: Bool { lock.withLock { returnWrongSession } }
+        }
+        let mode = Mode()
+        let client = try makeStubClient { req, body in
+            let path = req.url?.path ?? ""
+            if path.hasSuffix("/v1/audio/chunks/batch") {
+                return (404, [:], Data())
+            }
+            if path.hasSuffix("/v1/audio/chunks") && req.httpMethod == "POST" {
+                let meta = Self.decodeMeta(from: req) ?? [:]
+                let cid = (meta["chunk_id"] as? String ?? "").lowercased()
+                let returnedSource = mode.value ? "\(oldLib.uuidString.lowercased())/\(wrongSession.uuidString.lowercased())" : canonicalSource
+                let resp: [String: Any] = ["accepted": true, "deduplicated": false, "chunk_id": cid, "source_id": returnedSource,
+                                           "sha256": Self.sha256Hex(body), "transcription_status": "pending"]
+                return (200, [:], try! JSONSerialization.data(withJSONObject: resp))
+            }
+            if path.hasSuffix("/v1/sources") {
+                let body: [String: Any] = ["revision": 1, "items": [[
+                    "id": canonicalSource, "revision": "1:5:hist:0", "text_sha256": "deadbeef",
+                    "total_characters": 4, "preview": "历史记录", "recorded_at": now.timeIntervalSince1970 - 60,
+                ]]]
+                return (200, [:], try! JSONSerialization.data(withJSONObject: body))
+            }
+            if path.hasSuffix("/v1/source/delta") { return (404, [:], Data()) }
+            if path.hasSuffix("/v1/source") {
+                let body: [String: Any] = [
+                    "source_id": canonicalSource, "source_revision": "1:5:hist:0", "text_sha256": "deadbeef",
+                    "offset": 0, "end": 4, "total_characters": 4, "truncated": false, "next_offset": NSNull(), "text": "",
+                    "spans": [["id": spanID, "recorded_at": now.timeIntervalSince1970 - 60, "end_at": now.timeIntervalSince1970 - 55,
+                               "text": "历史记录", "speaker": "我", "is_owner": true, "timezone_offset": 28_800]],
+                ]
+                return (200, [:], try! JSONSerialization.data(withJSONObject: body))
+            }
+            return (200, [:], Data("{\"chunks\":[]}".utf8))
+        }
+        let uploader = AudioUploadCoordinator(archive: archive, deviceID: device, speechStatusProvider: { [p = MacSpeechStatusProbe(client: client)] in p })
+
+        // 1. Cold-reinstall race: sync runs BEFORE first upload stamps remote_source_id; must NOT poison knownSourceRevisions.
+        await uploader.syncRemoteTranscriptsFromMac(force: false)
+        let beforeTranscript = try? await archive.readTranscript(sessionID: session)
+        XCTAssertNil(beforeTranscript)
+
+        // 2. Negative control: receipt with wrong session_id MUST be rejected.
+        await uploader.drainUploadQueue()
+        let stillPending = try await archive.pendingMacAudioUploads(limit: 16, now: Date().addingTimeInterval(3600))
+        XCTAssertEqual(stillPending.map(\.chunkID), [chunkID])
+
+        // 3. Valid canonical source_id (<oldLib>/<session>) accepted; subsequent non-forced sync now pulls Mac's historical transcript!
+        mode.set(false)
+        _ = try await archive.resetFailedMacAudioChunksForRetry(sessionID: session)
+        await uploader.drainUploadQueue()
+        let recordedRemoteSource = try await archive.remoteSourceID(forSession: session)
+        XCTAssertEqual(recordedRemoteSource, canonicalSource)
+        await uploader.syncRemoteTranscriptsFromMac(force: false)
+        let afterTranscript = try await archive.readTranscript(sessionID: session)
+        XCTAssertEqual(afterTranscript.spans.first?.text, "历史记录")
+    }
 }

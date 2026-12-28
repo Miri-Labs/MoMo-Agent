@@ -111,8 +111,8 @@ extension ArchiveStore {
         try blockProjection(sessionID: issue.sessionID)
         let directory = try transcriptDirectory(sessionID: issue.sessionID)
         try ArchiveFilePolicy.prepareDirectory(directory.appendingPathComponent("audio", isDirectory: true))
-        let chunks = try database.rows("SELECT id,relative_path,manifest FROM chunks WHERE session_id=? ORDER BY rowid", [.text(issue.sessionID.uuidString)])
-        for row in chunks {
+        let chunks = try database.rows("SELECT id,relative_path,manifest,is_remote_placeholder FROM chunks WHERE session_id=? ORDER BY rowid", [.text(issue.sessionID.uuidString)])
+        for row in chunks where row.integer(3) == 0 {
             let audio = rootURL.appendingPathComponent(try row.requireString(1))
             try validateRecordingPath(audio)
             if !files.fileExists(atPath: audio.path) {

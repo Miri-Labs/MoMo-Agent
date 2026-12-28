@@ -283,9 +283,9 @@ enum PhoneConnectivityTask {
         defer { grant.finish() }
         do {
             return try await archive.receiveAudioBlock(block)
-        } catch ArchiveReconciliationError.receiverMismatch, ArchiveError.staleSource {
-            throw AudioBlockTransferError.rejected
-        } catch ArchiveError.sessionDeleted {
+        } catch ArchiveReconciliationError.receiverMismatch {
+            throw AudioBlockTransferError.receiverMismatch
+        } catch ArchiveError.staleSource, ArchiveError.sessionDeleted {
             throw AudioBlockTransferError.rejected
         }
     }

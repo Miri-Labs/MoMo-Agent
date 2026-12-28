@@ -145,7 +145,8 @@ enum PhoneComposition {
                     defer { grant.finish() }
                     return await receiver?.inlineControlReply(for: message)
                 },
-                controlScopeID: archive.libraryInstanceID
+                controlScopeID: archive.libraryInstanceID,
+                receiverIdentity: identity
             )
             receiver.attach(live)
             transport = live

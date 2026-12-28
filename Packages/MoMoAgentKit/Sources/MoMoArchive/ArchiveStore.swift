@@ -157,6 +157,28 @@ public actor ArchiveStore {
             let pageSize = try database.rows("PRAGMA page_size").first?.integer(0) ?? 4096
             compactedBytesPendingVacuum = max(1, free * pageSize)
         }
+        // One-time backfill marking pre-existing Mac-restored placeholder rows/sessions explicitly.
+        if try database.rows("SELECT 1 FROM metadata WHERE key='remote_restore_origin_v1' LIMIT 1").isEmpty {
+            try database.transaction {
+                try database.execute("""
+                    UPDATE chunks SET is_remote_placeholder = 1
+                    WHERE retention = 'expired'
+                      AND is_remote_placeholder = 0
+                      AND json_extract(CAST(manifest AS TEXT), '$.sourceBuild') = 'mac-remote-restore'
+                    """)
+                try database.execute("""
+                    UPDATE sessions SET source_device_unbound = 1
+                    WHERE deleted = 0
+                      AND source_kind = 'watch'
+                      AND document_directory IS NULL
+                      AND source_device = ?
+                      AND source_device_unbound = 0
+                      AND NOT EXISTS (SELECT 1 FROM capture_events ce WHERE ce.session_id = sessions.id)
+                      AND NOT EXISTS (SELECT 1 FROM watch_status ws WHERE ws.session_id = sessions.id)
+                    """, [.text(receiverDeviceID.uuidString)])
+                try database.execute("INSERT OR REPLACE INTO metadata(key,value) VALUES('remote_restore_origin_v1','1')")
+            }
+        }
     }
 
     public nonisolated func repairFileProtectionIfNeeded() async {
@@ -329,21 +351,24 @@ public actor ArchiveStore {
         let manifest = envelope.manifest
         guard manifest.representation == .full else { throw ArchiveError.invalidInbox }
         if try sessionIsDeleted(manifest.sessionID) { try removeInbox(item); return .deleted }
-        try validateCaptureEvents(for: manifest)
-        if let existing = try database.rows("SELECT audio_hash,manifest_hash,relative_path,retention,session_id,manifest FROM chunks WHERE id=?", [.text(manifest.chunkID.uuidString)]).first {
-            guard existing.string(0) == manifest.audioSHA256, existing.string(1) == envelope.manifestSHA256,
-                  existing.string(4) == manifest.sessionID.uuidString, existing.data(5) == envelope.manifestData else {
-                throw ArchiveError.conflictingChunk(manifest.chunkID)
-            }
-            if existing.string(3) == "expired" || existing.string(3) == "expiry_pending" { try removeInbox(item); return .expired }
+        try validateCaptureEvents(for: manifest, adoptRestoredSession: false)
+        var replacingRemotePlaceholder: ChunkManifest?
+        switch try inspectExistingChunk(envelope: envelope) {
+        case .absent:
+            break
+        case .remotePlaceholder(let oldPlaceholder):
+            replacingRemotePlaceholder = oldPlaceholder
+        case .conflict:
+            throw ArchiveError.conflictingChunk(manifest.chunkID)
+        case .identical(let retention, let relativePath):
+            if retention == "expired" || retention == "expiry_pending" { try removeInbox(item); return .expired }
             if let path = try database.rows("SELECT document_directory FROM sessions WHERE id=?", [.text(manifest.sessionID.uuidString)]).first?.string(0),
                !files.fileExists(atPath: rootURL.appendingPathComponent(path).path) {
                 let inspection = try inspectRecordingFiles(sessionID: manifest.sessionID)
                 if inspection.issue != nil { try blockProjection(sessionID: manifest.sessionID); return .missing }
             }
-            guard let stored = try database.rows("SELECT relative_path FROM chunks WHERE id=?", [.text(manifest.chunkID.uuidString)]).first else { throw ArchiveError.invalidInbox }
-            let audio = rootURL.appendingPathComponent(try stored.requireString(0))
-            var restored = existing.string(3) != "present"
+            let audio = rootURL.appendingPathComponent(relativePath)
+            var restored = retention != "present"
             if try !validStoredAudio(audio, envelope: envelope) {
                 try database.execute("UPDATE chunks SET retention='missing_unexpected' WHERE id=?", [.text(manifest.chunkID.uuidString)])
                 guard try restoreMissingAudio(from: item, envelope: envelope, target: audio) else { return .missing }
@@ -402,7 +427,7 @@ public actor ArchiveStore {
         let sealedAtSeconds = manifest.sealedAt.timeIntervalSince1970
         try database.transaction {
             if try sessionIsDeleted(manifest.sessionID) { throw ArchiveError.sessionDeleted(manifest.sessionID) }
-            try validateCaptureEvents(for: manifest)
+            try validateCaptureEvents(for: manifest, adoptRestoredSession: true)
             try database.execute("INSERT OR IGNORE INTO sessions(id,source_device,recorded_at,source_kind,document_directory) VALUES(?,?,?,?,?)", [
                 .text(manifest.sessionID.uuidString), .text(manifest.sourceDeviceID.uuidString),
                 .double(wallClockSeconds), .text(manifest.sourceKind.rawValue), .text(directory)
@@ -424,8 +449,8 @@ public actor ArchiveStore {
                     ])
             }
             let overlapping = try database.rows("""
-                SELECT 1 FROM chunks WHERE epoch_id=? AND start_frame < ? AND end_frame > ? LIMIT 1
-                """, [.text(manifest.epochID.uuidString), .integer(manifest.frames.end), .integer(manifest.frames.start)])
+                SELECT 1 FROM chunks WHERE epoch_id=? AND id!=? AND start_frame < ? AND end_frame > ? LIMIT 1
+                """, [.text(manifest.epochID.uuidString), .text(manifest.chunkID.uuidString), .integer(manifest.frames.end), .integer(manifest.frames.start)])
             guard overlapping.isEmpty else {
                 throw ArchiveError.conflictingChunk(manifest.chunkID)
             }
@@ -434,8 +459,17 @@ public actor ArchiveStore {
             try database.execute("""
                 INSERT INTO chunks(
                   id,session_id,epoch_id,manifest,manifest_hash,audio_hash,relative_path,
-                  start_frame,end_frame,byte_count,sealed_at,wall_clock_anchor,timezone_offset,timebase_hz,speech_priority
-                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                  start_frame,end_frame,byte_count,retention,is_remote_placeholder,
+                  sealed_at,wall_clock_anchor,timezone_offset,timebase_hz,speech_priority
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,'present',0,?,?,?,?,?)
+                ON CONFLICT(id) DO UPDATE SET
+                  epoch_id=excluded.epoch_id, manifest=excluded.manifest, manifest_hash=excluded.manifest_hash,
+                  audio_hash=excluded.audio_hash, relative_path=excluded.relative_path,
+                  start_frame=excluded.start_frame, end_frame=excluded.end_frame, byte_count=excluded.byte_count,
+                  retention='present', is_remote_placeholder=0,
+                  sealed_at=excluded.sealed_at, wall_clock_anchor=excluded.wall_clock_anchor,
+                  timezone_offset=excluded.timezone_offset, timebase_hz=excluded.timebase_hz,
+                  speech_priority=excluded.speech_priority
                 """, [
                     .text(manifest.chunkID.uuidString), .text(manifest.sessionID.uuidString), .text(manifest.epochID.uuidString),
                     .blob(envelope.manifestData), .text(envelope.manifestSHA256), .text(manifest.audioSHA256), .text(relative),
@@ -443,6 +477,37 @@ public actor ArchiveStore {
                     .double(sealedAtSeconds), .double(wallClockSeconds),
                     .integer(Int64(manifest.timezoneOffset)), .double(manifest.timebaseHz), .integer(speechPriority)
                 ])
+            var shouldEnqueueTranscription = true
+            if let oldPlaceholder = replacingRemotePlaceholder {
+                if oldPlaceholder.epochID != manifest.epochID {
+                    let oldEpoch = SQLValue.text(oldPlaceholder.epochID.uuidString)
+                    // Recomputes min/max for remaining placeholders, or renders the emptied synthetic epoch inert
+                    // without deleting the row (preserving any FK-referenced speaker_feedback_anchors).
+                    try database.execute("""
+                        UPDATE epochs SET
+                          min_chunk_rowid = (SELECT rowid FROM chunks WHERE epoch_id=? ORDER BY start_frame ASC, rowid ASC LIMIT 1),
+                          max_received_end_frame = COALESCE((SELECT MAX(end_frame) FROM chunks WHERE epoch_id=?), 0),
+                          wall_clock_anchor = CASE WHEN EXISTS(SELECT 1 FROM chunks WHERE epoch_id=?) THEN wall_clock_anchor ELSE NULL END
+                        WHERE id=?
+                        """, [oldEpoch, oldEpoch, oldEpoch, oldEpoch])
+                }
+                try remapTranscriptSpansForUpgradedChunk(sessionID: manifest.sessionID, oldManifest: oldPlaceholder, newManifest: manifest)
+                let alreadyPlayableOnMac = !(try database.rows(
+                    "SELECT 1 FROM mac_audio_uploads WHERE chunk_id=? AND upload_state='uploaded' AND COALESCE(remote_sha256,'')<>'' LIMIT 1",
+                    [.text(manifest.chunkID.uuidString)]
+                ).isEmpty)
+                if !alreadyPlayableOnMac {
+                    try database.execute("DELETE FROM mac_audio_uploads WHERE chunk_id=?", [.text(manifest.chunkID.uuidString)])
+                }
+                shouldEnqueueTranscription = !alreadyPlayableOnMac
+                try database.execute("DELETE FROM receipt_outbox WHERE chunk_id=?", [.text(manifest.chunkID.uuidString)])
+            }
+            if shouldEnqueueTranscription {
+                try database.execute("INSERT OR REPLACE INTO transcription_jobs(id,chunk_id,generation) VALUES(?,?,?)",
+                                     [.text(manifest.chunkID.uuidString), .text(manifest.chunkID.uuidString), .integer(generation)])
+            }
+            try database.execute("INSERT INTO receipt_outbox(id,chunk_id,payload) VALUES(?,?,?)",
+                                 [.text(receipt.receiptID.uuidString), .text(manifest.chunkID.uuidString), .blob(try WireJSON.encode(receipt))])
             try database.execute("""
                 UPDATE epochs SET
                   min_chunk_rowid = COALESCE(min_chunk_rowid, (SELECT MIN(rowid) FROM chunks WHERE epoch_id=?)),
@@ -451,15 +516,18 @@ public actor ArchiveStore {
                   timezone_offset = COALESCE(timezone_offset, ?)
                 WHERE id=?
                 """, [
-                    .text(manifest.epochID.uuidString), .integer(manifest.frames.end),
-                    .double(wallClockSeconds), .integer(Int64(manifest.timezoneOffset)),
+                    .text(manifest.epochID.uuidString),
+                    .integer(manifest.frames.end), .double(wallClockSeconds), .integer(Int64(manifest.timezoneOffset)),
                     .text(manifest.epochID.uuidString)
                 ])
             try database.execute("INSERT INTO metadata(key,value) VALUES(?, '1') ON CONFLICT(key) DO UPDATE SET value='1'", [.text("recording_projection_pending/" + manifest.sessionID.uuidString)])
-            try database.execute("INSERT INTO transcription_jobs(id,chunk_id,generation) VALUES(?,?,?)", [.text(manifest.chunkID.uuidString), .text(manifest.chunkID.uuidString), .integer(generation)])
             try database.execute("UPDATE analysis_epochs SET has_pending=1 WHERE epoch_id=?", [.text(manifest.epochID.uuidString)])
-            try database.execute("INSERT INTO receipt_outbox(id,chunk_id,payload) VALUES(?,?,?)", [.text(receipt.receiptID.uuidString), .text(manifest.chunkID.uuidString), .blob(try WireJSON.encode(receipt))])
             try recordReceiveCommit(chunkID: manifest.chunkID)
+        }
+        if replacingRemotePlaceholder != nil {
+            chunkOrderCache.removeValue(forKey: manifest.sessionID)
+            chunkOrderRecency.removeAll { $0 == manifest.sessionID }
+            verifiedRecordingFilesCache.removeValue(forKey: manifest.sessionID)
         }
         verifiedManifestProjectionStamps.removeValue(forKey: manifest.sessionID)
         refreshVerifiedRecordingFilesAfterChunkCommit(sessionID: manifest.sessionID)

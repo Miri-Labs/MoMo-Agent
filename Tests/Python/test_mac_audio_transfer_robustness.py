@@ -1092,6 +1092,83 @@ class MacAudioTransferRobustnessTests(unittest.TestCase):
         res_replay = self.store.sync_source(replay_payload)
         self.assertEqual(res_replay["source_id"], source_id)
 
+    def test_reinstalled_iphone_canonical_session_source_dedup_and_split_db_healing(self):
+        """Mac anchors recordings canonically on session_id across iPhone reinstalls and heals pre-existing split DBs."""
+        old_lib, new_lib, sess_id = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
+        old_dev, new_dev = str(uuid.uuid4()), str(uuid.uuid4())
+        c0, c1, c2 = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
+        w0, w1, w2 = _fake_wav(b"OLD_CHUNK_"), _fake_wav(b"NEW_CHUNK_"), _fake_wav(b"BAT_CHUNK_")
+        now = time.time()
+        canonical = f"{old_lib}/{sess_id}"
+
+        def meta(cid, lib, sid, dev, seq, dt, wav):
+            return {
+                "chunk_id": cid, "library_id": lib, "session_id": sid, "device_id": dev,
+                "chunk_seq": seq, "recorded_at": now - dt, "duration_sec": 15.0,
+                "codec": "wav", "sha256": hashlib.sha256(wav).hexdigest(),
+            }
+
+        self.assertEqual(self.pipeline.ingest_audio_chunk(meta=meta(c0, old_lib, sess_id, old_dev, 0, 120, w0), audio_bytes=w0)["source_id"], canonical)
+        dup = self.pipeline.ingest_audio_chunk(meta=meta(c0, new_lib, sess_id, new_dev, 0, 120, w0), audio_bytes=w0)
+        self.assertTrue(dup["accepted"] and dup["deduplicated"] and dup["source_id"] == canonical)
+        cont = self.pipeline.ingest_audio_chunk(meta=meta(c1, new_lib, sess_id, new_dev, 1, 60, w1), audio_bytes=w1)
+        self.assertTrue(cont["accepted"] and not cont["deduplicated"] and cont["source_id"] == canonical)
+        batch = self.pipeline.ingest_audio_chunks_batch([
+            (meta(c0, new_lib, sess_id, new_dev, 0, 120, w0), w0),
+            (meta(c2, new_lib, sess_id, new_dev, 2, 30, w2), w2),
+        ])["results"]
+        self.assertEqual([r["source_id"] for r in batch], [canonical, canonical])
+        self.assertEqual([r["id"] for r in self.store.db.execute("SELECT id FROM sources WHERE id LIKE ?", (f"%/{sess_id}",)).fetchall()], [canonical])
+
+        # Pre-existing split-source DB: older created_at (even with larger UUID!) deterministically wins canonical routing,
+        # and deduplicating chunks from either library succeeds without HTTP 400.
+        split_s = str(uuid.uuid4())
+        lib_a, lib_b, lib_c = "99999999-9999-4999-8999-999999999999", "11111111-1111-4111-8111-111111111111", str(uuid.uuid4())
+        ca, cb, cc = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
+        wa, wb, wc = _fake_wav(b"SPLIT_A___"), _fake_wav(b"SPLIT_B___"), _fake_wav(b"SPLIT_C___")
+        self.pipeline.ingest_audio_chunk(meta=meta(ca, lib_a, split_s, old_dev, 0, 90, wa), audio_bytes=wa)
+        self.pipeline.ingest_audio_chunk(meta=meta(cb, lib_b, split_s, new_dev, 1, 75, wb), audio_bytes=wb)
+        with self.store.write():
+            self.store.db.execute("UPDATE audio_chunks SET created_at=1000.0 WHERE chunk_id=?", (ca,))
+            self.store.db.execute(
+                "UPDATE audio_chunks SET library_id=?, source_id=?, created_at=2000.0 WHERE chunk_id=?",
+                (lib_b, f"{lib_b}/{split_s}", cb),
+            )
+        dedup_b = self.pipeline.ingest_audio_chunk(meta=meta(cb, lib_c, split_s, new_dev, 1, 75, wb), audio_bytes=wb)
+        self.assertTrue(dedup_b["accepted"] and dedup_b["deduplicated"] and dedup_b["source_id"] == f"{lib_b}/{split_s}")
+        new_c = self.pipeline.ingest_audio_chunk(meta=meta(cc, lib_c, split_s, new_dev, 2, 60, wc), audio_bytes=wc)
+        self.assertEqual(new_c["source_id"], f"{lib_a}/{split_s}", "Must route canonically to oldest created_at source, not smallest UUID")
+
+        # Retention-pruned fallback: when audio_chunks is empty for a session but `sources` still exists, preserve canonical source_id.
+        pruned_s = str(uuid.uuid4())
+        pruned_old_lib, pruned_new_lib = str(uuid.uuid4()), str(uuid.uuid4())
+        cp = str(uuid.uuid4())
+        wp = _fake_wav(b"PRUNED_FB_")
+        self.store.sync_source({
+            "library_id": pruned_old_lib, "session_id": pruned_s, "device_id": old_dev,
+            "generation": 1, "version": 1, "deleted": False, "recorded_at": now - 500, "end_at": now - 400,
+            "text_sha256": hashlib.sha256(b"hi").hexdigest(),
+            "spans": [{"id": str(uuid.uuid4()), "recorded_at": now - 500, "end_at": now - 490, "text": "hi", "speaker": "我", "is_owner": True}],
+        })
+        pruned_res = self.pipeline.ingest_audio_chunk(meta=meta(cp, pruned_new_lib, pruned_s, new_dev, 0, 50, wp), audio_bytes=wp)
+        self.assertEqual(pruned_res["source_id"], f"{pruned_old_lib}/{pruned_s}")
+
+        # Negative controls: cross-session chunk_id collision and tampered audio payload strictly rejected.
+        with self.assertRaisesRegex(ValueError, "another source"):
+            self.pipeline.ingest_audio_chunk(meta=meta(c0, new_lib, str(uuid.uuid4()), new_dev, 0, 120, w0), audio_bytes=w0)
+        tampered = _fake_wav(b"TAMPERED__")
+        with self.assertRaisesRegex(ValueError, "Conflicting audio payload"):
+            self.pipeline.ingest_audio_chunk(meta=meta(c0, new_lib, sess_id, new_dev, 0, 120, tampered), audio_bytes=tampered)
+
+        plan = [
+            r[3] for r in self.store.db.execute(
+                "EXPLAIN QUERY PLAN SELECT library_id, source_id FROM audio_chunks WHERE session_id=? ORDER BY created_at ASC LIMIT 1",
+                (sess_id,),
+            ).fetchall()
+        ]
+        self.assertTrue(any("USING COVERING INDEX idx_audio_chunks_session_created" in line for line in plan), f"Got plan: {plan}")
+        self.assertFalse(any("USE TEMP B-TREE" in line for line in plan), f"Unexpected temp B-tree: {plan}")
+
 
 if __name__ == "__main__":
     unittest.main()

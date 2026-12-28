@@ -490,18 +490,9 @@ final class WatchCaptureReliabilityTests: XCTestCase {
     }
 
     func testWatchSynchronizationStateReflectsUnboundReceiverAndStalledBLEQueueHonestly() {
-        // Pending receiver confirmation always takes precedence.
-        XCTAssertEqual(WatchSynchronizationState.resolve(
-            hasPendingReceiver: true, linkActivated: true, peerAvailable: true,
-            hasBoundReceiver: false, pendingChunkCount: 10, queuedFileCount: 4,
-            hasActiveDirectTransfer: false, hasStalledBackgroundFiles: true,
-            hasSyncFailureOrRetryableTransport: false, hasAudioBatchRetryDelay: false,
-            hasActionableAudio: true
-        ), .receiverConfirmation)
-
         // Unbound Watch with pending chunks surfaces waiting for iPhone library link rather than caughtUp/retained.
         XCTAssertEqual(WatchSynchronizationState.resolve(
-            hasPendingReceiver: false, linkActivated: true, peerAvailable: true,
+            linkActivated: true, peerAvailable: true,
             hasBoundReceiver: false, pendingChunkCount: 12, queuedFileCount: 0,
             hasActiveDirectTransfer: false, hasStalledBackgroundFiles: false,
             hasSyncFailureOrRetryableTransport: false, hasAudioBatchRetryDelay: false,
@@ -510,7 +501,7 @@ final class WatchCaptureReliabilityTests: XCTestCase {
 
         // Fresh unbound Watch with no pending chunks remains caughtUp.
         XCTAssertEqual(WatchSynchronizationState.resolve(
-            hasPendingReceiver: false, linkActivated: true, peerAvailable: true,
+            linkActivated: true, peerAvailable: true,
             hasBoundReceiver: false, pendingChunkCount: 0, queuedFileCount: 0,
             hasActiveDirectTransfer: false, hasStalledBackgroundFiles: false,
             hasSyncFailureOrRetryableTransport: false, hasAudioBatchRetryDelay: false,
@@ -519,7 +510,7 @@ final class WatchCaptureReliabilityTests: XCTestCase {
 
         // Active BLE queue without long stall reports transferring.
         XCTAssertEqual(WatchSynchronizationState.resolve(
-            hasPendingReceiver: false, linkActivated: true, peerAvailable: true,
+            linkActivated: true, peerAvailable: true,
             hasBoundReceiver: true, pendingChunkCount: 12, queuedFileCount: 4,
             hasActiveDirectTransfer: false, hasStalledBackgroundFiles: false,
             hasSyncFailureOrRetryableTransport: false, hasAudioBatchRetryDelay: false,
@@ -528,7 +519,7 @@ final class WatchCaptureReliabilityTests: XCTestCase {
 
         // Long-stalled BLE queue with no direct transfer honestly reports waitingForTransfer.
         XCTAssertEqual(WatchSynchronizationState.resolve(
-            hasPendingReceiver: false, linkActivated: true, peerAvailable: true,
+            linkActivated: true, peerAvailable: true,
             hasBoundReceiver: true, pendingChunkCount: 196, queuedFileCount: 5,
             hasActiveDirectTransfer: false, hasStalledBackgroundFiles: true,
             hasSyncFailureOrRetryableTransport: false, hasAudioBatchRetryDelay: false,
@@ -537,7 +528,7 @@ final class WatchCaptureReliabilityTests: XCTestCase {
 
         // Active local Wi-Fi or AudioBlock transfer overrides stalled BLE queue to report transferring.
         XCTAssertEqual(WatchSynchronizationState.resolve(
-            hasPendingReceiver: false, linkActivated: true, peerAvailable: true,
+            linkActivated: true, peerAvailable: true,
             hasBoundReceiver: true, pendingChunkCount: 196, queuedFileCount: 6,
             hasActiveDirectTransfer: true, hasStalledBackgroundFiles: true,
             hasSyncFailureOrRetryableTransport: false, hasAudioBatchRetryDelay: false,
@@ -1320,6 +1311,113 @@ final class WatchCaptureReliabilityTests: XCTestCase {
         try await pauseTask.value
         let intentAfterPauseReturns = try await fixture.store.intent(sessionID: sessionID)
         XCTAssertEqual(intentAfterPauseReturns, .stopped)
+    }
+
+    func testReinstalledPhoneStatusAndReceiptAutoRotateWithoutDeadlockOrPingPong() async throws {
+        continueAfterFailure = false
+        let fixture = try await makeFixture()
+        let runtime = fixture.runtime
+        let oldPhoneID = UUID(), oldLibraryID = UUID(), newPhoneID = UUID(), newLibraryID = UUID()
+        try await fixture.store.bindReceiver(deviceID: oldPhoneID, libraryInstanceID: oldLibraryID)
+
+        let endpoint = try LocalSyncEndpoint(baseURLs: ["http://192.168.1.50:54321"], bearerToken: String(repeating: "a", count: 64))
+        let newPhoneSnapshot = try StatusSnapshot(
+            sourceDeviceID: newPhoneID, sourceBuild: "194", sourceStoreInstanceID: newLibraryID, revision: 1, sampledAt: Date(),
+            payload: .phone(PhoneArchiveStatus(libraryInstanceID: newLibraryID, recordingCount: 25, pendingAnalysisCount: 0,
+                                               pendingReceiptCount: 0, audioBlockVersion: AudioBlock.version,
+                                               binaryAudioBlocks: true, localSync: endpoint))
+        )
+
+        // 1. Cached restored context must NOT rotate receiver binding (negative control).
+        await runtime.handleLinkEvent(.statusReceived(newPhoneSnapshot, origin: .restoredApplicationContext))
+        let stillOld = try await fixture.store.boundReceiver()
+        XCTAssertEqual(stillOld?.libraryInstanceID, oldLibraryID)
+
+        // 2. Live status from reinstalled iPhone auto-rotates with ZERO manual taps and exposes LocalSyncEndpoint immediately.
+        await runtime.handleLinkEvent(.statusReceived(newPhoneSnapshot, origin: .applicationContextCallback))
+        let rotated = try await fixture.store.boundReceiver()
+        XCTAssertEqual(rotated?.deviceID, newPhoneID)
+        XCTAssertEqual(rotated?.libraryInstanceID, newLibraryID)
+        if case .phone(let status) = runtime.phoneStatus?.payload {
+            XCTAssertEqual(status.libraryInstanceID, newLibraryID)
+            XCTAssertEqual(status.localSync, endpoint)
+        } else {
+            XCTFail("Expected phoneStatus with LocalSyncEndpoint immediately after auto-rotation")
+        }
+
+        // 3. Delayed live status (even with conflicting revision!) from retired oldLibraryID must be ignored cleanly (no ping-pong or cache error).
+        let staleOldSnapshot = try StatusSnapshot(
+            sourceDeviceID: oldPhoneID, sourceBuild: "193", sourceStoreInstanceID: oldLibraryID, revision: 2, sampledAt: Date(),
+            payload: .phone(PhoneArchiveStatus(libraryInstanceID: oldLibraryID, recordingCount: 1, pendingAnalysisCount: 0, pendingReceiptCount: 0))
+        )
+        let conflictingOldSnapshot = try StatusSnapshot(
+            sourceDeviceID: oldPhoneID, sourceBuild: "193", sourceStoreInstanceID: oldLibraryID, revision: 2, sampledAt: Date().addingTimeInterval(5),
+            payload: .phone(PhoneArchiveStatus(libraryInstanceID: oldLibraryID, recordingCount: 99, pendingAnalysisCount: 0, pendingReceiptCount: 0))
+        )
+        await runtime.handleLinkEvent(.statusReceived(staleOldSnapshot, origin: .applicationContextCallback))
+        await runtime.handleLinkEvent(.statusReceived(conflictingOldSnapshot, origin: .applicationContextCallback))
+        let stillNew = try await fixture.store.boundReceiver()
+        XCTAssertEqual(stillNew?.libraryInstanceID, newLibraryID)
+        XCTAssertNil(runtime.syncFailure)
+
+        // 4. Receipt auto-rotation validates chunk hashes before rotating, applies the valid receipt in-place, and retains unconfirmed audio.
+        let secondFixture = try await makeFixture()
+        try await secondFixture.store.bindReceiver(deviceID: oldPhoneID, libraryInstanceID: oldLibraryID)
+        try await secondFixture.runtime.start()
+        try await waitForSamples(secondFixture.runtime, store: secondFixture.store)
+        try await secondFixture.runtime.stop()
+        let initialChunks = try await secondFixture.store.pendingChunks()
+        let chunkA = try XCTUnwrap(initialChunks.first)
+        var writerB = try PCM16SegmentWriter(
+            directory: secondFixture.rootURL.appendingPathComponent("second-chunk"),
+            sessionID: chunkA.envelope.manifest.sessionID,
+            epochID: UUID(),
+            sourceDeviceID: chunkA.envelope.manifest.sourceDeviceID,
+            sourceBuild: "194",
+            sourceKind: .watch,
+            targetFrames: 160,
+            wallClockAnchor: Date().addingTimeInterval(2),
+            timezoneOffset: 0
+        )
+        let segB = try XCTUnwrap(writerB.append(Array(repeating: 2, count: 160)).first)
+        let chunkB = try await secondFixture.store.sealChunk(audioAt: segB.audioURL, envelope: segB.envelope)
+        let controls = try ControlInbox(directory: secondFixture.rootURL.appendingPathComponent("ControlInbox", isDirectory: true))
+
+        // 4a. Hash-mismatched receipt from newLibraryID MUST NOT rotate receiver binding.
+        let bogusReceipt = try Receipt(
+            receiverDeviceID: newPhoneID, libraryInstanceID: newLibraryID,
+            chunkID: chunkA.envelope.manifest.chunkID,
+            audioSHA256: String(repeating: "0", count: 64),
+            manifestSHA256: chunkA.envelope.manifestSHA256
+        )
+        try controls.preserve(.receipt(bogusReceipt))
+        await secondFixture.runtime.handleLinkEvent(.controlPreserved)
+        try await Task.sleep(for: .milliseconds(150))
+        let stillOldAfterBogus = try await secondFixture.store.boundReceiver()
+        XCTAssertEqual(stillOldAfterBogus?.libraryInstanceID, oldLibraryID, "Hash-mismatched receipt must never rotate Watch receiver")
+
+        // 4b. Valid receipt for chunkA from newLibraryID rotates Watch, applies chunkA immediately in-place, and retains chunkB.
+        let validReceiptA = try Receipt(
+            receiverDeviceID: newPhoneID, libraryInstanceID: newLibraryID,
+            chunkID: chunkA.envelope.manifest.chunkID,
+            audioSHA256: chunkA.envelope.manifest.audioSHA256,
+            manifestSHA256: chunkA.envelope.manifestSHA256
+        )
+        try controls.preserve(try ControlMessage.packReceipts([validReceiptA]))
+        await secondFixture.runtime.handleLinkEvent(.controlPreserved)
+        let deadline = ContinuousClock.now + .seconds(3)
+        while (try await secondFixture.store.boundReceiver())?.libraryInstanceID != newLibraryID, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        let secondBound = try await secondFixture.store.boundReceiver()
+        XCTAssertEqual(secondBound?.libraryInstanceID, newLibraryID)
+        let appliedReceipts = try await secondFixture.store.pendingReceiptApplications()
+        XCTAssertEqual(appliedReceipts.map(\.receipt.chunkID), [chunkA.envelope.manifest.chunkID],
+                       "Valid receipt that triggered rotation must be applied in-place, not dropped when inbox deletes the control")
+        let remainingPending = try await secondFixture.store.pendingChunks()
+        XCTAssertTrue(remainingPending.contains(where: { $0.envelope.manifest.chunkID == chunkB.envelope.manifest.chunkID }),
+                      "Auto-rotation must retain all unconfirmed Watch audio.")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: chunkB.audioURL.path))
     }
 
     private func attach(_ name: String, fields: [String: Any]) {

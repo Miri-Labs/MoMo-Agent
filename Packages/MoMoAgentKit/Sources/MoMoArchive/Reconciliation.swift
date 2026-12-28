@@ -78,8 +78,14 @@ extension ArchiveStore {
         if let previous, previous.string(0) != requestHash {
             throw ArchiveReconciliationError.conflictingRequest(request.messageID)
         }
-        let results = try request.items.map { item in
-            try ReconcileResult(chunkID: item.chunkID, state: reconcileState(item, sourceDeviceID: request.sourceDeviceID))
+        var adoptedSessionIDs: Set<UUID> = []
+        let results = try request.items.map { item -> ReconcileResult in
+            let ownership = try validateSessionOwnership(sessionID: item.sessionID, sourceDeviceID: request.sourceDeviceID)
+            let state = ownership == .mismatch ? .conflict : try reconcileState(item, sourceDeviceID: request.sourceDeviceID)
+            if state != .conflict, ownership == .unboundRemoteRestore {
+                adoptedSessionIDs.insert(item.sessionID)
+            }
+            return try ReconcileResult(chunkID: item.chunkID, state: state)
         }
         let response: ReconcileResponse
         if let previous {
@@ -90,6 +96,9 @@ extension ArchiveStore {
         let requestData = try WireJSON.encode(request), responseData = try WireJSON.encode(response)
         // Hashing happens before this short transaction; no file or SQLite cursor crosses an await.
         try database.transaction {
+            for sid in adoptedSessionIDs {
+                try validateSessionOwnership(sessionID: sid, sourceDeviceID: request.sourceDeviceID, adoptIfUnbound: true)
+            }
             try database.execute("INSERT INTO reconcile_requests(id,source_device,request_hash,request,response,response_id,pending) VALUES(?,?,?,?,?,?,1) ON CONFLICT(id) DO UPDATE SET response=excluded.response,response_id=excluded.response_id,pending=1", [
                 .text(request.messageID.uuidString), .text(request.sourceDeviceID.uuidString), .text(requestHash),
                 .blob(requestData), .blob(responseData), .text(response.messageID.uuidString)
@@ -113,15 +122,20 @@ extension ArchiveStore {
     }
 
     private func reconcileState(_ item: ReconcileChunkIdentity, sourceDeviceID: UUID) throws -> ReconcileItemState {
-        let session = try database.rows("SELECT source_device,deleted FROM sessions WHERE id=?", [.text(item.sessionID.uuidString)]).first
-        if let session, session.string(0) != sourceDeviceID.uuidString { return .conflict }
-        var chunk = try database.rows("SELECT session_id,manifest,manifest_hash,audio_hash,relative_path,retention FROM chunks WHERE id=?", [.text(item.chunkID.uuidString)]).first
-        if chunk == nil, session?.integer(1) != 1,
+        let sessionDeleted = try sessionIsDeleted(item.sessionID)
+        var chunk = try database.rows("SELECT session_id,manifest,manifest_hash,audio_hash,relative_path,retention,is_remote_placeholder FROM chunks WHERE id=?", [.text(item.chunkID.uuidString)]).first
+        let isPlaceholder = chunk?.integer(6) == 1 && chunk?.string(0) == item.sessionID.uuidString
+        if (chunk == nil || isPlaceholder), !sessionDeleted,
            let pending = inbox.pendingItem(chunkID: item.chunkID) ?? inbox.pendingItem(manifestSHA256: item.manifestSHA256) {
             _ = try? commitReceivedChunk(pending)
-            chunk = try database.rows("SELECT session_id,manifest,manifest_hash,audio_hash,relative_path,retention FROM chunks WHERE id=?", [.text(item.chunkID.uuidString)]).first
+            chunk = try database.rows("SELECT session_id,manifest,manifest_hash,audio_hash,relative_path,retention,is_remote_placeholder FROM chunks WHERE id=?", [.text(item.chunkID.uuidString)]).first
         }
         if let chunk {
+            if chunk.integer(6) == 1, chunk.string(0) == item.sessionID.uuidString {
+                if sessionDeleted { return try reconciliationDeletion(sessionID: item.sessionID) }
+                // Remote Mac placeholder has no Watch receipt yet; invite Watch to deliver its original chunk.
+                return .unknown
+            }
             guard chunk.string(0) == item.sessionID.uuidString,
                   chunk.string(2) == item.manifestSHA256, chunk.string(3) == item.audioSHA256 else { return .conflict }
             let envelope = try ManifestEnvelope(manifestData: chunk.requireData(1), manifestSHA256: chunk.requireString(2))
@@ -129,7 +143,7 @@ extension ArchiveStore {
                   envelope.manifest.sessionID == item.sessionID,
                   envelope.manifest.chunkID == item.chunkID,
                   envelope.manifest.representation == item.representation else { return .conflict }
-            if session?.integer(1) == 1 { return try reconciliationDeletion(sessionID: item.sessionID) }
+            if sessionDeleted { return try reconciliationDeletion(sessionID: item.sessionID) }
             switch try chunk.requireString(5) {
             case "expired", "expiry_pending": return .expired
             case "missing_unexpected": return .missing
@@ -147,7 +161,7 @@ extension ArchiveStore {
             default: throw ArchiveError.database(11)
             }
         }
-        if session?.integer(1) == 1 { return try reconciliationDeletion(sessionID: item.sessionID) }
+        if sessionDeleted { return try reconciliationDeletion(sessionID: item.sessionID) }
         // Control events can establish ownership before the first audio file arrives.
         let sources = try database.rows("SELECT DISTINCT source_device FROM capture_events WHERE session_id=?", [.text(item.sessionID.uuidString)])
         guard sources.allSatisfy({ $0.string(0) == sourceDeviceID.uuidString }) else { return .conflict }
