@@ -683,6 +683,103 @@ class DataMigrationTests(unittest.TestCase):
             self.assertTrue((dst / "context/audio/clip1.m4a").is_file())
             self.assertFalse((dst / "models").exists())
 
+    def test_import_clears_machine_local_agy_session_meta_and_preserves_bridge_state(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = _make_sample_agent_dir(root / "mig_src")
+            bridge_db = src / "superagent/bridge.sqlite"
+            con = sqlite3.connect(str(bridge_db))
+            try:
+                con.execute("PRAGMA journal_mode=WAL")
+                con.execute("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)")
+                con.execute("CREATE TABLE chat_runs(run_id TEXT PRIMARY KEY, status TEXT)")
+                con.executemany(
+                    "INSERT INTO meta(key, value) VALUES(?, ?)",
+                    [
+                        ("agy_chat_session_id", "52a2df36-b186-4039-808c-ef925aa80961"),
+                        ("agy_chat_turns", "16"),
+                        ("agy_chat_prompt_hash", "298cb5f4f2317cb9"),
+                        ("agy_chat_sessions_json", '{"work-1":"58875441-3305-4722-addb-869125bcdbc2"}'),
+                        ("agy_proactive_session_id", "174f0fad-f046-4ebc-8543-573cb15a5604"),
+                        ("agy_proactive_turns", "7"),
+                        ("agy_proactive_prompt_hash", "62fff689302c02fe"),
+                        # Portable state that MUST survive migration.
+                        ("chat_mode", "creator"),
+                        ("agy_chat_last_seen_seq", "2489"),
+                        ("agy_trigger_cursor", "10792"),
+                        ("external_trigger_cursor", "10792"),
+                        ("agy_trigger_initialized", "1"),
+                        ("proactive_baseline", "1"),
+                    ],
+                )
+                con.execute("INSERT INTO chat_runs(run_id, status) VALUES('run_1', 'completed')")
+                con.commit()
+            finally:
+                con.close()
+
+            archive = root / "with-bridge.momobackup"
+            data_migration.export_backup(src, archive)
+            dst = root / "mig_dst/Agent"
+            res = data_migration.import_backup(dst, archive)
+            self.assertEqual(res["status"], "imported")
+
+            # Imported bridge.sqlite clears all machine-local AGY session pointers without leaving WAL sidecars.
+            dst_bridge = dst / "superagent/bridge.sqlite"
+            self.assertTrue(dst_bridge.is_file())
+            self.assertFalse((dst / "superagent/bridge.sqlite-wal").exists())
+            self.assertFalse((dst / "superagent/bridge.sqlite-shm").exists())
+
+            dst_con = sqlite3.connect(f"{dst_bridge.resolve().as_uri()}?mode=ro&immutable=1", uri=True)
+            try:
+                meta_map = dict(dst_con.execute("SELECT key, value FROM meta").fetchall())
+                runs = dst_con.execute("SELECT run_id, status FROM chat_runs").fetchall()
+            finally:
+                dst_con.close()
+
+            for key in data_migration.EPHEMERAL_BRIDGE_META_KEYS:
+                self.assertNotIn(key, meta_map, f"Machine-local key must be cleared on import: {key}")
+            self.assertEqual(meta_map["chat_mode"], "creator")
+            self.assertEqual(meta_map["agy_chat_last_seen_seq"], "2489")
+            self.assertEqual(meta_map["agy_trigger_cursor"], "10792")
+            self.assertEqual(meta_map["external_trigger_cursor"], "10792")
+            self.assertEqual(meta_map["agy_trigger_initialized"], "1")
+            self.assertEqual(meta_map["proactive_baseline"], "1")
+            self.assertEqual(runs, [("run_1", "completed")])
+
+            # Source bridge.sqlite was not mutated by export/import.
+            src_con = sqlite3.connect(str(bridge_db))
+            try:
+                src_sid = src_con.execute("SELECT value FROM meta WHERE key='agy_chat_session_id'").fetchone()
+            finally:
+                src_con.close()
+            self.assertEqual(src_sid, ("52a2df36-b186-4039-808c-ef925aa80961",))
+
+            # Edge cases: absent, 0-byte, table-less, and read-only (0o400) bridge.sqlite.
+            empty_stage = root / "edge_stage"
+            (empty_stage / "superagent").mkdir(parents=True)
+            edge_db = empty_stage / "superagent/bridge.sqlite"
+            self.assertEqual(data_migration._clear_machine_local_bridge_sessions(empty_stage), 0)
+            edge_db.write_bytes(b"")
+            self.assertEqual(data_migration._clear_machine_local_bridge_sessions(empty_stage), 0)
+            no_meta_con = sqlite3.connect(str(edge_db))
+            try:
+                no_meta_con.execute("CREATE TABLE other(id INT)")
+                no_meta_con.commit()
+            finally:
+                no_meta_con.close()
+            self.assertEqual(data_migration._clear_machine_local_bridge_sessions(empty_stage), 0)
+
+            ro_con = sqlite3.connect(str(edge_db))
+            try:
+                ro_con.execute("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)")
+                ro_con.execute("INSERT INTO meta VALUES('agy_chat_session_id', 'ro-stale')")
+                ro_con.commit()
+            finally:
+                ro_con.close()
+            os.chmod(edge_db, 0o400)
+            self.assertEqual(data_migration._clear_machine_local_bridge_sessions(empty_stage), 1)
+            self.assertEqual(stat.S_IMODE(edge_db.stat().st_mode), 0o600)
+
 
 if __name__ == "__main__":
     unittest.main()

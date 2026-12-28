@@ -251,10 +251,12 @@ def is_transient_acp_error(exc: Exception) -> bool:
 def is_transient_resume_error(exc: Exception) -> bool:
     """Return True when `session/resume` failed due to a process/network/cold-start fault.
 
-    Distinguishes transient transport/boot failures (which should reset the poisoned ACP
-    process and retry resuming the same session ID) from missing/corrupt session errors
-    (e.g. `-32602`/`-32000`/`-32603` with `not found` or `corrupt`), which must fall back
-    to `session/new` so a dead persisted session ID can never brick future turns.
+    Treats transport/process/timeout failures, cold-start `-32000` auth EOFs, and RPC
+    messages matching `_TRANSIENT_RPC_TOKENS` as transient (retry and preserve session ID).
+    Generic `-32603` storage/read/load failures without transient markers return False so
+    the caller falls back to `session/new` immediately; if the ACP server itself is down,
+    `session/new` also fails and is retried by the outer cold-start loop without dropping
+    the persisted session ID.
     """
     if not is_transient_acp_error(exc):
         return False
@@ -264,7 +266,7 @@ def is_transient_resume_error(exc: Exception) -> bool:
         msg = str(exc.rpc_message or "").lower()
         if any(tok in msg for tok in _MISSING_SESSION_TOKENS):
             return False
-        if exc.code in (-32000, -32603):
+        if exc.code == -32000:
             return True
         return any(tok in msg for tok in _TRANSIENT_RPC_TOKENS)
     return False
@@ -842,11 +844,19 @@ class AgyAcpClient:
             "cwd": str((cwd or self._cwd).resolve()),
             "mcpServers": list(mcp_servers),
         }
+        deadline = time.monotonic() + float(timeout)
         try:
             return self._rpc("session/resume", params, timeout=timeout, stop=stop)
         except AcpRpcError as exc:
-            if exc.code == -32601:
-                return self._rpc("session/load", params, timeout=timeout, stop=stop)
+            msg = str(exc.rpc_message or "").lower()
+            if exc.code == -32601 or (exc.code == -32603 and "session/load" in msg):
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    raise AcpTimeoutError(
+                        f"ACP resume_session budget exhausted before session/load ({timeout:.1f}s)",
+                        reason="total_timeout",
+                    ) from exc
+                return self._rpc("session/load", params, timeout=rem, stop=stop)
             raise
 
     def set_model(

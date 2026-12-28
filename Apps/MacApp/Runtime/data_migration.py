@@ -6,6 +6,7 @@ macOS system Python before virtualenv preparation.
 from __future__ import annotations
 
 from collections.abc import Callable
+import contextlib
 from datetime import datetime, timezone
 import errno
 import fcntl
@@ -63,6 +64,20 @@ EXCLUDED_REL_FILES: frozenset[str] = frozenset({
     "superagent/state/momo-runtime.patch.yml",
     "runtime/prepared.json",
 })
+
+# Machine-local AGY CLI session pointers in superagent/bridge.sqlite reference
+# `~/.gemini/antigravity-cli/conversations/<id>.db` on the source Mac, which lives
+# outside the MoMo data directory. Clear them on import so the target Mac opens a
+# fresh session instead of trying to resume an orphaned session ID.
+EPHEMERAL_BRIDGE_META_KEYS: tuple[str, ...] = (
+    "agy_chat_session_id",
+    "agy_chat_turns",
+    "agy_chat_prompt_hash",
+    "agy_chat_sessions_json",
+    "agy_proactive_session_id",
+    "agy_proactive_turns",
+    "agy_proactive_prompt_hash",
+)
 
 # User-authored content roots where generic .lock/.log/.tmp suffixes must never be dropped.
 USER_CONTENT_ROOTS: tuple[str, ...] = ("workspace", "memories", "hermes/memories", "profile/memories")
@@ -827,6 +842,33 @@ def _relocate_config_paths(staged: Path, source_prefixes: list[str], target_data
     return rewritten
 
 
+def _clear_machine_local_bridge_sessions(staged: Path) -> int:
+    """Drop machine-local AGY session pointers from imported superagent/bridge.sqlite."""
+    db_path = staged / "superagent/bridge.sqlite"
+    if not db_path.is_file() or db_path.is_symlink():
+        return 0
+    st = db_path.stat()
+    if st.st_size == 0:
+        return 0
+    if (st.st_mode & 0o200) == 0:
+        os.chmod(db_path, 0o600)
+    placeholders = ",".join("?" for _ in EPHEMERAL_BRIDGE_META_KEYS)
+    try:
+        with contextlib.closing(
+            sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=rw", uri=True, timeout=5.0)
+        ) as con:
+            if con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'").fetchone() is None:
+                return 0
+            with con:
+                cur = con.execute(
+                    f"DELETE FROM meta WHERE key IN ({placeholders})",
+                    EPHEMERAL_BRIDGE_META_KEYS,
+                )
+                return max(0, int(cur.rowcount or 0))
+    except sqlite3.Error:
+        return 0
+
+
 def _acquire_runtime_locks(data_dir: Path) -> list[Any]:
     """Fail fast if live MoMo Agent or Access Server processes still hold locks on data_dir."""
     handles: list[Any] = []
@@ -1117,6 +1159,7 @@ def import_backup(
             [str(manifest.get("source_data_dir") or ""), str(manifest.get("source_data_dir_raw") or "")],
             str(target),
         )
+        _clear_machine_local_bridge_sessions(staged)
         _enforce_private_permissions(staged)
         try:
             read_connection(staged)
