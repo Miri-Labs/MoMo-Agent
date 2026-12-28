@@ -90359,6 +90359,36 @@
       },
       "generatesSymbol": false
     },
+    "已合并到「%@」· 正在后台匹配历史录音": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已合并到「%@」· 正在后台匹配历史录音"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Merged into “%@” · Matching history in background"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「%@」に統合しました · 過去の録音をバックグラウンドで照合中"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "‘%@’에 병합됨 · 백그라운드에서 기록 매칭 중"
+          }
+        }
+      },
+      "generatesSymbol": false
+    },
     "已复制诊断报告": {
       "extractionState": "manual",
       "generatesSymbol": false,
@@ -90688,6 +90718,36 @@
       },
       "generatesSymbol": false
     },
+    "已认领「%@」· 正在后台匹配历史录音": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已认领「%@」· 正在后台匹配历史录音"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Claimed as “%@” · Matching history in background"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「%@」に割り当てました · 過去の録音をバックグラウンドで照合中"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "‘%@’(으)로 지정됨 · 백그라운드에서 기록 매칭 중"
+          }
+        }
+      },
+      "generatesSymbol": false
+    },
     "已记住": {
       "extractionState": "manual",
       "localizations": {
@@ -90863,6 +90923,36 @@
           "stringUnit": {
             "state": "translated",
             "value": "‘%@’ 설정됨 · %lld건 동기화 업데이트"
+          }
+        }
+      },
+      "generatesSymbol": false
+    },
+    "已设为「%@」· 正在后台匹配历史录音": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已设为「%@」· 正在后台匹配历史录音"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Set to “%@” · Matching history in background"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「%@」に設定しました · 過去の録音をバックグラウンドで照合中"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "‘%@’(으)로 설정됨 · 백그라운드에서 기록 매칭 중"
           }
         }
       },

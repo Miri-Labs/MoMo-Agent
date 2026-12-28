@@ -59,6 +59,10 @@ class ContextService:
         self._connector_sync_lock = threading.Lock()
         self._pending_connectors: set[str] = set()
         self._connector_wake = threading.Event()
+        self._voiceprint_rematch_lock = threading.Lock()
+        self._voiceprint_rematch_pending: set[str] = set()
+        self._voiceprint_rematch_all = False
+        self._voiceprint_rematch_running = False
         self.illustration_wake = threading.Event()
         self.illustration_manual = threading.Event()
         self.audio_vad_wake = threading.Event()
@@ -759,14 +763,10 @@ class ContextService:
     def schedule_voiceprint_rematch(self, profile_id: str | None = None) -> None:
         """Runs historical voiceprint rematch asynchronously with profile coalescing so
         interactive speaker binding HTTP requests return immediately without blocking UI."""
-        lock = getattr(self, "_voiceprint_rematch_lock", None)
-        if lock is None:
-            self._voiceprint_rematch_lock = threading.Lock()
-            self._voiceprint_rematch_pending: set[str] = set()
-            self._voiceprint_rematch_all = False
-            self._voiceprint_rematch_running = False
-            lock = self._voiceprint_rematch_lock
+        lock = self._voiceprint_rematch_lock
         with lock:
+            if self.stopped.is_set():
+                return
             if profile_id:
                 self._voiceprint_rematch_pending.add(str(profile_id))
             else:
@@ -776,36 +776,46 @@ class ContextService:
             self._voiceprint_rematch_running = True
 
         def _run():
-            while not self.stopped.is_set():
-                with lock:
-                    if not self._voiceprint_rematch_all and not self._voiceprint_rematch_pending:
+            released = False
+            try:
+                while not self.stopped.is_set():
+                    with lock:
+                        if not self._voiceprint_rematch_all and not self._voiceprint_rematch_pending:
+                            self._voiceprint_rematch_running = False
+                            released = True
+                            return
+                        run_all = self._voiceprint_rematch_all
+                        pids = None if run_all else sorted(self._voiceprint_rematch_pending)
+                        self._voiceprint_rematch_all = False
+                        self._voiceprint_rematch_pending.clear()
+                    store = None
+                    try:
+                        store = ContextStore(self.directory)
+                        pipeline = AudioPipeline(store, data_dir=self.data)
+                        settings = pipeline.read_settings()
+                        pipeline.voiceprints.rematch_history(
+                            profile_ids=pids,
+                            threshold=float(settings.get("speaker_lock_threshold", 0.56)),
+                            margin=float(settings.get("speaker_lock_margin", 0.08)),
+                        )
+                        self.notify_domain_changed("voiceprints")
+                        self.notify_domain_changed("transcripts")
+                    except Exception as exc:
+                        logging.warning("Background voiceprint rematch failed: %s", exc)
+                    finally:
+                        if store is not None:
+                            store.close()
+            finally:
+                if not released:
+                    with lock:
                         self._voiceprint_rematch_running = False
-                        return
-                    run_all = self._voiceprint_rematch_all
-                    pids = None if run_all else sorted(self._voiceprint_rematch_pending)
-                    self._voiceprint_rematch_all = False
-                    self._voiceprint_rematch_pending.clear()
-                store = None
-                try:
-                    store = ContextStore(self.directory)
-                    pipeline = AudioPipeline(store, data_dir=self.data)
-                    settings = pipeline.read_settings()
-                    pipeline.voiceprints.rematch_history(
-                        profile_ids=pids,
-                        threshold=float(settings.get("speaker_lock_threshold", 0.56)),
-                        margin=float(settings.get("speaker_lock_margin", 0.08)),
-                    )
-                    self.notify_domain_changed("voiceprints")
-                    self.notify_domain_changed("transcripts")
-                except Exception as exc:
-                    logging.warning("Background voiceprint rematch failed: %s", exc)
-                finally:
-                    if store is not None:
-                        store.close()
+
+        try:
+            threading.Thread(target=_run, daemon=True, name="momo-voiceprint-rematch").start()
+        except Exception:
             with lock:
                 self._voiceprint_rematch_running = False
-
-        threading.Thread(target=_run, daemon=True, name="momo-voiceprint-rematch").start()
+            raise
 
     def trigger_connector_sync(self, connector: str = "all") -> None:
         # An OAuth callback can arrive while periodic sync is reading the previous

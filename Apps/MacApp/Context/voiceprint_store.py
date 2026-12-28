@@ -24,6 +24,7 @@ import struct
 import time
 import uuid
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -2895,7 +2896,9 @@ class VoiceprintStore:
             allowed_pids=allowed_pids,
         )
 
-        # Short critical section: commit Pass 1 + Pass 2 with shared live TOCTOU & cannot-link guards.
+        # Short per-recording critical sections: commit Pass 1 + Pass 2 one source_id at a time
+        # with shared live TOCTOU & cannot-link guards so large sweeps never starve concurrent
+        # live transcription or summary writes.
         updated_clusters = 0
         updated_spans = 0
         pooled_rescued_clusters = 0
@@ -2903,59 +2906,76 @@ class VoiceprintStore:
         now = time.time()
 
         if pass1_updates or rescue_plans:
-            with self.store.write():
-                live_claimed_by_source: dict[str, dict[tuple[str, str], dict[str, set[str]]]] = {}
-                live_cluster_state: dict[str, dict[str, tuple[str | None, int]]] = {}
-                live_rejected_by_source: dict[str, set[tuple[str, str]]] = {}
+            pass1_by_source: dict[str, list[tuple[sqlite3.Row, dict[str, Any]]]] = {}
+            for item in pass1_updates:
+                pass1_by_source.setdefault(str(item[0]["source_id"]), []).append(item)
+            rescues_by_source: dict[str, list[TrackRescuePlan]] = {}
+            for plan in rescue_plans:
+                rescues_by_source.setdefault(str(plan.source_id), []).append(plan)
+            ordered_sources = sorted(set(pass1_by_source) | set(rescues_by_source))
 
-                for row, res in pass1_updates:
-                    src_id = str(row["source_id"])
-                    ck = str(row["cluster_key"])
-                    pid = str(res["profile_id"])
-                    wh = (str(row["window_id"] or ""), _cluster_half_key(row["raw_speaker_tag"]))
-                    self._load_live_source_state_in_txn(
-                        src_id, live_claimed_by_source, live_cluster_state, live_rejected_by_source
-                    )
-                    if (pid, ck) in live_rejected_by_source[src_id]:
-                        continue
-                    owners = live_claimed_by_source[src_id].setdefault(wh, {})
-                    if any(other_ck != ck for other_ck in owners.get(pid, ())):
-                        continue
-                    c_cnt, s_cnt = self._apply_cluster_profile_match_in_txn(
-                        source_id=src_id,
-                        cluster_key=ck,
-                        profile_id=pid,
-                        score=float(res["score"]),
-                        margin=float(res["margin"]),
-                        span_ids=json.loads(row["span_ids"] or "[]"),
-                        override_reason=f"Voiceprint rematch ({res['score']:.2f})",
-                        now=now,
-                        require_unmatched=False,
-                    )
-                    if c_cnt > 0:
-                        prev_state = live_cluster_state[src_id].get(ck)
-                        prev_pid = prev_state[0] if prev_state else None
-                        if prev_pid and prev_pid != pid and prev_pid in owners:
-                            owners[prev_pid].discard(ck)
-                            if not owners[prev_pid]:
-                                del owners[prev_pid]
-                        owners.setdefault(pid, set()).add(ck)
-                        live_cluster_state[src_id][ck] = (pid, 0)
-                        updated_clusters += c_cnt
-                        updated_spans += s_cnt
-                        touched_sources.add(src_id)
+            in_outer_txn = self.db.in_transaction
+            for src_id in ordered_sources:
+                src_pass1 = pass1_by_source.get(src_id, [])
+                src_rescues = rescues_by_source.get(src_id, [])
+                src_updated = 0
+                with (nullcontext() if in_outer_txn else self.store.write()):
+                    live_claimed_by_source: dict[str, dict[tuple[str, str], dict[str, set[str]]]] = {}
+                    live_cluster_state: dict[str, dict[str, tuple[str | None, int]]] = {}
+                    live_rejected_by_source: dict[str, set[tuple[str, str]]] = {}
 
-                p_clusters, p_spans, p_sources = self.apply_track_rescues_in_txn(
-                    rescue_plans,
-                    now=now,
-                )
-                pooled_rescued_clusters = p_clusters
-                updated_clusters += p_clusters
-                updated_spans += p_spans
-                touched_sources.update(p_sources)
+                    for row, res in src_pass1:
+                        ck = str(row["cluster_key"])
+                        pid = str(res["profile_id"])
+                        wh = (str(row["window_id"] or ""), _cluster_half_key(row["raw_speaker_tag"]))
+                        self._load_live_source_state_in_txn(
+                            src_id, live_claimed_by_source, live_cluster_state, live_rejected_by_source
+                        )
+                        if (pid, ck) in live_rejected_by_source[src_id]:
+                            continue
+                        owners = live_claimed_by_source[src_id].setdefault(wh, {})
+                        if any(other_ck != ck for other_ck in owners.get(pid, ())):
+                            continue
+                        c_cnt, s_cnt = self._apply_cluster_profile_match_in_txn(
+                            source_id=src_id,
+                            cluster_key=ck,
+                            profile_id=pid,
+                            score=float(res["score"]),
+                            margin=float(res["margin"]),
+                            span_ids=json.loads(row["span_ids"] or "[]"),
+                            override_reason=f"Voiceprint rematch ({res['score']:.2f})",
+                            now=now,
+                            require_unmatched=False,
+                        )
+                        if c_cnt > 0:
+                            prev_state = live_cluster_state[src_id].get(ck)
+                            prev_pid = prev_state[0] if prev_state else None
+                            if prev_pid and prev_pid != pid and prev_pid in owners:
+                                owners[prev_pid].discard(ck)
+                                if not owners[prev_pid]:
+                                    del owners[prev_pid]
+                            owners.setdefault(pid, set()).add(ck)
+                            live_cluster_state[src_id][ck] = (pid, 0)
+                            src_updated += c_cnt
+                            updated_clusters += c_cnt
+                            updated_spans += s_cnt
+                            touched_sources.add(src_id)
 
-                if updated_clusters > 0:
-                    self.store.advance()
+                    if src_rescues:
+                        p_clusters, p_spans, p_sources = self.apply_track_rescues_in_txn(
+                            src_rescues,
+                            now=now,
+                        )
+                        pooled_rescued_clusters += p_clusters
+                        src_updated += p_clusters
+                        updated_clusters += p_clusters
+                        updated_spans += p_spans
+                        touched_sources.update(p_sources)
+
+                    if src_updated > 0 and not in_outer_txn:
+                        self.store.advance()
+            if in_outer_txn and updated_clusters > 0:
+                self.store.advance()
 
         if touched_sources:
             self.store.refresh_mac_source_speakers(touched_sources)

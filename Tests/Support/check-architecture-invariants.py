@@ -12,6 +12,7 @@ import re
 import shutil
 import subprocess
 import sys
+import textwrap
 import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -5064,6 +5065,129 @@ def _find_gateway_shutdown_hygiene_violations(
     return violations
 
 
+def _find_voiceprint_async_rematch_and_per_source_txn_violations(
+    context_store_py: str,
+    voiceprint_store_py: str,
+    context_server_py: str,
+    desktop_model_swift: str,
+    desktop_audio_player_swift: str,
+    desktop_voiceprints_swift: str,
+    iphone_speaker_menu_swift: str,
+    iphone_speaker_profiles_swift: str,
+) -> list[str]:
+    """Guard against blocking Mac/iPhone speaker tagging on synchronous full-DB voiceprint rematch
+    and against holding a single SQLite write transaction across multi-recording speaker refreshes."""
+    violations: list[str] = []
+
+    def _is_write_with(node: ast.AST) -> bool:
+        return isinstance(node, ast.With) and any(
+            isinstance(call, ast.Call)
+            and isinstance(call.func, ast.Attribute)
+            and call.func.attr == "write"
+            for item in node.items
+            for call in ast.walk(item.context_expr)
+        )
+
+    def _check_per_source_txn(rel_path: str, src: str, class_name: str, fn_name: str, loop_vars: set[str]) -> None:
+        fn_src = _extract_python_function(src, fn_name, class_name=class_name)
+        if not fn_src:
+            violations.append(f"{rel_path}: missing {class_name}.{fn_name}")
+            return
+        try:
+            fn_node = ast.parse(textwrap.dedent(fn_src)).body[0]
+        except SyntaxError:
+            violations.append(f"{rel_path}: failed to parse {fn_name}")
+            return
+        loop_with_write = False
+        outer_write_wrapping_loop = False
+        for node in ast.walk(fn_node):
+            if _is_write_with(node) and any(
+                isinstance(child, ast.For)
+                and isinstance(child.target, ast.Name)
+                and child.target.id in loop_vars
+                for child in ast.walk(node)
+            ):
+                outer_write_wrapping_loop = True
+            if (
+                isinstance(node, ast.For)
+                and isinstance(node.target, ast.Name)
+                and node.target.id in loop_vars
+                and any(_is_write_with(child) for child in ast.walk(node))
+            ):
+                loop_with_write = True
+        if outer_write_wrapping_loop or not loop_with_write:
+            violations.append(
+                f"{rel_path}: {fn_name} must open a short per-source write() transaction inside its per-source loop (never one monolithic transaction across recordings)"
+            )
+
+    _check_per_source_txn("context_store.py", context_store_py, "ContextStore", "refresh_mac_source_speakers", {"source_id"})
+    _check_per_source_txn("voiceprint_store.py", voiceprint_store_py, "VoiceprintStore", "rematch_history", {"src_id", "source_id"})
+
+    init_fn = _extract_python_function(context_server_py, "__init__", class_name="ContextService")
+    if not init_fn or "_voiceprint_rematch_lock" not in init_fn:
+        violations.append(
+            "context_server.py: ContextService.__init__ must eagerly initialize _voiceprint_rematch_lock (avoid lazy lock creation race)"
+        )
+
+    # Every interactive Mac/iPhone speaker bind or guest claim call site must pass `asyncRematch:` (and never hardcoded `false`).
+    swift_call_checks = [
+        ("Apps/MacApp/Desktop/DesktopModel.swift", desktop_model_swift, "bindTranscriptSpeaker"),
+        ("Apps/MacApp/Desktop/DesktopModel.swift", desktop_model_swift, "claimUnclaimedGuest"),
+        ("Apps/MacApp/Desktop/DesktopAudioPlayer.swift", desktop_audio_player_swift, "bindTranscriptSpeaker"),
+        ("Apps/MacApp/Desktop/DesktopVoiceprints.swift", desktop_voiceprints_swift, "claimUnclaimedGuest"),
+        ("Apps/iPhoneApp/Features/RecordingDetail/SpeakerFeedbackMenu.swift", iphone_speaker_menu_swift, "bindTranscriptSpeaker"),
+        ("Apps/iPhoneApp/Features/Settings/SpeakerProfilesView.swift", iphone_speaker_profiles_swift, "claimUnclaimedGuest"),
+    ]
+    for rel_path, src, method in swift_call_checks:
+        cleaned = _strip_swift_comments_and_strings(src)
+        pattern = re.compile(rf"(?<![\w$]){re.escape(method)}\s*\(")
+        found_call = False
+        for match in pattern.finditer(cleaned):
+            if re.search(r"\bfunc\s+$", cleaned[: match.start()]):
+                continue
+            found_call = True
+            depth, idx = 1, match.end()
+            while idx < len(cleaned) and depth > 0:
+                depth += 1 if cleaned[idx] == "(" else (-1 if cleaned[idx] == ")" else 0)
+                idx += 1
+            call_args = cleaned[match.end() : idx - 1]
+            if not re.search(r"\basyncRematch\s*:", call_args) or re.search(r"\basyncRematch\s*:\s*false\b", call_args):
+                violations.append(
+                    f"{rel_path}: call to {method}(...) must pass non-false asyncRematch: to avoid blocking UI on synchronous full-DB voiceprint rematch"
+                )
+        if not found_call:
+            violations.append(f"{rel_path}: expected call site to {method}(...)")
+
+    def _strip_task_blocks(swift_body: str) -> str:
+        out: list[str] = []
+        pos = 0
+        for m in re.finditer(r"\bTask(?:\.detached)?\s*(?:\([^)]*\))?\s*\{", swift_body):
+            if m.start() < pos:
+                continue
+            out.append(swift_body[pos : m.start()])
+            depth, idx = 1, m.end()
+            while idx < len(swift_body) and depth > 0:
+                depth += 1 if swift_body[idx] == "{" else (-1 if swift_body[idx] == "}" else 0)
+                idx += 1
+            pos = idx
+        out.append(swift_body[pos:])
+        return "".join(out)
+
+    # DesktopModel speaker mutations must not synchronously block popover/sheet dismissal on inline await loadContext(...).
+    for fn_name in ("bindTranscriptSpeaker", "claimUnclaimedGuest", "rejectSpeakerMatch"):
+        matched_fns = [body for name, _, body in _extract_swift_functions(desktop_model_swift) if name == fn_name]
+        if not matched_fns:
+            violations.append(f"Apps/MacApp/Desktop/DesktopModel.swift: missing func {fn_name}")
+        else:
+            outside_task = _strip_task_blocks(_strip_swift_comments_and_strings(matched_fns[0]))
+            if re.search(r"\bawait\s+(?:self\??\.)?loadContext\s*\(", outside_task):
+                violations.append(
+                    f"Apps/MacApp/Desktop/DesktopModel.swift: {fn_name} must trigger loadContext asynchronously instead of blocking caller with inline `await loadContext(...)`"
+                )
+
+    return violations
+
+
 def main() -> int:
     # 1. HTTP/1.1 keep-alive & explicit Content-Length on 416 in context_server.py
     ctx = read("Apps/MacApp/Context/context_server.py")
@@ -5358,10 +5482,10 @@ def main() -> int:
 
     # 15. Source-revision/job consistency, non-blocking local-first tab appear, and idle foreground polling budgets
     ctx_store = read("Apps/MacApp/Context/context_store.py")
-    m_speaker_refresh = re.search(r"def refresh_mac_source_speakers\([\s\S]{0,6000}?return updated_count", ctx_store)
-    check(bool(m_speaker_refresh
-               and "UPDATE jobs SET state='superseded'" in m_speaker_refresh.group(0)
-               and "INSERT OR IGNORE INTO jobs" in m_speaker_refresh.group(0)),
+    fn_speaker_refresh = _extract_python_function(ctx_store, "refresh_mac_source_speakers", class_name="ContextStore") or ""
+    check(bool(fn_speaker_refresh
+               and "UPDATE jobs SET state='superseded'" in fn_speaker_refresh
+               and "INSERT OR IGNORE INTO jobs" in fn_speaker_refresh),
           "context_store.py: refresh_mac_source_speakers must supersede old unadmitted jobs and enqueue the new revision")
     daily_py = read("Apps/MacApp/Context/daily_review.py")
     check("def _reconcile_pending_source_jobs_in_transaction(" in daily_py
@@ -7522,6 +7646,25 @@ def main() -> int:
         diag,
     ):
         FAILURES.append(f"Mobile chat delivery fundamentals: {violation}")
+
+    # 72. Interactive speaker tagging & guest claim async rematch parity + per-source refresh transactions
+    vp_store_py = read("Apps/MacApp/Context/voiceprint_store.py")
+    desktop_model_swift = read("Apps/MacApp/Desktop/DesktopModel.swift")
+    desktop_audio_player_swift = read("Apps/MacApp/Desktop/DesktopAudioPlayer.swift")
+    desktop_voiceprints_swift = read("Apps/MacApp/Desktop/DesktopVoiceprints.swift")
+    iphone_speaker_menu_swift = read("Apps/iPhoneApp/Features/RecordingDetail/SpeakerFeedbackMenu.swift")
+    iphone_speaker_profiles_swift = read("Apps/iPhoneApp/Features/Settings/SpeakerProfilesView.swift")
+    for violation in _find_voiceprint_async_rematch_and_per_source_txn_violations(
+        ctx_store,
+        vp_store_py,
+        ctx,
+        desktop_model_swift,
+        desktop_audio_player_swift,
+        desktop_voiceprints_swift,
+        iphone_speaker_menu_swift,
+        iphone_speaker_profiles_swift,
+    ):
+        FAILURES.append(f"Voiceprint async rematch & per-source transaction hygiene: {violation}")
 
     if FAILURES:
         print(f"FAIL: {len(FAILURES)} architecture invariant(s) violated:", file=sys.stderr)
