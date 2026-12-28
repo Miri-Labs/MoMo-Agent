@@ -49,9 +49,10 @@ final class DesktopCompanionMenuBar: NSObject, NSPopoverDelegate {
                     openChat: { self?.close(); openChat() },
                     openToday: { self?.close(); openToday() },
                     dispatchTodo: { item in self?.close(); dispatchTodo(item) },
-                    pin: { self?.pinned = true; self?.dismissTask?.cancel() }
+                    onInteract: { self?.pinned = true; self?.dismissTask?.cancel() }
                 )
                 .frame(width: 360)
+                .fixedSize(horizontal: false, vertical: true)
                 .onHover { self?.hover($0) }
                 .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
                     if size.height > 0 { self?.popover.contentSize = size }

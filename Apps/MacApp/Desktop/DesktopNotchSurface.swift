@@ -47,8 +47,25 @@ final class DesktopNotchPanel: NSPanel {
     }
 }
 
+enum DesktopNotchMotion {
+    static let hoverSpring = Animation.spring(response: 0.24, dampingFraction: 0.58)
+    static let pressSpring = Animation.spring(response: 0.14, dampingFraction: 0.78)
+    static let expandSpring = Animation.spring(response: 0.36, dampingFraction: 0.78)
+    static let collapseSpring = Animation.spring(response: 0.26, dampingFraction: 0.90)
+    static let resizeSpring = Animation.spring(response: 0.28, dampingFraction: 0.84)
+    static let contentAppearAnimation = Animation.easeOut(duration: 0.22)
+    static let contentDisappearAnimation = Animation.easeOut(duration: 0.14)
+    static let collapseSettleDuration: Duration = .milliseconds(340)
+    static let shrinkCanvasSettleDuration: Duration = .milliseconds(380)
+}
+
 struct DesktopNotchSurface<Content: View>: View {
     let expanded: Bool
+    var hovered: Bool = false
+    var targetWidth: CGFloat? = nil
+    var targetHeight: CGFloat? = nil
+    var horizontalOffset: CGFloat = 0
+    var showShadow: Bool = false
     @ViewBuilder let content: Content
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
@@ -59,43 +76,63 @@ struct DesktopNotchSurface<Content: View>: View {
             style: .continuous
         )
         VStack(spacing: 0) { content }
-            // AppKit owns the resize animation. The compact content must remain
-            // at the top of the still-large window throughout its collapse.
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .frame(width: targetWidth, height: targetHeight, alignment: .top)
+            .frame(
+                maxWidth: targetWidth == nil ? .infinity : nil,
+                maxHeight: targetHeight == nil ? .infinity : nil,
+                alignment: .top
+            )
             .foregroundStyle(.white)
             .background {
-                if expanded && !reduceTransparency {
-                    LinearGradient(
-                        stops: [
-                            .init(color: .black, location: 0.0),
-                            .init(color: Color(red: 0.03, green: 0.03, blue: 0.04), location: 0.16),
-                            .init(color: Color(red: 0.075, green: 0.075, blue: 0.088), location: 1.0)
-                        ],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                } else {
+                ZStack {
                     Color.black
+                    if !reduceTransparency {
+                        ZStack {
+                            LinearGradient(
+                                stops: [
+                                    .init(color: .black, location: 0.0),
+                                    .init(color: Color(red: 0.03, green: 0.03, blue: 0.04), location: 0.16),
+                                    .init(color: Color(red: 0.075, green: 0.075, blue: 0.088), location: 1.0)
+                                ],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                            RadialGradient(
+                                colors: [.white.opacity(0.045), .clear],
+                                center: .topLeading,
+                                startRadius: 4,
+                                endRadius: 220
+                            )
+                        }
+                        .opacity(expanded ? 1 : 0)
+                    }
                 }
             }
             .clipShape(shape)
             .overlay {
-                if expanded {
-                    shape.strokeBorder(
-                        LinearGradient(
-                            stops: [
-                                .init(color: .clear, location: 0.0),
-                                .init(color: .white.opacity(0.08), location: 0.25),
-                                .init(color: .white.opacity(0.15), location: 1.0)
-                            ],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        ),
-                        lineWidth: 0.5
-                    )
-                    .allowsHitTesting(false)
-                }
+                shape.strokeBorder(
+                    LinearGradient(
+                        stops: [
+                            .init(color: .clear, location: 0.0),
+                            .init(color: .white.opacity(0.08), location: 0.25),
+                            .init(color: .white.opacity(0.16), location: 1.0)
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    ),
+                    lineWidth: 0.5
+                )
+                .opacity(expanded ? 1 : (hovered ? 0.55 : 0))
+                .allowsHitTesting(false)
             }
+            .shadow(
+                color: .black.opacity(showShadow && expanded ? 0.44 : 0),
+                radius: showShadow && expanded ? 16 : 0,
+                x: 0,
+                y: showShadow && expanded ? 8 : 0
+            )
+            .offset(x: horizontalOffset)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             .ignoresSafeArea()
     }
 }
