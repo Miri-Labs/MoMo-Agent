@@ -12,6 +12,64 @@ private final class ClickRaceState {
     var expanded = false
 }
 
+@MainActor @Observable
+private final class HoverAnimationState {
+    var hovered = false
+}
+
+private struct AvatarScaleProbe: ViewModifier, Animatable {
+    var scale: CGFloat
+    let onFrame: @MainActor (CGFloat) -> Void
+    var animatableData: CGFloat {
+        get { scale }
+        set {
+            scale = newValue
+            let value = newValue
+            MainActor.assumeIsolated { onFrame(value) }
+        }
+    }
+    func body(content: Content) -> some View {
+        content.scaleEffect(scale)
+    }
+}
+
+private struct HoverAvatarButtonStyle: ButtonStyle {
+    let hovered: Bool
+    let reduced: Bool
+    let onFrame: @MainActor (CGFloat) -> Void
+
+    func makeBody(configuration: Configuration) -> some View {
+        let pressed = configuration.isPressed
+        let scale = DesktopNotchMotion.avatarScale(
+            expanded: false,
+            hovered: hovered,
+            pressed: pressed,
+            reduced: reduced
+        )
+        Color.white
+            .frame(width: 25, height: 25)
+            .modifier(AvatarScaleProbe(scale: scale, onFrame: onFrame))
+            .animation(
+                reduced ? nil : (pressed ? DesktopNotchMotion.pressSpring : DesktopNotchMotion.hoverSpring),
+                value: pressed
+            )
+            .animation(reduced ? nil : DesktopNotchMotion.hoverSpring, value: hovered)
+            .frame(width: 44, height: 32)
+    }
+}
+
+private struct HoverAvatarHostView: View {
+    let state: HoverAnimationState
+    let reduced: Bool
+    let onFrame: @MainActor (CGFloat) -> Void
+    var body: some View {
+        DesktopNotchSurface(expanded: false, targetWidth: 288, targetHeight: 32) {
+            Button(action: {}) { EmptyView() }
+                .buttonStyle(HoverAvatarButtonStyle(hovered: state.hovered, reduced: reduced, onFrame: onFrame))
+        }
+    }
+}
+
 private struct ClickRaceSurface: View {
     let state: ClickRaceState
     let onToggle: () -> Void
@@ -57,8 +115,50 @@ enum NotchSurfaceChecks {
         }
         window.close()
         checkNotchPanelLevelAndClick()
+        checkAvatarHoverScaleAndSpringAnimation()
         checkTransparentCanvasAnchoringAndScrollFitting()
-        print("Notch surface checks passed: compact header remains at top, transparent canvas centers morphing island, and scrollable todo list hugs short content")
+        print("Notch surface checks passed: compact header remains at top, avatar hover scales with spring, transparent canvas centers morphing island, and scrollable todo list hugs short content")
+    }
+
+    @MainActor private static func checkAvatarHoverScaleAndSpringAnimation() {
+        precondition(DesktopNotchMotion.avatarScale(expanded: false, hovered: false, pressed: false, reduced: false) == 1.0)
+        precondition(DesktopNotchMotion.avatarScale(expanded: false, hovered: true, pressed: false, reduced: false) == 1.12)
+        precondition(DesktopNotchMotion.avatarScale(expanded: true, hovered: true, pressed: false, reduced: false) == 1.06)
+        precondition(DesktopNotchMotion.avatarScale(expanded: false, hovered: true, pressed: true, reduced: false) == 0.94)
+        precondition(DesktopNotchMotion.avatarScale(expanded: false, hovered: true, pressed: false, reduced: true) == 1.0)
+        precondition(DesktopNotchMotion.avatarScale(expanded: false, hovered: true, pressed: true, reduced: true) == 1.0)
+
+        let state = HoverAnimationState()
+        var samples: [CGFloat] = []
+        let host = NSHostingView(rootView: HoverAvatarHostView(state: state, reduced: false) { samples.append($0) })
+        host.sizingOptions = []
+        let window = NSWindow(
+            contentRect: CGRect(x: -5000, y: -5000, width: 288, height: 32),
+            styleMask: .borderless, backing: .buffered, defer: false
+        )
+        window.contentView = host
+        window.isReleasedWhenClosed = false
+        window.orderFrontRegardless()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.04))
+        samples.removeAll()
+
+        // Mutating hovered directly (without outer withAnimation) must still drive a spring on the avatar inside ButtonStyle.
+        state.hovered = true
+        RunLoop.main.run(until: Date().addingTimeInterval(0.32))
+        let intermediate = samples.filter { $0 > 1.005 && $0 < 1.115 }
+        precondition(!intermediate.isEmpty, "Expected spring interpolation frames on avatar hover, got \(samples.prefix(10))")
+        precondition((samples.max() ?? 0) > 1.12, "Expected hoverSpring overshoot past 1.12, max was \(samples.max() ?? 0)")
+
+        // Reduce Motion must keep avatar scale at 1.0 with zero animated interpolation.
+        let reducedState = HoverAnimationState()
+        var reducedSamples: [CGFloat] = []
+        host.rootView = HoverAvatarHostView(state: reducedState, reduced: true) { reducedSamples.append($0) }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.04))
+        reducedSamples.removeAll()
+        reducedState.hovered = true
+        RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+        precondition(reducedSamples.allSatisfy { abs($0 - 1.0) < 0.001 }, "Reduce Motion must not scale avatar: \(reducedSamples)")
+        window.close()
     }
 
     @MainActor private static func checkNotchPanelLevelAndClick() {
@@ -133,7 +233,6 @@ enum NotchSurfaceChecks {
             AnyView(
                 DesktopNotchSurface(
                     expanded: expanded,
-                    hovered: !expanded,
                     targetWidth: width,
                     targetHeight: height,
                     horizontalOffset: xOffset,

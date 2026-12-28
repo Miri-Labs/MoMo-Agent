@@ -222,13 +222,7 @@ final class DesktopNotchCompanion: NSObject {
 
     private func setHeaderHovered(_ hovering: Bool) {
         guard hovering != presentation.headerHovered else { return }
-        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            presentation.headerHovered = hovering
-        } else {
-            withAnimation(DesktopNotchMotion.hoverSpring) {
-                presentation.headerHovered = hovering
-            }
-        }
+        presentation.headerHovered = hovering
     }
 
     private func updateHeaderHover(forWindowPoint point: NSPoint) {
@@ -247,7 +241,9 @@ final class DesktopNotchCompanion: NSObject {
             width: visible.width,
             height: layout.topPadding
         )
-        setHeaderHovered(headerRect.contains(point))
+        let inside = point.x >= headerRect.minX && point.x <= headerRect.maxX
+            && point.y >= headerRect.minY && point.y <= headerRect.maxY
+        setHeaderHovered(inside)
     }
 
     @objc func mouseEntered(with event: NSEvent) {
@@ -344,7 +340,6 @@ struct DesktopNotchView: View {
     var body: some View {
         DesktopNotchSurface(
             expanded: presentation.expanded,
-            hovered: presentation.headerHovered && !presentation.expanded,
             targetWidth: presentation.expanded ? layout.expandedWidth : layout.compactWidth,
             targetHeight: surfaceHeight,
             horizontalOffset: layout.islandHorizontalOffset(
@@ -415,45 +410,38 @@ private struct DesktopNotchTriggerStyle: ButtonStyle {
 
     func makeBody(configuration: Configuration) -> some View {
         let pressed = configuration.isPressed
-        let momoScale: CGFloat = {
-            if reduced { return 1.0 }
-            if pressed { return 0.94 }
-            if !expanded && hovered { return 1.12 }
-            if expanded && hovered { return 1.06 }
-            return 1.0
-        }()
-        let ringScale: CGFloat = {
-            if reduced { return 1.0 }
-            if pressed { return 0.95 }
-            if !expanded && hovered { return 1.05 }
-            return 1.0
-        }()
+        let momoScale = DesktopNotchMotion.avatarScale(
+            expanded: expanded,
+            hovered: hovered,
+            pressed: pressed,
+            reduced: reduced
+        )
         let momoOpacity: Double = expanded ? (hovered ? 0.96 : 0.72) : (hovered ? 1.0 : 0.90)
 
         HStack(spacing: 0) {
-            ZStack {
-                Circle()
-                    .fill(.white.opacity(!expanded && hovered ? 0.12 : 0))
-                    .frame(width: 30, height: 30)
-                    .blur(radius: 4)
-                Image("MoMoStill")
-                    .renderingMode(.template)
-                    .resizable()
-                    .scaledToFit()
-                    .frame(width: 25, height: 25)
-                    .foregroundStyle(.white.opacity(momoOpacity))
-                    .scaleEffect(momoScale)
-            }
-            .frame(width: 44, height: topPadding)
+            Image("MoMoStill")
+                .renderingMode(.template)
+                .resizable()
+                .scaledToFit()
+                .frame(width: 25, height: 25)
+                .foregroundStyle(.white.opacity(momoOpacity))
+                .scaleEffect(momoScale)
+                .animation(
+                    reduced ? nil : (pressed ? DesktopNotchMotion.pressSpring : DesktopNotchMotion.hoverSpring),
+                    value: pressed
+                )
+                .animation(
+                    reduced ? nil : DesktopNotchMotion.hoverSpring,
+                    value: hovered
+                )
+                .frame(width: 44, height: topPadding)
             Color.clear.frame(width: notchWidth)
             DesktopNotchQuotaRing(ring: quotaRing, online: online)
-                .scaleEffect(ringScale)
                 .frame(width: 44, height: topPadding)
         }
         .frame(maxWidth: .infinity)
         .frame(height: topPadding)
         .contentShape(Rectangle())
-        .animation(reduced ? nil : (pressed ? DesktopNotchMotion.pressSpring : DesktopNotchMotion.hoverSpring), value: pressed)
     }
 }
 
