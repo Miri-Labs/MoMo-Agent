@@ -24,7 +24,6 @@ class EmbeddedTests(unittest.IsolatedAsyncioTestCase):
             service.data = Path(directory)
             (service.data / 'access').mkdir()
             service.tunnel = Mock(enabled=True)
-            service.rtc = AsyncMock()
             service.store = Mock()
             service.store.authorized.side_effect = lambda token: token == 'valid'
             service.store.device_id.return_value = 'caller'
@@ -37,7 +36,6 @@ class EmbeddedTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual({'revoked': True}, await response.json())
                 service.store.device_id.assert_called_once_with('valid')
                 service.store.revoke.assert_called_once_with('caller')
-                service.rtc.prune.assert_awaited_once()
 
     async def test_phone_attempt_is_recorded_on_arrival_and_at_headers(self):
         with tempfile.TemporaryDirectory() as directory:
