@@ -12,7 +12,7 @@ public struct RelayTransport: AgentTransport, Sendable {
     }
 
     public var requiresExclusiveRouting: Bool { true }
-    private let endpoint: URL, pool: RelaySessionPool, priorityGate: TransportPriorityGate?
+    private let endpoint: URL, pool: RelaySessionPool, bulkPool: RelaySessionPool, priorityGate: TransportPriorityGate?
 
     public init(endpoint: URL, code: String, priorityGate: TransportPriorityGate? = nil) throws {
         try self.init(endpoint: endpoint, code: code, allowInsecureLoopback: false, priorityGate: priorityGate)
@@ -20,7 +20,11 @@ public struct RelayTransport: AgentTransport, Sendable {
 
     init(endpoint: URL, code: String, allowInsecureLoopback: Bool, priorityGate: TransportPriorityGate? = nil) throws {
         try relayValidateEndpoint(endpoint, code: code, allowInsecureLoopback: allowInsecureLoopback)
-        self.endpoint = endpoint; self.pool = RelaySessionPool(endpoint: endpoint, code: code); self.priorityGate = priorityGate
+        self.endpoint = endpoint; self.priorityGate = priorityGate
+        self.pool = RelaySessionPool(endpoint: endpoint, code: code, maxConcurrentStreams: 24,
+                                     chunkThreshold: Self.singleFrameBodyLimit, chunkSize: Self.requestChunkSize, priorityGate: nil)
+        self.bulkPool = RelaySessionPool(endpoint: endpoint, code: code, maxConcurrentStreams: 2,
+                                         chunkThreshold: 64 * 1024, chunkSize: 32 * 1024, priorityGate: priorityGate)
     }
 
     public func open(_ request: URLRequest) async throws -> AgentByteStream? {
@@ -28,41 +32,44 @@ public struct RelayTransport: AgentTransport, Sendable {
               url.port == endpoint.port, url.user == nil, url.password == nil, url.fragment == nil,
               request.httpBodyStream == nil else { throw RelayError.invalidConfiguration }
         guard (request.httpBody?.count ?? 0) <= Self.maxRequestBodyBytes(for: request) else { throw RelayError.requestTooLarge }
-        if let gate = priorityGate {
-            if TransportPriorityGate.isDeferrableBackgroundRequest(request) { try await gate.waitForBackgroundSlot() }
-            else if TransportPriorityGate.isCriticalChatRequest(request) {
-                await gate.beginCriticalRequest()
-                do { let s = try await pool.open(request); await gate.endCriticalRequest(); return s }
-                catch { await gate.endCriticalRequest(); throw error }
-            }
+        if TransportPriorityGate.isDeferrableBackgroundRequest(request) {
+            if let gate = priorityGate { try await gate.waitForBackgroundSlot() }
+            return try await bulkPool.open(request)
+        }
+        if let gate = priorityGate, TransportPriorityGate.isCriticalChatRequest(request) {
+            await gate.beginCriticalRequest()
+            do { let s = try await pool.open(request); await gate.endCriticalRequest(); return s }
+            catch { await gate.endCriticalRequest(); throw error }
         }
         return try await pool.open(request)
     }
 
-    public func suspend() async { await pool.suspend() }
-    public func resetConnection() async { await pool.suspend() }
-    public func markNeedsReset() { pool.markNeedsReset() }
-    public func handleNetworkPathChange(shouldReset: Bool) async { if shouldReset { await pool.suspend() } }
-    var hasWarmSession: Bool { get async { await pool.hasWarmSession } }
+    public func suspend() async { await pool.suspend(); await bulkPool.suspend() }
+    public func resetConnection() async { await pool.suspend(); await bulkPool.suspend() }
+    public func markNeedsReset() { pool.markNeedsReset(); bulkPool.markNeedsReset() }
+    public func handleNetworkPathChange(shouldReset: Bool) async { if shouldReset { await pool.suspend(); await bulkPool.suspend() } }
+    var hasWarmSession: Bool { get async { if await pool.hasWarmSession { return true }; return await bulkPool.hasWarmSession } }
 
     struct LazyRequestFrames: Sequence, IteratorProtocol, Sendable {
         private let id: String, method: String, path: String, headers: [String: String], body: Data?
+        private let singleFrameLimit: Int, chunkSize: Int
         private var stage = 0, offset: Data.Index
 
-        init(request: URLRequest, id: String) {
+        init(request: URLRequest, id: String, singleFrameLimit: Int = RelayTransport.singleFrameBodyLimit, chunkSize: Int = RelayTransport.requestChunkSize) {
             let u = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)!
             self.id = id; self.method = request.httpMethod ?? "GET"
             self.path = u.percentEncodedPath + (u.percentEncodedQuery.map { "?" + $0 } ?? "")
             self.headers = request.allHTTPHeaderFields ?? [:]; self.body = request.httpBody; self.offset = body?.startIndex ?? 0
+            self.singleFrameLimit = singleFrameLimit; self.chunkSize = chunkSize
         }
 
         mutating func next() -> RelayFrame? {
-            if let body, body.count > RelayTransport.singleFrameBodyLimit {
+            if let body, body.count > singleFrameLimit {
                 switch stage {
                 case 0: stage = 1; return RelayFrame(t: "hreq_start", id: id, method: method, path: path, headers: headers)
                 case 1:
                     if offset < body.endIndex {
-                        let end = body.index(offset, offsetBy: RelayTransport.requestChunkSize, limitedBy: body.endIndex) ?? body.endIndex
+                        let end = body.index(offset, offsetBy: chunkSize, limitedBy: body.endIndex) ?? body.endIndex
                         defer { offset = end }
                         return RelayFrame(t: "hreq_chunk", id: id, b: body[offset..<end].base64EncodedString())
                     }
@@ -75,7 +82,9 @@ public struct RelayTransport: AgentTransport, Sendable {
         }
     }
 
-    static func lazyRequestFrames(for request: URLRequest, id: String) -> LazyRequestFrames { LazyRequestFrames(request: request, id: id) }
+    static func lazyRequestFrames(for request: URLRequest, id: String, singleFrameLimit: Int = RelayTransport.singleFrameBodyLimit, chunkSize: Int = RelayTransport.requestChunkSize) -> LazyRequestFrames {
+        LazyRequestFrames(request: request, id: id, singleFrameLimit: singleFrameLimit, chunkSize: chunkSize)
+    }
     static func buildRequestFrames(for request: URLRequest, id: String) -> [RelayFrame] { Array(LazyRequestFrames(request: request, id: id)) }
 }
 
@@ -98,7 +107,7 @@ struct RelayPingPolicy: Sendable, Equatable {
 }
 
 private actor RelaySessionPool {
-    private static let maxConcurrentStreams = 24, handshakeTimeoutSeconds: Double = 15, idleCloseSeconds: Double = 90
+    private static let handshakeTimeoutSeconds: Double = 15, idleCloseSeconds: Double = 90
 
     private final class PendingRequest {
         var header: CheckedContinuation<AgentByteStream, Error>?
@@ -123,11 +132,16 @@ private actor RelaySessionPool {
         func current() -> UInt64 { lock.withLock { version } }
     }
 
-    private let endpoint: URL, code: String, resetSignal = ResetSignal()
+    private let endpoint: URL, code: String, maxConcurrentStreams: Int, chunkThreshold: Int, chunkSize: Int
+    private let priorityGate: TransportPriorityGate?, resetSignal = ResetSignal()
     private var appliedResetVersion: UInt64 = 0, active: ActiveSession?, connecting: Task<Void, Never>?, connectingID: UUID?
     private var connectWaiters: [UUID: CheckedContinuation<ActiveSession, Error>] = [:], poolGeneration: UInt64 = 0
 
-    init(endpoint: URL, code: String) { self.endpoint = endpoint; self.code = code }
+    init(endpoint: URL, code: String, maxConcurrentStreams: Int = 24, chunkThreshold: Int = RelayTransport.singleFrameBodyLimit,
+         chunkSize: Int = RelayTransport.requestChunkSize, priorityGate: TransportPriorityGate? = nil) {
+        self.endpoint = endpoint; self.code = code; self.maxConcurrentStreams = maxConcurrentStreams
+        self.chunkThreshold = chunkThreshold; self.chunkSize = chunkSize; self.priorityGate = priorityGate
+    }
     var hasWarmSession: Bool { active.map { !$0.fenced } ?? false }
     nonisolated func markNeedsReset() { resetSignal.mark() }
 
@@ -240,7 +254,7 @@ private actor RelaySessionPool {
     }
 
     private func acquireSlot(on conn: ActiveSession) async throws {
-        while conn.pending.count >= Self.maxConcurrentStreams {
+        while conn.pending.count >= maxConcurrentStreams {
             guard !conn.fenced else { throw RelayError.unavailable }
             try Task.checkCancellation()
             let wid = UUID()
@@ -249,7 +263,7 @@ private actor RelaySessionPool {
                     try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
                         if Task.isCancelled { c.resume(throwing: CancellationError()) }
                         else if conn.fenced { c.resume(throwing: RelayError.unavailable) }
-                        else if conn.pending.count < Self.maxConcurrentStreams { c.resume() }
+                        else if conn.pending.count < maxConcurrentStreams { c.resume() }
                         else { conn.slotWaiters.append((wid, c)) }
                     }
                 } onCancel: { Task { await self.cancelSlotWaiter(wid, on: conn) } }
@@ -263,7 +277,7 @@ private actor RelaySessionPool {
     }
 
     private func wakeNextSlot(on conn: ActiveSession) {
-        guard !conn.fenced, conn.pending.count < Self.maxConcurrentStreams, !conn.slotWaiters.isEmpty else { return }
+        guard !conn.fenced, conn.pending.count < maxConcurrentStreams, !conn.slotWaiters.isEmpty else { return }
         conn.slotWaiters.removeFirst().cont.resume()
     }
 
@@ -272,6 +286,8 @@ private actor RelaySessionPool {
         guard !conn.fenced else { throw RelayError.unavailable }
         conn.idleTimer?.cancel(); conn.idleTimer = nil
         let id = UUID().uuidString, timeout = min(max(request.timeoutInterval, 5), 300), gen = conn.generation
+        let frames = RelayTransport.lazyRequestFrames(for: request, id: id, singleFrameLimit: chunkThreshold, chunkSize: chunkSize)
+        let gate = priorityGate
         return try await withTaskCancellationHandler {
             try Task.checkCancellation()
             return try await withCheckedThrowingContinuation { cont in
@@ -281,11 +297,13 @@ private actor RelaySessionPool {
                 item.senderTask = Task { [weak self] in
                     guard let self else { return }
                     do {
-                        for f in RelayTransport.lazyRequestFrames(for: request, id: id) {
+                        for f in frames {
                             if Task.isCancelled { return }
+                            if let gate, f.t == "hreq_chunk" { try await gate.waitForBackgroundSlot() }
                             if !(try await self.sendSealed(f, on: conn, requirePendingID: id)) { return }
                         }
-                    } catch { if !Task.isCancelled { await self.fenceIfCurrent(gen: gen, error: error) } }
+                    } catch is CancellationError { return }
+                    catch { if !Task.isCancelled { await self.fenceIfCurrent(gen: gen, error: error) } }
                 }
             }
         } onCancel: { Task { [weak self] in await self?.failRequest(id: id, gen: gen, error: CancellationError()) } }

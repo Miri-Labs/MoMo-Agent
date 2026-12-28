@@ -360,30 +360,31 @@ public actor NativeRelayHost {
                 req.httpBodyStream = stream; req.setValue(String(byteCount), forHTTPHeaderField: "Content-Length")
             } else if !body.isEmpty || ["POST", "PUT", "PATCH"].contains(m) { req.httpBody = body }
 
+            let highPriority = !TransportPriorityGate.isDeferrableBackgroundRequest(req)
             let stream = try await bridge.open(req)
             defer { stream.cancel() }
             try Task.checkCancellation()
-            try await sendSealed(RelayFrame(t: "hres", id: reqID, headers: stream.headers, status: stream.status), roomID: roomID, room: room, on: conn)
+            try await sendSealed(RelayFrame(t: "hres", id: reqID, headers: stream.headers, status: stream.status), roomID: roomID, room: room, on: conn, highPriority: highPriority)
             for try await chunk in stream.chunks {
                 try Task.checkCancellation()
-                try await sendSealed(RelayFrame(t: "hchunk", id: reqID, b: chunk.base64EncodedString()), roomID: roomID, room: room, on: conn)
+                try await sendSealed(RelayFrame(t: "hchunk", id: reqID, b: chunk.base64EncodedString()), roomID: roomID, room: room, on: conn, highPriority: highPriority)
             }
             try Task.checkCancellation()
-            try await sendSealed(RelayFrame(t: "hend", id: reqID), roomID: roomID, room: room, on: conn)
+            try await sendSealed(RelayFrame(t: "hend", id: reqID), roomID: roomID, room: room, on: conn, highPriority: highPriority)
         } catch is CancellationError { return }
         catch { try? await sendSealed(RelayFrame(t: "herr", id: reqID, message: "Request failed"), roomID: roomID, room: room, on: conn) }
     }
 
-    private func sendSealed(_ frame: RelayFrame, roomID: String, room: RoomState, on conn: ActiveConnection) async throws {
-        await room.lock.acquire(); defer { room.lock.release() }
+    private func sendSealed(_ frame: RelayFrame, roomID: String, room: RoomState, on conn: ActiveConnection, highPriority: Bool = true) async throws {
+        await room.lock.acquire(highPriority: highPriority); defer { room.lock.release() }
         guard !room.closed, !conn.closed else { throw CancellationError() }
         let wire = try room.cipher.seal(frame)
-        try await sendOuter(OuterFrame(t: "wmsg", id: roomID, b: wire.base64EncodedString()), on: conn)
+        try await sendOuter(OuterFrame(t: "wmsg", id: roomID, b: wire.base64EncodedString()), on: conn, highPriority: highPriority)
         room.lastActiveAt = .now
     }
 
-    private func sendOuter(_ frame: OuterFrame, on conn: ActiveConnection) async throws {
-        await conn.lock.acquire(); defer { conn.lock.release() }
+    private func sendOuter(_ frame: OuterFrame, on conn: ActiveConnection, highPriority: Bool = true) async throws {
+        await conn.lock.acquire(highPriority: highPriority); defer { conn.lock.release() }
         guard !conn.closed else { throw CancellationError() }
         let text = String(decoding: try JSONEncoder().encode(frame), as: UTF8.self)
         let deadline = Task { [weak self] in do { try await Task.sleep(for: .seconds(Self.controlSendTimeoutSeconds)) } catch { return }; await self?.abort(conn) }

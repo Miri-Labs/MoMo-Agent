@@ -182,14 +182,15 @@ func relayValidateEndpoint(_ endpoint: URL, code: String, allowInsecureLoopback:
           Data(relayBase64URL: code)?.count == 32 else { throw RelayError.invalidConfiguration }
 }
 
-/// Thread-safe FIFO async serializer with permanent `drain()` shutdown, shared by `NativeRelayHost` and `RelayTransport`.
+/// Thread-safe 2-class priority FIFO async serializer with permanent `drain()` shutdown, shared by `NativeRelayHost` and `RelayTransport`.
 final class RelayAsyncLock: @unchecked Sendable {
     private let mu = NSLock()
     private var held = false
     private var closed = false
-    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var highWaiters: [CheckedContinuation<Void, Never>] = []
+    private var lowWaiters: [CheckedContinuation<Void, Never>] = []
 
-    func acquire() async {
+    func acquire(highPriority: Bool = true) async {
         let immediate: Bool = mu.withLock {
             if closed { return true }
             if !held { held = true; return true }
@@ -200,7 +201,7 @@ final class RelayAsyncLock: @unchecked Sendable {
             let resumeNow: Bool = mu.withLock {
                 if closed { return true }
                 if !held { held = true; return true }
-                waiters.append(c)
+                if highPriority { highWaiters.append(c) } else { lowWaiters.append(c) }
                 return false
             }
             if resumeNow { c.resume() }
@@ -211,11 +212,12 @@ final class RelayAsyncLock: @unchecked Sendable {
         let toResume: [CheckedContinuation<Void, Never>] = mu.withLock {
             if closed {
                 held = false
-                let pending = waiters
-                waiters.removeAll()
+                let pending = highWaiters + lowWaiters
+                highWaiters.removeAll(); lowWaiters.removeAll()
                 return pending
             }
-            if !waiters.isEmpty { return [waiters.removeFirst()] }
+            if !highWaiters.isEmpty { return [highWaiters.removeFirst()] }
+            if !lowWaiters.isEmpty { return [lowWaiters.removeFirst()] }
             held = false
             return []
         }
@@ -226,8 +228,8 @@ final class RelayAsyncLock: @unchecked Sendable {
         let toResume: [CheckedContinuation<Void, Never>] = mu.withLock {
             closed = true
             held = false
-            let pending = waiters
-            waiters.removeAll()
+            let pending = highWaiters + lowWaiters
+            highWaiters.removeAll(); lowWaiters.removeAll()
             return pending
         }
         for c in toResume { c.resume() }

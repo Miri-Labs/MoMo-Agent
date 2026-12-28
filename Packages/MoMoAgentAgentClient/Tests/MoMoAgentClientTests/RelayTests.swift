@@ -65,6 +65,24 @@ final class RelayTests: XCTestCase {
             if let b = frame.b, let raw = Data(base64Encoded: b) { acc.append(raw) }
         }
         XCTAssertEqual(reassembled, largePayload)
+
+        // Bulk-lane chunking splits >64 KiB audio bodies into <=32 KiB chunks for mid-upload priority preemption.
+        var bulkReq = URLRequest(url: URL(string: "https://relay.invalid/context/v1/audio/chunks")!)
+        bulkReq.httpMethod = "POST"
+        let bulkPayload = Data((0..<(128 * 1024 + 19)).map { UInt8(($0 * 7) & 0xFF) })
+        bulkReq.httpBody = bulkPayload
+        let bulkFrames = Array(RelayTransport.lazyRequestFrames(for: bulkReq, id: "bulk-1", singleFrameLimit: 64 * 1024, chunkSize: 32 * 1024))
+        XCTAssertEqual(bulkFrames.first?.t, "hreq_start")
+        XCTAssertEqual(bulkFrames.last?.t, "hreq_end")
+        let bulkChunks = bulkFrames.dropFirst().dropLast()
+        XCTAssertEqual(bulkChunks.count, 5)
+        let bulkReassembled = bulkChunks.reduce(into: Data()) { acc, frame in
+            if let b = frame.b, let raw = Data(base64Encoded: b) {
+                XCTAssertLessThanOrEqual(raw.count, 32 * 1024)
+                acc.append(raw)
+            }
+        }
+        XCTAssertEqual(bulkReassembled, bulkPayload)
     }
 
     func testRelayPingPolicySkipsDuringActiveTrafficAndRequiresTwoConsecutiveMisses() {
@@ -431,6 +449,9 @@ final class RelayTests: XCTestCase {
         XCTAssertTrue(capJSON["evil"] == nil || capJSON["evil"] is NSNull, "NativeRelayHost must strip non-allowlisted headers")
         let warmAfterOpen = await client.hasWarmSession
         XCTAssertTrue(warmAfterOpen)
+        // Bulk lane must remain lazy until deferrable background traffic actually arrives.
+        let roomsAfterInteractiveOnly = (await host.currentSnapshot()).activeRooms
+        XCTAssertEqual(roomsAfterInteractiveOnly, 1, "Pure interactive traffic should keep only 1 Relay room")
 
         // A2. Synchronous markNeedsReset() fences the stale room immediately on the very next open() (no sleep needed).
         client.markNeedsReset()
@@ -438,7 +459,7 @@ final class RelayTests: XCTestCase {
         XCTAssertEqual(afterResetStream.status, 200)
         afterResetStream.cancel()
 
-        // B. 700 KiB chunked E2EE POST upload through NativeRelayHost -> backend.
+        // B. 700 KiB chunked E2EE POST upload through NativeRelayHost -> backend opens the isolated bulk lane.
         let payload = Data((0..<(700 * 1024 + 13)).map { UInt8($0 & 0xFF) })
         let expectedHash = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
         var uploadReq = URLRequest(url: relayEndpoint.appendingPathComponent("context/v1/audio/chunks/batch"))
@@ -453,6 +474,8 @@ final class RelayTests: XCTestCase {
         XCTAssertEqual(uploadJSON["bytes"] as? Int, payload.count)
         XCTAssertEqual(uploadJSON["sha256"] as? String, expectedHash)
         XCTAssertEqual(uploadJSON["idem"] as? String, "idem-chunked-1")
+        let roomsAfterBulk = (await host.currentSnapshot()).activeRooms
+        XCTAssertEqual(roomsAfterBulk, 2, "Deferrable /context/* bulk upload must isolate onto a separate Relay room")
 
         // C. Incremental SSE stream through NativeRelayHost.
         let sseReq = URLRequest(url: URL(string: "\(relayEndpoint.absoluteString)/momo/v1/conversation/subscribe?after=0")!)
@@ -603,6 +626,24 @@ final class RelayTests: XCTestCase {
         XCTAssertEqual(results, [1, 2], "drain() while held must immediately unblock all waiters")
         await heldLock.acquire()
         heldLock.release()
+
+        // 3. High-priority waiters must strictly preempt queued low-priority waiters while remaining FIFO within each class.
+        let prioLock = RelayAsyncLock()
+        let prioTracker = Tracker()
+        await prioLock.acquire()
+        let low1 = Task { await prioLock.acquire(highPriority: false); prioTracker.enter(10); prioTracker.leave(); prioLock.release() }
+        try await Task.sleep(for: .milliseconds(10))
+        let low2 = Task { await prioLock.acquire(highPriority: false); prioTracker.enter(11); prioTracker.leave(); prioLock.release() }
+        try await Task.sleep(for: .milliseconds(10))
+        let high1 = Task { await prioLock.acquire(highPriority: true); prioTracker.enter(1); prioTracker.leave(); prioLock.release() }
+        try await Task.sleep(for: .milliseconds(10))
+        let high2 = Task { await prioLock.acquire(highPriority: true); prioTracker.enter(2); prioTracker.leave(); prioLock.release() }
+        try await Task.sleep(for: .milliseconds(10))
+        prioLock.release()
+        await low1.value; await low2.value; await high1.value; await high2.value
+        let prioSnap = prioTracker.snapshot()
+        XCTAssertEqual(prioSnap.maxConcurrent, 1)
+        XCTAssertEqual(prioSnap.order, [1, 2, 10, 11], "High-priority waiters must drain FIFO ahead of low-priority waiters")
     }
 
     #if os(macOS)
