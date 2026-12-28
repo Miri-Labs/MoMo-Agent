@@ -120,6 +120,35 @@ final class ArchiveExportLifecycleTests: XCTestCase {
         XCTAssertFalse(controller.blocksHostDismissal)
     }
 
+    func testTimelineWindowShareIncludesSummaryAndCleansUpAfterCompletion() async throws {
+        let (archive, _) = try await makeRecording()
+        let claimed = try await archive.claimAnalysisJob(configurationHash: "export-lifecycle-test")
+        let ticket = try XCTUnwrap(claimed)
+        _ = try await archive.commitTranscript(ticket: ticket, spans: [
+            TranscriptSpan(chunkID: ticket.chunkID, frames: ticket.manifest.frames, text: "详情页单窗口分享测试。")
+        ])
+        let day = TimelineDay(ticket.manifest.wallClockAnchor.addingTimeInterval(Double(ticket.manifest.timezoneOffset)),
+                              calendar: TimelineDay.calendar)
+        let windows = try await archive.timelineDay(day)
+        let window = try XCTUnwrap(windows.first)
+        let controller = ArchiveExportController()
+        controller.start(scope: .window(window, summary: "会议总结\n\n### 要点\n- 详情页右上角一键分享"),
+                         configurationFingerprint: window.configurationFingerprint, archive: archive)
+        try await waitUntil { !controller.preparing }
+        let artifact = try XCTUnwrap(controller.presented)
+        XCTAssertEqual(artifact.fileURLs.map(\.pathExtension), ["md"])
+        let markdown = try String(contentsOf: artifact.fileURLs[0], encoding: .utf8)
+        XCTAssertTrue(markdown.contains("详情页右上角一键分享"))
+        XCTAssertTrue(markdown.contains("详情页单窗口分享测试"))
+        controller.activityCompleted(id: artifact.id, completed: true, errorMessage: nil)
+        controller.presentationDismissed(id: artifact.id)
+        try await waitUntil { !controller.busy }
+        XCTAssertTrue(controller.completedSuccessfully)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: artifact.fileURLs[0].path))
+        let usage = try await archive.storageUsage(modelDirectory: nil)
+        XCTAssertEqual(usage.temporaryBytes, 0)
+    }
+
     private func makeRecording() async throws -> (ArchiveStore, RecordingSummary) {
         // The runner removes this workspace after the test host exits and closes SQLite handles.
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("MoMoExportLifecycle-\(UUID())")
