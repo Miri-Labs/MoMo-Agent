@@ -65,7 +65,8 @@ class PauseLimiter:
         self.keep_after = int(LONGEST_PAUSE_S / PAUSE_FRAME_S / 2)  # frames kept on each side of a cut
         self.loudest = 0.0
         self.rest = np.zeros(0, np.float32)  # less than one frame
-        self.pause: list = []
+        self.quiet = 0  # frames in the current pause
+        self.held: list = []  # those that may still be cut
 
     def feed(self, samples):
         samples = self.np.concatenate([self.rest, samples])
@@ -76,19 +77,17 @@ class PauseLimiter:
             level = float(self.np.sqrt(self.np.mean(frame * frame)))
             self.loudest = max(self.loudest, level)
             if level < QUIET_LEVEL * self.loudest:
-                self.pause.append(frame)
+                self.quiet += 1
+                # The start of a pause always stays, so it goes out at once: held back, it could let
+                # the player run dry.
+                (out if self.quiet <= self.keep_after else self.held).append(frame)
                 continue
-            out += self._shortened() + [frame]
-            self.pause = []
+            out += [*self.held[-self.keep_after:], frame]
+            self.quiet, self.held = 0, []
         return self.np.concatenate(out) if out else self.np.zeros(0, self.np.float32)
 
     def finish(self):
-        return self.np.concatenate([*self.pause, self.rest])
-
-    def _shortened(self) -> list:
-        if len(self.pause) <= 2 * self.keep_after:
-            return self.pause
-        return self.pause[:self.keep_after] + self.pause[-self.keep_after:]
+        return self.np.concatenate([*self.held, self.rest])
 
 
 class SpeedChanger:
