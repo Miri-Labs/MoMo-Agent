@@ -131,6 +131,7 @@ final class PhoneRuntime {
             },
             shouldYieldForPriorityTransfer: { [weak remoteAgent] in
                 remoteAgent?.store?.hasActiveOutboxUpload == true
+                    || (remoteAgent?.active == true && remoteAgent?.store?.hasPendingForegroundChatSync == true)
             }
         )
         refreshCallback = { [weak self] in
@@ -256,11 +257,9 @@ final class PhoneRuntime {
 
     func setActiveTabIsChat(_ active: Bool) {
         isChatTabActive = active
-        remoteAgent.isChatTabPreferredForColdStart = active
         if active {
             playback.suspendWaveformPreparation()
         } else {
-            remoteAgent.ensureAncillaryServicesStarted()
             flushPendingSummariesIfNeeded()
             if isForeground {
                 if libraryPresentationDeferred {

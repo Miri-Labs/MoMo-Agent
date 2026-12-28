@@ -1,1224 +1,516 @@
 import Foundation
 
+private extension KeyedDecodingContainer {
+    func opt<T: Decodable>(_ key: Key, _ fallback: T) throws -> T { try decodeIfPresent(T.self, forKey: key) ?? fallback }
+}
+
 public enum ConversationDomainResource: String, CaseIterable, Sendable {
-    case illustrations
-    case memories
-    case scheduledTasks = "scheduled_tasks"
-    case summaries
-    case today
-    case transcripts
-    case voiceprints
-    case chatFeedback = "chat_feedback"
+    case illustrations, memories, scheduledTasks = "scheduled_tasks", summaries, today, transcripts, voiceprints, chatFeedback = "chat_feedback"
 }
 
 public struct SharedConversation: Codable, Sendable, Equatable {
-    public let conversationID: String
-    public let sessionID: String
-    public let assistantID: UUID
-    public let instanceID: UUID
+    public let conversationID: String, sessionID: String, assistantID: UUID, instanceID: UUID
     public var readThrough: Int? = nil
     public let capabilities: Capabilities
     public struct Capabilities: Codable, Sendable, Equatable {
-        public let sharedConversation: Bool
-        public let serverOwnedCompletion: Bool
-        public let durableSteering: Bool
-        public let independentChatWhileWaiting: Bool
-        public let systemPush: Bool
+        public let sharedConversation: Bool, serverOwnedCompletion: Bool, durableSteering: Bool, independentChatWhileWaiting: Bool, systemPush: Bool
         public var messageIdempotency: AgentCapabilities.Features.Idempotency? = nil
-        public var messageStreaming: Bool? = nil
-        public var conversationEvents: Bool? = nil
-        public var domainEvents: Bool? = nil
-        public var recordingReferences: Bool? = nil
-        public var binaryAttachmentUpload: Bool? = nil
-        public var resumableAttachmentUpload: Bool? = nil
-        public var chatFeedback: Bool? = nil
-        public var snapshotDelta: Bool? = nil
-        public var messageReplies: Bool? = nil
+        public var messageStreaming: Bool? = nil, conversationEvents: Bool? = nil, domainEvents: Bool? = nil
+        public var recordingReferences: Bool? = nil, binaryAttachmentUpload: Bool? = nil, resumableAttachmentUpload: Bool? = nil
+        public var chatFeedback: Bool? = nil, snapshotDelta: Bool? = nil, messageReplies: Bool? = nil
         enum CodingKeys: String, CodingKey {
             case sharedConversation = "shared_conversation", serverOwnedCompletion = "server_owned_completion"
             case durableSteering = "durable_steering", independentChatWhileWaiting = "independent_chat_while_waiting"
-            case systemPush = "system_push"
-            case messageIdempotency = "message_idempotency"
-            case messageStreaming = "message_streaming"
-            case conversationEvents = "conversation_events"
-            case domainEvents = "domain_events"
-            case recordingReferences = "recording_references"
-            case binaryAttachmentUpload = "binary_attachment_upload"
-            case resumableAttachmentUpload = "resumable_attachment_upload"
-            case chatFeedback = "chat_feedback"
-            case snapshotDelta = "snapshot_delta"
-            case messageReplies = "message_replies"
+            case systemPush = "system_push", messageIdempotency = "message_idempotency", messageStreaming = "message_streaming"
+            case conversationEvents = "conversation_events", domainEvents = "domain_events", recordingReferences = "recording_references"
+            case binaryAttachmentUpload = "binary_attachment_upload", resumableAttachmentUpload = "resumable_attachment_upload"
+            case chatFeedback = "chat_feedback", snapshotDelta = "snapshot_delta", messageReplies = "message_replies"
         }
     }
     enum CodingKeys: String, CodingKey {
-        case conversationID = "conversation_id", sessionID = "session_id", assistantID = "assistant_id"
-        case instanceID = "instance_id", readThrough = "read_through", capabilities
+        case conversationID = "conversation_id", sessionID = "session_id", assistantID = "assistant_id", instanceID = "instance_id", readThrough = "read_through", capabilities
     }
 }
 
 public struct ChatReplyReference: Codable, Sendable, Equatable {
     public enum Role: String, Codable, Sendable, Equatable {
-        case user
-        case assistant
-
-        public init(rawRole: String) {
-            self = rawRole == "user" ? .user : .assistant
-        }
+        case user, assistant
+        public init(rawRole: String) { self = rawRole == "user" ? .user : .assistant }
     }
+    private static let markdownLinkRegex = try? NSRegularExpression(pattern: #"\[([^\[\]\n]+)\]\((?:https?://|momoagent://)[^)\s]+\)"#)
+    private static let sourceURLRegex = try? NSRegularExpression(pattern: #"momoagent://source/[^\s<>"'`，。；！？、（）【】\[\]()]+"#, options: .caseInsensitive)
 
-    private static let markdownLinkRegex = try? NSRegularExpression(
-        pattern: #"\[([^\[\]\n]+)\]\((?:https?://|momoagent://)[^)\s]+\)"#
-    )
-    private static let sourceURLRegex = try? NSRegularExpression(
-        pattern: #"momoagent://source/[^\s<>"'`，。；！？、（）【】\[\]()]+"#,
-        options: .caseInsensitive
-    )
-
-    public let messageID: String
-    public let role: Role
-    public let excerpt: String
+    public let messageID: String, role: Role, excerpt: String
+    enum CodingKeys: String, CodingKey { case messageID = "message_id", role, excerpt }
 
     public init(messageID: String, role: Role, excerpt: String) {
-        self.messageID = Self.canonicalMessageID(messageID)
-        self.role = role
-        self.excerpt = Self.compactExcerpt(excerpt)
+        self.messageID = Self.canonicalMessageID(messageID); self.role = role; self.excerpt = Self.compactExcerpt(excerpt)
     }
-
-    public init(messageID: String, role: String, excerpt: String) {
-        self.init(messageID: messageID, role: Role(rawRole: role), excerpt: excerpt)
-    }
+    public init(messageID: String, role: String, excerpt: String) { self.init(messageID: messageID, role: Role(rawRole: role), excerpt: excerpt) }
 
     public init(from decoder: any Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        let rawID = try container.decode(String.self, forKey: .messageID)
-        let rawRole = try container.decodeIfPresent(String.self, forKey: .role) ?? "assistant"
-        let rawExcerpt = try container.decodeIfPresent(String.self, forKey: .excerpt) ?? ""
-        self.messageID = Self.canonicalMessageID(rawID)
-        self.role = Role(rawRole: rawRole)
-        // Fast path for already-normalized server excerpts during hot-tail decoding.
-        if !rawExcerpt.contains("momo-choices"),
-           !rawExcerpt.contains("momo\\-choices"),
-           !rawExcerpt.contains("]("),
-           !rawExcerpt.contains("momoagent://"),
-           !rawExcerpt.contains("\n"),
-           !rawExcerpt.contains("\r"),
-           rawExcerpt.count <= 200 {
-            self.excerpt = rawExcerpt.trimmingCharacters(in: .whitespaces)
-        } else {
-            self.excerpt = Self.compactExcerpt(rawExcerpt)
-        }
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        messageID = Self.canonicalMessageID(try c.decode(String.self, forKey: .messageID))
+        role = Role(rawRole: try c.opt(.role, "assistant"))
+        let raw = try c.opt(.excerpt, "")
+        let cleanFast = raw.count <= 200 && !["momo-choices", "momo\\-choices", "](", "momoagent://", "\n", "\r"].contains(where: raw.contains)
+        excerpt = cleanFast ? raw.trimmingCharacters(in: .whitespaces) : Self.compactExcerpt(raw)
     }
 
-    public var isValid: Bool {
-        !messageID.isEmpty
-            && messageID.utf8.count <= 256
-            && !messageID.contains(where: { $0.isNewline || $0 == "\0" })
-            && !excerpt.isEmpty
-    }
+    public var isValid: Bool { !messageID.isEmpty && messageID.utf8.count <= 256 && !messageID.contains { $0.isNewline || $0 == "\0" } && !excerpt.isEmpty }
+    public static func hasReplyableExcerpt(_ raw: String) -> Bool { !compactExcerpt(raw, maxCharacters: 32).isEmpty }
 
-    public static func hasReplyableExcerpt(_ raw: String) -> Bool {
-        !compactExcerpt(raw, maxCharacters: 32).isEmpty
-    }
-
-    /// Normalizes client snapshot user IDs (`<UUID>:user`) to canonical server IDs (`user-<uuid>`)
-    /// so jump-to-quoted-message and server lookup match consistently across devices.
     public static func canonicalMessageID(_ raw: String) -> String {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.hasSuffix(":user") {
-            let prefix = String(trimmed.dropLast(":user".count))
-            if let uuid = UUID(uuidString: prefix) {
-                return "user-" + uuid.uuidString.lowercased()
-            }
-        }
-        return trimmed
+        let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if t.hasSuffix(":user"), let u = UUID(uuidString: String(t.dropLast(5))) { return "user-" + u.uuidString.lowercased() }
+        return t
     }
 
-    /// Returns whether two message identifiers refer to the same canonical message
-    /// (handling `<UUID>:user` snapshot IDs vs `user-<uuid>` server IDs).
     public static func matchesMessageID(_ candidate: String, target: String) -> Bool {
-        guard !candidate.isEmpty, !target.isEmpty else { return false }
-        if candidate == target { return true }
-        return canonicalMessageID(candidate) == canonicalMessageID(target)
+        !candidate.isEmpty && !target.isEmpty && (candidate == target || canonicalMessageID(candidate) == canonicalMessageID(target))
     }
 
-    /// Strips leading CommonMark blockquote (`>`) / list (`-`, `*`, `+`, `1.`) container markers
-    /// so nested `momo-choices` fences are stripped consistently with `momo_choices_parser.py`.
     private static func stripContainerPrefixes(_ line: String) -> String {
-        var rest = line[...]
+        var r = line[...]
         while true {
-            rest = rest.drop(while: { $0 == " " || $0 == "\t" })
-            if rest.first == ">" {
-                rest = rest.dropFirst()
-                if rest.first == " " || rest.first == "\t" { rest = rest.dropFirst() }
-                continue
-            }
-            if let first = rest.first, first == "-" || first == "*" || first == "+" {
-                let after = rest.dropFirst()
-                if after.first == " " || after.first == "\t" {
-                    rest = after.dropFirst()
-                    continue
-                }
-            }
-            let digits = rest.prefix(while: { $0.isASCII && $0.isNumber })
-            if !digits.isEmpty && digits.count <= 9 {
-                let afterDigits = rest.dropFirst(digits.count)
-                if let sep = afterDigits.first, sep == "." || sep == ")" {
-                    let afterSep = afterDigits.dropFirst()
-                    if afterSep.first == " " || afterSep.first == "\t" {
-                        rest = afterSep.dropFirst()
-                        continue
-                    }
+            r = r.drop { $0 == " " || $0 == "\t" }
+            if r.first == ">" { r = r.dropFirst(); if r.first == " " || r.first == "\t" { r = r.dropFirst() }; continue }
+            if let f = r.first, f == "-" || f == "*" || f == "+", let n = r.dropFirst().first, n == " " || n == "\t" { r = r.dropFirst(2); continue }
+            let d = r.prefix { $0.isASCII && $0.isNumber }
+            if !d.isEmpty && d.count <= 9 {
+                let after = r.dropFirst(d.count)
+                if let sep = after.first, sep == "." || sep == ")", let sp = after.dropFirst().first, sp == " " || sp == "\t" {
+                    r = after.dropFirst(2); continue
                 }
             }
             break
         }
-        return String(rest)
+        return String(r)
     }
 
     private static func decodeFenceLanguage(_ info: Substring) -> String {
-        let token = info.trimmingCharacters(in: .whitespaces).split(whereSeparator: \.isWhitespace).first ?? ""
-        guard !token.isEmpty else { return "" }
-        var out = ""
-        out.reserveCapacity(token.count)
-        var escaped = false
-        for ch in token {
-            if escaped {
-                out.append(ch)
-                escaped = false
-            } else if ch == "\\" {
-                escaped = true
-            } else {
-                out.append(ch)
-            }
-        }
-        if escaped { out.append("\\") }
+        guard let tok = info.trimmingCharacters(in: .whitespaces).split(whereSeparator: \.isWhitespace).first else { return "" }
+        var out = ""; var esc = false
+        for ch in tok { if esc { out.append(ch); esc = false } else if ch == "\\" { esc = true } else { out.append(ch) } }
+        if esc { out.append("\\") }
         return out.lowercased()
     }
 
     public static func compactExcerpt(_ raw: String, maxCharacters: Int = 200) -> String {
         var text = raw.replacingOccurrences(of: "\r\n", with: "\n")
-        // Strip momo-choices fenced JSON blocks (including container-prefixed or backslash-escaped info strings).
         if text.contains("momo") && text.contains("choices") {
             let lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
-            var kept: [String] = []
-            var idx = 0
-            while idx < lines.count {
-                let trimmed = stripContainerPrefixes(lines[idx]).trimmingCharacters(in: .whitespaces)
-                if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") {
-                    let fenceChar = trimmed.first!
-                    let fenceLen = trimmed.prefix(while: { $0 == fenceChar }).count
-                    let lang = decodeFenceLanguage(trimmed.dropFirst(fenceLen))
+            var kept: [String] = [], i = 0
+            while i < lines.count {
+                let tr = stripContainerPrefixes(lines[i]).trimmingCharacters(in: .whitespaces)
+                if tr.hasPrefix("```") || tr.hasPrefix("~~~") {
+                    let fc = tr.first!, fl = tr.prefix { $0 == fc }.count
+                    let lang = decodeFenceLanguage(tr.dropFirst(fl))
                     if lang == "momo-choices" || lang == "language-momo-choices" {
-                        idx += 1
-                        while idx < lines.count {
-                            let end = stripContainerPrefixes(lines[idx]).trimmingCharacters(in: .whitespaces)
-                            idx += 1
-                            if end.count >= fenceLen, end.allSatisfy({ $0 == fenceChar }) { break }
+                        i += 1
+                        while i < lines.count {
+                            let end = stripContainerPrefixes(lines[i]).trimmingCharacters(in: .whitespaces); i += 1
+                            if end.count >= fl, end.allSatisfy({ $0 == fc }) { break }
                         }
                         continue
                     }
                 }
-                kept.append(lines[idx])
-                idx += 1
+                kept.append(lines[i]); i += 1
             }
             text = kept.joined(separator: "\n")
         }
-        // Replace Markdown links `[label](url)` with their visible label.
-        if let linkRe = markdownLinkRegex, text.contains("](") {
-            let ns = text as NSString
-            text = linkRe.stringByReplacingMatches(in: text, range: NSRange(location: 0, length: ns.length), withTemplate: "$1")
+        if let re = markdownLinkRegex, text.contains("](") { text = re.stringByReplacingMatches(in: text, range: NSRange(location: 0, length: (text as NSString).length), withTemplate: "$1") }
+        if let re = sourceURLRegex, text.range(of: "momoagent://source/", options: .caseInsensitive) != nil {
+            text = re.stringByReplacingMatches(in: text, range: NSRange(location: 0, length: (text as NSString).length), withTemplate: "")
         }
-        // Strip bare recording citation URLs.
-        if let srcRe = sourceURLRegex, text.range(of: "momoagent://source/", options: .caseInsensitive) != nil {
-            let ns = text as NSString
-            text = srcRe.stringByReplacingMatches(in: text, range: NSRange(location: 0, length: ns.length), withTemplate: "")
-        }
-        let compact = text
-            .components(separatedBy: .whitespacesAndNewlines)
-            .filter { !$0.isEmpty }
-            .joined(separator: " ")
-        guard compact.count > maxCharacters else { return compact }
-        return String(compact.prefix(max(1, maxCharacters - 1))).trimmingCharacters(in: .whitespaces) + "…"
-    }
-
-    enum CodingKeys: String, CodingKey {
-        case messageID = "message_id"
-        case role
-        case excerpt
+        let compact = text.components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }.joined(separator: " ")
+        return compact.count > maxCharacters ? String(compact.prefix(max(1, maxCharacters - 1))).trimmingCharacters(in: .whitespaces) + "…" : compact
     }
 }
 
 public struct ConversationMessage: Codable, Sendable, Equatable, Identifiable {
-    public let id: String
-    public let seq: Int
-    public let role: String
-    public let content: String
-    public let createdAt: Double
-    public let operationID: UUID?
-    public let runID: String?
+    public let id: String, seq: Int, role: String, content: String, createdAt: Double, operationID: UUID?, runID: String?
     var sourceKey: String? = nil
-    public var sourceSession: String? = nil
-    public var deliveryState: String? = nil
-    public var attachments: [AgentAttachment]? = nil
-    public var replyTo: ChatReplyReference? = nil
+    public var sourceSession: String? = nil, deliveryState: String? = nil, attachments: [AgentAttachment]? = nil, replyTo: ChatReplyReference? = nil
     enum CodingKeys: String, CodingKey {
-        case id, seq, role, content
-        case createdAt = "created_at", operationID = "operation_id", runID = "run_id", sourceSession = "source_session"
-        case sourceKey = "source_key", deliveryState = "delivery_state", attachments
-        case replyTo = "reply_to"
+        case id, seq, role, content, createdAt = "created_at", operationID = "operation_id", runID = "run_id"
+        case sourceSession = "source_session", sourceKey = "source_key", deliveryState = "delivery_state", attachments, replyTo = "reply_to"
     }
 }
 
 public struct ChatChoiceState: Codable, Sendable, Equatable {
-    public let messageID: String
-    public let cardKey: String
-    public let cardID: String
-    public let cardKind: String
-    public let cardTopic: String
-    public let cardTitle: String
-    public let disposition: String
-    public let status: String
-    public let selectedOptionIDs: [String]
-    public let selectedLabels: [String]
-    public let unselectedLabels: [String]
-    public let reason: String
-    public let replyMessageID: String?
-    public let operationID: String?
-    public let updatedAt: Double?
-
-    public init(
-        messageID: String,
-        cardKey: String,
-        cardID: String = "",
-        cardKind: String = "choice",
-        cardTopic: String = "",
-        cardTitle: String = "",
-        disposition: String,
-        status: String,
-        selectedOptionIDs: [String] = [],
-        selectedLabels: [String] = [],
-        unselectedLabels: [String] = [],
-        reason: String = "",
-        replyMessageID: String? = nil,
-        operationID: String? = nil,
-        updatedAt: Double? = nil
-    ) {
-        self.messageID = messageID
-        self.cardKey = cardKey
-        self.cardID = cardID
-        self.cardKind = cardKind
-        self.cardTopic = cardTopic
-        self.cardTitle = cardTitle
-        self.disposition = disposition
-        self.status = status
-        self.selectedOptionIDs = selectedOptionIDs
-        self.selectedLabels = selectedLabels
-        self.unselectedLabels = unselectedLabels
-        self.reason = reason
-        self.replyMessageID = replyMessageID
-        self.operationID = operationID
-        self.updatedAt = updatedAt
-    }
-
-    public init(from decoder: any Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        messageID = try container.decodeIfPresent(String.self, forKey: .messageID) ?? ""
-        cardKey = try container.decodeIfPresent(String.self, forKey: .cardKey) ?? ""
-        cardID = try container.decodeIfPresent(String.self, forKey: .cardID) ?? ""
-        cardKind = try container.decodeIfPresent(String.self, forKey: .cardKind) ?? "choice"
-        cardTopic = try container.decodeIfPresent(String.self, forKey: .cardTopic) ?? ""
-        cardTitle = try container.decodeIfPresent(String.self, forKey: .cardTitle) ?? ""
-        disposition = try container.decodeIfPresent(String.self, forKey: .disposition) ?? ""
-        status = try container.decodeIfPresent(String.self, forKey: .status) ?? ""
-        selectedOptionIDs = try container.decodeIfPresent([String].self, forKey: .selectedOptionIDs) ?? []
-        selectedLabels = try container.decodeIfPresent([String].self, forKey: .selectedLabels) ?? []
-        unselectedLabels = try container.decodeIfPresent([String].self, forKey: .unselectedLabels) ?? []
-        reason = try container.decodeIfPresent(String.self, forKey: .reason) ?? ""
-        replyMessageID = try container.decodeIfPresent(String.self, forKey: .replyMessageID)
-        operationID = try container.decodeIfPresent(String.self, forKey: .operationID)
-        updatedAt = try container.decodeIfPresent(Double.self, forKey: .updatedAt)
-    }
-
+    public let messageID: String, cardKey: String, cardID: String, cardKind: String, cardTopic: String, cardTitle: String
+    public let disposition: String, status: String, selectedOptionIDs: [String], selectedLabels: [String], unselectedLabels: [String]
+    public let reason: String, replyMessageID: String?, operationID: String?, updatedAt: Double?
     enum CodingKeys: String, CodingKey {
-        case messageID = "message_id"
-        case cardKey = "card_key"
-        case cardID = "card_id"
-        case cardKind = "card_kind"
-        case cardTopic = "card_topic"
-        case cardTitle = "card_title"
-        case disposition, status, reason
-        case selectedOptionIDs = "selected_option_ids"
-        case selectedLabels = "selected_labels"
-        case unselectedLabels = "unselected_labels"
-        case replyMessageID = "reply_message_id"
-        case operationID = "operation_id"
-        case updatedAt = "updated_at"
+        case messageID = "message_id", cardKey = "card_key", cardID = "card_id", cardKind = "card_kind", cardTopic = "card_topic", cardTitle = "card_title"
+        case disposition, status, reason, selectedOptionIDs = "selected_option_ids", selectedLabels = "selected_labels"
+        case unselectedLabels = "unselected_labels", replyMessageID = "reply_message_id", operationID = "operation_id", updatedAt = "updated_at"
+    }
+    public init(messageID: String, cardKey: String, cardID: String = "", cardKind: String = "choice", cardTopic: String = "", cardTitle: String = "",
+                disposition: String, status: String, selectedOptionIDs: [String] = [], selectedLabels: [String] = [], unselectedLabels: [String] = [],
+                reason: String = "", replyMessageID: String? = nil, operationID: String? = nil, updatedAt: Double? = nil) {
+        self.messageID = messageID; self.cardKey = cardKey; self.cardID = cardID; self.cardKind = cardKind; self.cardTopic = cardTopic; self.cardTitle = cardTitle
+        self.disposition = disposition; self.status = status; self.selectedOptionIDs = selectedOptionIDs; self.selectedLabels = selectedLabels
+        self.unselectedLabels = unselectedLabels; self.reason = reason; self.replyMessageID = replyMessageID; self.operationID = operationID; self.updatedAt = updatedAt
+    }
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        messageID = try c.opt(.messageID, ""); cardKey = try c.opt(.cardKey, ""); cardID = try c.opt(.cardID, "")
+        cardKind = try c.opt(.cardKind, "choice"); cardTopic = try c.opt(.cardTopic, ""); cardTitle = try c.opt(.cardTitle, "")
+        disposition = try c.opt(.disposition, ""); status = try c.opt(.status, "")
+        selectedOptionIDs = try c.opt(.selectedOptionIDs, []); selectedLabels = try c.opt(.selectedLabels, []); unselectedLabels = try c.opt(.unselectedLabels, [])
+        reason = try c.opt(.reason, ""); replyMessageID = try c.decodeIfPresent(String.self, forKey: .replyMessageID)
+        operationID = try c.decodeIfPresent(String.self, forKey: .operationID); updatedAt = try c.decodeIfPresent(Double.self, forKey: .updatedAt)
     }
 }
 
 public struct ChatChoiceDecisionRequest: Sendable, Equatable {
-    public let messageID: String
-    public let cardKey: String
-    public let cardID: String
-    public let cardKind: String
-    public let cardTopic: String
-    public let cardTitle: String
-    public let disposition: String
-    public let selectedOptionIDs: [String]
-    public let selectedLabels: [String]
-    public let unselectedLabels: [String]
-    public let replyText: String
-    public let reason: String
-    public let sendReply: Bool
-    public let updateReason: Bool
-
-    public init(
-        messageID: String,
-        cardKey: String,
-        cardID: String = "",
-        cardKind: String = "choice",
-        cardTopic: String = "",
-        cardTitle: String = "",
-        disposition: String,
-        selectedOptionIDs: [String] = [],
-        selectedLabels: [String] = [],
-        unselectedLabels: [String] = [],
-        replyText: String = "",
-        reason: String = "",
-        sendReply: Bool = false,
-        updateReason: Bool = false
-    ) {
-        self.messageID = messageID
-        self.cardKey = cardKey
-        self.cardID = cardID
-        self.cardKind = cardKind
-        self.cardTopic = cardTopic
-        self.cardTitle = cardTitle
-        self.disposition = disposition
-        self.selectedOptionIDs = selectedOptionIDs
-        self.selectedLabels = selectedLabels
-        self.unselectedLabels = unselectedLabels
-        self.replyText = replyText
-        self.reason = reason
-        self.sendReply = sendReply
-        self.updateReason = updateReason
+    public let messageID: String, cardKey: String, cardID: String, cardKind: String, cardTopic: String, cardTitle: String
+    public let disposition: String, selectedOptionIDs: [String], selectedLabels: [String], unselectedLabels: [String]
+    public let replyText: String, reason: String, sendReply: Bool, updateReason: Bool
+    public init(messageID: String, cardKey: String, cardID: String = "", cardKind: String = "choice", cardTopic: String = "", cardTitle: String = "",
+                disposition: String, selectedOptionIDs: [String] = [], selectedLabels: [String] = [], unselectedLabels: [String] = [],
+                replyText: String = "", reason: String = "", sendReply: Bool = false, updateReason: Bool = false) {
+        self.messageID = messageID; self.cardKey = cardKey; self.cardID = cardID; self.cardKind = cardKind; self.cardTopic = cardTopic; self.cardTitle = cardTitle
+        self.disposition = disposition; self.selectedOptionIDs = selectedOptionIDs; self.selectedLabels = selectedLabels; self.unselectedLabels = unselectedLabels
+        self.replyText = replyText; self.reason = reason; self.sendReply = sendReply; self.updateReason = updateReason
     }
 }
 
 public enum ChatMessageReaction: String, CaseIterable, Sendable, Codable {
-    case thumbsUp = "thumbs_up"
-    case heart = "heart"
-    case thumbsDown = "thumbs_down"
-    case spark = "spark"
-    case smile = "smile"
-
+    case thumbsUp = "thumbs_up", heart, thumbsDown = "thumbs_down", spark, smile
     public static func normalize(_ raw: String?) -> String? {
-        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !trimmed.isEmpty,
-              let parsed = ChatMessageReaction(rawValue: trimmed) else {
-            return nil
-        }
-        return parsed.rawValue
+        raw.flatMap { Self(rawValue: $0.trimmingCharacters(in: .whitespacesAndNewlines))?.rawValue }
     }
 }
 
 public struct MessageFeedbackResponse: Codable, Sendable, Equatable {
-    public let ok: Bool
-    public let idempotent: Bool
-    public let changed: Bool
-    public let messageID: String
-    public let reaction: String?
-    public let updatedAt: Double?
-
+    public let ok: Bool, idempotent: Bool, changed: Bool, messageID: String, reaction: String?, updatedAt: Double?
+    enum CodingKeys: String, CodingKey { case ok, idempotent, changed, reaction, messageID = "message_id", updatedAt = "updated_at" }
     public init(from decoder: any Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        ok = try container.decodeIfPresent(Bool.self, forKey: .ok) ?? true
-        idempotent = try container.decodeIfPresent(Bool.self, forKey: .idempotent) ?? false
-        changed = try container.decodeIfPresent(Bool.self, forKey: .changed) ?? false
-        messageID = try container.decodeIfPresent(String.self, forKey: .messageID) ?? ""
-        reaction = try container.decodeIfPresent(String.self, forKey: .reaction)
-        updatedAt = try container.decodeIfPresent(Double.self, forKey: .updatedAt)
-    }
-
-    enum CodingKeys: String, CodingKey {
-        case ok, idempotent, changed, reaction
-        case messageID = "message_id"
-        case updatedAt = "updated_at"
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.opt(.ok, true); idempotent = try c.opt(.idempotent, false); changed = try c.opt(.changed, false)
+        messageID = try c.opt(.messageID, ""); reaction = try c.decodeIfPresent(String.self, forKey: .reaction); updatedAt = try c.decodeIfPresent(Double.self, forKey: .updatedAt)
     }
 }
 
 public struct ChoiceRespondResponse: Codable, Sendable, Equatable {
-    public let ok: Bool
-    public let idempotent: Bool
-    public let changed: Bool
-    public let alreadyDecided: Bool
-    public let choiceState: ChatChoiceState?
-    public let run: AgentRun?
-
-    public init(
-        ok: Bool = true,
-        idempotent: Bool = false,
-        changed: Bool = false,
-        alreadyDecided: Bool = false,
-        choiceState: ChatChoiceState? = nil,
-        run: AgentRun? = nil
-    ) {
-        self.ok = ok
-        self.idempotent = idempotent
-        self.changed = changed
-        self.alreadyDecided = alreadyDecided
-        self.choiceState = choiceState
-        self.run = run
+    public let ok: Bool, idempotent: Bool, changed: Bool, alreadyDecided: Bool, choiceState: ChatChoiceState?, run: AgentRun?
+    enum CodingKeys: String, CodingKey { case ok, idempotent, changed, run, alreadyDecided = "already_decided", choiceState = "choice_state" }
+    public init(ok: Bool = true, idempotent: Bool = false, changed: Bool = false, alreadyDecided: Bool = false, choiceState: ChatChoiceState? = nil, run: AgentRun? = nil) {
+        self.ok = ok; self.idempotent = idempotent; self.changed = changed; self.alreadyDecided = alreadyDecided; self.choiceState = choiceState; self.run = run
     }
-
     public init(from decoder: any Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        ok = try container.decodeIfPresent(Bool.self, forKey: .ok) ?? true
-        idempotent = try container.decodeIfPresent(Bool.self, forKey: .idempotent) ?? false
-        changed = try container.decodeIfPresent(Bool.self, forKey: .changed) ?? false
-        alreadyDecided = try container.decodeIfPresent(Bool.self, forKey: .alreadyDecided) ?? false
-        choiceState = try container.decodeIfPresent(ChatChoiceState.self, forKey: .choiceState)
-        run = try container.decodeIfPresent(AgentRun.self, forKey: .run)
-    }
-
-    enum CodingKeys: String, CodingKey {
-        case ok, idempotent, changed, run
-        case alreadyDecided = "already_decided"
-        case choiceState = "choice_state"
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.opt(.ok, true); idempotent = try c.opt(.idempotent, false); changed = try c.opt(.changed, false)
+        alreadyDecided = try c.opt(.alreadyDecided, false); choiceState = try c.decodeIfPresent(ChatChoiceState.self, forKey: .choiceState)
+        run = try c.decodeIfPresent(AgentRun.self, forKey: .run)
     }
 }
 
 public struct ConversationFeedbackSnapshot: Codable, Sendable, Equatable {
-    public let messageFeedback: [String: String]
-    public let clearedMessageIDs: [String]
-    public let choiceStates: [String: ChatChoiceState]
-    public let serverTs: Double?
-    public let hasMore: Bool
-
-    public init(
-        messageFeedback: [String: String] = [:],
-        clearedMessageIDs: [String] = [],
-        choiceStates: [String: ChatChoiceState] = [:],
-        serverTs: Double? = nil,
-        hasMore: Bool = false
-    ) {
-        self.messageFeedback = messageFeedback
-        self.clearedMessageIDs = clearedMessageIDs
-        self.choiceStates = choiceStates
-        self.serverTs = serverTs
-        self.hasMore = hasMore
+    public let messageFeedback: [String: String], clearedMessageIDs: [String], choiceStates: [String: ChatChoiceState], serverTs: Double?, hasMore: Bool
+    enum CodingKeys: String, CodingKey { case messageFeedback = "message_feedback", clearedMessageIDs = "cleared_message_ids", choiceStates = "choice_states", serverTs = "server_ts", hasMore = "has_more" }
+    public init(messageFeedback: [String: String] = [:], clearedMessageIDs: [String] = [], choiceStates: [String: ChatChoiceState] = [:], serverTs: Double? = nil, hasMore: Bool = false) {
+        self.messageFeedback = messageFeedback; self.clearedMessageIDs = clearedMessageIDs; self.choiceStates = choiceStates; self.serverTs = serverTs; self.hasMore = hasMore
     }
-
     public init(from decoder: any Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        messageFeedback = try container.decodeIfPresent([String: String].self, forKey: .messageFeedback) ?? [:]
-        clearedMessageIDs = try container.decodeIfPresent([String].self, forKey: .clearedMessageIDs) ?? []
-        choiceStates = try container.decodeIfPresent([String: ChatChoiceState].self, forKey: .choiceStates) ?? [:]
-        serverTs = try container.decodeIfPresent(Double.self, forKey: .serverTs)
-        hasMore = try container.decodeIfPresent(Bool.self, forKey: .hasMore) ?? false
-    }
-
-    enum CodingKeys: String, CodingKey {
-        case messageFeedback = "message_feedback"
-        case clearedMessageIDs = "cleared_message_ids"
-        case choiceStates = "choice_states"
-        case serverTs = "server_ts"
-        case hasMore = "has_more"
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        messageFeedback = try c.opt(.messageFeedback, [:]); clearedMessageIDs = try c.opt(.clearedMessageIDs, [])
+        choiceStates = try c.opt(.choiceStates, [:]); serverTs = try c.decodeIfPresent(Double.self, forKey: .serverTs); hasMore = try c.opt(.hasMore, false)
     }
 }
 
 public struct LearnedPreferenceProposal: Codable, Sendable, Equatable, Identifiable {
-    public let id: String
-    public let ruleText: String
-    public let targetFile: String
-    public let category: String
-    public let sourceTag: String
-    public let evidenceQuote: String
-    public let status: String
-    public let createdAt: Double?
-    public let decidedAt: Double?
-
-    public init(
-        id: String,
-        ruleText: String,
-        targetFile: String = "",
-        category: String = "",
-        sourceTag: String = "",
-        evidenceQuote: String = "",
-        status: String = "pending",
-        createdAt: Double? = nil,
-        decidedAt: Double? = nil
-    ) {
-        self.id = id
-        self.ruleText = ruleText
-        self.targetFile = targetFile
-        self.category = category
-        self.sourceTag = sourceTag
-        self.evidenceQuote = evidenceQuote
-        self.status = status
-        self.createdAt = createdAt
-        self.decidedAt = decidedAt
+    public let id: String, ruleText: String, targetFile: String, category: String, sourceTag: String, evidenceQuote: String, status: String, createdAt: Double?, decidedAt: Double?
+    enum CodingKeys: String, CodingKey { case id, category, status, ruleText = "rule_text", targetFile = "target_file", sourceTag = "source_tag", evidenceQuote = "evidence_quote", createdAt = "created_at", decidedAt = "decided_at" }
+    public init(id: String, ruleText: String, targetFile: String = "", category: String = "", sourceTag: String = "", evidenceQuote: String = "", status: String = "pending", createdAt: Double? = nil, decidedAt: Double? = nil) {
+        self.id = id; self.ruleText = ruleText; self.targetFile = targetFile; self.category = category; self.sourceTag = sourceTag; self.evidenceQuote = evidenceQuote; self.status = status; self.createdAt = createdAt; self.decidedAt = decidedAt
     }
-
     public init(from decoder: any Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        id = try container.decodeIfPresent(String.self, forKey: .id) ?? ""
-        ruleText = try container.decodeIfPresent(String.self, forKey: .ruleText) ?? ""
-        targetFile = try container.decodeIfPresent(String.self, forKey: .targetFile) ?? ""
-        category = try container.decodeIfPresent(String.self, forKey: .category) ?? ""
-        sourceTag = try container.decodeIfPresent(String.self, forKey: .sourceTag) ?? ""
-        evidenceQuote = try container.decodeIfPresent(String.self, forKey: .evidenceQuote) ?? ""
-        status = try container.decodeIfPresent(String.self, forKey: .status) ?? "pending"
-        createdAt = try container.decodeIfPresent(Double.self, forKey: .createdAt)
-        decidedAt = try container.decodeIfPresent(Double.self, forKey: .decidedAt)
-    }
-
-    enum CodingKeys: String, CodingKey {
-        case id, category, status
-        case ruleText = "rule_text"
-        case targetFile = "target_file"
-        case sourceTag = "source_tag"
-        case evidenceQuote = "evidence_quote"
-        case createdAt = "created_at"
-        case decidedAt = "decided_at"
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.opt(.id, ""); ruleText = try c.opt(.ruleText, ""); targetFile = try c.opt(.targetFile, ""); category = try c.opt(.category, "")
+        sourceTag = try c.opt(.sourceTag, ""); evidenceQuote = try c.opt(.evidenceQuote, ""); status = try c.opt(.status, "pending")
+        createdAt = try c.decodeIfPresent(Double.self, forKey: .createdAt); decidedAt = try c.decodeIfPresent(Double.self, forKey: .decidedAt)
     }
 }
 
 public struct LearnedPreferenceItem: Codable, Sendable, Equatable, Identifiable {
-    public let id: String
-    public var ruleText: String
-    public let targetFile: String
-    public let category: String
-    public var status: String
-    public var sourceTag: String
-    public let evidenceQuote: String
-    public let hitCount: Int
-    public let distinctDays: Int
-    public let lastEvidencedAt: Double?
-    public var userEdited: Bool
-    public let createdAt: Double?
-    public let updatedAt: Double?
-
-    public init(
-        id: String,
-        ruleText: String,
-        targetFile: String = "",
-        category: String = "decision",
-        status: String = "active",
-        sourceTag: String = "",
-        evidenceQuote: String = "",
-        hitCount: Int = 1,
-        distinctDays: Int = 1,
-        lastEvidencedAt: Double? = nil,
-        userEdited: Bool = false,
-        createdAt: Double? = nil,
-        updatedAt: Double? = nil
-    ) {
-        self.id = id
-        self.ruleText = ruleText
-        self.targetFile = targetFile
-        self.category = category
-        self.status = status
-        self.sourceTag = sourceTag
-        self.evidenceQuote = evidenceQuote
-        self.hitCount = hitCount
-        self.distinctDays = distinctDays
-        self.lastEvidencedAt = lastEvidencedAt
-        self.userEdited = userEdited
-        self.createdAt = createdAt
-        self.updatedAt = updatedAt
-    }
-
-    public init(from decoder: any Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        id = try container.decodeIfPresent(String.self, forKey: .id) ?? ""
-        ruleText = try container.decodeIfPresent(String.self, forKey: .ruleText) ?? ""
-        targetFile = try container.decodeIfPresent(String.self, forKey: .targetFile) ?? ""
-        category = try container.decodeIfPresent(String.self, forKey: .category) ?? "decision"
-        status = try container.decodeIfPresent(String.self, forKey: .status) ?? "active"
-        sourceTag = try container.decodeIfPresent(String.self, forKey: .sourceTag) ?? ""
-        evidenceQuote = try container.decodeIfPresent(String.self, forKey: .evidenceQuote) ?? ""
-        hitCount = try container.decodeIfPresent(Int.self, forKey: .hitCount) ?? 1
-        distinctDays = try container.decodeIfPresent(Int.self, forKey: .distinctDays) ?? 1
-        lastEvidencedAt = try container.decodeIfPresent(Double.self, forKey: .lastEvidencedAt)
-        userEdited = try container.decodeIfPresent(Bool.self, forKey: .userEdited) ?? false
-        createdAt = try container.decodeIfPresent(Double.self, forKey: .createdAt)
-        updatedAt = try container.decodeIfPresent(Double.self, forKey: .updatedAt)
-    }
-
+    public let id: String, targetFile: String, category: String, evidenceQuote: String, hitCount: Int, distinctDays: Int, lastEvidencedAt: Double?, createdAt: Double?, updatedAt: Double?
+    public var ruleText: String, status: String, sourceTag: String, userEdited: Bool
     enum CodingKeys: String, CodingKey {
-        case id, category, status
-        case ruleText = "rule_text"
-        case targetFile = "target_file"
-        case sourceTag = "source_tag"
-        case evidenceQuote = "evidence_quote"
-        case hitCount = "hit_count"
-        case distinctDays = "distinct_days"
-        case lastEvidencedAt = "last_evidenced_at"
-        case userEdited = "user_edited"
-        case createdAt = "created_at"
-        case updatedAt = "updated_at"
+        case id, category, status, ruleText = "rule_text", targetFile = "target_file", sourceTag = "source_tag", evidenceQuote = "evidence_quote"
+        case hitCount = "hit_count", distinctDays = "distinct_days", lastEvidencedAt = "last_evidenced_at", userEdited = "user_edited", createdAt = "created_at", updatedAt = "updated_at"
+    }
+    public init(id: String, ruleText: String, targetFile: String = "", category: String = "decision", status: String = "active", sourceTag: String = "",
+                evidenceQuote: String = "", hitCount: Int = 1, distinctDays: Int = 1, lastEvidencedAt: Double? = nil, userEdited: Bool = false, createdAt: Double? = nil, updatedAt: Double? = nil) {
+        self.id = id; self.ruleText = ruleText; self.targetFile = targetFile; self.category = category; self.status = status; self.sourceTag = sourceTag
+        self.evidenceQuote = evidenceQuote; self.hitCount = hitCount; self.distinctDays = distinctDays; self.lastEvidencedAt = lastEvidencedAt
+        self.userEdited = userEdited; self.createdAt = createdAt; self.updatedAt = updatedAt
+    }
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.opt(.id, ""); ruleText = try c.opt(.ruleText, ""); targetFile = try c.opt(.targetFile, ""); category = try c.opt(.category, "decision")
+        status = try c.opt(.status, "active"); sourceTag = try c.opt(.sourceTag, ""); evidenceQuote = try c.opt(.evidenceQuote, "")
+        hitCount = try c.opt(.hitCount, 1); distinctDays = try c.opt(.distinctDays, 1); lastEvidencedAt = try c.decodeIfPresent(Double.self, forKey: .lastEvidencedAt)
+        userEdited = try c.opt(.userEdited, false); createdAt = try c.decodeIfPresent(Double.self, forKey: .createdAt); updatedAt = try c.decodeIfPresent(Double.self, forKey: .updatedAt)
     }
 }
 
 public struct LearnedPreferencesCounts: Codable, Sendable, Equatable {
-    public let pending: Int
-    public let active: Int
-    public let observing: Int
-
-    public init(pending: Int = 0, active: Int = 0, observing: Int = 0) {
-        self.pending = pending
-        self.active = active
-        self.observing = observing
-    }
-
+    public let pending: Int, active: Int, observing: Int
+    public init(pending: Int = 0, active: Int = 0, observing: Int = 0) { self.pending = pending; self.active = active; self.observing = observing }
     public init(from decoder: any Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        pending = try container.decodeIfPresent(Int.self, forKey: .pending) ?? 0
-        active = try container.decodeIfPresent(Int.self, forKey: .active) ?? 0
-        observing = try container.decodeIfPresent(Int.self, forKey: .observing) ?? 0
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        pending = try c.opt(.pending, 0); active = try c.opt(.active, 0); observing = try c.opt(.observing, 0)
     }
 }
 
 public struct LearnedPreferencesResponse: Codable, Sendable, Equatable {
-    public let pendingProposals: [LearnedPreferenceProposal]
-    public let items: [LearnedPreferenceItem]
-    public let counts: LearnedPreferencesCounts
-
-    public init(
-        pendingProposals: [LearnedPreferenceProposal] = [],
-        items: [LearnedPreferenceItem] = [],
-        counts: LearnedPreferencesCounts = LearnedPreferencesCounts()
-    ) {
-        self.pendingProposals = pendingProposals
-        self.items = items
-        self.counts = counts
+    public let pendingProposals: [LearnedPreferenceProposal], items: [LearnedPreferenceItem], counts: LearnedPreferencesCounts
+    enum CodingKeys: String, CodingKey { case items, counts, pendingProposals = "pending_proposals" }
+    public init(pendingProposals: [LearnedPreferenceProposal] = [], items: [LearnedPreferenceItem] = [], counts: LearnedPreferencesCounts = .init()) {
+        self.pendingProposals = pendingProposals; self.items = items; self.counts = counts
     }
-
     public init(from decoder: any Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        pendingProposals = try container.decodeIfPresent([LearnedPreferenceProposal].self, forKey: .pendingProposals) ?? []
-        items = try container.decodeIfPresent([LearnedPreferenceItem].self, forKey: .items) ?? []
-        counts = try container.decodeIfPresent(LearnedPreferencesCounts.self, forKey: .counts) ?? LearnedPreferencesCounts()
-    }
-
-    enum CodingKeys: String, CodingKey {
-        case items, counts
-        case pendingProposals = "pending_proposals"
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        pendingProposals = try c.opt(.pendingProposals, []); items = try c.opt(.items, []); counts = try c.opt(.counts, .init())
     }
 }
 
 public struct LearnedPreferenceDecideResponse: Codable, Sendable, Equatable {
-    public let ok: Bool
-    public let changed: Bool
-    public let proposal: LearnedPreferenceProposal?
-    public let item: LearnedPreferenceItem?
-
+    public let ok: Bool, changed: Bool, proposal: LearnedPreferenceProposal?, item: LearnedPreferenceItem?
     public init(from decoder: any Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        ok = try container.decodeIfPresent(Bool.self, forKey: .ok) ?? true
-        changed = try container.decodeIfPresent(Bool.self, forKey: .changed) ?? false
-        proposal = try container.decodeIfPresent(LearnedPreferenceProposal.self, forKey: .proposal)
-        item = try container.decodeIfPresent(LearnedPreferenceItem.self, forKey: .item)
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.opt(.ok, true); changed = try c.opt(.changed, false); proposal = try c.decodeIfPresent(LearnedPreferenceProposal.self, forKey: .proposal); item = try c.decodeIfPresent(LearnedPreferenceItem.self, forKey: .item)
     }
 }
 
 public struct LearnedPreferenceEditResponse: Codable, Sendable, Equatable {
-    public let ok: Bool
-    public let changed: Bool
-    public let item: LearnedPreferenceItem?
-
+    public let ok: Bool, changed: Bool, item: LearnedPreferenceItem?
     public init(from decoder: any Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        ok = try container.decodeIfPresent(Bool.self, forKey: .ok) ?? true
-        changed = try container.decodeIfPresent(Bool.self, forKey: .changed) ?? false
-        item = try container.decodeIfPresent(LearnedPreferenceItem.self, forKey: .item)
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.opt(.ok, true); changed = try c.opt(.changed, false); item = try c.decodeIfPresent(LearnedPreferenceItem.self, forKey: .item)
     }
 }
 
 public struct LearnedPreferenceRevokeResponse: Codable, Sendable, Equatable {
-    public let ok: Bool
-    public let changed: Bool
-    public let restored: Bool
-    public let item: LearnedPreferenceItem?
-
+    public let ok: Bool, changed: Bool, restored: Bool, item: LearnedPreferenceItem?
     public init(from decoder: any Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        ok = try container.decodeIfPresent(Bool.self, forKey: .ok) ?? true
-        changed = try container.decodeIfPresent(Bool.self, forKey: .changed) ?? false
-        restored = try container.decodeIfPresent(Bool.self, forKey: .restored) ?? false
-        item = try container.decodeIfPresent(LearnedPreferenceItem.self, forKey: .item)
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.opt(.ok, true); changed = try c.opt(.changed, false); restored = try c.opt(.restored, false); item = try c.decodeIfPresent(LearnedPreferenceItem.self, forKey: .item)
     }
 }
 
 public struct ConversationPage: Codable, Sendable {
-    public let data: [ConversationMessage]
-    public let nextCursor: Int
-    public let hasMore: Bool
-    public var messageFeedback: [String: String]? = nil
-    public var choiceStates: [String: ChatChoiceState]? = nil
-    enum CodingKeys: String, CodingKey {
-        case data
-        case nextCursor = "next_cursor"
-        case hasMore = "has_more"
-        case messageFeedback = "message_feedback"
-        case choiceStates = "choice_states"
-    }
+    public let data: [ConversationMessage], nextCursor: Int, hasMore: Bool
+    public var messageFeedback: [String: String]? = nil, choiceStates: [String: ChatChoiceState]? = nil
+    enum CodingKeys: String, CodingKey { case data, nextCursor = "next_cursor", hasMore = "has_more", messageFeedback = "message_feedback", choiceStates = "choice_states" }
 }
 
 public struct ConversationWork: Codable, Sendable, Identifiable, Equatable {
-    public let id: String
-    public let state: String
-    public let reportState: String
-    public var kind: String? = nil
-    public var workID: String? = nil
-    public var title: String? = nil
-    public var originRunID: String? = nil
-    public var executionGeneration: Int? = nil
-    public var nativeState: String? = nil
-    public var cancellable: Bool? = nil
-    public var cancelRequested: Bool? = nil
-    public var cancelState: String? = nil
-    public var waitReason: String? = nil
-    public var blockingWorkID: String? = nil
-    public var reportRetryAvailable: Bool? = nil
-    public var createdAt: Double? = nil
-    public var updatedAt: Double? = nil
-    public var sourceRecordedAt: Double? = nil
-    public var originKind: String? = nil
-    public var originLabel: String? = nil
-    public var summary: String? = nil
+    public let id: String, state: String, reportState: String
+    public var kind: String? = nil, workID: String? = nil, title: String? = nil, originRunID: String? = nil, executionGeneration: Int? = nil
+    public var nativeState: String? = nil, cancellable: Bool? = nil, cancelRequested: Bool? = nil, cancelState: String? = nil
+    public var waitReason: String? = nil, blockingWorkID: String? = nil, reportRetryAvailable: Bool? = nil
+    public var createdAt: Double? = nil, updatedAt: Double? = nil, sourceRecordedAt: Double? = nil, originKind: String? = nil, originLabel: String? = nil, summary: String? = nil
     public var isPending: Bool { reportState != "reported" }
     enum CodingKeys: String, CodingKey {
         case id, state, reportState = "report_state", kind, title, workID = "work_id", originRunID = "origin_run_id"
-        case executionGeneration = "execution_generation", nativeState = "native_state", cancellable
-        case cancelRequested = "cancel_requested", cancelState = "cancel_state"
-        case waitReason = "wait_reason", blockingWorkID = "blocking_work_id", reportRetryAvailable = "report_retry_available"
-        case createdAt = "created_at", updatedAt = "updated_at", sourceRecordedAt = "source_recorded_at"
-        case originKind = "origin_kind", originLabel = "origin_label", summary
+        case executionGeneration = "execution_generation", nativeState = "native_state", cancellable, cancelRequested = "cancel_requested"
+        case cancelState = "cancel_state", waitReason = "wait_reason", blockingWorkID = "blocking_work_id", reportRetryAvailable = "report_retry_available"
+        case createdAt = "created_at", updatedAt = "updated_at", sourceRecordedAt = "source_recorded_at", originKind = "origin_kind", originLabel = "origin_label", summary
     }
 }
 
 public struct ConversationWorkOverview: Codable, Sendable, Equatable {
-    public let active: [ConversationWork]
-    public let recent: [ConversationWork]
-    public let skipped: [ConversationWork]
+    public let active: [ConversationWork], recent: [ConversationWork], skipped: [ConversationWork]
     public init(active: [ConversationWork] = [], recent: [ConversationWork] = [], skipped: [ConversationWork] = []) {
-        self.active = active
-        self.recent = recent
-        self.skipped = skipped
+        self.active = active; self.recent = recent; self.skipped = skipped
     }
     public init(from decoder: any Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        self.active = try container.decodeIfPresent([ConversationWork].self, forKey: .active) ?? []
-        self.recent = try container.decodeIfPresent([ConversationWork].self, forKey: .recent) ?? []
-        self.skipped = try container.decodeIfPresent([ConversationWork].self, forKey: .skipped) ?? []
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        active = try c.opt(.active, []); recent = try c.opt(.recent, []); skipped = try c.opt(.skipped, [])
     }
 }
 
 public struct ConversationWorkDetail: Codable, Sendable, Equatable, Identifiable {
-    public struct TodoItem: Codable, Sendable, Equatable, Identifiable {
-        public let id: String
-        public let content: String
-        public let status: String
-    }
-
-    public struct ActivityItem: Codable, Sendable, Equatable, Identifiable {
-        public let id: String
-        public let kind: String
-        public let title: String
-        public let detail: String?
-        public let status: String
-        public let timestamp: Double?
-    }
-
-    public let id: String
-    public let ticketID: String?
-    public let title: String
-    public let status: String
-    public let statusLabel: String
-    public let originKind: String
-    public let originLabel: String
-    public let createdAt: Double?
-    public let updatedAt: Double?
-    public let endedAt: Double?
-    public let sourceID: String?
-    public let sourceTitle: String?
-    public let sourceRecordedAt: Double?
-    public let triggerPreview: String?
-    public let scope: String?
-    public let matchedRules: [String]
-    public let summary: String?
-    public let attentionQuestion: String?
-    public let workspacePath: String?
-    public let cancellable: Bool
-    public let turnCount: Int
-    public let stepCount: Int
-    public let todos: [TodoItem]
-    public let activities: [ActivityItem]
-    public let attachments: [AgentAttachment]
-
-    public var isActive: Bool {
-        ["queued", "running", "waiting_for_input", "finalizing"].contains(status)
-    }
-
-    public init(from decoder: any Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        id = try container.decode(String.self, forKey: .id)
-        ticketID = try container.decodeIfPresent(String.self, forKey: .ticketID)
-        title = try container.decode(String.self, forKey: .title)
-        status = try container.decode(String.self, forKey: .status)
-        statusLabel = try container.decode(String.self, forKey: .statusLabel)
-        originKind = try container.decode(String.self, forKey: .originKind)
-        originLabel = try container.decode(String.self, forKey: .originLabel)
-        createdAt = try container.decodeIfPresent(Double.self, forKey: .createdAt)
-        updatedAt = try container.decodeIfPresent(Double.self, forKey: .updatedAt)
-        endedAt = try container.decodeIfPresent(Double.self, forKey: .endedAt)
-        sourceID = try container.decodeIfPresent(String.self, forKey: .sourceID)
-        sourceTitle = try container.decodeIfPresent(String.self, forKey: .sourceTitle)
-        sourceRecordedAt = try container.decodeIfPresent(Double.self, forKey: .sourceRecordedAt)
-        triggerPreview = try container.decodeIfPresent(String.self, forKey: .triggerPreview)
-        scope = try container.decodeIfPresent(String.self, forKey: .scope)
-        matchedRules = try container.decodeIfPresent([String].self, forKey: .matchedRules) ?? []
-        summary = try container.decodeIfPresent(String.self, forKey: .summary)
-        attentionQuestion = try container.decodeIfPresent(String.self, forKey: .attentionQuestion)
-        workspacePath = try container.decodeIfPresent(String.self, forKey: .workspacePath)
-        cancellable = try container.decode(Bool.self, forKey: .cancellable)
-        turnCount = try container.decodeIfPresent(Int.self, forKey: .turnCount) ?? 0
-        stepCount = try container.decodeIfPresent(Int.self, forKey: .stepCount) ?? 0
-        todos = try container.decodeIfPresent([TodoItem].self, forKey: .todos) ?? []
-        activities = try container.decodeIfPresent([ActivityItem].self, forKey: .activities) ?? []
-        attachments = try container.decodeIfPresent([AgentAttachment].self, forKey: .attachments) ?? []
-    }
-
+    public struct TodoItem: Codable, Sendable, Equatable, Identifiable { public let id: String, content: String, status: String }
+    public struct ActivityItem: Codable, Sendable, Equatable, Identifiable { public let id: String, kind: String, title: String, detail: String?, status: String, timestamp: Double? }
+    public let id: String, ticketID: String?, title: String, status: String, statusLabel: String, originKind: String, originLabel: String
+    public let createdAt: Double?, updatedAt: Double?, endedAt: Double?, sourceID: String?, sourceTitle: String?, sourceRecordedAt: Double?
+    public let triggerPreview: String?, scope: String?, matchedRules: [String], summary: String?, attentionQuestion: String?, workspacePath: String?
+    public let cancellable: Bool, turnCount: Int, stepCount: Int, todos: [TodoItem], activities: [ActivityItem], attachments: [AgentAttachment]
+    public var isActive: Bool { ["queued", "running", "waiting_for_input", "finalizing"].contains(status) }
     enum CodingKeys: String, CodingKey {
-        case id, title, status, scope, summary, cancellable, todos, activities, attachments
-        case ticketID = "ticket_id"
-        case statusLabel = "status_label"
-        case originKind = "origin_kind"
-        case originLabel = "origin_label"
-        case createdAt = "created_at"
-        case updatedAt = "updated_at"
-        case endedAt = "ended_at"
-        case sourceID = "source_id"
-        case sourceTitle = "source_title"
-        case sourceRecordedAt = "source_recorded_at"
-        case triggerPreview = "trigger_preview"
-        case matchedRules = "matched_rules"
-        case attentionQuestion = "attention_question"
-        case workspacePath = "workspace_path"
-        case turnCount = "turn_count"
-        case stepCount = "step_count"
+        case id, title, status, scope, summary, cancellable, todos, activities, attachments, ticketID = "ticket_id", statusLabel = "status_label"
+        case originKind = "origin_kind", originLabel = "origin_label", createdAt = "created_at", updatedAt = "updated_at", endedAt = "ended_at"
+        case sourceID = "source_id", sourceTitle = "source_title", sourceRecordedAt = "source_recorded_at", triggerPreview = "trigger_preview"
+        case matchedRules = "matched_rules", attentionQuestion = "attention_question", workspacePath = "workspace_path", turnCount = "turn_count", stepCount = "step_count"
+    }
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id); ticketID = try c.decodeIfPresent(String.self, forKey: .ticketID)
+        title = try c.decode(String.self, forKey: .title); status = try c.decode(String.self, forKey: .status)
+        statusLabel = try c.decode(String.self, forKey: .statusLabel); originKind = try c.decode(String.self, forKey: .originKind)
+        originLabel = try c.decode(String.self, forKey: .originLabel); createdAt = try c.decodeIfPresent(Double.self, forKey: .createdAt)
+        updatedAt = try c.decodeIfPresent(Double.self, forKey: .updatedAt); endedAt = try c.decodeIfPresent(Double.self, forKey: .endedAt)
+        sourceID = try c.decodeIfPresent(String.self, forKey: .sourceID); sourceTitle = try c.decodeIfPresent(String.self, forKey: .sourceTitle)
+        sourceRecordedAt = try c.decodeIfPresent(Double.self, forKey: .sourceRecordedAt); triggerPreview = try c.decodeIfPresent(String.self, forKey: .triggerPreview)
+        scope = try c.decodeIfPresent(String.self, forKey: .scope); matchedRules = try c.opt(.matchedRules, [])
+        summary = try c.decodeIfPresent(String.self, forKey: .summary); attentionQuestion = try c.decodeIfPresent(String.self, forKey: .attentionQuestion)
+        workspacePath = try c.decodeIfPresent(String.self, forKey: .workspacePath); cancellable = try c.decode(Bool.self, forKey: .cancellable)
+        turnCount = try c.opt(.turnCount, 0); stepCount = try c.opt(.stepCount, 0)
+        todos = try c.opt(.todos, []); activities = try c.opt(.activities, []); attachments = try c.opt(.attachments, [])
     }
 }
 
 public struct ProviderServiceNotice: Codable, Sendable, Equatable, Identifiable {
-    public let id: String
-    public let kind: String
-    public let provider: String
-    public let providerLabel: String
-    public let title: String
-    public let message: String
-    public var shortError: String? = nil
-    public let createdAt: Double
-    public var updatedAt: Double? = nil
-
-    public init(
-        id: String,
-        kind: String,
-        provider: String,
-        providerLabel: String,
-        title: String,
-        message: String,
-        shortError: String? = nil,
-        createdAt: Double,
-        updatedAt: Double? = nil
-    ) {
-        self.id = id
-        self.kind = kind
-        self.provider = provider
-        self.providerLabel = providerLabel
-        self.title = title
-        self.message = message
-        self.shortError = shortError
-        self.createdAt = createdAt
-        self.updatedAt = updatedAt
-    }
-
-    enum CodingKeys: String, CodingKey {
-        case id, kind, provider, title, message
-        case providerLabel = "provider_label"
-        case shortError = "short_error"
-        case createdAt = "created_at"
-        case updatedAt = "updated_at"
+    public let id: String, kind: String, provider: String, providerLabel: String, title: String, message: String, createdAt: Double
+    public var shortError: String? = nil, updatedAt: Double? = nil
+    enum CodingKeys: String, CodingKey { case id, kind, provider, title, message, providerLabel = "provider_label", shortError = "short_error", createdAt = "created_at", updatedAt = "updated_at" }
+    public init(id: String, kind: String, provider: String, providerLabel: String, title: String, message: String, shortError: String? = nil, createdAt: Double, updatedAt: Double? = nil) {
+        self.id = id; self.kind = kind; self.provider = provider; self.providerLabel = providerLabel; self.title = title; self.message = message
+        self.shortError = shortError; self.createdAt = createdAt; self.updatedAt = updatedAt
     }
 }
 
 public struct ConversationRuns: Decodable, Sendable {
-    public let data: [AgentRun]
-    public let backgroundWork: [ConversationWork]?
-    public let nextCursor: Int?
-    public let hasMore: Bool?
-    public var messageStates: [String: String]? = nil
-    public var providerNotice: ProviderServiceNotice? = nil
-    enum CodingKeys: String, CodingKey {
-        case data
-        case backgroundWork = "background_work"
-        case nextCursor = "next_cursor"
-        case hasMore = "has_more"
-        case messageStates = "message_states"
-        case providerNotice = "provider_notice"
-    }
+    public let data: [AgentRun], backgroundWork: [ConversationWork]?, nextCursor: Int?, hasMore: Bool?
+    public var messageStates: [String: String]? = nil, providerNotice: ProviderServiceNotice? = nil
+    enum CodingKeys: String, CodingKey { case data, backgroundWork = "background_work", nextCursor = "next_cursor", hasMore = "has_more", messageStates = "message_states", providerNotice = "provider_notice" }
 }
 
 public struct AgentControl: Codable, Sendable, Equatable, Identifiable {
-    public let promptID: String
-    public let kind: String
-    public let prompt: String?
-    public let command: String?
+    public let promptID: String, kind: String, prompt: String?, command: String?, choices: [String]?
     public var question: String? = nil
-    public let choices: [String]?
     public var id: String { promptID }
     enum CodingKeys: String, CodingKey { case promptID = "prompt_id", kind, prompt, command, choices, question }
 }
 
 public struct LegacyConsumption: Codable, Sendable {
-    let runID: String
-    let messageIDs: [Int]
+    let runID: String, messageIDs: [Int]
     enum CodingKeys: String, CodingKey { case runID = "run_id", messageIDs = "message_ids" }
 }
 
 extension AgentClient {
     public func conversation(timeout: TimeInterval? = nil) async throws -> SharedConversation {
-        try JSONDecoder().decode(SharedConversation.self, from: await request(path: ["momo", "v1", "conversation"], timeout: timeout))
+        try await decode(SharedConversation.self, path: ["momo", "v1", "conversation"], timeout: timeout)
     }
     public func conversationMessages(after cursor: Int) async throws -> ConversationPage {
-        try JSONDecoder().decode(ConversationPage.self, from: await request(path: ["momo", "v1", "conversation", "messages"],
-            query: [.init(name: "after", value: String(cursor)), .init(name: "limit", value: "100")]))
+        try await decode(ConversationPage.self, path: ["momo", "v1", "conversation", "messages"],
+                         query: [.init(name: "after", value: String(cursor)), .init(name: "limit", value: "100")])
     }
     public func conversationMessages(before cursor: Int, limit: Int = 50) async throws -> ConversationPage {
-        let clampedLimit = max(1, min(100, limit))
-        return try JSONDecoder().decode(ConversationPage.self, from: await request(path: ["momo", "v1", "conversation", "messages"],
-            query: [.init(name: "before", value: String(cursor)), .init(name: "limit", value: String(clampedLimit))]))
+        try await decode(ConversationPage.self, path: ["momo", "v1", "conversation", "messages"],
+                         query: [.init(name: "before", value: String(cursor)), .init(name: "limit", value: String(max(1, min(100, limit))))])
     }
-    public func conversationRuns() async throws -> [AgentRun] {
-        try await conversationRunSnapshot().data
-    }
+    public func conversationRuns() async throws -> [AgentRun] { try await conversationRunSnapshot().data }
     public func conversationRunSnapshot(after cursor: Int = 0) async throws -> ConversationRuns {
-        try JSONDecoder().decode(ConversationRuns.self, from: await request(path: ["momo", "v1", "conversation", "runs"],
-            query: [.init(name: "after", value: String(cursor)), .init(name: "limit", value: "100")]))
+        try await decode(ConversationRuns.self, path: ["momo", "v1", "conversation", "runs"],
+                         query: [.init(name: "after", value: String(cursor)), .init(name: "limit", value: "100")])
     }
-    public func submitMessage(input: String, operationID: UUID, targetRunID: String? = nil, generation: Int? = nil, workID: String? = nil, attachments: [AgentAttachment]? = nil, replyTo: ChatReplyReference? = nil) async throws -> AgentRun {
+
+    public func submitMessage(input: String, operationID: UUID, targetRunID: String? = nil, generation: Int? = nil,
+                              workID: String? = nil, attachments: [AgentAttachment]? = nil, replyTo: ChatReplyReference? = nil) async throws -> AgentRun {
         let body = try messageBody(input: input, operationID: operationID, targetRunID: targetRunID, generation: generation, workID: workID, attachments: attachments, replyTo: replyTo)
-        // Always include Idempotency-Key so EmbeddedTailnetTransport can absorb transient pre-header
-        // link errors without duplicating runs; scale timeout for larger attachments over high-RTT DERP.
-        let timeout: TimeInterval = body.count > 32 * 1024
-            ? min(90, max(45, 30 + TimeInterval(body.count) / 4096.0))
-            : 30
-        return try JSONDecoder().decode(AgentRun.self, from: await request(
-            path: ["momo", "v1", "conversation", "messages"],
-            method: "POST",
-            body: body,
-            operationID: operationID,
-            timeout: timeout
-        ))
+        let timeout: TimeInterval = body.count > 32 * 1024 ? min(90, max(45, 30 + TimeInterval(body.count) / 4096.0)) : 30
+        return try await decode(AgentRun.self, path: ["momo", "v1", "conversation", "messages"], method: "POST", body: body, operationID: operationID, timeout: timeout)
     }
-    func messageBody(input: String, operationID: UUID, targetRunID: String?, generation: Int?, workID: String?, attachments: [AgentAttachment]? = nil, replyTo: ChatReplyReference? = nil) throws -> Data {
+
+    func messageBody(input: String, operationID: UUID, targetRunID: String?, generation: Int?, workID: String?,
+                     attachments: [AgentAttachment]? = nil, replyTo: ChatReplyReference? = nil) throws -> Data {
         var value: [String: Any] = ["operation_id": operationID.uuidString.lowercased(), "content": input, "intent": targetRunID == nil ? "new" : "steer"]
         if let targetRunID, let generation { value["target_run_id"] = targetRunID; value["execution_generation"] = generation; value["work_id"] = workID }
-        if let replyTo, replyTo.isValid {
-            value["reply_to"] = [
-                "message_id": replyTo.messageID,
-                "role": replyTo.role.rawValue,
-                "excerpt": replyTo.excerpt
-            ]
-        }
+        if let replyTo, replyTo.isValid { value["reply_to"] = ["message_id": replyTo.messageID, "role": replyTo.role.rawValue, "excerpt": replyTo.excerpt] }
         if let attachments, !attachments.isEmpty {
             value["attachments"] = try attachments.map { item -> [String: Any] in
-                var dict: [String: Any] = [
-                    "id": item.id.uuidString.lowercased(),
-                    "name": item.name,
-                    "kind": item.kind.rawValue,
-                    "media_type": item.mediaType,
-                    "byte_count": item.byteCount
-                ]
-                if let sha = item.assetSHA256 {
-                    dict["asset_sha256"] = sha
-                } else if let data = item.data {
-                    dict["data"] = data.base64EncodedString()
-                }
-                if let text = item.text { dict["text"] = text }
-                if let presentation = item.presentation { dict["presentation"] = presentation }
-                if let preview = item.preview { dict["preview"] = preview.base64EncodedString() }
-                if let recording = item.recording {
-                    dict["recording"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(recording))
-                }
-                return dict
+                var d: [String: Any] = ["id": item.id.uuidString.lowercased(), "name": item.name, "kind": item.kind.rawValue, "media_type": item.mediaType, "byte_count": item.byteCount]
+                if let sha = item.assetSHA256 { d["asset_sha256"] = sha } else if let data = item.data { d["data"] = data.base64EncodedString() }
+                if let text = item.text { d["text"] = text }
+                if let p = item.presentation { d["presentation"] = p }
+                if let preview = item.preview { d["preview"] = preview.base64EncodedString() }
+                if let rec = item.recording { d["recording"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(rec)) }
+                return d
             }
         }
         return try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys])
     }
+
     public func cancelWork(id: String, operationID: UUID, generation: Int, targetRunID: String? = nil) async throws {
-        var value: [String: Any] = ["operation_id": operationID.uuidString.lowercased(), "execution_generation": generation]
-        if let targetRunID { value["target_run_id"] = targetRunID }
-        let body = try JSONSerialization.data(withJSONObject: value)
-        _ = try await request(path: ["momo", "v1", "conversation", "work", id, "cancel"], method: "POST", body: body)
+        var payload: [String: Any] = ["operation_id": operationID.uuidString.lowercased(), "execution_generation": generation]
+        if let targetRunID { payload["target_run_id"] = targetRunID }
+        _ = try await request(path: ["momo", "v1", "conversation", "work", id, "cancel"], method: "POST", body: try JSONSerialization.data(withJSONObject: payload))
     }
     public func retryReport(id: String, operationID: UUID) async throws {
-        let body = try JSONSerialization.data(withJSONObject: ["operation_id": operationID.uuidString.lowercased()])
-        _ = try await request(path: ["momo", "v1", "conversation", "work", id, "report-retry"], method: "POST", body: body)
+        _ = try await request(path: ["momo", "v1", "conversation", "work", id, "report-retry"], method: "POST",
+                              body: try JSONSerialization.data(withJSONObject: ["operation_id": operationID.uuidString.lowercased()]))
     }
     public func respond(runID: String, control: AgentControl, generation: Int, answer: String) async throws {
-        let field = control.kind == "approval" ? "choice" : "answer"
-        let body = try JSONSerialization.data(withJSONObject: ["request_id": control.promptID, "execution_generation": generation, field: answer])
-        _ = try await request(path: ["v1", "runs", runID, control.kind == "approval" ? "approval" : "clarify"], method: "POST", body: body)
+        let isApproval = control.kind == "approval"
+        let body = try JSONSerialization.data(withJSONObject: ["request_id": control.promptID, "execution_generation": generation, isApproval ? "choice" : "answer": answer])
+        _ = try await request(path: ["v1", "runs", runID, isApproval ? "approval" : "clarify"], method: "POST", body: body)
     }
     public func adoptLegacyConversation(sessionID: String, consumptions: [LegacyConsumption] = []) async throws -> Bool {
         struct Body: Encodable { let session_id: String; let consumptions: [LegacyConsumption] }
         struct Response: Decodable { let adopted: Bool }
-        let body = try JSONEncoder().encode(Body(session_id: sessionID, consumptions: consumptions))
-        return try JSONDecoder().decode(Response.self, from: await request(
-            path: ["momo", "v1", "conversation", "adopt"], method: "POST", body: body)).adopted
+        return try await decode(Response.self, path: ["momo", "v1", "conversation", "adopt"], method: "POST",
+                                body: try JSONEncoder().encode(Body(session_id: sessionID, consumptions: consumptions))).adopted
     }
     public func resolveUnknown(run: AgentRun) async throws {
         guard let admission = run.admissionID, let generation = run.executionGeneration else { throw RemoteTaskStore.StoreError.invalidResponse }
-        let body = try JSONSerialization.data(withJSONObject: ["admission_id": admission, "execution_generation": generation])
-        _ = try await request(path: ["v1", "runs", run.runID, "resolve-unknown"], method: "POST", body: body)
+        _ = try await request(path: ["v1", "runs", run.runID, "resolve-unknown"], method: "POST",
+                              body: try JSONSerialization.data(withJSONObject: ["admission_id": admission, "execution_generation": generation]))
     }
     public func markConversationRead(through seq: Int) async throws {
-        let body = try JSONSerialization.data(withJSONObject: ["through_seq": seq])
-        _ = try await request(path: ["momo", "v1", "conversation", "read"], method: "POST", body: body)
+        _ = try await request(path: ["momo", "v1", "conversation", "read"], method: "POST", body: try JSONSerialization.data(withJSONObject: ["through_seq": seq]))
     }
     public func workOverview(limit: Int = 15) async throws -> ConversationWorkOverview {
-        let clamped = max(1, min(50, limit))
-        let data = try await request(
-            path: ["momo", "v1", "conversation", "works"],
-            query: [.init(name: "limit", value: String(clamped))]
-        )
-        return try JSONDecoder().decode(ConversationWorkOverview.self, from: data)
+        try await decode(ConversationWorkOverview.self, path: ["momo", "v1", "conversation", "works"], query: [.init(name: "limit", value: String(max(1, min(50, limit))))])
     }
     public func workDetail(id: String) async throws -> ConversationWorkDetail {
-        let data = try await request(path: ["momo", "v1", "conversation", "work", id])
-        return try JSONDecoder().decode(ConversationWorkDetail.self, from: data)
+        try await decode(ConversationWorkDetail.self, path: ["momo", "v1", "conversation", "work", id])
     }
-    public func setMessageFeedback(
-        messageID: String,
-        reaction: String?,
-        operationID: UUID = UUID(),
-        note: String = ""
-    ) async throws -> MessageFeedbackResponse {
+    public func setMessageFeedback(messageID: String, reaction: String?, operationID: UUID = UUID(), note: String = "") async throws -> MessageFeedbackResponse {
         guard !messageID.isEmpty else { throw AgentClientError.invalidInput }
-        let payload: [String: Any] = [
-            "operation_id": operationID.uuidString.lowercased(),
-            "message_id": messageID,
-            "reaction": reaction.flatMap { $0.isEmpty ? nil : $0 } ?? NSNull(),
-            "note": note
-        ]
-        let body = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
-        let data = try await request(
-            path: ["momo", "v1", "conversation", "feedback"],
-            method: "POST",
-            body: body,
-            operationID: operationID
-        )
-        return try JSONDecoder().decode(MessageFeedbackResponse.self, from: data)
+        return try await postJSON(MessageFeedbackResponse.self, path: ["momo", "v1", "conversation", "feedback"],
+                                  json: ["operation_id": operationID.uuidString.lowercased(), "message_id": messageID,
+                                         "reaction": reaction.flatMap { $0.isEmpty ? nil : $0 } ?? NSNull(), "note": note],
+                                  operationID: operationID)
     }
-    public func respondToChoice(
-        _ choice: ChatChoiceDecisionRequest,
-        operationID: UUID = UUID()
-    ) async throws -> ChoiceRespondResponse {
-        guard !choice.messageID.isEmpty, !choice.cardKey.isEmpty else { throw AgentClientError.invalidInput }
-        let payload: [String: Any] = [
-            "operation_id": operationID.uuidString.lowercased(),
-            "message_id": choice.messageID,
-            "card_key": choice.cardKey,
-            "card_id": choice.cardID,
-            "card_kind": choice.cardKind,
-            "card_topic": choice.cardTopic,
-            "card_title": choice.cardTitle,
-            "disposition": choice.disposition,
-            "selected_option_ids": choice.selectedOptionIDs,
-            "selected_labels": choice.selectedLabels,
-            "unselected_labels": choice.unselectedLabels,
-            "reply_text": choice.replyText,
-            "reason": choice.reason,
-            "send_reply": choice.disposition == "proceed" ? choice.sendReply : false,
-            "update_reason": choice.disposition == "proceed" ? false : choice.updateReason
-        ]
-        let body = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
-        let data = try await request(
-            path: ["momo", "v1", "conversation", "choices", "respond"],
-            method: "POST",
-            body: body,
-            operationID: operationID
-        )
-        return try JSONDecoder().decode(ChoiceRespondResponse.self, from: data)
+    public func respondToChoice(_ c: ChatChoiceDecisionRequest, operationID: UUID = UUID()) async throws -> ChoiceRespondResponse {
+        guard !c.messageID.isEmpty, !c.cardKey.isEmpty else { throw AgentClientError.invalidInput }
+        return try await postJSON(ChoiceRespondResponse.self, path: ["momo", "v1", "conversation", "choices", "respond"],
+                                  json: ["operation_id": operationID.uuidString.lowercased(), "message_id": c.messageID, "card_key": c.cardKey,
+                                         "card_id": c.cardID, "card_kind": c.cardKind, "card_topic": c.cardTopic, "card_title": c.cardTitle,
+                                         "disposition": c.disposition, "selected_option_ids": c.selectedOptionIDs, "selected_labels": c.selectedLabels,
+                                         "unselected_labels": c.unselectedLabels, "reply_text": c.replyText, "reason": c.reason,
+                                         "send_reply": c.disposition == "proceed" ? c.sendReply : false,
+                                         "update_reason": c.disposition == "proceed" ? false : c.updateReason],
+                                  operationID: operationID)
     }
     public func fetchConversationFeedback(afterTs: Double? = nil) async throws -> ConversationFeedbackSnapshot {
-        var query: [URLQueryItem] = []
-        if let afterTs, afterTs.isFinite, afterTs >= 0 {
-            query.append(.init(name: "after_ts", value: String(format: "%.9f", locale: Locale(identifier: "en_US_POSIX"), afterTs)))
-        }
-        let data = try await request(path: ["momo", "v1", "conversation", "feedback"], query: query)
-        return try JSONDecoder().decode(ConversationFeedbackSnapshot.self, from: data)
+        let query: [URLQueryItem] = (afterTs.flatMap { $0.isFinite && $0 >= 0 ? [.init(name: "after_ts", value: String(format: "%.9f", locale: Locale(identifier: "en_US_POSIX"), $0))] : nil }) ?? []
+        return try await decode(ConversationFeedbackSnapshot.self, path: ["momo", "v1", "conversation", "feedback"], query: query)
     }
     public func fetchLearnedPreferences() async throws -> LearnedPreferencesResponse {
-        let data = try await request(path: ["momo", "v1", "memories", "learned-preferences"])
-        return try JSONDecoder().decode(LearnedPreferencesResponse.self, from: data)
+        try await decode(LearnedPreferencesResponse.self, path: ["momo", "v1", "memories", "learned-preferences"])
     }
-    public func decideLearnedPreferenceProposal(
-        proposalID: String,
-        action: String,
-        operationID: UUID = UUID()
-    ) async throws -> LearnedPreferenceDecideResponse {
+    public func decideLearnedPreferenceProposal(proposalID: String, action: String, operationID: UUID = UUID()) async throws -> LearnedPreferenceDecideResponse {
         guard !proposalID.isEmpty, ["approve", "reject"].contains(action) else { throw AgentClientError.invalidInput }
-        let body = try JSONSerialization.data(
-            withJSONObject: ["proposal_id": proposalID, "action": action],
-            options: [.sortedKeys]
-        )
-        let data = try await request(
-            path: ["momo", "v1", "memories", "learned-preferences", "decide"],
-            method: "POST",
-            body: body,
-            operationID: operationID
-        )
-        return try JSONDecoder().decode(LearnedPreferenceDecideResponse.self, from: data)
+        return try await postJSON(LearnedPreferenceDecideResponse.self, path: ["momo", "v1", "memories", "learned-preferences", "decide"],
+                                  json: ["proposal_id": proposalID, "action": action], operationID: operationID)
     }
-    public func editLearnedPreference(
-        ruleID: String,
-        ruleText: String,
-        operationID: UUID = UUID()
-    ) async throws -> LearnedPreferenceEditResponse {
-        let trimmed = ruleText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !ruleID.isEmpty, !trimmed.isEmpty, trimmed.count <= 400 else { throw AgentClientError.invalidInput }
-        let body = try JSONSerialization.data(
-            withJSONObject: ["rule_id": ruleID, "rule_text": trimmed],
-            options: [.sortedKeys]
-        )
-        let data = try await request(
-            path: ["momo", "v1", "memories", "learned-preferences", "edit"],
-            method: "POST",
-            body: body,
-            operationID: operationID
-        )
-        return try JSONDecoder().decode(LearnedPreferenceEditResponse.self, from: data)
+    public func editLearnedPreference(ruleID: String, ruleText: String, operationID: UUID = UUID()) async throws -> LearnedPreferenceEditResponse {
+        let t = ruleText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !ruleID.isEmpty, !t.isEmpty, t.count <= 400 else { throw AgentClientError.invalidInput }
+        return try await postJSON(LearnedPreferenceEditResponse.self, path: ["momo", "v1", "memories", "learned-preferences", "edit"],
+                                  json: ["rule_id": ruleID, "rule_text": t], operationID: operationID)
     }
-    public func revokeLearnedPreference(
-        ruleID: String,
-        restore: Bool = false,
-        operationID: UUID = UUID()
-    ) async throws -> LearnedPreferenceRevokeResponse {
+    public func revokeLearnedPreference(ruleID: String, restore: Bool = false, operationID: UUID = UUID()) async throws -> LearnedPreferenceRevokeResponse {
         guard !ruleID.isEmpty else { throw AgentClientError.invalidInput }
-        let body = try JSONSerialization.data(
-            withJSONObject: ["rule_id": ruleID, "restore": restore],
-            options: [.sortedKeys]
-        )
-        let data = try await request(
-            path: ["momo", "v1", "memories", "learned-preferences", "revoke"],
-            method: "POST",
-            body: body,
-            operationID: operationID
-        )
-        return try JSONDecoder().decode(LearnedPreferenceRevokeResponse.self, from: data)
+        return try await postJSON(LearnedPreferenceRevokeResponse.self, path: ["momo", "v1", "memories", "learned-preferences", "revoke"],
+                                  json: ["rule_id": ruleID, "restore": restore], operationID: operationID)
     }
 }

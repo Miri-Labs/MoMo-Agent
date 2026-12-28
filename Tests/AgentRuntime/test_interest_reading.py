@@ -43,6 +43,7 @@ class InterestReadingURLAndDedupeTests(unittest.TestCase):
         self.assertFalse(ir.is_valid_direct_url("http://127.0.0.1:8765/health"))
         self.assertFalse(ir.is_valid_direct_url("http://192.168.1.1/admin"))
         self.assertFalse(ir.is_valid_direct_url("http://198.18.0.58/fake-ip-literal"))
+        self.assertFalse(ir.is_valid_direct_url("http://100.64.0.1:8767/v1/capabilities"))
         self.assertFalse(ir.is_valid_direct_url("http://localhost:8080/foo"))
         self.assertFalse(ir.is_valid_direct_url("javascript:alert(1)"))
 

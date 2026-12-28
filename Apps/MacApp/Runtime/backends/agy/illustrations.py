@@ -228,6 +228,11 @@ def _normalize_owned_dirs(
     return frozenset(normalized)
 
 
+def _is_safe_slug(slug: str) -> bool:
+    clean = str(slug or "").strip()
+    return bool(clean) and not any(tok in clean for tok in ("/", "\\", "\x00", ".."))
+
+
 def _is_turn_owned_brain_path(
     candidate_real: Path,
     brain_root: Path,
@@ -240,22 +245,12 @@ def _is_turn_owned_brain_path(
         rel = candidate_real.relative_to(brain_root)
     except ValueError:
         return False
-    if len(rel.parts) < 2:
-        return False
-    if any(part.startswith(".") for part in rel.parts):
+    if len(rel.parts) < 2 or any(part.startswith(".") for part in rel.parts):
         return False
     clean_slug = str(slug or "").strip()
-    if (
-        clean_slug
-        and "/" not in clean_slug
-        and "\\" not in clean_slug
-        and "\x00" not in clean_slug
-        and ".." not in clean_slug
-        and clean_slug in candidate_real.name
-    ):
+    if _is_safe_slug(clean_slug) and clean_slug in candidate_real.name:
         return True
-    normalized_owned = _normalize_owned_dirs(owned_dirs)
-    return rel.parts[0] in normalized_owned
+    return rel.parts[0] in _normalize_owned_dirs(owned_dirs)
 
 
 def _collect_subagent_ids_from_output(obj: Any, out: set[str], *, depth: int = 0) -> None:
@@ -746,14 +741,7 @@ def _unlink_verified_brain_draft(
 ) -> bool:
     """TOCTOU-safe dir_fd + O_NOFOLLOW + (dev, ino)-verified unlink of one turn-owned slug draft."""
     clean_slug = str(slug or "").strip()
-    if (
-        not clean_slug
-        or "/" in clean_slug
-        or "\\" in clean_slug
-        or "\x00" in clean_slug
-        or ".." in clean_slug
-        or clean_slug not in draft_path.name
-    ):
+    if not _is_safe_slug(clean_slug) or clean_slug not in draft_path.name:
         return False
     if not draft_path.is_relative_to(snapshot.root):
         return False
@@ -816,7 +804,7 @@ def _cleanup_turn_owned_slug_drafts(
 ) -> int:
     """Best-effort safely unlink any leftover newly-created turn-owned draft files matching `slug`."""
     clean_slug = str(slug or "").strip()
-    if not clean_slug or "/" in clean_slug or "\\" in clean_slug or "\x00" in clean_slug or ".." in clean_slug:
+    if not _is_safe_slug(clean_slug):
         return 0
     removed = 0
     with contextlib.suppress(Exception):
@@ -858,14 +846,24 @@ def _read_decode_and_cleanup_brain_image(
         return loaded.convert("RGBA")
 
 
+def _assert_opaque_ratio(rgba, *, label: str) -> None:
+    from life_illustration_generator import ImageRejected
+
+    total = float(rgba.width * rgba.height)
+    if total <= 0:
+        raise ImageRejected("Life illustration has zero pixel area")
+    ratio = sum(rgba.getchannel("A").histogram()[25:]) / total
+    if ratio < _MIN_CUTOUT_OPAQUE_RATIO or ratio > _MAX_CUTOUT_OPAQUE_RATIO:
+        raise ImageRejected(f"Life illustration cutout failed background separation ({label}={ratio:.3f})")
+
+
 def _finalize_life_illustration_png(rgba_image) -> bytes:
     """Apply transparent sticker cutout BEFORE square padding, normalize to 1024x1024 RGBA, and validate coverage."""
     from PIL import Image, ImageOps
     from life_illustration_generator import ImageRejected, ensure_transparent_sticker_ground
 
-    rgba = rgba_image.convert("RGBA")
     raw_buf = io.BytesIO()
-    rgba.save(raw_buf, format="PNG")
+    rgba_image.convert("RGBA").save(raw_buf, format="PNG")
     cutout_png = ensure_transparent_sticker_ground(raw_buf.getvalue())
 
     with Image.open(io.BytesIO(cutout_png)) as verified:
@@ -874,15 +872,7 @@ def _finalize_life_illustration_png(rgba_image) -> bytes:
 
     # Validate background separation BEFORE padding onto transparent margins so a non-square image
     # with an unremoved off-white/ivory background cannot slip through as an opaque rectangle.
-    pre_total = float(cutout_rgba.width * cutout_rgba.height)
-    if pre_total <= 0:
-        raise ImageRejected("Life illustration has zero pixel area")
-    pre_alpha_hist = cutout_rgba.getchannel("A").histogram()
-    pre_opaque_ratio = sum(pre_alpha_hist[25:]) / pre_total
-    if pre_opaque_ratio < _MIN_CUTOUT_OPAQUE_RATIO or pre_opaque_ratio > _MAX_CUTOUT_OPAQUE_RATIO:
-        raise ImageRejected(
-            f"Life illustration cutout failed background separation (pre_pad_opaque_ratio={pre_opaque_ratio:.3f})"
-        )
+    _assert_opaque_ratio(cutout_rgba, label="pre_pad_opaque_ratio")
 
     if cutout_rgba.size != (1024, 1024):
         fitted = (
@@ -890,25 +880,17 @@ def _finalize_life_illustration_png(rgba_image) -> bytes:
             if (cutout_rgba.width > 1024 or cutout_rgba.height > 1024)
             else cutout_rgba
         )
-        canvas = Image.new("RGBA", (1024, 1024), (0, 0, 0, 0))
-        canvas.paste(fitted, ((1024 - fitted.width) // 2, (1024 - fitted.height) // 2))
-        out_rgba = canvas
+        out_rgba = Image.new("RGBA", (1024, 1024), (0, 0, 0, 0))
+        out_rgba.paste(fitted, ((1024 - fitted.width) // 2, (1024 - fitted.height) // 2))
         out_buf = io.BytesIO()
         out_rgba.save(out_buf, format="PNG", optimize=True)
         final_png = out_buf.getvalue()
     else:
-        out_rgba = cutout_rgba
-        final_png = cutout_png
+        out_rgba, final_png = cutout_rgba, cutout_png
 
     if out_rgba.size != (1024, 1024):
         raise ImageRejected(f"Unexpected cutout dimensions: {out_rgba.size}")
-    alpha_hist = out_rgba.getchannel("A").histogram()
-    opaque_pixels = sum(alpha_hist[25:])
-    opaque_ratio = opaque_pixels / float(1024 * 1024)
-    if opaque_ratio < _MIN_CUTOUT_OPAQUE_RATIO or opaque_ratio > _MAX_CUTOUT_OPAQUE_RATIO:
-        raise ImageRejected(
-            f"Life illustration cutout failed background separation (opaque_ratio={opaque_ratio:.3f})"
-        )
+    _assert_opaque_ratio(out_rgba, label="opaque_ratio")
     visible = Image.new("RGBA", out_rgba.size, "#FAF9F5")
     visible.alpha_composite(out_rgba)
     if all(lo == hi for lo, hi in visible.convert("RGB").getextrema()):
@@ -1033,36 +1015,28 @@ class AgyIllustrationGenerator:
 
         now = time.monotonic()
         cache_key = (str(self.data.resolve()), binary)
-        cached = self._get_cached_availability(cache_key, now)
-        if cached is not None:
+        if (cached := self._get_cached_availability(cache_key, now)) is not None:
             return cached
+
+        def _cache_return(status: str, ttl: float, *, supported: bool = False) -> dict[str, Any]:
+            res = {"provider": "agy", "supported": supported, "service_status": status}
+            self._store_cached_availability(cache_key, res, ttl=ttl, now=now)
+            return res
 
         try:
             auth_status = self._auth.status()
-        except ModelSetupError:
-            result = {"provider": "agy", "supported": False, "service_status": "unavailable"}
-            self._store_cached_availability(cache_key, result, ttl=_NEGATIVE_AVAILABILITY_CACHE_TTL, now=now)
-            return result
         except Exception:
-            result = {"provider": "agy", "supported": False, "service_status": "unavailable"}
-            self._store_cached_availability(cache_key, result, ttl=_NEGATIVE_AVAILABILITY_CACHE_TTL, now=now)
-            return result
+            return _cache_return("unavailable", _NEGATIVE_AVAILABILITY_CACHE_TTL)
 
         if not auth_status.connected:
-            result = {"provider": "agy", "supported": False, "service_status": "not_signed_in"}
-            self._store_cached_availability(cache_key, result, ttl=_NOT_SIGNED_IN_CACHE_TTL, now=now)
-            return result
+            return _cache_return("not_signed_in", _NOT_SIGNED_IN_CACHE_TTL)
 
         quota = auth_status.quota if auth_status.quota is not None else self._auth.quota()
         if quota is not None and quota.exhausted:
             record_quota_notice_if_exhausted(self.data, quota)
-            result = {"provider": "agy", "supported": False, "service_status": "quota_exhausted"}
-            self._store_cached_availability(cache_key, result, ttl=_NEGATIVE_AVAILABILITY_CACHE_TTL, now=now)
-            return result
+            return _cache_return("quota_exhausted", _NEGATIVE_AVAILABILITY_CACHE_TTL)
 
-        result = {"provider": "agy", "supported": True, "service_status": "ready"}
-        self._store_cached_availability(cache_key, result, ttl=self._availability_cache_ttl, now=now)
-        return result
+        return _cache_return("ready", self._availability_cache_ttl, supported=True)
 
     def _run_ephemeral_acp(
         self,
@@ -1123,9 +1097,8 @@ class AgyIllustrationGenerator:
         use_tools = bool(allow_memory_tools and self._has_local_memory_index())
         model = self._resolve_model()
 
-        with background_provider_request(self.data, "agy"):
+        with background_provider_request(self.data, "agy"), contextlib.ExitStack() as stack:
             if use_tools:
-                tool_specs = _scene_memory_tool_specs()
                 calls_lock = threading.Lock()
                 call_count = [0]
 
@@ -1146,8 +1119,7 @@ class AgyIllustrationGenerator:
                     from memory_search import execute_search_tool
 
                     host_name = "search_memory" if tool_name == "momo_search_memory" else "read_memory_evidence"
-                    clean_args = {k: v for k, v in (args or {}).items() if v is not None}
-                    return execute_search_tool(self.data, host_name, clean_args)
+                    return execute_search_tool(self.data, host_name, {k: v for k, v in (args or {}).items() if v is not None})
 
                 system_append = (
                     f"{SCENE_POLICY}\n\n"
@@ -1157,47 +1129,32 @@ class AgyIllustrationGenerator:
                     f"（本轮最多共 {self._max_scene_memory_calls} 次）。"
                     "最终只输出两行中文（SUMMARY: ... 与 BRIEF: ...），或只输出 SKIP。"
                 )
-                policy = McpOnlyPolicy(allowed_tools=SCENE_MEMORY_MCP_TOOLS, allowed_servers=("momo",))
-
-                with EphemeralMcpHttpServer(
-                    name="momo",
-                    tool_specs=tool_specs,
-                    call_tool=_handle_memory_mcp,
-                    server_name="momo-scene-memory-mcp",
-                    max_result_chars=12_000,
-                ) as mcp_server:
-                    turn: AcpTurnResult = self._run_ephemeral_acp(
-                        lambda client, sid: client.prompt(
-                            sid,
-                            evidence_prompt,
-                            policy=policy,
-                            timeout=self._scene_timeout,
-                            stop=stop,
-                        ),
-                        system_prompt_append=system_append,
-                        model=model,
-                        mcp_servers=[mcp_server.mcp_server_config()],
-                        stop=stop,
+                policy: Any = McpOnlyPolicy(allowed_tools=SCENE_MEMORY_MCP_TOOLS, allowed_servers=("momo",))
+                mcp_server = stack.enter_context(
+                    EphemeralMcpHttpServer(
+                        name="momo",
+                        tool_specs=_scene_memory_tool_specs(),
+                        call_tool=_handle_memory_mcp,
+                        server_name="momo-scene-memory-mcp",
+                        max_result_chars=12_000,
                     )
+                )
+                mcp_servers: Sequence[dict[str, Any]] = [mcp_server.mcp_server_config()]
             else:
                 system_append = (
                     f"{SCENE_POLICY}\n\n"
                     "AGY 执行边界：禁止调用任何工具。直接基于所给资料输出两行中文（SUMMARY: ... 与 BRIEF: ...），或只输出 SKIP。"
                 )
                 policy = DenyAllPolicy()
-                turn = self._run_ephemeral_acp(
-                    lambda client, sid: client.prompt(
-                        sid,
-                        evidence_prompt,
-                        policy=policy,
-                        timeout=self._scene_timeout,
-                        stop=stop,
-                    ),
-                    system_prompt_append=system_append,
-                    model=model,
-                    mcp_servers=(),
-                    stop=stop,
-                )
+                mcp_servers = ()
+
+            turn: AcpTurnResult = self._run_ephemeral_acp(
+                lambda client, sid: client.prompt(sid, evidence_prompt, policy=policy, timeout=self._scene_timeout, stop=stop),
+                system_prompt_append=system_append,
+                model=model,
+                mcp_servers=mcp_servers,
+                stop=stop,
+            )
 
         result = _strip_outer_markdown_fence(turn.text)
         if not result or len(result.encode("utf-8")) > 24_000:
@@ -1424,6 +1381,27 @@ class AgyIllustrationGenerator:
                         owned_dirs=owned_dirs,
                     )
 
+    @staticmethod
+    def _image_subagent_rules(policy_text: str, *, brief_header: str, output_lines: Sequence[str], slug: str) -> tuple[str, str]:
+        sys_append = (
+            f"{policy_text}\n\n"
+            "Execution rules (STRICT):\n"
+            "- Do NOT run any shell commands (no sips/cp/mv/ls/python), do NOT read/write/edit files, and do NOT invoke any other tools.\n"
+            "- Call `invoke_subagent` with `TypeName='image-generator'` ONCE, wait for it to finish, "
+            "and return ONLY a single raw JSON object `{\"image_path\": \"<exact saved path>\"}`."
+        )
+        prompt_text = (
+            f"{brief_header}\n\n"
+            "Output requirements:\n"
+            + "\n".join(output_lines)
+            + f"\n- Include filename hint `{slug}` in your image-generator brief.\n"
+            "- Instruct `image-generator` to deliver one clean final image directly without excessive redraw loops (at most one quick revision if clearly defective).\n"
+            "Do NOT run any shell commands (no sips/cp/mv/ls), do NOT write/edit files, and do NOT invoke any other tools. "
+            "Call `invoke_subagent` with `TypeName='image-generator'` ONCE, wait for it to finish, "
+            "and return ONLY a single raw JSON object `{\"image_path\": \"<exact saved path>\"}`."
+        )
+        return sys_append, prompt_text
+
     def generate(
         self,
         brief: str,
@@ -1437,41 +1415,24 @@ class AgyIllustrationGenerator:
 
         enforce_content_safety(brief, has_image_attachments=False, data_dir=self.data)
         _ = request_id  # Preserved for IllustrationGenerator protocol parity.
-        ref_bytes = _character_reference_path().read_bytes()
-        ref_b64 = base64.b64encode(ref_bytes).decode("ascii")
+        ref_b64 = base64.b64encode(_character_reference_path().read_bytes()).decode("ascii")
         slug = f"momo_life_{secrets.token_hex(6)}"
-
-        system_append = (
-            f"{ART_POLICY}{_AGY_ART_BG_NOTE}\n\n"
-            "Execution rules (STRICT):\n"
-            "- Do NOT run any shell commands (no sips/cp/mv/ls/python), do NOT read/write/edit files, and do NOT invoke any other tools.\n"
-            "- Call `invoke_subagent` with `TypeName='image-generator'` ONCE, wait for it to finish, "
-            "and return ONLY a single raw JSON object `{\"image_path\": \"<exact saved path>\"}`."
+        system_append, prompt_text = self._image_subagent_rules(
+            f"{ART_POLICY}{_AGY_ART_BG_NOTE}",
+            brief_header=f"Scene brief to illustrate:\n{brief}",
+            output_lines=(
+                "- 1:1 square (1024x1024), pure flat solid #FFFFFF outer background, zero text/labels/borders.",
+                "- Match the attached MoMo character reference silhouette and editorial spot-sticker style board.",
+            ),
+            slug=slug,
         )
         blocks: list[dict[str, Any]] = [
             {"type": "image", "data": ref_b64, "mimeType": "image/png"},
-            {
-                "type": "text",
-                "text": (
-                    f"Scene brief to illustrate:\n{brief}\n\n"
-                    "Output requirements:\n"
-                    "- 1:1 square (1024x1024), pure flat solid #FFFFFF outer background, zero text/labels/borders.\n"
-                    "- Match the attached MoMo character reference silhouette and editorial spot-sticker style board.\n"
-                    f"- Include filename hint `{slug}` in your image-generator brief.\n"
-                    "- Instruct `image-generator` to deliver one clean final image directly without excessive redraw loops (at most one quick revision if clearly defective).\n"
-                    "Do NOT run any shell commands (no sips/cp/mv/ls), do NOT write/edit files, and do NOT invoke any other tools. "
-                    "Call `invoke_subagent` with `TypeName='image-generator'` ONCE, wait for it to finish, "
-                    "and return ONLY a single raw JSON object `{\"image_path\": \"<exact saved path>\"}`."
-                ),
-            },
+            {"type": "text", "text": prompt_text},
         ]
-
         rgba = self._run_image_subagent_turn(
-            system_prompt_append=system_append,
-            prompt_blocks=blocks,
-            slug=slug,
-            remember_response=remember_response,
-            stop=stop,
+            system_prompt_append=system_append, prompt_blocks=blocks, slug=slug,
+            remember_response=remember_response, stop=stop,
         )
         return _finalize_life_illustration_png(rgba)
 
@@ -1487,49 +1448,32 @@ class AgyIllustrationGenerator:
         stop: threading.Event | None = None,
     ) -> bytes:
         from life_illustration_generator import READING_COVER_POLICY
+        from content_safety import enforce_content_safety
 
         _ = request_id
         lines = [
             f"Article title: {str(title or '').strip()[:180]}",
             f"Editorial hook: {str(hook or '').strip()[:180]}",
+            *(f"{label}: {str(val).strip()[:cap]}" for label, val, cap in (
+                ("Reader angle", reason, 180), ("Topic theme", topic_slug, 80), ("Publication context", source, 80),
+            ) if val),
+            "Compose one quiet, text-free conceptual magazine cover plate capturing this theme.",
         ]
-        if reason:
-            lines.append(f"Reader angle: {str(reason).strip()[:180]}")
-        if topic_slug:
-            lines.append(f"Topic theme: {str(topic_slug).strip()[:80]}")
-        if source:
-            lines.append(f"Publication context: {str(source).strip()[:80]}")
-        lines.append("Compose one quiet, text-free conceptual magazine cover plate capturing this theme.")
         brief = "\n".join(lines)
-        from content_safety import enforce_content_safety
         enforce_content_safety(brief, has_image_attachments=False, data_dir=self.data)
         slug = f"momo_cover_{secrets.token_hex(6)}"
-
-        system_append = (
-            f"{READING_COVER_POLICY}\n\n"
-            "Execution rules (STRICT):\n"
-            "- Do NOT run any shell commands (no sips/cp/mv/ls/python), do NOT read/write/edit files, and do NOT invoke any other tools.\n"
-            "- Call `invoke_subagent` with `TypeName='image-generator'` ONCE, wait for it to finish, "
-            "and return ONLY a single raw JSON object `{\"image_path\": \"<exact saved path>\"}`."
-        )
-        prompt_text = (
-            f"{brief}\n\n"
-            "Output requirements:\n"
-            "- 3:2 landscape (1536x1024), full-bleed edge-to-edge opaque editorial magazine cover.\n"
-            "- STRICT TEXT BAN: zero letters, words, Chinese characters, numbers, dates, captions, watermarks, or borders.\n"
-            f"- Include filename hint `{slug}` in your image-generator brief.\n"
-            "- Instruct `image-generator` to deliver one clean final image directly without excessive redraw loops (at most one quick revision if clearly defective).\n"
-            "Do NOT run any shell commands (no sips/cp/mv/ls), do NOT write/edit files, and do NOT invoke any other tools. "
-            "Call `invoke_subagent` with `TypeName='image-generator'` ONCE, wait for it to finish, "
-            "and return ONLY a single raw JSON object `{\"image_path\": \"<exact saved path>\"}`."
-        )
-
-        rgba = self._run_image_subagent_turn(
-            system_prompt_append=system_append,
-            prompt_blocks=prompt_text,
+        system_append, prompt_text = self._image_subagent_rules(
+            READING_COVER_POLICY,
+            brief_header=brief,
+            output_lines=(
+                "- 3:2 landscape (1536x1024), full-bleed edge-to-edge opaque editorial magazine cover.",
+                "- STRICT TEXT BAN: zero letters, words, Chinese characters, numbers, dates, captions, watermarks, or borders.",
+            ),
             slug=slug,
-            remember_response=None,
-            stop=stop,
+        )
+        rgba = self._run_image_subagent_turn(
+            system_prompt_append=system_append, prompt_blocks=prompt_text, slug=slug,
+            remember_response=None, stop=stop,
         )
         return _finalize_reading_cover_png(rgba)
 

@@ -405,6 +405,9 @@ private struct PhoneDiagnosticsView: View {
                         if let warning = remoteAgent.tailnet.controlPlaneWarning, !warning.isEmpty {
                             clientDiag["tailnet_warning"] = String(warning.prefix(160))
                         }
+                        for (key, value) in await remoteAgent.tailnet.diagnostics.compactSummary() {
+                            clientDiag[key] = value
+                        }
                         for (key, value) in store.outboxDiagnosticsSummary() {
                             clientDiag[key] = value
                         }

@@ -237,9 +237,8 @@ private struct RemoteConversationView: View {
         }
         composerBridge.dictate = dictateHandler
         composerBridge.stopPlayback = stopPlayback
-        composerBridge.onCompose = { [composerScroll, agent] in
+        composerBridge.onCompose = { [composerScroll] in
             composerScroll.requestLatest()
-            agent.prewarmForCompose()
         }
         composerBridge.onEndEditing = { [agent] in
             agent.uploadKeyboardDiagnosticsIfNeeded()
@@ -403,8 +402,6 @@ private struct RemoteConversationView: View {
         }
         .task {
             guard agent.connectionManager.state == .ready else { return }
-            await agent.waitForColdLaunchQuietWindowIfNeeded()
-            guard !Task.isCancelled, agent.connectionManager.state == .ready else { return }
             async let memories: Void = agent.context?.refreshMemories(minimumInterval: 15) ?? ()
             async let reading: Void = agent.interestReading.refresh(minimumInterval: 60)
             await memories
@@ -851,14 +848,14 @@ struct PhoneMacConnectionView: View {
                 if let endpoint = agent.connection?.baseURL {
                     PhoneSettingsSection(title: "网络") {
                         PhoneSettingsSurface {
-                            if let network = agent.network {
-                                PhoneSettingsLinkRow(title: "传输方式", value: network.routeLabel, disclosure: false)
-                                    .accessibilityIdentifier("remote.networkRoute")
-                            } else if agent.connection?.network == "relay" {
+                            if agent.connection?.network == "relay" {
                                 PhoneSettingsLinkRow(title: "加密中继", value: "端到端加密", disclosure: false)
                                     .accessibilityIdentifier("remote.networkRoute")
                             } else if agent.connection?.network == "tailscale" {
                                 PhoneSettingsLinkRow(title: "Tailscale", value: agent.tailnet.state == "Running" ? "已连接私网" : "等待连接", disclosure: false)
+                                    .accessibilityIdentifier("remote.networkRoute")
+                            } else {
+                                PhoneSettingsLinkRow(title: "传输方式", value: agent.connection?.primaryRoute.kind.displayName ?? "HTTPS 直连", disclosure: false)
                                     .accessibilityIdentifier("remote.networkRoute")
                             }
                             VStack(alignment: .leading, spacing: 8) {

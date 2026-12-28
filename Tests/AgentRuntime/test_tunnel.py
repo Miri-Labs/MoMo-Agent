@@ -1,4 +1,3 @@
-import asyncio
 import json
 from pathlib import Path
 import sys
@@ -200,9 +199,9 @@ class AccessBoundaryTests(unittest.IsolatedAsyncioTestCase):
             await service.tunnel.configure('relay', 'https://primary-relay.example', 'reg-1')
             await service.tunnel.start()
             await service.tunnel.configure_backup_relay('https://backup-relay.example', 'reg-2')
-            # Native mode must NOT spawn Python aiohttp workers.
-            self.assertIsNone(service.provider.worker)
-            self.assertIsNone(service.tunnel.backup_relay.worker)
+            # Native mode has no Python aiohttp relay workers at all.
+            self.assertFalse(hasattr(service.provider, 'worker'))
+            self.assertFalse(hasattr(service.tunnel.backup_relay, 'worker'))
 
             cfg = service.tunnel.relay_config()
             self.assertTrue(cfg['enabled'])

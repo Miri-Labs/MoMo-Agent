@@ -226,50 +226,6 @@ final class PhoneMacConnectionManagerTests: XCTestCase {
         XCTAssertEqual(restorations, 2)
     }
 
-    func testLongBackgroundSuspensionUsesLongForegroundFastProbeAndSilentSocketRotatesPool() async throws {
-        var triggers: [PhoneMacConnectionManager.Trigger] = []
-        var silentSocketRotations = 0
-        let rotated = expectation(description: "silent socket rotated and re-probed")
-        let manager = PhoneMacConnectionManager(
-            canProbe: { _ in true },
-            probe: { trigger in
-                triggers.append(trigger)
-                if trigger == .silentSocket { rotated.fulfill() }
-            },
-            onFailure: { _ in XCTFail("Unexpected probe failure") },
-            onRestored: {},
-            checkHostFresh: { true },
-            onSilentSocketDetected: { silentSocketRotations += 1 }
-        )
-        manager.longSuspensionThreshold = .milliseconds(30)
-        defer { manager.background() }
-
-        manager.foreground(monitor: nil)
-        await (try XCTUnwrap(manager.request(.manual))).value
-        XCTAssertEqual(triggers, [.foreground])
-
-        // Simulate a long suspension (> threshold) so foreground uses `.longForeground`:
-        // Tailscale/DERP gets a DERP-safe budget (6s warm / 15s cold), while nearby LAN stays fast (1.5s).
-        manager.background()
-        try await Task.sleep(for: .milliseconds(60))
-        manager.foreground(monitor: nil)
-        await (try XCTUnwrap(manager.request(.manual))).value
-        XCTAssertEqual(triggers, [.foreground, .longForeground])
-        XCTAssertEqual(manager.probeTimeout(for: .longForeground), .seconds(6))
-        XCTAssertEqual(manager.probeTimeout(for: .longForeground, tailnetCold: true), .seconds(15))
-        XCTAssertEqual(manager.probeTimeout(for: .silentSocket), .seconds(6))
-        manager.activeRouteKind = .lan
-        XCTAssertEqual(manager.probeTimeout(for: .longForeground), .milliseconds(1_500))
-        XCTAssertEqual(manager.probeTimeout(for: .silentSocket), .milliseconds(1_500))
-        manager.activeRouteKind = .tailnet
-
-        // Reporting an unanswered request triggers the dual-path checkHostFresh -> rotates zombie pool.
-        manager.reportUnansweredRequest()
-        await fulfillment(of: [rotated], timeout: 3)
-        XCTAssertEqual(silentSocketRotations, 1)
-        XCTAssertEqual(triggers.last, .silentSocket)
-    }
-
     func testBackoffResetsOnlyAfterMinimumStabilityWindowAndHostStallIsRecorded() async throws {
         var probeCount = 0
         let manager = PhoneMacConnectionManager(
@@ -338,55 +294,6 @@ final class PhoneMacConnectionManagerTests: XCTestCase {
         XCTAssertFalse(manager.permitsBackgroundDelivery)
     }
 
-    func testForegroundLivenessLeaseToleratesSingleTransientMissAndDegradesOnSecondMiss() async throws {
-        var livenessCalls = 0
-        var failures = 0
-        let firstConfirmSucceeded = expectation(description: "second liveness call rescued link after first transient miss")
-        let degradedOnSecondMiss = expectation(description: "two consecutive liveness misses degraded link to retrying")
-        let manager = PhoneMacConnectionManager(
-            canProbe: { _ in true },
-            probe: { trigger in
-                guard trigger == .liveness else { return }
-                livenessCalls += 1
-                switch livenessCalls {
-                case 1:
-                    // Miss #1: single transient jitter must NOT drop `.ready` or call `onFailure`.
-                    throw URLError(.timedOut)
-                case 2:
-                    // Quick confirmation succeeds: link stays `.ready` with zero disruption.
-                    firstConfirmSucceeded.fulfill()
-                default:
-                    // Sustained drop: two consecutive misses degrade to `.retrying`.
-                    throw URLError(.networkConnectionLost)
-                }
-            },
-            onFailure: { _ in
-                failures += 1
-                if failures == 1 { degradedOnSecondMiss.fulfill() }
-            },
-            onRestored: {}
-        )
-        manager.livenessInterval = .milliseconds(50)
-        manager.livenessRetryDelay = .milliseconds(35)
-        defer { manager.background() }
-
-        manager.foreground(monitor: nil)
-        await (try XCTUnwrap(manager.request(.manual))).value
-        XCTAssertEqual(manager.state, .ready)
-        XCTAssertTrue(manager.permitsForegroundTransfers)
-
-        await fulfillment(of: [firstConfirmSucceeded], timeout: 3)
-        XCTAssertEqual(failures, 0, "A single transient liveness timeout must not fire onFailure")
-        XCTAssertEqual(manager.state, .ready)
-        XCTAssertTrue(manager.permitsForegroundTransfers)
-
-        await fulfillment(of: [degradedOnSecondMiss], timeout: 3)
-        XCTAssertEqual(failures, 1)
-        XCTAssertEqual(manager.state, .retrying)
-        XCTAssertFalse(manager.permitsForegroundTransfers)
-        XCTAssertGreaterThanOrEqual(livenessCalls, 4)
-    }
-
     func testRuntimeEpochChangeTriggersStateResyncWhileReady() async throws {
         var currentEpoch = "epoch-aaaa1111"
         var restorations = 0
@@ -400,7 +307,6 @@ final class PhoneMacConnectionManagerTests: XCTestCase {
             onRestored: { restorations += 1 }
         )
         managerRef = manager
-        manager.livenessInterval = nil
         defer { manager.background() }
 
         manager.foreground(monitor: nil)
@@ -410,12 +316,12 @@ final class PhoneMacConnectionManagerTests: XCTestCase {
         XCTAssertEqual(restorations, 1)
 
         // Same epoch during a live probe must not trigger redundant full restoration.
-        await (try XCTUnwrap(manager.request(.liveness))).value
+        await (try XCTUnwrap(manager.request(.requestFailure))).value
         XCTAssertEqual(restorations, 1)
 
         // Mac daemon restarted with a new runtime_epoch -> live probe triggers onRestored() resync!
         currentEpoch = "epoch-bbbb2222"
-        await (try XCTUnwrap(manager.request(.liveness))).value
+        await (try XCTUnwrap(manager.request(.requestFailure))).value
         XCTAssertEqual(manager.lastRuntimeEpoch, "epoch-bbbb2222")
         XCTAssertEqual(restorations, 2)
         XCTAssertEqual(manager.state, .ready)
@@ -431,7 +337,6 @@ final class PhoneMacConnectionManagerTests: XCTestCase {
             onFailure: { _ in },
             onRestored: {}
         )
-        manager.livenessInterval = nil
         defer { manager.background() }
 
         manager.foreground(monitor: nil)
@@ -474,7 +379,6 @@ final class PhoneMacConnectionManagerTests: XCTestCase {
             onFailure: { _ in },
             onRestored: { recovered.fulfill() }
         )
-        manager.livenessInterval = nil
         defer { manager.background() }
 
         manager.foreground(monitor: nil)
@@ -519,7 +423,6 @@ final class PhoneMacConnectionManagerTests: XCTestCase {
                 return betterRouteChecked == 1
             }
         )
-        manager.livenessInterval = nil
         manager.betterRouteInterval = .seconds(3600)
         manager.activeRouteKind = .relay
         defer { manager.background() }
@@ -562,7 +465,6 @@ final class PhoneMacConnectionManagerTests: XCTestCase {
             onFailure: { _ in },
             onRestored: {}
         )
-        manager.livenessInterval = nil
         defer { manager.background() }
 
         manager.reset(authenticationRequired: true)
@@ -587,7 +489,6 @@ final class PhoneMacConnectionManagerTests: XCTestCase {
             onFailure: { _ in },
             onRestored: {}
         )
-        manager.livenessInterval = nil
         manager.maxRetryBackoff = PhoneMacConnectionManager.defaultMaxRetryBackoff
         defer { manager.background() }
 
@@ -659,7 +560,6 @@ final class PhoneMacConnectionManagerTests: XCTestCase {
                 return true
             }
         )
-        manager.livenessInterval = nil
         manager.betterRouteInterval = .seconds(3600)
         manager.activeRouteKind = .relay
         defer { manager.background() }
@@ -832,43 +732,5 @@ final class PhoneMacConnectionManagerTests: XCTestCase {
         XCTAssertEqual(manager.state, .ready)
         XCTAssertEqual(restoredCount, 1, "Non-disruptive requestFailure probe while ready must preserve live session")
         XCTAssertEqual(probeConfirmedCount, 1, "Confirmed requestFailure probe while ready must notify onProbeConfirmed so pending notification catch-up retries")
-    }
-
-    func testReportUnansweredRequestDetectsSilentSocketDuringWarmForegroundCheckingProbe() async throws {
-        var starts: [PhoneMacConnectionManager.Trigger] = []
-        var foregroundReply: CheckedContinuation<Void, Error>?
-        var silentDetections = 0
-        let foregroundStarted = expectation(description: "warm foreground probe started")
-        let restored = expectation(description: "silent socket recovery completed")
-        let manager = PhoneMacConnectionManager(
-            canProbe: { _ in true },
-            probe: { trigger in
-                starts.append(trigger)
-                if trigger == .foreground {
-                    try await withCheckedThrowingContinuation {
-                        foregroundReply = $0
-                        foregroundStarted.fulfill()
-                    }
-                }
-            },
-            onFailure: { _ in XCTFail("Silent socket recovery should replace hung foreground probe cleanly") },
-            onRestored: { restored.fulfill() },
-            checkHostFresh: { true },
-            onSilentSocketDetected: { silentDetections += 1 }
-        )
-        defer {
-            foregroundReply?.resume(throwing: CancellationError())
-            manager.background()
-        }
-        manager.foreground(monitor: nil)
-        await fulfillment(of: [foregroundStarted], timeout: 2)
-        XCTAssertEqual(manager.state, .checking)
-        XCTAssertEqual(manager.lastTrigger, .foreground)
-
-        manager.reportUnansweredRequest()
-        await fulfillment(of: [restored], timeout: 3)
-        XCTAssertEqual(silentDetections, 1, "Watchdog must trigger silent-socket check even when a warm non-breakDERP .foreground probe is hanging in .checking")
-        XCTAssertEqual(starts, [.foreground, .silentSocket])
-        XCTAssertEqual(manager.state, .ready)
     }
 }

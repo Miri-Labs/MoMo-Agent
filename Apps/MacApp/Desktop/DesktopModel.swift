@@ -115,7 +115,6 @@ final class DesktopModel {
     @ObservationIgnored var readingPosition: ChatReadingPosition?
     private(set) var isAgentOnline = false
     var status: AccessStatus?
-    @ObservationIgnored private var lastTailnetGoodputAt: ContinuousClock.Instant?
     var busy: String?
     var preparationPhase: DesktopPreparationPhase?
     var preparationDownload: DesktopDownloadProgress?
@@ -311,9 +310,6 @@ final class DesktopModel {
         lifeIllustrations = LifeIllustrationStore(directory: dataDirectory.appendingPathComponent("life-illustrations-cache"))
         interestReading = InterestReadingStore(directory: dataDirectory.appendingPathComponent("interest-reading-cache"))
         tailnet = EmbeddedTailnet(directory: dataDirectory.appendingPathComponent("tailscale"), device: "mac")
-        tailnet.recentInboundGoodputProvider = { [weak self] in
-            await self?.hasRecentInboundGoodput() ?? false
-        }
         if isLivePreviewClient {
             setupStep = .completed
         } else {
@@ -502,7 +498,6 @@ final class DesktopModel {
                     self.embeddedProbeFailures = 0
                     self.servedEmbeddedNode = nil
                     self.embeddedHealth = EmbeddedAccessHealth()
-                    self.lastTailnetGoodputAt = nil
                     self.tailnet.prepareForSystemWake()
                     self.relayCoordinator.wakeAll()
                     if self.status?.tunnel.mode == "relay" || self.status?.backupRelay != nil {
@@ -1205,7 +1200,6 @@ final class DesktopModel {
         busy = String(localized: "正在更新连接…"); defer { busy = nil }
         do {
             let next = try await controlRequest(path, body: body)
-            recordTailnetGoodputAge(next.tailnetGoodputAgeSec)
             status = next
             let nextOnline = next.agentOnline
             if isAgentOnline != nextOnline { isAgentOnline = nextOnline }
@@ -1250,7 +1244,6 @@ final class DesktopModel {
     }
 
     private func updateStatus(_ next: AccessStatus?) {
-        recordTailnetGoodputAge(next?.tailnetGoodputAgeSec)
         let nextOnline = next?.agentOnline == true
         if isAgentOnline != nextOnline {
             isAgentOnline = nextOnline
@@ -1333,35 +1326,6 @@ final class DesktopModel {
 
     nonisolated private static func decodeAccessStatus(_ data: Data) throws -> AccessStatus {
         try JSONDecoder().decode(AccessStatus.self, from: data)
-    }
-
-    private func recordTailnetGoodputAge(_ ageSeconds: Double?) {
-        guard let ageSeconds, ageSeconds.isFinite, ageSeconds >= 0 else {
-            lastTailnetGoodputAt = nil
-            return
-        }
-        lastTailnetGoodputAt = ContinuousClock.now - .seconds(ageSeconds)
-    }
-
-    private func hasRecentInboundGoodput(within windowSeconds: TimeInterval = 45) async -> Bool {
-        if let observed = lastTailnetGoodputAt, observed.duration(to: .now) <= .seconds(windowSeconds) {
-            return true
-        }
-        guard let connection, let port = connection.baseURL.port, !key.isEmpty,
-              let url = URL(string: "http://127.0.0.1:\(port + 3)/status") else {
-            return false
-        }
-        var request = URLRequest(url: url)
-        request.timeoutInterval = 1.5
-        request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
-        guard let (data, response) = try? await controlSession.data(for: request, delegate: ControlNoRedirects.shared),
-              (response as? HTTPURLResponse)?.statusCode == 200,
-              let fresh = try? Self.decodeAccessStatus(data),
-              let age = fresh.tailnetGoodputAgeSec, age.isFinite, age >= 0 else {
-            return false
-        }
-        recordTailnetGoodputAge(age)
-        return age <= windowSeconds
     }
 
     private func controlRequest(_ path: String, body: [String: Any]? = nil) async throws -> AccessStatus {
@@ -1456,7 +1420,6 @@ final class DesktopModel {
         let knownEndpoint = lastEmbeddedEndpoint ?? status?.tunnel.endpoint ?? status?.tunnel.configuredEndpoint
         if lastEmbeddedEndpoint == nil, let knownEndpoint { lastEmbeddedEndpoint = knownEndpoint }
         var body: [String: Any] = ["state": "needs_setup", "error": String(localized: "请登录 Tailscale。")]
-        var probeSession: URLSession?
         var probe: (endpoint: URL, generation: UUID)?
         do {
             try await tailnet.start()
@@ -1481,34 +1444,19 @@ final class DesktopModel {
                 if !alreadyConnected || needsInteractiveCheck || embeddedHealth.needsProbe(url) {
                     var request = URLRequest(url: url.appendingPathComponent("pair/identity")); request.timeoutInterval = 5
                     probe = (url, currentGen)
-                    let response: (data: Data, status: Int, contentType: String?, retryAfter: String?)
-                    if tailnet.usesDirectInMemoryStream {
-                        let stream = try await tailnet.openDirectByteStream(
-                            request,
-                            lane: .interactive,
-                            freshProbe: true,
-                            timeoutMs: 5_000
-                        )
-                        defer { stream.cancel() }
-                        var collected = Data()
-                        for try await chunk in stream.chunks {
-                            if collected.count + chunk.count > 64 * 1024 { throw AgentClientError.responseTooLarge }
-                            collected.append(chunk)
-                        }
-                        response = (collected, stream.status, stream.contentType, stream.retryAfter)
-                    } else {
-                        do {
-                            let session = try await tailnet.connectedSession()
-                            probeSession = session
-                            response = try await TailnetChunkStream.read(request, session: session, network: tailnet, limit: 64 * 1024)
-                        } catch where AgentTransportFailure.isSocketOrLinkFailure(error) || AgentTransportFailure.isConfigurationFailure(error) {
-                            if let probeSession { tailnet.failedRequest(error, session: probeSession) }
-                            try await Task.sleep(for: .milliseconds(250))
-                            let retrySession = try await tailnet.connectedSession()
-                            probeSession = retrySession
-                            response = try await TailnetChunkStream.read(request, session: retrySession, network: tailnet, limit: 64 * 1024)
-                        }
+                    let stream = try await tailnet.openDirectByteStream(
+                        request,
+                        lane: .interactive,
+                        allowHedge: false,
+                        timeoutMs: 5_000
+                    )
+                    defer { stream.cancel() }
+                    var collected = Data()
+                    for try await chunk in stream.chunks {
+                        if collected.count + chunk.count > 64 * 1024 { throw AgentClientError.responseTooLarge }
+                        collected.append(chunk)
                     }
+                    let response = (data: collected, status: stream.status, contentType: stream.contentType, retryAfter: stream.retryAfter)
                     let instanceID = try await Task.detached(priority: .utility) {
                         (try? JSONSerialization.jsonObject(with: response.data) as? [String: String])?["instance_id"]
                     }.value
@@ -1545,9 +1493,7 @@ final class DesktopModel {
                 }
             }
         } catch let error where probe != nil && AgentTransportFailure.isConfigurationFailure(error) {
-            // Retire any poisoned probe session immediately so a transient SOCKS5 bypass never sticks.
             tailnet.diagnostics.recordLink("identityProbe", "configuration-rejected", error: error)
-            if let probeSession { tailnet.failedRequest(error, session: probeSession) }
             guard let probe, probe.generation == tailnet.generation,
                   servedEmbeddedNode?.generation == probe.generation else { return }
             let url = probe.endpoint
@@ -1560,7 +1506,7 @@ final class DesktopModel {
                     embeddedProbeFailures = 0
                     await tailnet.restartForRecovery()
                 } else {
-                    tailnet.prepareForForeground()
+                    await tailnet.recoverTransport()
                 }
                 if tailnetAccessError != nil { tailnetAccessError = nil }
                 body = ["state": "reconnecting", "endpoint": knownEndpoint, "error": String(localized: "正在恢复连接…")]
@@ -1573,14 +1519,13 @@ final class DesktopModel {
             if let probe, probe.generation != tailnet.generation { return }
             servedEmbeddedNode = nil
             embeddedHealth = EmbeddedAccessHealth()
-            if let probeSession { tailnet.failedRequest(error, session: probeSession) }
             if let knownEndpoint, !["NeedsLogin", "NeedsMachineAuth"].contains(tailnet.state) {
                 embeddedProbeFailures += 1
                 if embeddedProbeFailures >= 3 {
                     embeddedProbeFailures = 0
                     await tailnet.restartForRecovery()
                 } else {
-                    tailnet.prepareForForeground()
+                    await tailnet.recoverTransport()
                 }
                 if tailnetAccessError != nil { tailnetAccessError = nil }
                 body = ["state": "reconnecting", "endpoint": knownEndpoint, "error": String(localized: "正在恢复连接…")]

@@ -199,10 +199,7 @@ def _load_auth_store(auth_path: Path, *, backup_corrupt: bool = False) -> dict[s
     try:
         raw = json.loads(text)
     except ValueError:
-        if backup_corrupt:
-            with suppress(OSError):
-                os.replace(auth_path, auth_path.with_name(auth_path.name + ".corrupt"))
-        return {"version": 1, "providers": {}}
+        raw = None
     if not isinstance(raw, dict):
         if backup_corrupt:
             with suppress(OSError):
@@ -609,64 +606,20 @@ def poll_authorization_code(
     raise CodexAuthError("Login timed out.", code="device_code_timeout")
 
 
-def exchange_authorization_code(
-    issuer: str = CODEX_OAUTH_ISSUER,
+def _exchange_oauth_code(
+    code: str,
+    *,
+    redirect_uri: str,
+    code_verifier: str,
     client_id: str = CODEX_OAUTH_CLIENT_ID,
-    code_resp: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Step 3 of Codex device-code login: exchange authorization code for tokens."""
-    payload = code_resp or {}
-    auth_code = str(payload.get("authorization_code") or "").strip()
-    verifier = str(payload.get("code_verifier") or "").strip()
-    if not auth_code or not verifier:
-        raise CodexAuthError("Device auth response missing authorization_code or code_verifier.", code="device_code_incomplete_exchange")
-    resp = _post_with_transient_retries(
-        CODEX_OAUTH_TOKEN_URL,
-        data={
-            "grant_type": "authorization_code",
-            "code": auth_code,
-            "redirect_uri": f"{issuer}/deviceauth/callback",
-            "client_id": client_id,
-            "code_verifier": verifier,
-        },
-        headers={"Content-Type": "application/x-www-form-urlencoded"},
-        failure_code="token_exchange_failed",
-    )
-    if resp.status_code == 429:
-        raise _rate_limited_error(resp, during=" during token exchange")
-    if resp.status_code != 200:
-        raise CodexAuthError(
-            f"Token exchange returned status {resp.status_code}.",
-            code="token_exchange_error",
-            status_code=int(resp.status_code),
-        )
-    tokens = resp.json()
-    if not tokens.get("access_token"):
-        raise CodexAuthError("Token exchange did not return an access_token.", code="token_exchange_no_access_token")
-    return tokens
-
-
-def _pkce_verifier() -> str:
-    return base64.urlsafe_b64encode(os.urandom(64)).decode("ascii").rstrip("=")[:128]
-
-
-def _pkce_challenge(verifier: str) -> str:
-    digest = hashlib.sha256(verifier.encode("ascii")).digest()
-    return base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
-
-
-class _ReusableLoopbackHTTPServer(HTTPServer):
-    allow_reuse_address = True
-
-
-def _codex_browser_exchange_code(code: str, *, redirect_uri: str, code_verifier: str) -> dict[str, Any]:
     resp = _post_with_transient_retries(
         CODEX_OAUTH_TOKEN_URL,
         data={
             "grant_type": "authorization_code",
             "code": code,
             "redirect_uri": redirect_uri,
-            "client_id": CODEX_OAUTH_CLIENT_ID,
+            "client_id": client_id,
             "code_verifier": code_verifier,
         },
         headers={"Content-Type": "application/x-www-form-urlencoded"},
@@ -684,6 +637,42 @@ def _codex_browser_exchange_code(code: str, *, redirect_uri: str, code_verifier:
     if not tokens.get("access_token"):
         raise CodexAuthError("Token exchange did not return an access_token.", code="token_exchange_no_access_token")
     return tokens
+
+
+def exchange_authorization_code(
+    issuer: str = CODEX_OAUTH_ISSUER,
+    client_id: str = CODEX_OAUTH_CLIENT_ID,
+    code_resp: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Step 3 of Codex device-code login: exchange authorization code for tokens."""
+    payload = code_resp or {}
+    auth_code = str(payload.get("authorization_code") or "").strip()
+    verifier = str(payload.get("code_verifier") or "").strip()
+    if not auth_code or not verifier:
+        raise CodexAuthError("Device auth response missing authorization_code or code_verifier.", code="device_code_incomplete_exchange")
+    return _exchange_oauth_code(
+        auth_code,
+        redirect_uri=f"{issuer}/deviceauth/callback",
+        code_verifier=verifier,
+        client_id=client_id,
+    )
+
+
+def _pkce_verifier() -> str:
+    return base64.urlsafe_b64encode(os.urandom(64)).decode("ascii").rstrip("=")[:128]
+
+
+def _pkce_challenge(verifier: str) -> str:
+    digest = hashlib.sha256(verifier.encode("ascii")).digest()
+    return base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
+
+
+class _ReusableLoopbackHTTPServer(HTTPServer):
+    allow_reuse_address = True
+
+
+def _codex_browser_exchange_code(code: str, *, redirect_uri: str, code_verifier: str) -> dict[str, Any]:
+    return _exchange_oauth_code(code, redirect_uri=redirect_uri, code_verifier=code_verifier)
 
 
 def codex_browser_login(
@@ -802,6 +791,25 @@ def codex_browser_login(
     }
 
 
+def _extract_visible_model_slugs(payload: Any, *, sort_by_priority: bool = False) -> list[str]:
+    models = payload.get("models") if isinstance(payload, dict) else None
+    if not isinstance(models, list):
+        return []
+    entries: list[tuple[int, str]] = []
+    for item in models:
+        if not isinstance(item, dict):
+            continue
+        slug = str(item.get("slug") or item.get("id") or "").strip()
+        vis = str(item.get("visibility") or "").strip().lower()
+        if not slug or vis in {"hide", "hidden"}:
+            continue
+        prio = item.get("priority")
+        entries.append((int(prio) if isinstance(prio, (int, float)) else 9999, slug))
+    if sort_by_priority:
+        entries.sort(key=lambda pair: (pair[0], pair[1]))
+    return list(dict.fromkeys(slug for _, slug in entries))
+
+
 def _fetch_live_codex_models(access_token: str, base_url: str) -> list[str]:
     headers = {
         "Authorization": f"Bearer {access_token}",
@@ -819,47 +827,19 @@ def _fetch_live_codex_models(access_token: str, base_url: str) -> list[str]:
             return []
         if resp.status_code != 200:
             continue
-        try:
-            payload = resp.json()
-        except ValueError:
-            continue
-        models = payload.get("models") if isinstance(payload, dict) else None
-        if not isinstance(models, list):
-            continue
-        ranked: list[tuple[int, str]] = []
-        for item in models:
-            if not isinstance(item, dict):
-                continue
-            slug = str(item.get("slug") or item.get("id") or "").strip()
-            vis = str(item.get("visibility") or "").strip().lower()
-            if not slug or vis in {"hide", "hidden"}:
-                continue
-            prio = item.get("priority")
-            ranked.append((int(prio) if isinstance(prio, (int, float)) else 9999, slug))
-        ranked.sort(key=lambda pair: (pair[0], pair[1]))
-        deduped = list(dict.fromkeys(slug for _, slug in ranked))
-        if deduped:
-            return deduped
+        with suppress(ValueError):
+            if deduped := _extract_visible_model_slugs(resp.json(), sort_by_priority=True):
+                return deduped
     return []
 
 
 def _read_local_codex_cache_models() -> list[str]:
     codex_dir = Path(os.environ.get("CODEX_HOME", "").strip() or (Path.home() / ".codex")).expanduser()
-    found: list[str] = []
     cache_path = codex_dir / "models_cache.json"
     if cache_path.is_file():
         with suppress(OSError, ValueError):
-            payload = json.loads(cache_path.read_text(encoding="utf-8-sig"))
-            models = payload.get("models") if isinstance(payload, dict) else None
-            if isinstance(models, list):
-                for item in models:
-                    if not isinstance(item, dict):
-                        continue
-                    slug = str(item.get("slug") or item.get("id") or "").strip()
-                    vis = str(item.get("visibility") or "").strip().lower()
-                    if slug and vis not in {"hide", "hidden"}:
-                        found.append(slug)
-    return list(dict.fromkeys(found))
+            return _extract_visible_model_slugs(json.loads(cache_path.read_text(encoding="utf-8-sig")))
+    return []
 
 
 def get_codex_model_ids(access_token: str | None = None, base_url: str | None = None) -> list[str]:

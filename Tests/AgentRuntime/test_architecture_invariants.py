@@ -882,28 +882,12 @@ def build(self, workspace):
         )
 
     def test_relay_host_parity_guard_is_falsifiable(self) -> None:
-        base_py = """
-class RelayTunnel:
-    MAX_REQUEST_BODY_BYTES = 8 * 1024 * 1024
-    MAX_ATTACHMENT_REQUEST_BODY_BYTES = 50 * 1024 * 1024
-    MAX_REQUEST_CHUNK_BYTES = 64 * 1024
-    MAX_PENDING_UPLOADS_PER_ROOM = 8
-
-    async def forward(self, socket, session, room_id, room, request):
-        allowed = {'authorization', 'content-type', 'idempotency-key'}
-        outgoing = {
-            k.lower(): v for k, v in response.headers.items()
-            if k.lower() in ('content-type', 'retry-after')
-        }
-        return allowed, outgoing
-"""
         base_swift = """
 public actor NativeRelayHost {
     static let maxPendingUploadsPerRoom = 8
     static let maxRequestBodyBytes = 8 * 1024 * 1024
     static let maxAttachmentRequestBodyBytes = 50 * 1024 * 1024
     static let maxRequestChunkBytes = 64 * 1024
-    // Comment mentioning "x-fake-header" must be ignored
     static let allowedRequestHeaders: Set<String> = [
         "authorization", "content-type", "idempotency-key",
     ]
@@ -912,30 +896,6 @@ public actor NativeRelayHost {
     ]
 }
 """
-        self.assertEqual(INV._find_relay_host_parity_violations(base_py, base_swift), [])
-
-        # Mutation 1: Python adds a request header without updating Swift NativeRelayHost (PR #317 shape)
-        py_extra_req = base_py.replace(
-            "'idempotency-key'",
-            "'idempotency-key', 'x-momo-connection-attempt'",
-        )
-        v_req = INV._find_relay_host_parity_violations(py_extra_req, base_swift)
-        self.assertEqual(len(v_req), 1, v_req)
-        self.assertIn("x-momo-connection-attempt", v_req[0])
-
-        # Mutation 2: Swift adds a response header without updating Python RelayTunnel
-        sw_extra_res = base_swift.replace('"retry-after"', '"retry-after", "x-momo-extra"')
-        v_res = INV._find_relay_host_parity_violations(base_py, sw_extra_res)
-        self.assertEqual(len(v_res), 1, v_res)
-        self.assertIn("x-momo-extra", v_res[0])
-
-        # Mutation 3: Body size limit drifts
-        sw_limit_drift = base_swift.replace("8 * 1024 * 1024", "4 * 1024 * 1024")
-        v_lim = INV._find_relay_host_parity_violations(base_py, sw_limit_drift)
-        self.assertEqual(len(v_lim), 1, v_lim)
-        self.assertIn("MAX_REQUEST_BODY_BYTES", v_lim[0])
-
-        # Positive control: 4-way host + iOS + Android client RelayTransport parity
         base_ios_client = """
 public struct RelayTransport {
     public static let maxRequestBodyBytes = 8 * 1024 * 1024
@@ -954,27 +914,28 @@ object RelayTransport {
 """
         self.assertEqual(
             INV._find_relay_host_parity_violations(
-                base_py,
-                base_swift,
-                swift_client_relay=base_ios_client,
-                android_client_relay=base_android_client,
+                "", base_swift, swift_client_relay=base_ios_client, android_client_relay=base_android_client
             ),
             [],
         )
 
-        # Mutation 4: iOS client attachment ceiling drifts below 50 MiB
+        # Mutation 1: NativeRelayHost missing allowedRequestHeaders
+        v_req = INV._find_relay_host_parity_violations("", base_swift.replace("allowedRequestHeaders", "otherHeaders"))
+        self.assertEqual(len(v_req), 1, v_req)
+
+        # Mutation 2: iOS client attachment ceiling drifts below 50 MiB
         bad_ios_client = base_ios_client.replace("50 * 1024 * 1024", "8 * 1024 * 1024")
-        v_ios = INV._find_relay_host_parity_violations(base_py, base_swift, swift_client_relay=bad_ios_client)
+        v_ios = INV._find_relay_host_parity_violations("", base_swift, swift_client_relay=bad_ios_client)
         self.assertEqual(len(v_ios), 1, v_ios)
         self.assertIn("RelayTransport.swift", v_ios[0])
 
-        # Mutation 5 (PR #317 shape): Android RelayTransport omits 50 MiB attachment ceiling
+        # Mutation 3: Android RelayTransport omits 50 MiB attachment ceiling
         bad_android_client = """
 object RelayTransport {
     private const val MAX_REQUEST_BODY_BYTES = 8 * 1024 * 1024
 }
 """
-        v_and = INV._find_relay_host_parity_violations(base_py, base_swift, android_client_relay=bad_android_client)
+        v_and = INV._find_relay_host_parity_violations("", base_swift, android_client_relay=bad_android_client)
         self.assertEqual(len(v_and), 2, v_and)
         self.assertIn("MAX_ATTACHMENT_REQUEST_BODY_BYTES", "\n".join(v_and))
         self.assertIn("/momo/v1/conversation/attachments", "\n".join(v_and))
@@ -1971,18 +1932,16 @@ fun renderViaUnsafe(web: WebView, payload: String) {
         )
         self.assertTrue(any("cancelPendingAttachmentUploads" in m for m in v1), v1)
 
-        # Mutation 2: calling prepareForLongForegroundWake AFTER store.foreground()
+        # Mutation 2: calling resumeForForeground AFTER store.foreground()
         mut_phone = real_phone.replace(
-            "if wasLongSuspension, let connection, connection.network == \"tailscale\" {\n"
-            "            if tailnet.prepareForLongForegroundWake(peer: connection.baseURL.host) {\n"
-            "                store?.noteTransportRecovery()\n"
-            "            }\n"
+            "if let connection, connection.network == \"tailscale\" {\n"
+            "            tailnet.resumeForForeground(peer: connection.baseURL.host)\n"
             "        }",
             "// moved after",
             1,
         ).replace(
             "store.foreground()",
-            "store.foreground()\n            _ = tailnet.prepareForLongForegroundWake(peer: nil)",
+            "store.foreground()\n            tailnet.resumeForForeground(peer: nil)",
             1,
         )
         v2 = INV._find_chat_outbox_recovery_violations(
@@ -1996,6 +1955,63 @@ fun renderViaUnsafe(web: WebView, payload: String) {
             real_store, real_phone, real_tailnet, mut_settings, real_desktop
         )
         self.assertTrue(any("SettingsView.swift" in m for m in v3), v3)
+
+    def test_mobile_chat_delivery_fundamentals_guard_is_falsifiable(self) -> None:
+        momo_bridge = (ROOT / "Vendor/TailscaleKit/momo_client_bridge.go").read_text(encoding="utf-8")
+        embedded_tailnet = (ROOT / "Apps/ClientUI/Network/EmbeddedTailnet.swift").read_text(encoding="utf-8")
+        tailnet_transport = (ROOT / "Apps/ClientUI/Network/EmbeddedTailnetTransport.swift").read_text(encoding="utf-8")
+        relay_transport = (ROOT / "Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/RelayTransport.swift").read_text(encoding="utf-8")
+        priority_gate = (ROOT / "Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/TransportPriorityGate.swift").read_text(encoding="utf-8")
+        phone_runtime = (ROOT / "Apps/iPhoneApp/Bootstrap/PhoneRuntime.swift").read_text(encoding="utf-8")
+        ctx_server = (ROOT / "Apps/MacApp/Context/context_server.py").read_text(encoding="utf-8")
+        momo_memory = (ROOT / "Apps/MacApp/Context/momo_memory.py").read_text(encoding="utf-8")
+        diag_bundle = (ROOT / "Apps/MacApp/Runtime/diagnostics_bundle.py").read_text(encoding="utf-8")
+        tailnet_diag = (ROOT / "Apps/ClientUI/Network/TailnetDiagnostics.swift").read_text(encoding="utf-8")
+
+        args = (
+            momo_bridge, embedded_tailnet, tailnet_transport, relay_transport,
+            priority_gate, phone_runtime, ctx_server, momo_memory, diag_bundle, tailnet_diag,
+        )
+        self.assertEqual(INV._find_mobile_chat_delivery_fundamentals_violations(*args), [])
+
+        # Mutation 1: re-introducing synchronous illustrations.reconcile(store) on GET /v1/life-illustrations/
+        mut_ctx = ctx_server.replace(
+            "illustrations = LifeIllustrations(service.data)\n",
+            "illustrations = LifeIllustrations(service.data)\n                        illustrations.reconcile(store)\n",
+            1,
+        )
+        v1 = INV._find_mobile_chat_delivery_fundamentals_violations(
+            momo_bridge, embedded_tailnet, tailnet_transport, relay_transport,
+            priority_gate, phone_runtime, mut_ctx, momo_memory, diag_bundle, tailnet_diag,
+        )
+        self.assertTrue(any("context_server.py" in m and "reconcile" in m for m in v1), v1)
+
+        # Mutation 2: re-introducing external HomeDERPHealthPolicy poller
+        mut_tailnet = embedded_tailnet + "\nstruct HomeDERPHealthPolicy {}\n"
+        v2 = INV._find_mobile_chat_delivery_fundamentals_violations(
+            momo_bridge, mut_tailnet, tailnet_transport, relay_transport,
+            priority_gate, phone_runtime, ctx_server, momo_memory, diag_bundle, tailnet_diag,
+        )
+        self.assertTrue(any("HomeDERPHealthPolicy" in m for m in v2), v2)
+
+        # Mutation 3: dropping persisted memory revision index
+        mut_mem = momo_memory.replace(".memory-revision-index.json", "disabled")
+        v3 = INV._find_mobile_chat_delivery_fundamentals_violations(
+            momo_bridge, embedded_tailnet, tailnet_transport, relay_transport,
+            priority_gate, phone_runtime, ctx_server, mut_mem, diag_bundle, tailnet_diag,
+        )
+        self.assertTrue(any("momo_memory.py" in m for m in v3), v3)
+
+        # Mutation 4: forgetting remoteAgent?.active == true guard in PhoneRuntime background audio yield
+        mut_runtime = phone_runtime.replace(
+            "remoteAgent?.active == true && remoteAgent?.store?.hasPendingForegroundChatSync == true",
+            "remoteAgent?.store?.hasPendingForegroundChatSync == true",
+        )
+        v4 = INV._find_mobile_chat_delivery_fundamentals_violations(
+            momo_bridge, embedded_tailnet, tailnet_transport, relay_transport,
+            priority_gate, mut_runtime, ctx_server, momo_memory, diag_bundle, tailnet_diag,
+        )
+        self.assertTrue(any("PhoneRuntime.swift" in m for m in v4), v4)
 
     def test_phone_header_viewport_guard_is_falsifiable(self) -> None:
         real_src = (ROOT / "Apps/ClientUI/ClientPageSurface.swift").read_text(encoding="utf-8")
@@ -2555,11 +2571,11 @@ def main() -> int:
             [],
         )
 
-        # Mutation 1: foreground startAncillaryConnectedServicesNow calls contextDelivery.request() again.
+        # Mutation 1: foreground startConnectedServices calls contextDelivery.request() again.
         m1 = phone_src.replace("lifeIllustrations.startPolling()\n            requestForegroundContextSync()",
                                "lifeIllustrations.startPolling()\n            contextDelivery.request()", 1)
         self.assertTrue(
-            any("startAncillaryConnectedServicesNow" in v for v in INV._find_resumable_attachment_and_fg_delivery_violations(
+            any("startConnectedServices" in v for v in INV._find_resumable_attachment_and_fg_delivery_violations(
                 gw_src, access_src, relay_py_src, native_relay_src, m1, pcd_src, tt_src
             ))
         )
@@ -2583,10 +2599,10 @@ def main() -> int:
                 gw_src, m3, relay_py_src, native_relay_src, phone_src, pcd_src, tt_src
             ))
         )
-        m3b = relay_py_src.replace("'x-momo-upload-sha256'", "'x-momo-dropped'")
+        m3b = native_relay_src.replace('"x-momo-upload-sha256"', '"x-momo-dropped"')
         self.assertTrue(
-            any("relay_access.py" in v for v in INV._find_resumable_attachment_and_fg_delivery_violations(
-                gw_src, access_src, m3b, native_relay_src, phone_src, pcd_src, tt_src
+            any("NativeRelayHost.swift" in v for v in INV._find_resumable_attachment_and_fg_delivery_violations(
+                gw_src, access_src, relay_py_src, m3b, phone_src, pcd_src, tt_src
             ))
         )
 
