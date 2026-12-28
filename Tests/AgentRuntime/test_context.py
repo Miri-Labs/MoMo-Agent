@@ -102,6 +102,12 @@ class ContextTests(unittest.TestCase):
         self.store.sync_source(changed)
         self.assertEqual('stale', self.store.memories()['items'][0]['status'])
         with self.assertRaises(Conflict): self.organize()
+        with self.assertRaises(Conflict): self.store.source(self.receipt['source_id'], self.receipt['source_revision'])
+        # Within snapshot TTL, full-text reads pinning the superseded revision stay readable;
+        # once purged/expired, reading the old revision raises Conflict.
+        pinned = self.store.read_source(self.receipt['source_id'], self.receipt['source_revision'])
+        self.assertEqual(self.receipt['source_revision'], pinned['source_revision'])
+        self.store._purge_source_snapshots(self.receipt['source_id'])
         with self.assertRaises(Conflict): self.store.read_source(self.receipt['source_id'], self.receipt['source_revision'])
     def test_deletion_removes_source_evidence_and_cannot_resurrect(self):
         self.organize(); tombstone=copy.deepcopy(self.payload)
@@ -448,14 +454,17 @@ class ContextTests(unittest.TestCase):
         self.assertEqual(len(big_spans), len(full_compact['spans']))
 
         # 2. Mid-pagination snapshot pinning survives sync_source across distinct ContextStore instances
-        #    (matching context_server.py's per-request ContextStore instantiation).
+        #    for BOTH compact and full-text reads (matching context_server.py's per-request ContextStore).
         reader1 = ContextStore(self.store.directory)
         try:
             page1 = reader1.read_source(sid, rev1, offset=0, limit=16_000, compact=True)
+            full_page1 = reader1.read_source(sid, rev1, offset=0, limit=16_000, compact=False)
         finally:
             reader1.close()
         self.assertTrue(page1['truncated'])
+        self.assertTrue(full_page1['truncated'])
         next_off = page1['next_offset']
+        full_next_off = full_page1['next_offset']
 
         p2 = copy.deepcopy(p1)
         p2['version'] = 3
@@ -471,8 +480,8 @@ class ContextTests(unittest.TestCase):
         rev2 = r2['source_revision']
         self.assertNotEqual(rev1, rev2)
 
-        # Compact reader continuing rev1 gets pinned snapshot cleanly (no 409 livelock),
-        # while non-compact reader STILL strictly receives Conflict.
+        # Both compact and full-text readers continuing rev1 get the pinned snapshot cleanly (no 409 livelock),
+        # while an unknown revision STILL raises Conflict.
         reader2 = ContextStore(self.store.directory)
         try:
             page2 = reader2.read_source(sid, rev1, offset=next_off, limit=96_000, compact=True)
@@ -480,8 +489,22 @@ class ContextTests(unittest.TestCase):
             self.assertFalse(page2['truncated'])
             all_ids = {sp['id'] for sp in page1['spans']} | {sp['id'] for sp in page2['spans']}
             self.assertEqual({sp['id'] for sp in big_spans}, all_ids)
+
+            full_pieces = [full_page1['text']]
+            full_span_ids = {sp['id'] for sp in full_page1['spans']}
+            cur_off = full_next_off
+            while cur_off is not None:
+                fp = reader2.read_source(sid, rev1, offset=cur_off, limit=16_000, compact=False)
+                self.assertEqual(rev1, fp['source_revision'])
+                full_pieces.append(fp['text'])
+                for sp in fp['spans']:
+                    self.assertIn('citation_url', sp)
+                    full_span_ids.add(sp['id'])
+                cur_off = fp['next_offset']
+            self.assertEqual('\n'.join(sp['text'] for sp in big_spans), ''.join(full_pieces))
+            self.assertEqual({sp['id'] for sp in big_spans}, full_span_ids)
             with self.assertRaises(Conflict):
-                reader2.read_source(sid, rev1, offset=0, limit=12_000, compact=False)
+                reader2.read_source(sid, '0:999:missing:0', offset=0, limit=12_000, compact=False)
         finally:
             reader2.close()
 
@@ -493,19 +516,25 @@ class ContextTests(unittest.TestCase):
         p3['text_sha256'] = digest('\n'.join(s['text'] for s in p3['spans']))
         r3 = self.store.sync_source(p3)
         self.assertEqual(rev2, self.store.read_source(sid, rev2, offset=0, limit=16_000, compact=True)['source_revision'])
+        self.assertEqual(rev2, self.store.read_source(sid, rev2, offset=0, limit=16_000, compact=False)['source_revision'])
         self.store.exclude_speaker('张三', source_id=sid, span_ids=[p3['spans'][0]['id']])
         with self.assertRaises(Conflict):
             self.store.read_source(sid, rev2, offset=0, limit=16_000, compact=True)
+        with self.assertRaises(Conflict):
+            self.store.read_source(sid, rev2, offset=0, limit=16_000, compact=False)
         # Materializing speaker exclusions via refresh_mac_source_speakers must NOT re-pin r3.
         refreshed_n = self.store.refresh_mac_source_speakers([sid])
         self.assertEqual(1, refreshed_n)
         with self.assertRaises(Conflict):
             self.store.read_source(sid, r3['source_revision'], offset=0, limit=16_000, compact=True)
+        with self.assertRaises(Conflict):
+            self.store.read_source(sid, r3['source_revision'], offset=0, limit=16_000, compact=False)
         # Current materialized revision is still cleanly readable.
         live_after_refresh = self.store.source(sid)['revision']
         self.assertEqual(live_after_refresh, self.store.read_source(sid, live_after_refresh, offset=0, limit=16_000, compact=True)['source_revision'])
+        self.assertEqual(live_after_refresh, self.store.read_source(sid, live_after_refresh, offset=0, limit=16_000, compact=False)['source_revision'])
 
-        # 4. Generation replacement or deletion rejects stale pinned snapshots.
+        # 4. Generation replacement or deletion rejects stale pinned snapshots for both compact and full reads.
         p4 = copy.deepcopy(p3)
         p4['generation'] = 2
         p4['version'] = 1
@@ -514,11 +543,15 @@ class ContextTests(unittest.TestCase):
         r4 = self.store.sync_source(p4)
         with self.assertRaises(Conflict):
             self.store.read_source(sid, live_after_refresh, offset=0, limit=16_000, compact=True)
+        with self.assertRaises(Conflict):
+            self.store.read_source(sid, live_after_refresh, offset=0, limit=16_000, compact=False)
         tombstone = copy.deepcopy(p4)
         tombstone.update(generation=3, version=0, deleted=True, spans=[], text_sha256=digest(''))
         self.store.sync_source(tombstone)
         with self.assertRaises(Conflict):
             self.store.read_source(sid, r4['source_revision'], offset=0, limit=16_000, compact=True)
+        with self.assertRaises(Conflict):
+            self.store.read_source(sid, r4['source_revision'], offset=0, limit=16_000, compact=False)
 
     def test_source_delta_incremental_relabel_delete_generation_and_index_plan(self):
         s1 = dict(id=str(uuid.uuid4()), recorded_at=1796001000, end_at=1796001004, text='第一句', timezone_offset=28800)
@@ -732,5 +765,113 @@ class ContextTests(unittest.TestCase):
         finally:
             reader.close()
             writer.close()
+
+    def test_http_v1_source_full_read_snapshot_pinning_and_409_boundaries(self):
+        import urllib.error
+        import urllib.parse
+        import urllib.request
+        from context_server import ContextService
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            api_key = 'test-secret-key'
+            (data_dir / 'api-key').write_text(api_key, encoding='utf-8')
+            service = ContextService(data_dir, {'data_url': 'http://127.0.0.1:0', 'workspace_id': str(uuid.uuid4())})
+            service.threads[0].start()
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            try:
+                base_url = f'http://127.0.0.1:{service.server.server_port}'
+                store = ContextStore(service.directory)
+                try:
+                    big_spans = [
+                        dict(
+                            id=str(uuid.uuid4()),
+                            recorded_at=1796001000 + i * 10,
+                            speaker='张三' if i == 0 else None,
+                            text=('[张三] ' if i == 0 else '') + f'第{i:03d}段：' + ('乙' * 140),
+                            timezone_offset=28800,
+                        )
+                        for i in range(150)
+                    ]
+                    for sp in big_spans:
+                        if sp['speaker'] is None:
+                            sp.pop('speaker')
+                    p1 = dict(
+                        library_id=str(uuid.uuid4()),
+                        session_id=str(uuid.uuid4()),
+                        device_id=str(uuid.uuid4()),
+                        generation=0,
+                        version=1,
+                        deleted=False,
+                        recorded_at=1796001000,
+                        transcribed_on_mac=True,
+                        acoustic_tags={'primary_scene': 'indoor_talk', 'tags': [{'label': 'Speech', 'score': 0.9}]},
+                        spans=big_spans,
+                        text_sha256=digest('\n'.join(sp['text'] for sp in big_spans)),
+                    )
+                    r1 = store.sync_source(p1)
+                    sid, rev1 = r1['source_id'], r1['source_revision']
+
+                    def get_source(revision, offset=0, limit=16_000):
+                        qs = urllib.parse.urlencode({
+                            'source_id': sid,
+                            'revision': revision,
+                            'offset': offset,
+                            'limit': limit,
+                        })
+                        req = urllib.request.Request(
+                            f'{base_url}/v1/source?{qs}',
+                            headers={'Authorization': f'Bearer {api_key}'},
+                        )
+                        try:
+                            with opener.open(req, timeout=5) as resp:
+                                return resp.status, json.loads(resp.read().decode('utf-8'))
+                        except urllib.error.HTTPError as err:
+                            return err.code, json.loads(err.read().decode('utf-8'))
+
+                    # 1. Read page 1 at rev1 over real HTTP.
+                    code1, page1 = get_source(rev1, offset=0, limit=16_000)
+                    self.assertEqual(200, code1)
+                    self.assertEqual(rev1, page1['source_revision'])
+                    self.assertTrue(page1['truncated'])
+                    self.assertIsNotNone(page1['next_offset'])
+                    self.assertIn('acoustic_tags', page1)
+                    self.assertIn('event_windows', page1)
+                    self.assertIn('location_context', page1)
+                    self.assertTrue(all('citation_url' in sp for sp in page1['spans']))
+
+                    # 2. Live sync advances rev1 -> rev2; continuing page 2 at rev1 over HTTP still gets 200.
+                    p2 = copy.deepcopy(p1)
+                    p2['version'] = 2
+                    p2['spans'] = list(p1['spans']) + [
+                        dict(id=str(uuid.uuid4()), recorded_at=1796005000, text='新增一句', timezone_offset=28800)
+                    ]
+                    p2['text_sha256'] = digest('\n'.join(sp['text'] for sp in p2['spans']))
+                    store.sync_source(p2)
+
+                    pieces = [page1['text']]
+                    cur_off = page1['next_offset']
+                    while cur_off is not None:
+                        code_next, page_next = get_source(rev1, offset=cur_off, limit=16_000)
+                        self.assertEqual(200, code_next)
+                        self.assertEqual(rev1, page_next['source_revision'])
+                        pieces.append(page_next['text'])
+                        cur_off = page_next['next_offset']
+                    self.assertEqual('\n'.join(sp['text'] for sp in big_spans), ''.join(pieces))
+
+                    # 3. Unknown revision returns HTTP 409 revision_conflict.
+                    code_bad, body_bad = get_source('0:999:missing:0', offset=0, limit=12_000)
+                    self.assertEqual(409, code_bad)
+                    self.assertEqual('revision_conflict', body_bad['error']['code'])
+
+                    # 4. Speaker exclusion purges pinned snapshot -> rev1 now returns HTTP 409 revision_conflict.
+                    store.exclude_speaker('张三', source_id=sid, span_ids=[big_spans[0]['id']])
+                    code_purged, body_purged = get_source(rev1, offset=0, limit=16_000)
+                    self.assertEqual(409, code_purged)
+                    self.assertEqual('revision_conflict', body_purged['error']['code'])
+                finally:
+                    store.close()
+            finally:
+                service.close()
 
 if __name__=='__main__': unittest.main()

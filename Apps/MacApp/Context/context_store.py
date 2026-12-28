@@ -508,10 +508,10 @@ class ContextStore:
                     raw_spans=payload["spans"],
                 )
             current = self.advance()
-        if deleted:
-            self._purge_source_snapshots(source_id)
-        elif previous:
-            self._cache_source_snapshot(previous)
+            if deleted or (previous and int(previous["generation"]) != generation):
+                self._purge_source_snapshots(source_id)
+            elif previous:
+                self._cache_source_snapshot(previous)
         return {"source_id": source_id, "source_revision": revision, "revision": current}
 
     def _snapshot_cache_dir(self) -> str:
@@ -1298,10 +1298,10 @@ class ContextStore:
                 updated_count += 1
             if updated_count:
                 self.advance()
-        # Speaker/exclusion mutations alter prefix lengths and labels; always purge pinned
-        # snapshots so mid-pagination readers get a clean 409 instead of shifted offsets or 400.
-        for source_id in normalized_ids:
-            self._purge_source_snapshots(source_id)
+            # Speaker/exclusion mutations alter prefix lengths and labels; always purge pinned
+            # snapshots inside the write lock so mid-pagination readers get a clean 409.
+            for source_id in normalized_ids:
+                self._purge_source_snapshots(source_id)
         return updated_count
 
     @staticmethod
@@ -1520,7 +1520,7 @@ class ContextStore:
 
     def read_source(self, source_id, expected_revision=None, offset=0, limit=12_000, location_offset=0, compact=False, events_only=False):
         from personal_context import recording_locations
-        if (compact or events_only) and expected_revision:
+        if expected_revision:
             live_row = self.source(source_id)
             if live_row["revision"] == expected_revision:
                 row = live_row
@@ -1532,7 +1532,7 @@ class ContextStore:
                     raise Conflict("Source changed; read the current version before continuing")
                 row = snapshot
         else:
-            row = self.source(source_id, expected_revision)
+            row = self.source(source_id)
         payload = json.loads(row["payload"])
         effective = self._apply_speaker_overrides(source_id, payload["spans"])
         text = "\n".join(sp["text"] for sp in effective)
