@@ -273,9 +273,9 @@ struct DesktopVoiceprintsAndSpeechView: View {
 
     private func guestSummaryTitle(_ guest: VoiceprintUnclaimedGuest) -> String {
         if guest.dayCount >= 2 {
-            return "\(guest.recordingCount) 段录音 · \(guest.dayCount) 天"
+            return String(localized: "\(guest.recordingCount) 段录音 · \(guest.dayCount) 天")
         }
-        return "\(guest.recordingCount) 段录音"
+        return String(localized: "\(guest.recordingCount) 段录音")
     }
 
     // MARK: - 2. Transcription (Auto-saving, clean, zero jargon)
@@ -565,7 +565,7 @@ struct DesktopVoiceprintsAndSpeechView: View {
                     Spacer()
                     Button("释放") {
                         model.speechHost.unloadHeavyModels()
-                        statusBanner = "已释放内存"
+                        statusBanner = String(localized: "已释放内存")
                     }
                 }
             }
@@ -609,7 +609,7 @@ struct DesktopVoiceprintsAndSpeechView: View {
             guard generation == saveGeneration else { return }
             settings = updated
             hotwordsText = settings.customHotwords.joined(separator: ", ")
-            if !silent { statusBanner = "已保存" }
+            if !silent { statusBanner = String(localized: "已保存") }
         } catch {
             guard generation == saveGeneration else { return }
             self.error = error.localizedDescription
@@ -632,7 +632,7 @@ struct DesktopVoiceprintsAndSpeechView: View {
         panel.allowsMultipleSelection = false
         guard panel.runModal() == .OK, let url = panel.url else { return }
         Task {
-            busyMessage = "学习声纹中…"; error = nil
+            busyMessage = String(localized: "学习声纹中…"); error = nil
             defer { busyMessage = nil }
             do {
                 let data = try Data(contentsOf: url)
@@ -643,8 +643,8 @@ struct DesktopVoiceprintsAndSpeechView: View {
                     sourceDevice: "mac_import"
                 )
                 statusBanner = res.rematch.updatedSpans > 0
-                    ? "已学习「\(profile.name)」· 更新 \(res.rematch.updatedSpans) 处"
-                    : "已学习「\(profile.name)」"
+                    ? String(localized: "已学习「\(profile.name)」· 更新 \(res.rematch.updatedSpans) 处")
+                    : String(localized: "已学习「\(profile.name)」")
                 await reloadAll()
             } catch {
                 self.error = error.localizedDescription
@@ -757,11 +757,11 @@ struct DesktopVoiceprintsAndSpeechView: View {
     }
 
     private func triggerRematch() async {
-        busyMessage = "匹配中…"; error = nil
+        busyMessage = String(localized: "匹配中…"); error = nil
         defer { busyMessage = nil }
         do {
             let res = try await model.rematchVoiceprints()
-            statusBanner = "更新 \(res.updatedSpans) 处"
+            statusBanner = String(localized: "更新 \(res.updatedSpans) 处")
             await model.loadContext(silent: true)
         } catch {
             self.error = error.localizedDescription
@@ -931,12 +931,12 @@ private struct EditVoiceprintProfileSheet: View {
     }
 
     private func friendlySource(_ s: VoiceprintSample) -> String {
-        if s.sourceKind == "auto_claim" { return "自动认领" }
-        if s.sourceKind == "auto_adapt" { return "自动优化" }
-        if s.sourceKind == "transcript_bind" || s.sourceKind == "transcript_confirm" { return "录音" }
+        if s.sourceKind == "auto_claim" { return String(localized: "自动认领") }
+        if s.sourceKind == "auto_adapt" { return String(localized: "自动优化") }
+        if s.sourceKind == "transcript_bind" || s.sourceKind == "transcript_confirm" { return String(localized: "录音") }
         if s.sourceDevice.contains("iphone") { return "iPhone" }
         if s.sourceDevice.contains("mac") { return "Mac" }
-        return "导入"
+        return String(localized: "导入")
     }
 
     private func togglePlaySample(_ sample: VoiceprintSample) {
@@ -1123,7 +1123,7 @@ private struct ClaimUnclaimedGuestSheet: View {
                 rematchHistory: true
             )
             let total = res.updatedSpanCount + (res.rematch?.updatedSpans ?? 0)
-            let banner = total > 0 ? "已认领「\(res.targetName)」· 更新 \(total) 处" : "已认领「\(res.targetName)」"
+            let banner = total > 0 ? String(localized: "已认领「\(res.targetName)」· 更新 \(total) 处") : String(localized: "已认领「\(res.targetName)」")
             dismiss()
             onClaimed(banner)
         } catch {
@@ -1145,7 +1145,7 @@ private struct ClaimUnclaimedGuestSheet: View {
                 rematchHistory: true
             )
             let total = res.updatedSpanCount + (res.rematch?.updatedSpans ?? 0)
-            let banner = total > 0 ? "已合并到「\(res.targetName)」· 更新 \(total) 处" : "已合并到「\(res.targetName)」"
+            let banner = total > 0 ? String(localized: "已合并到「\(res.targetName)」· 更新 \(total) 处") : String(localized: "已合并到「\(res.targetName)」")
             dismiss()
             onClaimed(banner)
         } catch {

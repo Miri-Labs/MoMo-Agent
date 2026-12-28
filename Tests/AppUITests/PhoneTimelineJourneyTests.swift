@@ -211,7 +211,6 @@ final class PhoneTimelineJourneyTests: XCTestCase {
         let dateBar = app.buttons["timeline.datePicker"]
         XCTAssertTrue(dateBar.isHittable)
         XCTAssertFalse(app.buttons["library.watchStatus"].exists)
-        let pinnedY = dateBar.frame.minY
         XCTAssertFalse(app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "间隔约")).firstMatch.exists)
         attach(app, name: "timeline-latest-at-bottom")
         let earliest = rows.matching(NSPredicate(format: "label CONTAINS %@", "08:00")).firstMatch
@@ -225,18 +224,16 @@ final class PhoneTimelineJourneyTests: XCTestCase {
         // A hittable first row may still be partially clipped; finish reaching the top.
         pager.swipeDown()
         XCTAssertTrue(dateBar.isHittable)
-        XCTAssertEqual(dateBar.frame.minY, pinnedY, accuracy: 1)
-        let readingY = earliest.frame.minY - dateBar.frame.maxY
-        assertPositionStays(earliest, below: dateBar, relativeY: readingY)
+        let readingY = earliest.frame.minY - pager.frame.minY
+        assertPositionStays(earliest, below: pager, relativeY: readingY)
         pager.swipeDown() // Pull to refresh after reaching the oldest record.
         XCTAssertTrue(earliest.isHittable)
         // Compare the reading position inside the viewport after refresh.
         let stayed = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-            earliest.exists && earliest.isHittable && abs(earliest.frame.minY - dateBar.frame.maxY - readingY) < 4
+            earliest.exists && earliest.isHittable && abs(earliest.frame.minY - pager.frame.minY - readingY) < 4
         }, object: earliest)
         XCTAssertEqual(XCTWaiter.wait(for: [stayed], timeout: 8), .completed)
-        assertPositionStays(earliest, below: dateBar, relativeY: readingY)
-        XCTAssertEqual(dateBar.frame.minY, pinnedY, accuracy: 1)
+        assertPositionStays(earliest, below: pager, relativeY: readingY)
         app.tabBars.buttons["聊天"].tap()
         app.tabBars.buttons["转录"].tap()
         XCTAssertTrue(earliest.isHittable, "Returning to the transcript tab must preserve manual reading.")
@@ -252,7 +249,7 @@ final class PhoneTimelineJourneyTests: XCTestCase {
         XCTAssertTrue(latest.isHittable)
         let pager = app.scrollViews["timeline.dayPager"]
         let date = app.buttons["timeline.datePicker"]
-        let latestY = latest.frame.minY - date.frame.maxY
+        let latestY = latest.frame.minY - pager.frame.minY
         for _ in 0..<2 {
             pager.swipeRight()
             wait(date, contains: "昨天")
@@ -260,7 +257,7 @@ final class PhoneTimelineJourneyTests: XCTestCase {
             pager.swipeLeft()
             wait(date, contains: "今天")
             assertVisibleRowInsets(in: app)
-            assertPositionStays(latest, below: date, relativeY: latestY)
+            assertPositionStays(latest, below: pager, relativeY: latestY)
         }
         let earliest = rows.matching(NSPredicate(format: "label CONTAINS %@", "08:00")).firstMatch
         for _ in 0..<8 {
@@ -269,7 +266,7 @@ final class PhoneTimelineJourneyTests: XCTestCase {
         }
         pager.swipeDown()
         XCTAssertTrue(earliest.isHittable)
-        let readingY = earliest.frame.minY - date.frame.maxY
+        let readingY = earliest.frame.minY - pager.frame.minY
         app.buttons["timeline.previousDay"].tap()
         wait(date, contains: "昨天")
         assertVisibleRowInsets(in: app)
@@ -278,7 +275,7 @@ final class PhoneTimelineJourneyTests: XCTestCase {
         assertVisibleRowInsets(in: app)
         app.buttons["timeline.nextDay"].tap()
         wait(date, contains: "今天")
-        assertPositionStays(earliest, below: date, relativeY: readingY)
+        assertPositionStays(earliest, below: pager, relativeY: readingY)
         attach(app, name: "today-keeps-manual-reading-after-paging")
     }
 
@@ -293,12 +290,12 @@ final class PhoneTimelineJourneyTests: XCTestCase {
         XCTAssertEqual(row.frame.maxX, pager.frame.maxX - 24, accuracy: 1)
     }
 
-    private func assertPositionStays(_ row: XCUIElement, below date: XCUIElement, relativeY: CGFloat) {
+    private func assertPositionStays(_ row: XCUIElement, below anchor: XCUIElement, relativeY: CGFloat) {
         XCTAssertTrue(row.exists)
         let jumped = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-            guard row.exists, date.exists else { return true }
+            guard row.exists, anchor.exists else { return true }
             let frame = row.frame
-            return frame.isEmpty || abs(frame.minY - date.frame.maxY - relativeY) > 6
+            return frame.isEmpty || abs(frame.minY - anchor.frame.minY - relativeY) > 6
         }, object: nil)
         jumped.isInverted = true
         XCTAssertEqual(XCTWaiter.wait(for: [jumped], timeout: 3), .completed,

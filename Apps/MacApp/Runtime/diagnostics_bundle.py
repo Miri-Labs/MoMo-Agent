@@ -19,6 +19,7 @@ import logging
 import os
 from pathlib import Path
 import platform
+import re
 import sqlite3
 import sys
 import time
@@ -29,6 +30,7 @@ import urllib.request
 import uuid
 import zipfile
 
+from llm_usage_ledger import summarize_llm_usage
 from runtime_logging import (
     read_app_version_info,
     redact_paths,
@@ -316,6 +318,7 @@ def _read_context_db_stats(data: Path) -> dict[str, Any]:
         return {
             "present": True,
             "db_size_mb": round(db_path.stat().st_size / (1024 * 1024), 2),
+            "active_jobs": sum(states.get(s, 0) for s in ("pending", "running", "waiting_provider")),
             "job_states": states,
             "stale_unadmitted_jobs": int(stale_unadmitted),
         }
@@ -324,7 +327,7 @@ def _read_context_db_stats(data: Path) -> dict[str, Any]:
 
 
 def _read_network_timing_summary(data: Path) -> dict[str, Any] | None:
-    """Extract strictly allowlisted timing & WebRTC stats (no IPs, addresses, or credentials)."""
+    """Extract strictly allowlisted timing, link transitions, routes & WebRTC stats (no IPs or secrets)."""
     nt_path = data / "tailscale/network-timing.json"
     if not nt_path.is_file() or nt_path.is_symlink():
         return None
@@ -334,37 +337,68 @@ def _read_network_timing_summary(data: Path) -> dict[str, Any] | None:
         return None
     if not isinstance(doc, dict):
         return None
-    raw_events = doc.get("requests")
-    if not isinstance(raw_events, list):
-        return None
-    allowed_scalar_keys = ("at", "category", "event", "stage", "lane", "http", "status", "durationMs", "method")
+
+    raw_events = doc.get("requests") if isinstance(doc.get("requests"), list) else []
     entries: list[dict[str, Any]] = []
     for item in raw_events[-80:]:
-        if not isinstance(item, dict):
-            continue
-        clean: dict[str, Any] = {}
-        for k in allowed_scalar_keys:
-            if k in item and isinstance(item[k], (str, int, float, bool)):
-                clean[k] = redact_text(str(item[k]), max_len=120) if isinstance(item[k], str) else item[k]
-        if isinstance(item.get("statistics"), dict):
+        clean = _pick_fields(
+            item,
+            scalar_keys=("at", "category", "event", "stage", "lane", "http", "status", "durationMs", "method"),
+            scalar_max_len=120,
+        )
+        if isinstance(item, dict) and isinstance(item.get("statistics"), dict):
             stats = item["statistics"]
             clean["stats"] = {
                 sk: stats[sk]
                 for sk in (
-                    "outbound-rtp.frameWidth",
-                    "outbound-rtp.frameHeight",
-                    "outbound-rtp.framesPerSecond",
-                    "outbound-rtp.qualityLimitationReason",
-                    "pair.rttMs",
-                    "pair.localType",
-                    "pair.remoteType",
-                    "codec.mimeType",
+                    "outbound-rtp.frameWidth", "outbound-rtp.frameHeight", "outbound-rtp.framesPerSecond",
+                    "outbound-rtp.qualityLimitationReason", "pair.rttMs", "pair.localType", "pair.remoteType", "codec.mimeType",
                 )
                 if sk in stats
             }
         if clean:
             entries.append(clean)
-    return {"recent_events": entries, "total_recorded": len(raw_events)}
+
+    raw_links = doc.get("link") if isinstance(doc.get("link"), list) else []
+    links: list[dict[str, Any]] = []
+    for item in raw_links[-48:]:
+        clean_link = _pick_fields(item, scalar_keys=("at", "stage", "outcome"), scalar_max_len=80)
+        if isinstance(item, dict) and isinstance(item.get("details"), dict):
+            det = {
+                dk: redact_text(str(item["details"][dk]), max_len=80)
+                for dk in ("lane", "count", "category", "ms", "route", "proxyMode", "primary", "routeChanged", "trigger", "candidate")
+                if dk in item["details"] and isinstance(item["details"][dk], (str, int, float, bool))
+            }
+            if det:
+                clean_link["details"] = det
+        if clean_link:
+            links.append(clean_link)
+
+    raw_routes = doc.get("routes") if isinstance(doc.get("routes"), list) else []
+    routes: list[dict[str, Any]] = []
+    for item in raw_routes[-24:]:
+        clean_route = _pick_fields(item, scalar_keys=("at", "backend", "scope"), scalar_max_len=40)
+        if isinstance(item, dict) and isinstance(item.get("health"), list):
+            clean_route["health"] = [redact_text(str(h), max_len=40) for h in item["health"][:8] if isinstance(h, str)]
+        if isinstance(item, dict) and isinstance(item.get("peers"), list):
+            clean_route["peers"] = [
+                cp
+                for p in item["peers"][:8]
+                if (cp := _pick_fields(p, str_limits=(("route", 32), ("online", 32), ("mapped", 32))))
+            ]
+        if clean_route:
+            routes.append(clean_route)
+
+    if not entries and not links and not routes:
+        return None
+    return {
+        "recent_events": entries,
+        "total_recorded": len(raw_events),
+        "recent_links": links,
+        "total_links": len(raw_links),
+        "recent_routes": routes,
+        "total_routes": len(raw_routes),
+    }
 
 
 def _select_newest_records(items: list[Any], *, limit: int, time_keys: tuple[str, ...]) -> list[dict[str, Any]]:
@@ -386,63 +420,124 @@ def _select_newest_records(items: list[Any], *, limit: int, time_keys: tuple[str
     return [pair[1] for pair in indexed[:limit]]
 
 
+def _pick_fields(
+    raw: Any,
+    *,
+    int_keys: tuple[str, ...] = (),
+    nonneg_int_keys: tuple[str, ...] = (),
+    str_limits: tuple[tuple[str, int], ...] = (),
+    scalar_keys: tuple[str, ...] = (),
+    scalar_max_len: int = 80,
+    redact_path: bool = False,
+) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, Any] = {}
+    for k in int_keys:
+        v = raw.get(k)
+        if isinstance(v, int) and not isinstance(v, bool):
+            out[k] = v
+    for k in nonneg_int_keys:
+        v = raw.get(k)
+        if isinstance(v, int) and not isinstance(v, bool) and v >= 0:
+            out[k] = v
+    for k, lim in str_limits:
+        v = raw.get(k)
+        if isinstance(v, str) and (s := v.strip()):
+            cleaned = redact_text(s, max_len=lim)
+            out[k] = redact_paths(cleaned) if redact_path else cleaned
+    for k in scalar_keys:
+        v = raw.get(k)
+        if isinstance(v, (str, int, float, bool)):
+            out[k] = redact_text(str(v), max_len=scalar_max_len) if isinstance(v, str) else v
+    return out
+
+
 def _sanitize_orchestrator_error(raw: Any) -> dict[str, Any] | None:
     if not isinstance(raw, dict):
         return None
-    out: dict[str, Any] = {}
-    for key in ("turn", "seq", "status"):
-        val = raw.get(key)
-        if isinstance(val, int) and not isinstance(val, bool):
-            out[key] = val
-    for key, max_len in (("at", 64), ("code", 80), ("provider", 80), ("message", 200)):
-        val = raw.get(key)
-        if isinstance(val, str) and val.strip():
-            out[key] = redact_paths(redact_text(val.strip(), max_len=max_len))
-    raw_triggers = raw.get("triggerIds")
-    if isinstance(raw_triggers, list):
-        out["trigger_count"] = len(raw_triggers)
+    out = _pick_fields(
+        raw,
+        int_keys=("turn", "seq", "status"),
+        str_limits=(("at", 64), ("code", 80), ("provider", 80), ("message", 200)),
+        redact_path=True,
+    )
+    if isinstance(raw.get("triggerIds"), list):
+        out["trigger_count"] = len(raw["triggerIds"])
     return out or None
 
 
 def _sanitize_master_session(raw: Any) -> dict[str, Any] | None:
     if not isinstance(raw, dict):
         return None
-    out: dict[str, Any] = {}
+    out = _pick_fields(
+        raw,
+        int_keys=(
+            "inboxPending", "eventCount", "sizeBytes", "estimatedTokens",
+            "contextWindow", "consecutiveMaxTokensTurns", "compactionFailures",
+        ),
+    )
     for key in ("status", "lastTurnEndReason"):
-        val = raw.get(key)
-        if isinstance(val, str) and val.strip():
-            out[key] = val.strip()[:40]
-    for key in (
-        "inboxPending",
-        "eventCount",
-        "sizeBytes",
-        "estimatedTokens",
-        "contextWindow",
-        "consecutiveMaxTokensTurns",
-        "compactionFailures",
-    ):
-        val = raw.get(key)
-        if isinstance(val, int) and not isinstance(val, bool):
-            out[key] = val
-    raw_events = raw.get("recentEvents")
-    if isinstance(raw_events, list):
-        events: list[dict[str, Any]] = []
-        for item in raw_events[-12:]:
-            if not isinstance(item, dict):
-                continue
-            clean_ev: dict[str, Any] = {}
-            for k in ("seq", "status", "retry", "inputTokens", "outputTokens", "toolCalls"):
-                v = item.get(k)
-                if isinstance(v, int) and not isinstance(v, bool):
-                    clean_ev[k] = v
-            for k, lim in (("at", 64), ("type", 40), ("kind", 40), ("code", 64), ("provider", 64)):
-                v = item.get(k)
-                if isinstance(v, str) and v.strip():
-                    clean_ev[k] = redact_text(v.strip(), max_len=lim)
-            if clean_ev:
-                events.append(clean_ev)
+        if isinstance(raw.get(key), str) and raw[key].strip():
+            out[key] = raw[key].strip()[:40]
+    if isinstance(raw.get("recentEvents"), list):
+        events = [
+            ev
+            for item in raw["recentEvents"][-12:]
+            if (ev := _pick_fields(
+                item,
+                int_keys=("seq", "status", "retry", "inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens", "toolCalls"),
+                str_limits=(("at", 64), ("type", 40), ("kind", 40), ("code", 64), ("provider", 64)),
+            ))
+        ]
         out["recent_events"] = events
+    if isinstance(raw.get("sessionUsage"), dict):
+        clean_usage = {
+            role: bucket
+            for role in ("master", "worker", "memory")
+            if (bucket := _pick_fields(
+                raw["sessionUsage"].get(role),
+                nonneg_int_keys=("calls", "inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens", "totalTokens"),
+            ))
+        }
+        if clean_usage:
+            out["session_usage"] = clean_usage
     return out or None
+
+
+_OPERATIONAL_STOP_REASONS = frozenset({
+    "gateway_restarted",
+    "已停止",
+    "已由新任务替代",
+    "主人要求停止",
+})
+_NOTEBOOK_REL_PATH_RE = re.compile(
+    r"(?:memories|people|projects|journal|events)/[^\s：:）)》\"'<>]+",
+    re.I,
+)
+
+
+def _ticket_outcome_and_reason(ticket: dict[str, Any]) -> tuple[str | None, str | None]:
+    """Return `(raw_outcome, sanitized_operational_reason)` without leaking LLM/user text."""
+    ended = ticket.get("ended")
+    raw_outcome = ended.get("outcome") if isinstance(ended, dict) else ticket.get("outcome")
+    norm_outcome = str(raw_outcome or "").strip().lower()
+    if not isinstance(ended, dict):
+        return raw_outcome, None
+    raw_reason = ended.get("reason")
+    if not isinstance(raw_reason, str) or not raw_reason.strip():
+        return raw_outcome, None
+    reason = raw_reason.strip()
+    if reason == "staleAttentionExpired":
+        return raw_outcome, reason
+    if reason.lower().startswith("superseded by "):
+        return raw_outcome, "superseded"
+    if norm_outcome in ("stopped", "cancelled", "canceled"):
+        return raw_outcome, (reason if reason in _OPERATIONAL_STOP_REASONS else None)
+    if norm_outcome in ("failed", "error"):
+        masked = _NOTEBOOK_REL_PATH_RE.sub("<notebook-path>", redact_paths(reason))
+        return raw_outcome, redact_text(masked, max_len=160)
+    return raw_outcome, None
 
 
 def _sanitize_dsh_snapshot(gateway_state: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -493,15 +588,15 @@ def _sanitize_dsh_snapshot(gateway_state: dict[str, Any] | None) -> dict[str, An
     if isinstance(raw_tickets, list):
         tks: list[dict[str, Any]] = []
         for t in _select_newest_records(raw_tickets, limit=20, time_keys=("updatedAt", "createdAt")):
-            ended = t.get("ended")
+            outcome, ended_reason = _ticket_outcome_and_reason(t)
             tks.append({
                 "id": t.get("id"),
                 "state": t.get("state"),
                 "stage": t.get("stage"),
                 "action": t.get("action"),
                 "strength": t.get("strength"),
-                "outcome": ended.get("outcome") if isinstance(ended, dict) else t.get("outcome"),
-                "ended_reason": ended.get("reason") if isinstance(ended, dict) else None,
+                "outcome": outcome,
+                "ended_reason": ended_reason,
                 "resultDelivery": t.get("resultDelivery"),
                 "createdAt": t.get("createdAt"),
                 "updatedAt": t.get("updatedAt"),
@@ -511,16 +606,11 @@ def _sanitize_dsh_snapshot(gateway_state: dict[str, Any] | None) -> dict[str, An
 
 
 def _sanitize_client_context(raw: dict[str, Any] | None) -> dict[str, str]:
-    if not isinstance(raw, dict):
-        return {}
-    out: dict[str, str] = {}
-    for key, limit in (("platform", 32), ("client_version", 32), ("client_build", 32), ("note", MAX_NOTE_CHARS)):
-        val = raw.get(key)
-        if isinstance(val, str):
-            cleaned = redact_paths(redact_text(val.strip(), max_len=limit))
-            if cleaned:
-                out[key] = cleaned
-    return out
+    return _pick_fields(
+        raw,
+        str_limits=(("platform", 32), ("client_version", 32), ("client_build", 32), ("note", MAX_NOTE_CHARS)),
+        redact_path=True,
+    )
 
 
 def build_diagnostics_summary(
@@ -573,9 +663,29 @@ def build_diagnostics_summary(
         "bridge": _read_bridge_metadata(data),
         "context_db": _read_context_db_stats(data),
     }
+    llm_usage = summarize_llm_usage(data, hours=48)
+    if llm_usage is not None:
+        summary["llm_usage_48h"] = llm_usage
     dsh_snap = _sanitize_dsh_snapshot(gw)
     if dsh_snap:
         summary["live_orchestrator"] = dsh_snap
+    missing_err_runs = [
+        run for run in (summary["bridge"].get("recent_chat_runs") or ())
+        if run.get("status") == "failed" and not run.get("error") and run.get("ticket_id")
+    ]
+    raw_tickets = gw.get("tickets")
+    if missing_err_runs and isinstance(raw_tickets, list):
+        failed_ticket_reasons: dict[str, str] = {}
+        for t in raw_tickets:
+            if not isinstance(t, dict) or not t.get("id"):
+                continue
+            outcome, reason = _ticket_outcome_and_reason(t)
+            if str(outcome or "").strip().lower() in ("failed", "error") and reason:
+                failed_ticket_reasons[str(t["id"])] = reason
+        for run in missing_err_runs:
+            ticket_err = failed_ticket_reasons.get(str(run["ticket_id"]))
+            if ticket_err:
+                run["ticket_error"] = ticket_err
     clean_client = _sanitize_client_context(client_context)
     if clean_client:
         summary["client_context"] = clean_client

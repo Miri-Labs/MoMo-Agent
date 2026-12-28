@@ -358,4 +358,47 @@ class MoMoMemoryTests(unittest.TestCase):
         self.assertFalse(oversized_replace["success"])
         self.assertIn("32,000", oversized_replace["error"])
 
+    def test_memory_delta_persists_across_restarts_and_beyond_32_edits(self):
+        import momo_memory
+
+        for name in ("a", "b", "c", "d"):
+            self.memory.write_notebook(path=f"topics/{name}.md", content=f"# {name}")
+        baseline = self.memory.list()
+        base_rev = baseline["revision"]
+        self.assertTrue((self.home / ".memory-revision-index.json").is_file())
+
+        # Edit one note and remove another, then simulate a full Mac process restart.
+        by_path = {item["path"]: item for item in baseline["items"]}
+        self.memory.write_notebook(path="topics/a.md", content="# a updated")
+        self.memory.forget(by_path["topics/d.md"]["id"])
+        with momo_memory._MEMORY_CACHE_LOCK:
+            momo_memory._MEMORY_CURRENT_CACHE.clear()
+            momo_memory._MEMORY_REVISION_MANIFESTS.clear()
+        restarted = MoMoMemory(self.home)
+        delta = restarted.list(since_revision=base_rev)
+        self.assertEqual(base_rev, delta.get("base_revision"))
+        self.assertEqual(["topics/a.md"], [item["path"] for item in delta["items"]])
+        self.assertEqual([by_path["topics/d.md"]["id"]], delta["removed_ids"])
+
+        # Perform 35 sequential edits (> old 32-entry full-wipe cliff) and ensure recent revisions survive LRU.
+        mid_rev = None
+        for idx in range(35):
+            restarted.write_notebook(path="topics/b.md", content=f"# b edit {idx}")
+            page = restarted.list()
+            if idx == 20:
+                mid_rev = page["revision"]
+        self.assertIsNotNone(mid_rev)
+        after_many = restarted.list(since_revision=mid_rev)
+        self.assertEqual(mid_rev, after_many.get("base_revision"))
+        self.assertEqual(["topics/b.md"], [item["path"] for item in after_many["items"]])
+
+        # Corrupt revision index falls back cleanly to a full snapshot without raising.
+        (self.home / ".memory-revision-index.json").write_text("{corrupt-json", encoding="utf-8")
+        with momo_memory._MEMORY_CACHE_LOCK:
+            momo_memory._MEMORY_CURRENT_CACHE.clear()
+            momo_memory._MEMORY_REVISION_MANIFESTS.clear()
+        recovered = MoMoMemory(self.home).list(since_revision=mid_rev)
+        self.assertNotIn("base_revision", recovered)
+        self.assertEqual(3, len(recovered["items"]))
+
 

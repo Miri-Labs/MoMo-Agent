@@ -341,6 +341,7 @@ public enum CaptureSpool {
                 try? FileManager.default.removeItem(at: tempURL)
             }
         }
+        var energyTracker = ChunkEnergyTracker()
         do {
             var writerFile: AVAudioFile? = try AVAudioFile(
                 forWriting: tempURL,
@@ -369,7 +370,9 @@ public enum CaptureSpool {
                         let lo = UInt16(bytes[index * 2])
                         let hi = UInt16(bytes[index * 2 + 1]) << 8
                         let sample = Int16(bitPattern: lo | hi)
-                        channel[index] = sample == .min ? -1.0 : Float(sample) / 32_767.0
+                        let floatSample: Float = sample == .min ? -1.0 : Float(sample) / 32_767.0
+                        channel[index] = floatSample
+                        energyTracker.accumulate(floatSample)
                     }
                 }
                 floatBuffer.frameLength = AVAudioFrameCount(batchFrames)
@@ -386,6 +389,7 @@ public enum CaptureSpool {
         RecordingFileProtection.apply(to: audioURL)
         var recoveredDraft = draft
         recoveredDraft.closingFrameCount = availableFrames
+        recoveredDraft.audioActivity = energyTracker.finalize()
         return try recoveredDraft.envelope(audioURL: audioURL, verifyFullDecode: true)
     }
 

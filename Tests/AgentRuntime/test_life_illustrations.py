@@ -159,7 +159,7 @@ class IllustrationTests(unittest.TestCase):
         # Full replay and incremental delivery resolve the exact same projection.
         self.assertEqual(item, self.queue.manifest()['items'][-1])
 
-    def test_manifest_http_reconciles_late_recording_zone_before_incremental_read(self):
+    def test_manifest_http_is_pure_read_and_background_worker_reconciles_late_recording_zone(self):
         at = dt.datetime(2026, 11, 15, 17, tzinfo=dt.timezone.utc).timestamp()
         receipt = self.legacy_ready_at(at, 'America/Los_Angeles')
         old = self.queue.manifest()
@@ -173,6 +173,14 @@ class IllustrationTests(unittest.TestCase):
         try:
             url = f'http://127.0.0.1:{service.server.server_port}/v1/life-illustrations/manifest?cursor={old["next_cursor"]}'
             request = urllib.request.Request(url, headers={'Authorization': 'Bearer fixture-key'})
+            # Strict CQRS invariant: HTTP GET /manifest MUST NOT synchronously run reconcile(store).
+            with patch.object(LifeIllustrations, 'reconcile', side_effect=AssertionError('GET /manifest must not call reconcile')):
+                with urllib.request.urlopen(request) as response:
+                    before_worker = json.load(response)
+            self.assertEqual([], before_worker['items'])
+
+            # Background worker wakes on source updates and reconciles asynchronously without blocking GETs.
+            self.queue.reconcile(self.context)
             with urllib.request.urlopen(request) as response:
                 delta = json.load(response)
             self.assertEqual(1, len(delta['items']))
@@ -291,6 +299,31 @@ class IllustrationTests(unittest.TestCase):
             other.recover(); other.scan(self.context, self.start + 5 * 3600); other.advance(self.generator, self.context)
             self.assertEqual(1, len(self.generator.generated))
         finally: other.close()
+
+    def test_life_illustrations_matches_recording_summary_after_speaker_relabel(self):
+        import recording_summary
+        relabeled = copy.deepcopy(self.payload)
+        relabeled['version'] = 2
+        relabeled['spans'][0]['text'] = '[我] ' + TEXT
+        relabeled['spans'][0]['speaker'] = '我'
+        relabeled['spans'][0]['is_owner'] = True
+        relabeled['text_sha256'] = digest(relabeled['spans'][0]['text'])
+        self.context.sync_source(relabeled)
+
+        job = recording_summary.enqueue(
+            self.context,
+            dict(
+                library_id=self.payload['library_id'],
+                window_id=f'{int(self.start)}-0',
+                revision=recording_summary.content_fingerprint('[说话人 1] ' + TEXT),
+                text='[说话人 1] ' + TEXT,
+            ),
+            auto_background=True,
+        )
+        with self.context.write():
+            self.context.db.execute("UPDATE recording_summaries SET state='done',result='改名后仍可命中的总结' WHERE id=?", (job['id'],))
+        ev, _, _, _ = evidence_for(self.context, self.start, self.start + 600)
+        self.assertEqual('改名后仍可命中的总结', ev['passages'][0]['summary'])
 
     def test_pending_and_running_recording_summaries_do_not_block_illustrations(self):
         import recording_summary
@@ -432,6 +465,18 @@ class IllustrationTests(unittest.TestCase):
         changed['text_sha256'] = digest('\n'.join(span['text'] for span in changed['spans']))
         self.context.sync_source(changed); self.queue.reconcile(self.context)
         self.assertEqual('ready', self.row()['state'])
+
+    def test_reconcile_on_already_enriched_ready_slot_does_not_unpack_error(self):
+        self.generate()
+        # First reconcile enriches ready evidence with source_text_sha256; second reconcile on a
+        # metadata/version change hits the early-return path in _enrich_ready_slot_evidence().
+        changed = copy.deepcopy(self.payload)
+        for bump in (1, 2):
+            changed['version'] += bump
+            changed['spans'][0]['is_owner'] = (bump % 2 == 1)
+            self.context.sync_source(changed)
+            self.queue.reconcile(self.context)
+            self.assertEqual('ready', self.row()['state'])
 
     def test_explicit_source_deletion_removes_artifact_but_owner_correction_preserves_it(self):
         self.generate()

@@ -21,7 +21,7 @@ public struct AudioCaptureInput: Sendable {
 
 /// The tap only copies one bounded PCM block. Encoding, files and SQLite run on its consumer.
 @MainActor public final class AudioCaptureEngine {
-    private let engine = AVAudioEngine()
+    private var engine: AVAudioEngine?
     private var continuation: AsyncThrowingStream<CapturedAudioBlock, any Error>.Continuation?
     private var installed = false
     private var tapHealth = CaptureTapHealth()
@@ -29,7 +29,7 @@ public struct AudioCaptureInput: Sendable {
     /// Nonempty tap arrivals, independent of encoder consumption; remains readable after stop.
     public var healthSnapshot: CaptureDiagnosticTapSnapshot { tapHealth.snapshot() }
     /// A route or configuration change stops AVAudioEngine without finishing the block stream.
-    public var isRunning: Bool { installed && engine.isRunning }
+    public var isRunning: Bool { installed && engine?.isRunning == true }
 
     public init() {}
 
@@ -38,10 +38,13 @@ public struct AudioCaptureInput: Sendable {
                       levelDeliveryAllowed: @escaping @Sendable () -> Bool = { true },
                       onLevel: (@Sendable (Float, TimeInterval) -> Void)? = nil) throws -> AudioCaptureInput {
         guard !installed else { throw AudioCaptureError.alreadyRunning }
+        // Allocate a fresh AVAudioEngine on every start so inputNode never carries a stale
+        // pre-deactivation hardware sample rate (e.g. 24 kHz vs 48 kHz) into installTap.
+        let audioEngine = AVAudioEngine()
         let health = CaptureTapHealth()
         let levels = CaptureLevelRelay(onLevel: onLevel, deliveryAllowed: levelDeliveryAllowed)
         tapHealth = health
-        let input = engine.inputNode
+        let input = audioEngine.inputNode
         let format = input.outputFormat(forBus: 0)
         guard format.sampleRate.isFinite, (8_000...192_000).contains(format.sampleRate),
               (1...2).contains(format.channelCount), format.commonFormat == .pcmFormatFloat32,
@@ -82,15 +85,20 @@ public struct AudioCaptureInput: Sendable {
                 sink.finish(throwing: AudioCaptureError.bufferOverflow)
             }
         }
+        engine = audioEngine
         continuation = sink; installed = true
-        do { engine.prepare(); try engine.start() }
+        do { audioEngine.prepare(); try audioEngine.start() }
         catch { stop(); throw error }
         return AudioCaptureInput(sampleRate: format.sampleRate, blocks: pair.stream)
     }
 
     public func stop() {
-        engine.stop()
-        if installed { engine.inputNode.removeTap(onBus: 0); installed = false }
+        if let engine {
+            engine.stop()
+            if installed { engine.inputNode.removeTap(onBus: 0) }
+        }
+        installed = false
+        engine = nil
         continuation?.finish()
         continuation = nil
     }

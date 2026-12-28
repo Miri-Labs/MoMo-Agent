@@ -17,7 +17,7 @@ struct PhoneDesktopKeyboard: UIViewRepresentable {
         view.autocapitalizationType = .none
         view.text = RemoteTextView.sentinel; view.delegate = view
         view.selectedRange = NSRange(location: 1, length: 0)
-        view.accessibilityIdentifier = "desktop.keyboardInput"; view.accessibilityLabel = "远程键盘"
+        view.accessibilityIdentifier = "desktop.keyboardInput"; view.accessibilityLabel = String(localized: "远程键盘")
         view.backgroundColor = .clear; view.textColor = .clear; view.tintColor = .clear
         view.isScrollEnabled = false
         return view
@@ -108,13 +108,13 @@ struct PhoneDesktopKeyboard: UIViewRepresentable {
                 button.widthAnchor.constraint(equalToConstant: name == "escape" || name == "tab" ? 48 : 44).isActive = true
                 button.accessibilityIdentifier = modifier ? "desktop.modifier." + name : "desktop.key." + name
                 button.accessibilityLabel = modifier ? name : title
-                if modifier { modifierButtons[name] = button; button.accessibilityValue = "未选中" }
+                if modifier { modifierButtons[name] = button; button.accessibilityValue = String(localized: "未选中") }
                 button.addAction(UIAction { [weak self, weak button] _ in
                     guard let self else { return }
                     if modifier {
                         if selectedModifiers.contains(name) { selectedModifiers.remove(name) } else { selectedModifiers.insert(name) }
                         button?.isSelected = selectedModifiers.contains(name)
-                        button?.accessibilityValue = selectedModifiers.contains(name) ? "已选中" : "未选中"
+                        button?.accessibilityValue = selectedModifiers.contains(name) ? String(localized: "已选中") : String(localized: "未选中")
                     } else { emitKey(name, []) }
                 }, for: .touchUpInside)
                 stack.addArrangedSubview(button)
@@ -124,7 +124,7 @@ struct PhoneDesktopKeyboard: UIViewRepresentable {
         }
         private func clearModifiers() {
             selectedModifiers = []
-            for button in modifierButtons.values { button.isSelected = false; button.accessibilityValue = "未选中" }
+            for button in modifierButtons.values { button.isSelected = false; button.accessibilityValue = String(localized: "未选中") }
         }
         private func emitKey(_ name: String, _ modifiers: [String]) {
             sendKey(name, Array(selectedModifiers.union(modifiers)).sorted()); clearModifiers()

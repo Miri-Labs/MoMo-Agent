@@ -70,6 +70,27 @@ STANDALONE_CHECKS: tuple[DesktopCheck, ...] = (
         frameworks=("AVFoundation", "Accelerate", "SwiftUI"),
         defines=("MOMO_STANDALONE_AUDIO_TESTS",),
     ),
+    DesktopCheck(
+        name="DesktopMemoryOrbitChecks",
+        sources=(
+            "Apps/ClientUI/MemoryOrbitGraphSurface.swift",
+            "Tests/MacDesktop/DesktopMemoryOrbitChecks.swift",
+        ),
+        needs_agent_client=True,
+        frameworks=("AppKit", "SwiftUI"),
+    ),
+    DesktopCheck(
+        name="DesktopComposerAttachmentChecks",
+        sources=(
+            "Apps/Shared/BrandPalette.swift",
+            "Apps/ClientUI/ClientTypography.swift",
+            "Apps/ClientUI/AttachmentPresentation.swift",
+            "Apps/ClientUI/ComposerSurface.swift",
+            "Tests/MacDesktop/DesktopComposerAttachmentChecks.swift",
+        ),
+        needs_agent_client=True,
+        frameworks=("AppKit", "AVFoundation", "AVKit", "ImageIO", "PDFKit", "SwiftUI", "UniformTypeIdentifiers", "WebKit"),
+    ),
 )
 
 

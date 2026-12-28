@@ -1,11 +1,12 @@
 package com.momoagent.android.remote
 
 import com.momoagent.android.data.ChatChoiceState
+import com.momoagent.android.data.ChatReplyReference
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonObject
 
-/** Wire format consumed by the iPhone renderer copied into assets/chat. */
+/** Wire format consumed by the iPhone v0.8.38 Web renderer copied into assets/chat. */
 @Serializable
 data class ChatRenderPayload(
     val sessionID: String,
@@ -16,6 +17,9 @@ data class ChatRenderPayload(
     val canRegenerate: Boolean = false,
     val contextState: String = "idle",
     val waitingForReply: Boolean? = null,
+    val focus: RenderFocus? = null,
+    val firstUnreadMessageID: String? = null,
+    val chatEntryReady: Boolean = true,
     val hasOlderMessages: Boolean = false,
     val loadingOlderMessages: Boolean = false,
     val olderMessagesError: String? = null,
@@ -25,6 +29,12 @@ data class ChatRenderPayload(
     val feedbackSyncEpoch: Int = 0,
     val readingPosition: JsonObject? = null,
     val appearance: RenderAppearance,
+)
+
+@Serializable
+data class RenderFocus(
+    val requestID: String,
+    val messageID: String,
 )
 
 @Serializable
@@ -43,10 +53,23 @@ data class RenderMessage(
     val role: String,
     val state: String,
     val blocks: List<RenderBlock>,
+    val canonicalMessageID: String? = null,
+    val replyTo: ChatReplyReference? = null,
     val sentAtMs: Double? = null,
     val delivery: String? = null,
     val deliveryError: String? = null,
+    val deliveryAction: String? = null,
     val reaction: String? = null,
+)
+
+@Serializable
+data class RenderHtmlPreview(
+    val badge: String? = null,
+    val heading: String? = null,
+    val summary: String? = null,
+    val actions: List<String>? = null,
+    val isStory: Boolean? = null,
+    val inlineHTML: String? = null,
 )
 
 @Serializable
@@ -62,6 +85,14 @@ data class RenderBlock(
     val format: String? = null,
     val size: String? = null,
     @SerialName("attachmentID") val attachmentID: String? = null,
+    val mediaType: String? = null,
+    val cardKind: String? = null,
+    val title: String? = null,
+    val excerpt: String? = null,
+    val duration: String? = null,
+    val aspectRatio: Double? = null,
+    val htmlPreview: RenderHtmlPreview? = null,
+    val isGenerating: Boolean? = null,
 )
 
 @Serializable

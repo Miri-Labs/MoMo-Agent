@@ -36,6 +36,22 @@ struct MarkdownDocument {
         }
     }
 
+    struct SummaryDigest: Equatable, Sendable {
+        let title: String?
+        let lead: String
+    }
+
+    private final class CachedDigestBox: NSObject {
+        let markdown: String
+        let limit: Int
+        let digest: SummaryDigest
+        init(markdown: String, limit: Int, digest: SummaryDigest) {
+            self.markdown = markdown
+            self.limit = limit
+            self.digest = digest
+        }
+    }
+
     private nonisolated(unsafe) static let documentCache: NSCache<NSString, CachedDocumentBox> = {
         let cache = NSCache<NSString, CachedDocumentBox>()
         cache.countLimit = 512
@@ -44,6 +60,12 @@ struct MarkdownDocument {
 
     private nonisolated(unsafe) static let previewCache: NSCache<NSString, CachedPreviewBox> = {
         let cache = NSCache<NSString, CachedPreviewBox>()
+        cache.countLimit = 1024
+        return cache
+    }()
+
+    private nonisolated(unsafe) static let digestCache: NSCache<NSString, CachedDigestBox> = {
+        let cache = NSCache<NSString, CachedDigestBox>()
         cache.countLimit = 1024
         return cache
     }()
@@ -82,6 +104,96 @@ struct MarkdownDocument {
             .prefix(limit))
         previewCache.setObject(CachedPreviewBox(markdown: markdown, limit: limit, preview: formatted), forKey: cacheKey)
         return formatted
+    }
+
+    /// Parses structured recording summaries (`## <Topic Title>` + lead paragraph + optional `###` lists)
+    /// into a clean `(title, lead)` pair for daily timeline cards without flattening headings into prose.
+    static func summaryDigest(_ markdown: String, leadLimit: Int = 220) -> SummaryDigest {
+        let cacheKey = fastKey(for: markdown, extra: leadLimit)
+        if let hit = digestCache.object(forKey: cacheKey), hit.limit == leadLimit, hit.markdown == markdown {
+            return hit.digest
+        }
+
+        let sectionHeadings: Set<String> = ["总结", "要点", "决定", "待办", "主要要点", "主要内容要点"]
+        func cleanTitle(_ raw: String) -> String {
+            var value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if (value.hasPrefix("「") && value.hasSuffix("」"))
+                || (value.hasPrefix("《") && value.hasSuffix("》"))
+                || (value.hasPrefix("\"") && value.hasSuffix("\"")) {
+                value = String(value.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            while value.hasSuffix("。") || value.hasSuffix(".") {
+                value.removeLast()
+            }
+            return value.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        func cleanBody(_ raw: String) -> String {
+            String(
+                raw.replacingOccurrences(of: "\r\n", with: "\n")
+                    .replacingOccurrences(of: "\n", with: " ")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .prefix(leadLimit)
+            )
+        }
+
+        let digest: SummaryDigest
+        if case .success(let document) = cached(markdown), !document.blocks.isEmpty {
+            let nonEmptyBlocks = document.blocks.filter {
+                !$0.plainText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            }
+            if let first = nonEmptyBlocks.first,
+               let level = first.headingLevel,
+               level <= 2 {
+                let candidateTitle = cleanTitle(first.plainText)
+                let resolvedTitle = sectionHeadings.contains(candidateTitle) || candidateTitle.isEmpty ? nil : candidateTitle
+                let remaining = nonEmptyBlocks.dropFirst()
+                // Prefer a regular paragraph strictly before the first ### section heading;
+                // otherwise fall back to the first non-heading block (e.g., first bullet point).
+                let introBlocks = remaining.prefix { ($0.headingLevel ?? 0) < 3 }
+                let leadParagraph = introBlocks.first { $0.headingLevel == nil && $0.listDepth == 0 }
+                let fallbackBlock = remaining.first { block in
+                    block.headingLevel == nil
+                        && !sectionHeadings.contains(block.plainText.trimmingCharacters(in: .whitespacesAndNewlines))
+                }
+                let leadText = (leadParagraph ?? fallbackBlock).map { cleanBody($0.plainText) } ?? ""
+                digest = SummaryDigest(title: resolvedTitle, lead: leadText)
+            } else {
+                // Legacy or plain-text summary without a leading #/## heading:
+                // always derive from parsed AST blocks so raw Markdown markers (###, **, - ) never leak.
+                let contentBlocks = nonEmptyBlocks.filter { block in
+                    let trimmed = block.plainText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    return block.headingLevel == nil && !trimmed.isEmpty && !sectionHeadings.contains(trimmed)
+                }
+                if contentBlocks.count >= 2,
+                   let first = contentBlocks.first,
+                   first.listDepth == 0,
+                   !first.isQuote,
+                   !first.isCode {
+                    let firstText = first.plainText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let isStandaloneTitleLine = firstText.count <= 32
+                        && !firstText.contains("。")
+                        && !firstText.contains("！")
+                        && !firstText.contains("？")
+                        && !firstText.hasSuffix(".")
+                    if isStandaloneTitleLine {
+                        let rest = contentBlocks.dropFirst().map(\.plainText).joined(separator: " · ")
+                        digest = SummaryDigest(title: cleanTitle(firstText), lead: cleanBody(rest))
+                    } else {
+                        let plain = contentBlocks.map(\.plainText).joined(separator: " ")
+                        digest = SummaryDigest(title: nil, lead: cleanBody(plain))
+                    }
+                } else {
+                    let plain = contentBlocks.map(\.plainText).joined(separator: " ")
+                    digest = SummaryDigest(title: nil, lead: cleanBody(plain))
+                }
+            }
+        } else {
+            digest = SummaryDigest(title: nil, lead: cleanBody(markdown))
+        }
+
+        digestCache.setObject(CachedDigestBox(markdown: markdown, limit: leadLimit, digest: digest), forKey: cacheKey)
+        return digest
     }
 
     init(_ markdown: String) throws {

@@ -62,6 +62,13 @@ struct DesktopConnectorsView: View {
         case mail = "邮箱"
         case collab = "办公协作"
         var id: Self { self }
+        var title: LocalizedStringKey {
+            switch self {
+            case .all: "全部"
+            case .mail: "邮箱"
+            case .collab: "办公协作"
+            }
+        }
     }
 
     let model: DesktopModel
@@ -194,7 +201,7 @@ struct DesktopConnectorsView: View {
                     Button {
                         categoryFilter = item
                     } label: {
-                        Text(LocalizedStringKey(item.rawValue))
+                        Text(item.title)
                             .font(.system(size: 12.5, weight: selected ? .medium : .regular))
                             .foregroundStyle(selected ? MoMoPalette.ink : .secondary)
                             .padding(.horizontal, 10)
@@ -314,16 +321,21 @@ struct DesktopConnectorsView: View {
     private func askMoMoToConfigureFeishu(reconnect: Bool) {
         errorMessage = nil
         guard let store = model.taskStore else {
-            errorMessage = "MoMo 尚未在线，请稍候再试。"
+            errorMessage = String(localized: "MoMo 尚未在线，请稍候再试。")
             return
         }
         let prompt = reconnect
-            ? "帮我检查一下飞书连接器的状态和同步情况，如有问题请帮我修好，需要我授权时告诉我。"
-            : "帮我接入飞书连接器，只读同步我的飞书群聊消息和云文档。"
+            ? String(localized: "帮我检查一下飞书连接器的状态和同步情况，如有问题请帮我修好，需要我授权时告诉我。")
+            : String(localized: "帮我接入飞书连接器，只读同步我的飞书群聊消息和云文档。")
         do {
             try store.enqueueIndependentMessage(prompt)
             dismiss()
-            if let mainWindow = NSApp.windows.first(where: { $0.canBecomeMain && !$0.title.localizedCaseInsensitiveContains("setting") && !$0.title.contains("设置") }) {
+            let settingsTitle = String(localized: "设置")
+            if let mainWindow = NSApp.windows.first(where: {
+                $0.canBecomeMain
+                    && !$0.title.localizedCaseInsensitiveContains("setting")
+                    && !$0.title.localizedCaseInsensitiveContains(settingsTitle)
+            }) {
                 mainWindow.makeKeyAndOrderFront(nil)
             }
             NSApp.activate(ignoringOtherApps: true)
@@ -357,7 +369,7 @@ struct DesktopConnectorsView: View {
                 feishuAppSecret = ""
                 expandFeishuManual = false
             } else if wasWaiting {
-                errorMessage = "飞书授权已中断，请重新授权。"
+                errorMessage = String(localized: "飞书授权已中断，请重新授权。")
             }
         } catch {
             errorMessage = error.localizedDescription
@@ -376,7 +388,7 @@ struct DesktopConnectorsView: View {
             feishuRedirectURI = authorization.redirect_uri
             feishuDeadline = authorization.expires_at
             if !NSWorkspace.shared.open(authorization.authorize_url) {
-                errorMessage = "无法打开浏览器，请设置默认浏览器后重新授权。"
+                errorMessage = String(localized: "无法打开浏览器，请设置默认浏览器后重新授权。")
             }
         } catch {
             errorMessage = error.localizedDescription
@@ -550,9 +562,9 @@ private struct FeishuAppManageSheet: View {
                             .background(MoMoPalette.successBackground, in: Capsule())
 
                         let syncDetail: String = {
-                            var parts = ["\(fs.item_count) 条"]
+                            var parts = [String(localized: "\(fs.item_count) 条")]
                             if let synced = fs.last_synced {
-                                parts.append("同步于 \(Self.syncFormatter.string(from: Date(timeIntervalSince1970: synced)))")
+                                parts.append(String(localized: "同步于 \(Self.syncFormatter.string(from: Date(timeIntervalSince1970: synced)))"))
                             }
                             return parts.joined(separator: " · ")
                         }()
@@ -807,7 +819,7 @@ struct DesktopOnboardingConnectors: View {
 
     private func handoffFeishuToMoMo() {
         errorMessage = nil
-        let prompt = "帮我接入飞书连接器，只读同步我的飞书群聊消息和云文档。"
+        let prompt = String(localized: "帮我接入飞书连接器，只读同步我的飞书群聊消息和云文档。")
         if let store = model.taskStore {
             do {
                 try store.enqueueIndependentMessage(prompt)
@@ -816,7 +828,7 @@ struct DesktopOnboardingConnectors: View {
                 errorMessage = error.localizedDescription
             }
         } else {
-            errorMessage = "MoMo 尚未就绪，请稍候再试。"
+            errorMessage = String(localized: "MoMo 尚未就绪，请稍候再试。")
         }
     }
 
@@ -838,7 +850,7 @@ struct DesktopOnboardingConnectors: View {
                 feishuAppSecret = ""
                 expandFeishu = false
             } else if wasWaiting {
-                errorMessage = "飞书授权已中断，请重新授权。"
+                errorMessage = String(localized: "飞书授权已中断，请重新授权。")
             }
         } catch {
             errorMessage = error.localizedDescription
@@ -857,7 +869,7 @@ struct DesktopOnboardingConnectors: View {
             feishuRedirectURI = authorization.redirect_uri
             feishuDeadline = authorization.expires_at
             if !NSWorkspace.shared.open(authorization.authorize_url) {
-                errorMessage = "无法打开浏览器，请设置默认浏览器后重新授权。"
+                errorMessage = String(localized: "无法打开浏览器，请设置默认浏览器后重新授权。")
             }
         } catch {
             errorMessage = error.localizedDescription
@@ -1026,10 +1038,10 @@ private enum MailProvider: String, CaseIterable, Identifiable {
         }
     }
 
-    var shortSummary: String { "邮件" }
+    var shortSummary: String { String(localized: "邮件") }
 
     var capabilitySummary: String {
-        "只读同步最近 7 天收件箱邮件，帮助 MoMo 整理记忆与今日回顾。"
+        String(localized: "只读同步最近 7 天收件箱邮件，帮助 MoMo 整理记忆与今日回顾。")
     }
 
     var other: MailProvider {
@@ -1427,10 +1439,10 @@ private struct EmailConnectorsSection: View {
         if !status.account_label.isEmpty {
             parts.append(status.account_label)
         } else {
-            parts.append("已连接")
+            parts.append(String(localized: "已连接"))
         }
         if status.item_count > 0 {
-            parts.append("\(status.item_count) 封")
+            parts.append(String(localized: "\(status.item_count) 封"))
         }
         if let synced = status.last_synced {
             parts.append(Self.syncTimeFormatter.string(from: Date(timeIntervalSince1970: synced)))
@@ -1463,7 +1475,7 @@ private struct EmailConnectorsSection: View {
             let link = try JSONDecoder().decode(LinkResponse.self, from: data)
             polling = true
             if !NSWorkspace.shared.open(link.authorize_url) {
-                rowError = (provider, "无法打开浏览器，请点击「继续授权」重试。")
+                rowError = (provider, String(localized: "无法打开浏览器，请点击「继续授权」重试。"))
             }
         } catch let err as DesktopError where err.apiCode == "composio_key_rejected" {
             setupRequest = EmailKeySetupRequest(mode: .connect(provider), keyRejected: true)
@@ -1568,9 +1580,9 @@ private struct EmailConnectSetupSheet: View {
 
     private var sheetTitle: String {
         if let provider = request.targetProvider {
-            return "连接 \(provider.displayName)"
+            return String(localized: "连接 \(provider.displayName)")
         }
-        return "更新 Composio API 密钥"
+        return String(localized: "更新 Composio API 密钥")
     }
 
     var body: some View {
@@ -2021,9 +2033,9 @@ private struct EmailAppManageSheet: View {
                             .background(MoMoPalette.successBackground, in: Capsule())
 
                         let syncDetail: String = {
-                            var parts = ["\(status.item_count) 封邮件"]
+                            var parts = [String(localized: "\(status.item_count) 封邮件")]
                             if let synced = status.last_synced {
-                                parts.append("同步于 \(Self.syncFormatter.string(from: Date(timeIntervalSince1970: synced)))")
+                                parts.append(String(localized: "同步于 \(Self.syncFormatter.string(from: Date(timeIntervalSince1970: synced)))"))
                             }
                             return parts.joined(separator: " · ")
                         }()

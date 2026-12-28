@@ -14,6 +14,7 @@ import urllib.parse
 import urllib.request
 from context_store import ContextStore, Conflict
 from audio_pipeline import AudioPipeline, MacSpeechBridgeClient
+from memory_graph import peek_memory_graph_watermark, read_memory_graph, refresh_memory_graph
 from memory_search import MemorySearch
 from voiceprint_store import VoiceprintStore
 from momo_memory import MoMoMemory, memory_home
@@ -21,10 +22,12 @@ import daily_review
 import transcript_ingestion
 import memory_review
 import recording_summary
+import timeline_events
 from life_illustrations import LifeIllustrations
 from device_telemetry import read_device_telemetry, sync_device_telemetry
 from health_store import read_health, sync_health
 from phone_sources import read_phone_sources, sync_phone_source
+from timeline_day_context import read_timeline_day_contexts, sync_timeline_day_contexts
 from connectors import (
     ComposioKeyRejectedError,
     ConnectorError,
@@ -188,7 +191,6 @@ class ContextService:
                     limit = int(query.get("limit", ["100"])[0])
                     if url.path.startswith('/v1/life-illustrations/'):
                         illustrations = LifeIllustrations(service.data)
-                        illustrations.reconcile(store)
                         suffix = url.path.removeprefix('/v1/life-illustrations/')
                         if suffix in ('settings', 'retry', 'regenerate'):
                             from life_illustration_generator import create_illustration_generator
@@ -205,11 +207,13 @@ class ContextService:
                             elif suffix == 'retry':
                                 if not isinstance(body, dict) or body:
                                     raise ValueError('retry takes no parameters')
+                                illustrations.reconcile(store)
                                 result = illustrations.retry_incomplete(store, availability)
                                 service.illustration_wake.set()
                             elif suffix == 'regenerate':
                                 if not isinstance(body, dict) or set(body) != {'id'}:
                                     raise ValueError('regenerate requires exact {"id": "<slot_id>"}')
+                                illustrations.reconcile(store)
                                 result = illustrations.regenerate(body['id'], store, availability)
                                 service.illustration_manual.set()
                                 service.illustration_wake.set()
@@ -220,6 +224,7 @@ class ContextService:
                         elif suffix == 'settings':
                             result = illustrations.settings(availability)
                         elif suffix == 'manifest':
+                            # Strict CQRS pure read: never run reconcile(store) on HTTP GET.
                             result = illustrations.manifest(query.get('cursor', ['0'])[0], limit)
                         elif suffix.startswith('assets/'):
                             raw = illustrations.asset(suffix.removeprefix('assets/'))
@@ -478,6 +483,7 @@ class ContextService:
                         body = json.loads(self.rfile.read(size))
                         if url.path == "/v1/sources":
                             result = store.sync_source(body)
+                            service.illustration_wake.set()
                             if body["spans"]:
                                 try:
                                     service.request("/momo/v1/proactive/ingest",
@@ -517,7 +523,11 @@ class ContextService:
                             service.maybe_emit_life_pulse(store)
                         elif url.path == "/v1/phone-sources":
                             result = sync_phone_source(store, body)
+                            if isinstance(body, dict) and body.get("kind") == "visits":
+                                service.illustration_wake.set()
                             service.maybe_emit_life_pulse(store)
+                        elif url.path == "/v1/timeline-day-context":
+                            result = sync_timeline_day_contexts(store, body)
                         elif url.path == "/v1/summaries":
                             result = recording_summary.enqueue(store, body, auto_background=body.get("user_requested") is not True,
                                                                hold=service.background_provider_hold())
@@ -533,6 +543,7 @@ class ContextService:
                             if isinstance(identity, str) and identity.startswith("momo-page-") and revision is None:
                                 raise Conflict("Refresh memory before forgetting a notebook")
                             result = service.memory.forget(identity, revision, forget_person=lambda path: VoiceprintStore(store).forget_linked_profiles(path))
+                            service.next_graph_refresh = 0
                         elif url.path == "/v1/memories/dream":
                             job, enqueued = memory_review.enqueue_manual_dream(store, service.data)
                             service.next_dispatch = 0
@@ -561,6 +572,7 @@ class ContextService:
                         elif url.path == "/v1/connectors/sync":
                             target = str(body.get("connector") or "all").strip()
                             result = sync_connectors(service.data, store, target)
+                            service.next_graph_refresh = 0
                         elif url.path == "/v1/connectors/disconnect":
                             target = str(body.get("connector") or "").strip()
                             clear_data = bool(body.get("clear_data", False))
@@ -580,6 +592,9 @@ class ContextService:
                         result = item
                     elif url.path == "/v1/summaries":
                         result = recording_summary.read(store, query['id'][0], hold=service.background_provider_hold())
+                    elif url.path == "/v1/summaries/completed":
+                        raw_limit = int(query.get("limit", ["100"])[0])
+                        result = recording_summary.list_completed_summaries(store, after=after, limit=raw_limit)
                     elif url.path == "/v1/device-telemetry":
                         result = read_device_telemetry(store, after, limit=min(limit, 50))
                     elif url.path == "/v1/situation":
@@ -588,12 +603,30 @@ class ContextService:
                         result = read_health(store, after, limit=min(limit, 50), category=query.get("category", ["all"])[0])
                     elif url.path == "/v1/phone-sources":
                         result = read_phone_sources(store, query.get("kind", [""])[0], after, limit=min(limit, 100))
+                    elif url.path == "/v1/timeline-day-context":
+                        raw_limit = int(query.get("limit", ["90"])[0])
+                        result = read_timeline_day_contexts(store, limit=min(max(raw_limit, 1), 400))
                     elif url.path == "/v1/memories":
                         revision = query.get("revision", [None])[0]
                         since = query.get("since_revision", [None])[0]
                         result = service.memory.list(after, limit, int(revision) if revision is not None else None,
                                                      int(since) if since is not None else None)
                         result["workspace_id"] = connection["workspace_id"]
+                    elif url.path == "/v1/memories/graph":
+                        since_wm = (query.get("since_watermark", [""])[0] or "").strip()
+                        force = query.get("refresh", ["0"])[0] == "1"
+                        graph = read_memory_graph(service.data, store=store, allow_stale=not force, force=force)
+                        if since_wm and graph.get("watermark") == since_wm:
+                            result = {
+                                "version": graph["version"],
+                                "unchanged": True,
+                                "watermark": graph["watermark"],
+                                "workspace_id": connection["workspace_id"],
+                            }
+                        else:
+                            result = dict(graph)
+                            result["unchanged"] = False
+                            result["workspace_id"] = connection["workspace_id"]
                     elif url.path == "/v1/sources":
                         summarize = query.get("summarize", ["0"])[0] == "1"
                         metadata_only = query.get("metadata_only", ["0"])[0] == "1"
@@ -611,8 +644,10 @@ class ContextService:
                         for item in result["items"]:
                             item["summary"] = item.pop("recorded_summary", None); item["organization"] = None
                     elif url.path == "/v1/source":
-                        source_limit = min(int(query.get("limit", ["12000"])[0]), 24_000)
                         compact = query.get("compact", ["0"])[0] == "1"
+                        events_only = query.get("events_only", ["0"])[0] == "1"
+                        max_source_limit = 120_000 if compact else 24_000
+                        source_limit = min(int(query.get("limit", ["12000"])[0]), max_source_limit)
                         result = store.read_source(
                             query["source_id"][0],
                             query["revision"][0],
@@ -620,6 +655,15 @@ class ContextService:
                             source_limit,
                             location_offset=int(query.get("location_offset", ["0"])[0]),
                             compact=compact,
+                            events_only=events_only,
+                        )
+                    elif url.path == "/v1/source/delta" and self.command == "GET":
+                        gen_param = query.get("generation", [None])[0]
+                        result = store.read_source_delta(
+                            query["source_id"][0],
+                            after_seq=int(query.get("after_seq", ["0"])[0]),
+                            expected_generation=int(gen_param) if gen_param not in (None, "") else None,
+                            limit=min(int(query.get("limit", ["200"])[0]), 500),
                         )
                     elif url.path == "/v1/status":
                         blocked = service.background_provider_paused(time.time())
@@ -627,7 +671,9 @@ class ContextService:
                                   "engine": "superagent",
                                   "revision": store.revision, "source_sync": True,
                                   "memories_watermark": service.memory.stat_watermark(),
+                                  "memory_graph_watermark": peek_memory_graph_watermark(service.data),
                                   "sources_watermark": store.sources_watermark(),
+                                  "summaries_watermark": recording_summary.completed_summaries_watermark(store),
                                   "memory_writer": "SuperAgent",
                                   "memory_pending": store.db.execute("SELECT COUNT(*) FROM jobs WHERE state='running' OR (state='pending' AND ?)", (not blocked,)).fetchone()[0],
                                   "memory_needs_review": store.db.execute("SELECT COUNT(*) FROM jobs WHERE state='needs_review'").fetchone()[0]}
@@ -668,6 +714,10 @@ class ContextService:
                     self.respond(404, {'error': {'code': 'not_found', 'message': msg}})
                 except (ValueError, KeyError, TypeError) as error:
                     self.respond(400, {"error": {"code": "invalid_source", "message": str(error)}})
+                except (BrokenPipeError, ConnectionResetError) as error:
+                    self.close_connection = True
+                    path_only = urllib.parse.urlsplit(self.path).path
+                    logging.debug("MoMo context client disconnected during %s: %s", path_only, type(error).__name__)
                 except Exception as error:
                     logging.error("MoMo context transaction failed: %s", type(error).__name__)
                     self.respond(500, {"error": {"code": "storage_failure", "message": "MoMo context could not be committed"}})
@@ -779,6 +829,7 @@ class ContextService:
                     sync_connectors(self.data, store, connector)
                 finally:
                     store.close()
+                self.next_graph_refresh = 0
             except Exception as exc:
                 logging.warning("MoMo connector sync failed: %s", type(exc).__name__)
 
@@ -908,6 +959,8 @@ class ContextService:
                 pipeline = AudioPipeline(store, data_dir=self.data)
                 while not self.stopped.is_set():
                     stats = pipeline.process_pending_acoustic_batch(self.speech_bridge, limit=4)
+                    if stats.get("tagged", 0) > 0:
+                        self.notify_domain_changed("transcripts")
                     if stats["processed"] == 0 or stats["failed"] > 0:
                         break
             except Exception as error:
@@ -996,6 +1049,20 @@ class ContextService:
                     self.next_connector_sync = time.monotonic() + 900
                     if has_connector_config(self.data):
                         self.trigger_connector_sync("all")
+                memory = getattr(self, "memory", None)
+                if memory is not None:
+                    vault_wm = memory.stat_watermark()
+                    if vault_wm != getattr(self, "_graph_vault_wm", None):
+                        self._graph_vault_wm = vault_wm
+                        self.next_graph_refresh = 0
+                    if time.monotonic() >= getattr(self, "next_graph_refresh", 0):
+                        self.next_graph_refresh = time.monotonic() + 900
+                        try:
+                            _, graph_changed = refresh_memory_graph(self.data, store=store, now=now)
+                            if graph_changed:
+                                self.notify_domain_changed("memories")
+                        except Exception as exc:
+                            logging.warning("MoMo memory graph refresh failed: %s", type(exc).__name__)
                 blocked = self.background_provider_paused(now)
                 # Reconcile a known active run once even while the provider is unavailable.
                 # Parked or unadmitted work becomes eligible again only after recovery.
@@ -1047,22 +1114,70 @@ class ContextService:
             finally:
                 store.close()
 
+    def _dispatch_summaries_step(self, store, now_ts, last_event_scan):
+        recording_summary.recover_provider_failures(store, self.data)
+        if recording_summary.backfill_canonical_fingerprints(store):
+            self.notify_domain_changed("summaries")
+        recording_summary.prune_orphaned_auto_jobs(store)
+        blocked = self.background_provider_paused(now_ts)
+        # Collect any already-running Layer 2 event refinement before dispatching the next
+        # summary job (cheap status poll, zero new LLM slots) so finished event boundaries
+        # are never starved behind a deep recording_summaries queue.
+        polled_running_ev_still_active = False
+        try:
+            running_ev = timeline_events.next_running_refinement_job(store, now=now_ts, require_run_id=True)
+            if running_ev is not None:
+                if timeline_events.advance_refinement(store, running_ev, self.request, data_dir=self.data):
+                    self.notify_domain_changed("transcripts")
+                else:
+                    still = store.db.execute(
+                        "SELECT state FROM source_event_boundaries WHERE source_id=? AND early_hour=?",
+                        (running_ev["source_id"], running_ev["early_hour"]),
+                    ).fetchone()
+                    polled_running_ev_still_active = still is not None and still["state"] == "running"
+        except Exception as ev_error:
+            logging.error('MoMo event boundary collection failed: %s', type(ev_error).__name__)
+        job = recording_summary.next_job(store, now=now_ts, provider_blocked=blocked)
+        if job:
+            before = (job["state"], job["result"], job["error"])
+            recording_summary.advance(store, job, self.request, data_dir=self.data)
+            after = store.db.execute(
+                "SELECT state, result, error FROM recording_summaries WHERE id=?",
+                (job["id"],),
+            ).fetchone()
+            if after is not None and (after["state"], after["result"], after["error"]) != before:
+                self.notify_domain_changed("summaries")
+        elif not polled_running_ev_still_active:
+            # When summary queue is idle (and we did not just poll the same still-running event),
+            # advance Layer 2 semantic event boundaries & chapters.
+            now_mono = time.monotonic()
+            if blocked:
+                has_active_ev = store.db.execute(
+                    "SELECT 1 FROM source_event_boundaries WHERE state='running' AND COALESCE(defer_until, 0) <= ? LIMIT 1",
+                    (now_ts,),
+                ).fetchone()
+            else:
+                has_active_ev = store.db.execute(
+                    """SELECT 1 FROM source_event_boundaries
+                       WHERE state IN ('running','pending','waiting_provider')
+                         AND COALESCE(defer_until, 0) <= ?
+                       LIMIT 1""",
+                    (now_ts,),
+                ).fetchone()
+            if has_active_ev or (not blocked and now_mono - last_event_scan >= 30.0):
+                last_event_scan = now_mono
+                ev_job = timeline_events.next_refinement_job(store, now=now_ts, provider_blocked=blocked)
+                if ev_job is not None:
+                    if timeline_events.advance_refinement(store, ev_job, self.request, data_dir=self.data):
+                        self.notify_domain_changed("transcripts")
+        return last_event_scan
+
     def dispatch_summaries(self):
+        last_event_scan = 0.0
         while not self.stopped.wait(2):
             store = ContextStore(self.directory)
             try:
-                recording_summary.recover_provider_failures(store, self.data)
-                recording_summary.prune_orphaned_auto_jobs(store)
-                job = recording_summary.next_job(store, provider_blocked=self.background_provider_paused(time.time()))
-                if job:
-                    before = (job["state"], job["result"], job["error"])
-                    recording_summary.advance(store, job, self.request)
-                    after = store.db.execute(
-                        "SELECT state, result, error FROM recording_summaries WHERE id=?",
-                        (job["id"],),
-                    ).fetchone()
-                    if after is not None and (after["state"], after["result"], after["error"]) != before:
-                        self.notify_domain_changed("summaries")
+                last_event_scan = self._dispatch_summaries_step(store, time.time(), last_event_scan)
             except Exception as error:
                 logging.error('MoMo summary dispatch failed: %s', type(error).__name__)
             finally:
@@ -1075,11 +1190,15 @@ class ContextService:
             self.illustration_wake.clear()
             if self.stopped.is_set():
                 break
-            if self.background_provider_paused(time.time()):
-                continue
             store = ContextStore(self.directory)
             illustrations = LifeIllustrations(self.data)
             try:
+                # Reconcile deletions, recording clock metadata, and geography asynchronously
+                # even if LLM background generation is paused (zero LLM calls).
+                if illustrations.reconcile(store):
+                    self.notify_domain_changed("illustrations")
+                if self.background_provider_paused(time.time()):
+                    continue
                 from life_illustration_generator import create_illustration_generator
                 generator = create_illustration_generator(self.data)
                 if generator.availability()['supported']:
@@ -1092,8 +1211,6 @@ class ContextService:
                         if not illustrations.advance(generator, store):
                             break
                         self.notify_domain_changed("illustrations")
-                else:
-                    illustrations.reconcile(store)
             except Exception as error:
                 logging.error('MoMo illustration dispatch failed: %s', type(error).__name__)
             finally:
@@ -1107,122 +1224,121 @@ class ContextService:
         return ((job["first_attempt"] and now - job["first_attempt"] > 420)
                 or (job["replay_before"] and now >= job["replay_before"]))
 
-    def advance_job(self, store, job):
+    def _advance_durable_job(
+        self,
+        store,
+        job,
+        *,
+        table: str,
+        session_prefix: str,
+        label: str,
+        admit_fn,
+        finish_fn,
+        check_running_timeout: bool = False,
+    ) -> None:
+        session = session_prefix + job["id"]
         try:
             if not job["run_id"] and self.background_provider_paused(time.time()):
                 return
             if job["run_id"]:
                 snapshot = self.request("/v1/runs/" + urllib.parse.quote(job["run_id"], safe=""))
             else:
-                batch = transcript_ingestion.prepare(store, job)
-                if not batch["passages"]:
-                    transcript_ingestion.finish(store, job)
+                admitted = admit_fn(job)
+                if admitted is None:
                     return
-                first, deadline = job["first_attempt"], job["replay_before"]
-                if first is None:
-                    guarantee = self.request("/v1/capabilities")["features"]["runs_idempotency"]
-                    if not guarantee.get("durable") or not guarantee.get("supported") or guarantee.get("retention_seconds", 0) <= 120:
-                        raise Conflict("Gateway lacks durable transcript admission")
-                    first = time.time(); deadline = first + guarantee["retention_seconds"] - 60
-                    claimed = store.db.execute("UPDATE jobs SET first_attempt=?,replay_before=? WHERE id=? AND state='pending'",
-                                               (first, deadline, job["id"])).rowcount
-                    if not claimed:
-                        return  # A source update superseded this unadmitted batch.
-                if time.time() >= deadline:
-                    raise Conflict("Memory admission receipt expired; inspect the original run")
-                prompt = transcript_ingestion.prompt(batch)
-                snapshot = self.request("/v1/runs", {"input": prompt, "session_id": "momo-transcript-" + job["id"]}, job["id"])
-                store.db.execute("UPDATE jobs SET run_id=?,state='running',error=NULL WHERE id=? AND state='pending'",
-                                 (snapshot["run_id"], job["id"]))
+                prompt, job = admitted
+                snapshot = self.request("/v1/runs", {"input": prompt, "session_id": session}, job["id"])
+                where_extra = " AND state='pending'" if table == "jobs" else ""
+                store.db.execute(f"UPDATE {table} SET run_id=?,state='running',error=NULL WHERE id=?{where_extra}", (snapshot["run_id"], job["id"]))
                 snapshot = self.request("/v1/runs/" + urllib.parse.quote(snapshot["run_id"], safe=""))
-            if snapshot.get("session_id") != "momo-transcript-" + job["id"] or not snapshot.get("run_id") or (job["run_id"] and snapshot["run_id"] != job["run_id"]):
-                raise Conflict("Memory task identity mismatch")
+            if snapshot.get("session_id") != session or not snapshot.get("run_id") or (job["run_id"] and snapshot["run_id"] != job["run_id"]):
+                raise Conflict(f"{label} identity mismatch")
             if job["state"] == "waiting_provider" and snapshot["status"] != "failed":
-                store.db.execute("UPDATE jobs SET state='running',error=NULL WHERE id=? AND state='waiting_provider'", (job["id"],))
+                store.db.execute(f"UPDATE {table} SET state='running',error=NULL WHERE id=? AND state='waiting_provider'", (job["id"],))
             status = snapshot["status"]
             if status == "completed":
-                receipt = memory_review.outcome(memory_home(self.data), snapshot['session_id'], snapshot.get('output'))
-                transcript_ingestion.finish(store, job, receipt)
+                receipt = memory_review.outcome(memory_home(self.data), session, snapshot.get("output"))
+                finish_fn(job, receipt)
                 self.notify_domain_changed("memories")
-            elif status == 'failed':
-                if not self.reconcile_provider_failure(store, 'jobs', snapshot, job):
-                    memory_review.handle_failed_run(store, 'jobs', job, snapshot)
+            elif status == "failed":
+                if not self.reconcile_provider_failure(store, table, snapshot, job):
+                    memory_review.handle_failed_run(store, table, job, snapshot)
             elif status in {"started", "queued", "running", "stopping"}:
-                now_ts = time.time()
-                if self.review_timed_out(job, snapshot, now_ts):
-                    if memory_review.retry_completed(store, 'jobs', job, 'Memory run timed out'):
+                if check_running_timeout and self.review_timed_out(job, snapshot, time.time()):
+                    if memory_review.retry_completed(store, table, job, "Memory run timed out"):
                         return
                     raise Conflict("Memory execution timed out")
             else:
-                raise Conflict("Memory execution needs review: " + status)
+                raise Conflict(f"{label} execution needs review: " + status)
         except Exception as error:
             from provider_notice import provider_refusal
             if provider_refusal(error):
-                store.db.execute("""UPDATE jobs SET first_attempt=NULL,replay_before=NULL
-                    WHERE id=? AND state='pending' AND run_id IS NULL""", (job['id'],))
+                store.db.execute(f"UPDATE {table} SET first_attempt=NULL,replay_before=NULL WHERE id=? AND state='pending' AND run_id IS NULL", (job["id"],))
                 return
             if isinstance(error, urllib.error.HTTPError) and error.code == 404 and job["run_id"]:
-                if memory_review.retry_completed(store, 'jobs', job, 'Memory run missing'):
+                if memory_review.retry_completed(store, table, job, f"{label} run missing"):
                     return
-            review = isinstance(error, Conflict) or isinstance(error, urllib.error.HTTPError) and error.code in {400, 403, 404, 409, 410, 422}
-            # Keep the same admission key after a transient failure or lost acknowledgement.
-            store.db.execute("UPDATE jobs SET state=CASE WHEN ? THEN 'needs_review' ELSE state END,error=? WHERE id=? AND state IN ('pending','running','waiting_provider')",
-                             (int(review), str(error)[:500], job["id"]))
+            review = isinstance(error, Conflict) or (isinstance(error, urllib.error.HTTPError) and error.code in {400, 403, 404, 409, 410, 422})
+            store.db.execute(
+                f"UPDATE {table} SET state=CASE WHEN ? THEN 'needs_review' ELSE state END,error=? WHERE id=? AND state IN ('pending','running','waiting_provider')",
+                (int(review), str(error)[:500], job["id"]),
+            )
+
+    def _claim_idempotency_deadline(self, label: str) -> tuple[float, float]:
+        guarantee = self.request("/v1/capabilities")["features"]["runs_idempotency"]
+        if not guarantee.get("durable") or not guarantee.get("supported") or guarantee.get("retention_seconds", 0) <= 120:
+            raise Conflict(f"Gateway lacks durable {label} admission")
+        first = time.time()
+        return first, first + guarantee["retention_seconds"] - 60
+
+    def advance_job(self, store, job):
+        def _admit(j):
+            batch = transcript_ingestion.prepare(store, j)
+            if not batch["passages"]:
+                transcript_ingestion.finish(store, j)
+                return None
+            first, deadline = j["first_attempt"], j["replay_before"]
+            if first is None:
+                first, deadline = self._claim_idempotency_deadline("transcript")
+                if not store.db.execute("UPDATE jobs SET first_attempt=?,replay_before=? WHERE id=? AND state='pending'", (first, deadline, j["id"])).rowcount:
+                    return None
+            if time.time() >= deadline:
+                raise Conflict("Memory admission receipt expired; inspect the original run")
+            return transcript_ingestion.prompt(batch), j
+
+        self._advance_durable_job(
+            store, job, table="jobs", session_prefix="momo-transcript-", label="Memory task",
+            admit_fn=_admit, finish_fn=lambda j, receipt: transcript_ingestion.finish(store, j, receipt),
+            check_running_timeout=True,
+        )
 
     def advance_review(self, store, job):
-        session = 'momo-review-' + job['id']
-        try:
-            if not job["run_id"] and self.background_provider_paused(time.time()):
-                return
-            if job['run_id']:
-                snapshot = self.request('/v1/runs/' + urllib.parse.quote(job['run_id'], safe=''))
-            else:
-                deadline = job['replay_before']
-                if job['first_attempt'] is None:
-                    guarantee = self.request('/v1/capabilities')['features']['runs_idempotency']
-                    if not guarantee.get('durable') or not guarantee.get('supported') or guarantee.get('retention_seconds', 0) <= 120:
-                        raise Conflict('Gateway lacks durable memory admission')
-                    first = time.time(); deadline = first + guarantee['retention_seconds'] - 60
-                    with store.write():
-                        job = store.db.execute("""UPDATE memory_reviews SET first_attempt=?,replay_before=?
-                            WHERE id=? AND state='pending' AND first_attempt IS NULL RETURNING *""",
-                            (first, deadline, job['id'])).fetchone()
-                        if job is None:
-                            return
-                        if json.loads(job['input']).get('daily'):
-                            job = daily_review.skip_superseded_in_transaction(store, job)
-                if time.time() >= deadline:
-                    raise Conflict('Memory review admission receipt expired; inspect the original run')
-                prompt = daily_review.prompt(store, job) if json.loads(job['input']).get('daily') else memory_review.prompt(job)
-                snapshot = self.request('/v1/runs', {'input': prompt, 'session_id': session}, job['id'])
-                store.db.execute("UPDATE memory_reviews SET run_id=?,state='running',error=NULL WHERE id=?", (snapshot['run_id'],job['id']))
-                snapshot = self.request('/v1/runs/' + urllib.parse.quote(snapshot['run_id'], safe=''))
-            if snapshot.get('session_id') != session or not snapshot.get('run_id') or (job['run_id'] and snapshot['run_id'] != job['run_id']):
-                raise Conflict('Memory review identity mismatch')
-            if job["state"] == "waiting_provider" and snapshot["status"] != "failed":
-                store.db.execute("UPDATE memory_reviews SET state='running',error=NULL WHERE id=? AND state='waiting_provider'", (job["id"],))
-            if snapshot['status'] == 'completed':
-                receipt = memory_review.outcome(memory_home(self.data), session, snapshot.get('output'))
-                memory_review.finish(store, job, receipt, memory_home(self.data))
-                self.notify_domain_changed("memories")
-            elif snapshot['status'] == 'failed':
-                if not self.reconcile_provider_failure(store, 'memory_reviews', snapshot, job):
-                    memory_review.handle_failed_run(store, 'memory_reviews', job, snapshot)
-            elif snapshot['status'] in {'started','queued','running','stopping'}:
-                # The gateway owns the idle timeout. Only it can say a worker
-                # has stopped writing; polling a stale heartbeat cannot.
-                return
-            else:
-                raise Conflict('Memory review execution needs review: ' + snapshot['status'])
-        except Exception as error:
-            from provider_notice import provider_refusal
-            if provider_refusal(error):
-                store.db.execute("""UPDATE memory_reviews SET first_attempt=NULL,replay_before=NULL
-                    WHERE id=? AND state='pending' AND run_id IS NULL""", (job['id'],))
-                return
-            if isinstance(error, urllib.error.HTTPError) and error.code == 404 and job['run_id']:
-                if memory_review.retry_completed(store, 'memory_reviews', job, 'Memory review run missing'):
-                    return
-            review = isinstance(error, Conflict) or isinstance(error, urllib.error.HTTPError) and error.code in {400,403,404,409,410,422}
-            store.db.execute("UPDATE memory_reviews SET state=CASE WHEN ? THEN 'needs_review' ELSE state END,error=? WHERE id=? AND state IN ('pending','running','waiting_provider')",
-                             (int(review),str(error)[:500],job['id']))
+        def _admit(j):
+            deadline = j["replay_before"]
+            if j["first_attempt"] is None:
+                first, deadline = self._claim_idempotency_deadline("memory")
+                with store.write():
+                    j = store.db.execute(
+                        "UPDATE memory_reviews SET first_attempt=?,replay_before=? WHERE id=? AND state='pending' AND first_attempt IS NULL RETURNING *",
+                        (first, deadline, j["id"]),
+                    ).fetchone()
+                    if j is None:
+                        return None
+                    if json.loads(j["input"]).get("daily"):
+                        j = daily_review.skip_superseded_in_transaction(store, j)
+            if time.time() >= deadline:
+                raise Conflict("Memory review admission receipt expired; inspect the original run")
+            from app_language import resolve_app_language
+            app_lang = resolve_app_language(data_dir=self.data)
+            prompt = (
+                daily_review.prompt(store, j, language=app_lang)
+                if json.loads(j["input"]).get("daily")
+                else memory_review.prompt(j, language=app_lang)
+            )
+            return prompt, j
+
+        self._advance_durable_job(
+            store, job, table="memory_reviews", session_prefix="momo-review-", label="Memory review",
+            admit_fn=_admit, finish_fn=lambda j, receipt: memory_review.finish(store, j, receipt, memory_home(self.data)),
+            check_running_timeout=False,
+        )

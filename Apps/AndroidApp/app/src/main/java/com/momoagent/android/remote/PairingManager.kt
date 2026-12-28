@@ -15,11 +15,19 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+internal fun clearInvalidPending(store: PairingStore, status: Int): Boolean {
+    if (status !in setOf(400, 401, 403, 404, 410)) return false
+    store.clearPending()
+    return true
+}
 
 enum class PairingStage { Idle, Contacting, Waiting, Approved, Ended }
 
@@ -44,15 +52,11 @@ class PairingManager(
     private var job: Job? = null
     var onConnected: ((StoredPairing) -> Unit)? = null
 
-    fun scan(payload: String) {
+    fun scan(payload: String, deviceName: String = "Android") {
         val invitation = try {
             PairingCode.parse(payload)
         } catch (error: PairingCodeException) {
             _state.value = PairingState(failure = error.failure)
-            return
-        }
-        if (invitation.network == "relay") {
-            _state.value = PairingState(failure = PairingFailure.RelayUnsupported, network = invitation.network)
             return
         }
         val previous = store.loadPending()
@@ -67,9 +71,13 @@ class PairingManager(
             credential = reusable?.credential ?: randomCredential(),
             requestID = if (reusable?.invitation?.invitationID == invitation.invitationID) reusable.requestID else null,
         )
-        store.savePending(pending)
+        cancel()
+        if (!store.savePending(pending)) {
+            _state.value = PairingState(failure = PairingFailure.Unavailable)
+            return
+        }
         _state.value = PairingState(stage = PairingStage.Contacting, network = invitation.network)
-        resume()
+        resume(deviceName)
     }
 
     fun resume(deviceName: String = "Android") {
@@ -86,14 +94,20 @@ class PairingManager(
             } catch (error: CancellationException) {
                 throw error
             } catch (error: PairingCodeException) {
+                currentCoroutineContext().ensureActive()
+                if (error.failure == PairingFailure.InvalidCode) store.clearPending()
                 _state.value = PairingState(failure = error.failure, network = pending.invitation.network)
             } catch (error: AgentHttpException) {
-                val invalid = error.status in setOf(400, 401, 403, 404, 410)
+                currentCoroutineContext().ensureActive()
+                val invalid = clearInvalidPending(store, error.status)
                 _state.value = PairingState(
+                    stage = if (invalid) PairingStage.Ended else PairingStage.Idle,
+                    transient = !invalid,
                     failure = if (invalid) PairingFailure.InvalidCode else PairingFailure.Unavailable,
                     network = pending.invitation.network,
                 )
             } catch (error: Exception) {
+                currentCoroutineContext().ensureActive()
                 _state.value = PairingState(
                     failure = PairingFailure.Unavailable,
                     transient = true,
@@ -125,7 +139,7 @@ class PairingManager(
                 }
             }
             pending = pending.copy(requestID = receipt.id)
-            store.savePending(pending)
+            check(store.savePending(pending)) { "Pairing request persistence failed" }
             _state.value = PairingState(
                 stage = PairingStage.Waiting,
                 code = receipt.code,
@@ -156,7 +170,7 @@ class PairingManager(
                         throw PairingCodeException(PairingFailure.Identity)
                     }
                     val saved = StoredPairing(connection, pending.credential)
-                    store.save(connection, pending.credential)
+                    check(store.save(connection, pending.credential)) { "Pairing persistence failed" }
                     store.clearPending()
                     _state.value = PairingState(
                         stage = PairingStage.Approved,
@@ -169,6 +183,7 @@ class PairingManager(
                 }
                 "pending" -> delay(2_000)
                 "expired" -> {
+                    store.clearPending()
                     _state.value = PairingState(
                         stage = PairingStage.Ended,
                         failure = PairingFailure.InvalidCode,
@@ -177,6 +192,7 @@ class PairingManager(
                     return
                 }
                 "rejected", "revoked" -> {
+                    store.clearPending()
                     _state.value = PairingState(
                         stage = PairingStage.Ended,
                         failure = PairingFailure.Denied,
@@ -190,7 +206,7 @@ class PairingManager(
     }
 
     private suspend fun <T> retryTransient(network: String?, operation: suspend () -> T): T {
-        val attempts = if (network == "tailscale") 4 else 1
+        val attempts = if (network == "tailscale" || network == "relay") 4 else 1
         var last: Exception? = null
         for (index in 0 until attempts) {
             try {

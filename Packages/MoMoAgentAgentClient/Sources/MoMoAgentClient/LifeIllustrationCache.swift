@@ -3,77 +3,41 @@ import Darwin
 import Foundation
 
 actor LifeIllustrationCache {
-    struct FileStamp: Codable, Equatable, Sendable {
-        let size: Int64
-        let inode: UInt64
-        let mtimeSec: Int
-        let mtimeNsec: Int
-    }
+    struct FileStamp: Codable, Equatable, Sendable { let size: Int64, inode: UInt64, mtimeSec, mtimeNsec: Int }
 
     struct Snapshot: Codable, Sendable {
-        var dateProjectionVersion = 1
-        var cursor = "0"
-        var items: [String: LifeIllustration] = [:]
-        var lastVerifiedSettings: LifeIllustrationSettings?
-        var verifiedStamps: [String: FileStamp] = [:]
-
-        init(
-            cursor: String = "0",
-            items: [String: LifeIllustration] = [:],
-            lastVerifiedSettings: LifeIllustrationSettings? = nil,
-            verifiedStamps: [String: FileStamp] = [:]
-        ) {
-            self.cursor = cursor
-            self.items = items
-            self.lastVerifiedSettings = lastVerifiedSettings
-            self.verifiedStamps = verifiedStamps
+        var dateProjectionVersion = 1, cursor = "0", items: [String: LifeIllustration] = [:]
+        var lastVerifiedSettings: LifeIllustrationSettings?, verifiedStamps: [String: FileStamp] = [:]
+        init(cursor: String = "0", items: [String: LifeIllustration] = [:], lastVerifiedSettings: LifeIllustrationSettings? = nil, verifiedStamps: [String: FileStamp] = [:]) {
+            self.cursor = cursor; self.items = items; self.lastVerifiedSettings = lastVerifiedSettings; self.verifiedStamps = verifiedStamps
         }
-
-        private enum CodingKeys: String, CodingKey {
-            case dateProjectionVersion, cursor, items, lastVerifiedSettings, verifiedStamps
-        }
-
+        private enum CodingKeys: String, CodingKey { case dateProjectionVersion, cursor, items, lastVerifiedSettings, verifiedStamps }
         init(from decoder: any Decoder) throws {
-            let container = try decoder.container(keyedBy: CodingKeys.self)
-            let version = try container.decodeIfPresent(Int.self, forKey: .dateProjectionVersion) ?? 0
-            cursor = version < 1 ? "0" : (try container.decodeIfPresent(String.self, forKey: .cursor) ?? "0")
-            items = try container.decodeIfPresent([String: LifeIllustration].self, forKey: .items) ?? [:]
-            lastVerifiedSettings = try container.decodeIfPresent(LifeIllustrationSettings.self, forKey: .lastVerifiedSettings)
-            verifiedStamps = try container.decodeIfPresent([String: FileStamp].self, forKey: .verifiedStamps) ?? [:]
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            let v = try c.decodeIfPresent(Int.self, forKey: .dateProjectionVersion) ?? 0
+            cursor = v < 1 ? "0" : (try c.decodeIfPresent(String.self, forKey: .cursor) ?? "0")
+            items = try c.decodeIfPresent([String: LifeIllustration].self, forKey: .items) ?? [:]
+            lastVerifiedSettings = try c.decodeIfPresent(LifeIllustrationSettings.self, forKey: .lastVerifiedSettings)
+            verifiedStamps = try c.decodeIfPresent([String: FileStamp].self, forKey: .verifiedStamps) ?? [:]
         }
     }
 
     let directory: URL
-    private var verified: [String: FileStamp] = [:]
-    private var cachedSnapshot: Snapshot?
-
+    private var verified: [String: FileStamp] = [:], cachedSnapshot: Snapshot?
     init(directory: URL) { self.directory = directory }
-
-    nonisolated static func digest(_ data: Data) -> String {
-        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-    }
+    nonisolated static func digest(_ data: Data) -> String { SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() }
 
     func load() throws -> Snapshot {
         if let cachedSnapshot { return cachedSnapshot }
         let file = directory.appendingPathComponent("manifest.json")
-        guard FileManager.default.fileExists(atPath: file.path) else {
-            let empty = Snapshot()
-            cachedSnapshot = empty
-            return empty
-        }
-        let snapshot = try JSONDecoder().decode(Snapshot.self, from: Data(contentsOf: file))
-        for item in snapshot.items.values { try item.validate() }
-        verified.merge(snapshot.verifiedStamps) { current, _ in current }
-        cachedSnapshot = snapshot
-        return snapshot
+        guard FileManager.default.fileExists(atPath: file.path) else { let empty = Snapshot(); cachedSnapshot = empty; return empty }
+        let s = try JSONDecoder().decode(Snapshot.self, from: Data(contentsOf: file))
+        for item in s.items.values { try item.validate() }
+        verified.merge(s.verifiedStamps) { cur, _ in cur }; cachedSnapshot = s; return s
     }
 
     func allVerified(hashes: Set<String>) -> Bool {
-        for sha256 in hashes {
-            let url = directory.appendingPathComponent(sha256 + ".png")
-            guard let stamp = fileStamp(url), verified[sha256] == stamp else { return false }
-        }
-        return true
+        hashes.allSatisfy { h in fileStamp(directory.appendingPathComponent(h + ".png")).map { verified[h] == $0 } ?? false }
     }
 
     func verifiedURL(sha256: String) throws -> URL? {
@@ -81,102 +45,58 @@ actor LifeIllustrationCache {
         let url = directory.appendingPathComponent(sha256 + ".png")
         guard let stamp = fileStamp(url) else { return nil }
         if verified[sha256] == stamp { return url }
-        guard Self.digest(try Data(contentsOf: url)) == sha256 else {
-            try? FileManager.default.removeItem(at: url)
-            verified.removeValue(forKey: sha256)
-            return nil
-        }
-        verified[sha256] = stamp
-        return url
+        guard Self.digest(try Data(contentsOf: url)) == sha256 else { try? FileManager.default.removeItem(at: url); verified.removeValue(forKey: sha256); return nil }
+        verified[sha256] = stamp; return url
     }
 
     func saveAsset(_ data: Data, sha256: String) throws -> URL {
         guard LifeIllustration.isSHA256(sha256), Self.digest(data) == sha256 else { throw LifeIllustrationError.assetIntegrity }
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let url = directory.appendingPathComponent(sha256 + ".png")
-        try write(data, to: url)
+        try AtomicFileIO.writeProtected(data, to: url, ensureDirectory: true)
         guard let stamp = fileStamp(url) else { throw LifeIllustrationError.assetIntegrity }
-        verified[sha256] = stamp
-        return url
+        verified[sha256] = stamp; return url
     }
 
     func saveSettings(_ settings: LifeIllustrationSettings?) throws {
-        var snapshot = try load()
-        guard snapshot.lastVerifiedSettings != settings || snapshot.verifiedStamps != verified else { return }
-        snapshot.lastVerifiedSettings = settings
-        snapshot.verifiedStamps = verified
-        try writeManifest(snapshot)
+        var s = try load()
+        guard s.lastVerifiedSettings != settings || s.verifiedStamps != verified else { return }
+        s.lastVerifiedSettings = settings; s.verifiedStamps = verified; try writeManifest(s)
     }
 
     func existingAssetURLs(for items: [LifeIllustration]) throws -> [String: URL] {
-        let previousVerified = verified
-        var urls: [String: URL] = [:]
-        for item in items {
-            for hash in Set([item.thumbnailSha256, item.assetSha256]) where urls[hash] == nil {
-                if let url = try verifiedURL(sha256: hash) {
-                    urls[hash] = url
-                }
-            }
-        }
-        if verified != previousVerified, var snapshot = try? load(), snapshot.verifiedStamps != verified {
-            snapshot.verifiedStamps = verified
-            try? writeManifest(snapshot)
-        }
+        let prev = verified; var urls: [String: URL] = [:]
+        for item in items { for h in Set([item.thumbnailSha256, item.assetSha256]) where urls[h] == nil { if let u = try verifiedURL(sha256: h) { urls[h] = u } } }
+        if verified != prev, var s = try? load(), s.verifiedStamps != verified { s.verifiedStamps = verified; try? writeManifest(s) }
         return urls
     }
 
     func apply(_ changes: [LifeIllustrationChange], cursor: String? = nil, keepHashes: Set<String> = []) throws -> Snapshot {
-        var snapshot = try load()
-        for change in changes {
-            switch change {
-            case .illustration(let item):
-                try item.validate()
-                snapshot.items[item.id] = item
-            case .tombstone(let item):
-                guard item.deleted, !item.id.isEmpty else { throw LifeIllustrationError.invalidManifest }
-                snapshot.items.removeValue(forKey: item.id)
+        var s = try load()
+        for c in changes {
+            switch c {
+            case .illustration(let i): try i.validate(); s.items[i.id] = i
+            case .tombstone(let i): guard i.deleted, !i.id.isEmpty else { throw LifeIllustrationError.invalidManifest }; s.items.removeValue(forKey: i.id)
             }
         }
-        if let cursor { snapshot.cursor = cursor }
-        let referenced = Set(snapshot.items.values.flatMap { [$0.assetSha256, $0.thumbnailSha256] }).union(keepHashes)
+        if let cursor { s.cursor = cursor }
+        let ref = Set(s.items.values.flatMap { [$0.assetSha256, $0.thumbnailSha256] }).union(keepHashes)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         for url in try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
-        where url.pathExtension == "png" && !referenced.contains(url.deletingPathExtension().lastPathComponent) {
-            try FileManager.default.removeItem(at: url)
-            verified.removeValue(forKey: url.deletingPathExtension().lastPathComponent)
+        where url.pathExtension == "png" && !ref.contains(url.deletingPathExtension().lastPathComponent) {
+            try FileManager.default.removeItem(at: url); verified.removeValue(forKey: url.deletingPathExtension().lastPathComponent)
         }
-        verified = verified.filter { referenced.contains($0.key) }
-        snapshot.verifiedStamps = verified
-        try writeManifest(snapshot)
-        return snapshot
+        verified = verified.filter { ref.contains($0.key) }; s.verifiedStamps = verified; try writeManifest(s); return s
     }
 
-    private func writeManifest(_ snapshot: Snapshot) throws {
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        try write(JSONEncoder().encode(snapshot), to: directory.appendingPathComponent("manifest.json"))
-        cachedSnapshot = snapshot
-    }
-
-    private func write(_ data: Data, to url: URL) throws {
-        #if os(iOS)
-        try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-        #else
-        try data.write(to: url, options: .atomic)
-        #endif
+    private func writeManifest(_ s: Snapshot) throws {
+        try AtomicFileIO.writeProtected(try JSONEncoder().encode(s), to: directory.appendingPathComponent("manifest.json"), ensureDirectory: true)
+        cachedSnapshot = s
     }
 
     private func fileStamp(_ url: URL) -> FileStamp? {
         var info = Darwin.stat()
-        let ok = url.withUnsafeFileSystemRepresentation { path in
-            guard let path else { return false }
-            return stat(path, &info) == 0
-        }
+        let ok = url.withUnsafeFileSystemRepresentation { $0.map { stat($0, &info) == 0 } ?? false }
         guard ok, (info.st_mode & S_IFMT) == S_IFREG else { return nil }
-        return FileStamp(
-            size: info.st_size,
-            inode: info.st_ino,
-            mtimeSec: info.st_mtimespec.tv_sec,
-            mtimeNsec: info.st_mtimespec.tv_nsec
-        )
+        return FileStamp(size: info.st_size, inode: info.st_ino, mtimeSec: info.st_mtimespec.tv_sec, mtimeNsec: info.st_mtimespec.tv_nsec)
     }
 }

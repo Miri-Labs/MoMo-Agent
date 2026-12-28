@@ -4,6 +4,21 @@ public enum SourceKind: String, Codable, Sendable { case watch, phone, fixture, 
 public enum RepresentationKind: String, Codable, Sendable { case full, priority, preview }
 public enum AudioCodec: String, Codable, Sendable { case aac, pcmInt16, pcmFloat32 }
 
+public struct ChunkAudioActivity: Codable, Equatable, Sendable {
+    /// Peak 20 ms frame RMS level in dBFS, rounded to 0.1 dB in [-120, 0].
+    public let peakFrameDbfs: Double
+    /// Total milliseconds of 20 ms frames exceeding the speech-activity energy floor (-50 dBFS).
+    public let activeMs: Int
+    /// Conservative capture-time silence hint. Never triggers audio deletion; only lowers slow-link transfer priority.
+    public let likelySilent: Bool
+
+    public init(peakFrameDbfs: Double, activeMs: Int, likelySilent: Bool) {
+        self.peakFrameDbfs = peakFrameDbfs
+        self.activeMs = activeMs
+        self.likelySilent = likelySilent
+    }
+}
+
 public struct ChunkManifest: Codable, Equatable, Sendable {
     public let manifestVersion: Int
     public let sessionID: UUID
@@ -28,6 +43,9 @@ public struct ChunkManifest: Codable, Equatable, Sendable {
     public let representation: RepresentationKind
     public let sourceRanges: [FrameRange]
     public let sourceKind: SourceKind
+    public let audioActivity: ChunkAudioActivity?
+
+    public var isLikelySilent: Bool { audioActivity?.likelySilent == true }
 
     public init(
         sessionID: UUID, epochID: UUID, chunkID: UUID = UUID(), sourceDeviceID: UUID,
@@ -36,7 +54,8 @@ public struct ChunkManifest: Codable, Equatable, Sendable {
         channels: Int, decodedFrameCount: Int64, primingFrames: Int64 = 0,
         paddingFrames: Int64 = 0, byteCount: Int64, audioSHA256: String,
         sealedAt: Date = Date(), representation: RepresentationKind = .full,
-        sourceRanges: [FrameRange]? = nil, sourceKind: SourceKind = .watch
+        sourceRanges: [FrameRange]? = nil, sourceKind: SourceKind = .watch,
+        audioActivity: ChunkAudioActivity? = nil
     ) throws {
         manifestVersion = 1
         self.sessionID = sessionID; self.epochID = epochID; self.chunkID = chunkID
@@ -49,6 +68,7 @@ public struct ChunkManifest: Codable, Equatable, Sendable {
         self.audioSHA256 = audioSHA256; self.sealedAt = sealedAt
         self.representation = representation; self.sourceRanges = sourceRanges ?? [frames]
         self.sourceKind = sourceKind
+        self.audioActivity = audioActivity
         try validate()
     }
 
@@ -74,6 +94,14 @@ public struct ChunkManifest: Codable, Equatable, Sendable {
         }
         if representation == .full, sourceRanges != [frames] {
             throw ContractError.invalidField("full_source_ranges")
+        }
+        if let activity = audioActivity {
+            guard activity.peakFrameDbfs.isFinite,
+                  (-140.0...6.0).contains(activity.peakFrameDbfs),
+                  activity.activeMs >= 0,
+                  activity.activeMs <= 600_000 else {
+                throw ContractError.invalidField("audio_activity")
+            }
         }
     }
 }

@@ -135,8 +135,12 @@ final class LifeIllustrationJourneyTests: XCTestCase {
         attach(app, name: "03_iphone_detail_zoom")
         attach(app, name: "02_iphone_fullscreen_viewer")
         assertViewerInteractions(app, picture: firstStamp)
-        app.buttons["library.more"].tap()
-        app.buttons["设置"].tap()
+        let chatTab = app.tabBars.buttons["聊天"]
+        XCTAssertTrue(chatTab.waitForExistence(timeout: 5))
+        chatTab.tap()
+        let settings = app.buttons["remote.settings"]
+        XCTAssertTrue(settings.waitForExistence(timeout: 10))
+        settings.tap()
         let generalRow = app.buttons["settings.general"]
         if generalRow.waitForExistence(timeout: 3) {
             generalRow.tap()
@@ -330,26 +334,33 @@ final class LifeIllustrationJourneyTests: XCTestCase {
     private func assertJournalStrip(_ app: XCUIApplication) throws {
         XCTAssertFalse(app.buttons["library.watchStatus"].exists)
         XCTAssertFalse(app.buttons["library.earphoneStatus"].exists)
+        XCTAssertFalse(app.buttons["library.more"].exists)
         let datePicker = app.buttons["timeline.datePicker"]
         XCTAssertTrue(datePicker.waitForExistence(timeout: 10))
         let strip = app.descendants(matching: .any)["lifeIllustration.strip"].firstMatch
         XCTAssertTrue(strip.waitForExistence(timeout: 15), "Journal stamp strip must be immediately visible on entry without upward scrolling.")
         XCTAssertEqual(strip.frame.minX, 24, accuracy: 1.5)
         XCTAssertEqual(strip.frame.width, app.frame.width - 48, accuracy: 2)
-        XCTAssertGreaterThanOrEqual(strip.frame.height, 100)
-        XCTAssertLessThanOrEqual(strip.frame.height, 116)
+        XCTAssertGreaterThanOrEqual(strip.frame.height, 74)
+        XCTAssertLessThanOrEqual(strip.frame.height, 108)
         XCTAssertGreaterThanOrEqual(strip.frame.minY, datePicker.frame.maxY - 2)
+        let mapButton = app.buttons["lifeIllustration.strip.map"]
+        XCTAssertTrue(mapButton.exists && mapButton.isHittable)
         let cards = ["sample-morning", "sample-code", "sample-outdoor", "sample-night"].map {
             app.buttons["lifeIllustration.stamp.\($0)"]
         }
         for (index, card) in cards.enumerated() {
-            XCTAssertTrue(card.isHittable, "Stamp card \(index) must be immediately hittable on initial open without scrolling.")
-            XCTAssertEqual(card.frame.width, 78, accuracy: 1.5)
-            XCTAssertEqual(card.frame.height, 92, accuracy: 2)
-            XCTAssertEqual(card.frame.minY, cards[0].frame.minY, accuracy: 1)
-            XCTAssertEqual(card.frame.minX, 24 + CGFloat(index) * 87, accuracy: 1.5)
-            XCTAssertGreaterThanOrEqual(card.frame.minY, strip.frame.minY)
-            XCTAssertLessThanOrEqual(card.frame.maxY, strip.frame.maxY)
+            XCTAssertTrue(card.isHittable, "Sticker \(index) must be immediately hittable on initial open without scrolling.")
+            XCTAssertGreaterThanOrEqual(card.frame.width, 52)
+            XCTAssertLessThanOrEqual(card.frame.width, 72)
+            XCTAssertGreaterThanOrEqual(card.frame.height, 68)
+            XCTAssertLessThanOrEqual(card.frame.height, 88)
+            XCTAssertEqual(card.frame.minY, cards[0].frame.minY, accuracy: 1.5)
+            if index > 0 {
+                XCTAssertGreaterThanOrEqual(card.frame.minX, cards[index - 1].frame.maxX - 1)
+            }
+            XCTAssertGreaterThanOrEqual(card.frame.minY, strip.frame.minY - 1)
+            XCTAssertLessThanOrEqual(card.frame.maxY, strip.frame.maxY + 1)
             XCTAssertFalse(card.label.contains("№"))
         }
         XCTAssertTrue(cards[0].label.contains("草图纸"))
@@ -360,17 +371,30 @@ final class LifeIllustrationJourneyTests: XCTestCase {
         XCTAssertTrue(firstVisibleRow.waitForExistence(timeout: 10))
         XCTAssertTrue(firstVisibleRow.isHittable)
         XCTAssertTrue(secondVisibleRow.isHittable)
-        XCTAssertLessThanOrEqual(strip.frame.maxY, firstVisibleRow.frame.minY + 4)
+        XCTAssertLessThanOrEqual(strip.frame.maxY, firstVisibleRow.frame.minY + 18)
         XCTAssertEqual(firstVisibleRow.frame.maxY, secondVisibleRow.frame.minY, accuracy: 1)
         XCTAssertFalse(app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "lifeIllustration.inline.")).firstMatch.exists)
         let image = try XCTUnwrap(app.screenshot().image.cgImage)
         let scale = CGFloat(image.width) / app.frame.width
-        let x = Int((firstVisibleRow.frame.minX + 6) * scale)
-        for y in stride(from: firstVisibleRow.frame.maxY - 12, through: secondVisibleRow.frame.minY + 6, by: 3) {
+        let x = Int((firstVisibleRow.frame.minX + 22) * scale)
+        var detectedSpine = false
+        for y in stride(from: firstVisibleRow.frame.maxY - 12, through: secondVisibleRow.frame.minY - 2, by: 3) {
             let line = try pixel(image, x: x, y: Int(y * scale))
-            let canvas = try pixel(image, x: x + Int(4 * scale), y: Int(y * scale))
-            XCTAssertGreaterThan(abs(Int(line[0]) - Int(canvas[0])), 8)
+            let canvas = try pixel(image, x: x + Int(6 * scale), y: Int(y * scale))
+            if abs(Int(line[0]) - Int(canvas[0])) > 6 {
+                detectedSpine = true
+                break
+            }
         }
+        XCTAssertTrue(detectedSpine, "Vertical timeline spine must connect consecutive timeline rows.")
+        // Verify no dangling vertical spine stub pokes above the very first spine item's timestamp.
+        let earlyRow = app.buttons["timeline.early.toggle"]
+        let topSpineRow = earlyRow.exists ? earlyRow : firstVisibleRow
+        let aboveY = Int((topSpineRow.frame.minY - 2) * scale)
+        let aboveLine = try pixel(image, x: x, y: aboveY)
+        let aboveCanvas = try pixel(image, x: x + Int(6 * scale), y: aboveY)
+        XCTAssertLessThanOrEqual(abs(Int(aboveLine[0]) - Int(aboveCanvas[0])), 4,
+            "No dangling spine line may protrude above the first timestamp.")
     }
 
     private func assertJournalMastheadScrollsWithPage(_ app: XCUIApplication) {

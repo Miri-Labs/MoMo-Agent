@@ -68,6 +68,17 @@ fun ConnectionScreen(viewModel: AppViewModel) {
         return
     }
 
+    val inFlightOrFailedPairing = pairing.stage == PairingStage.Contacting ||
+        pairing.stage == PairingStage.Waiting ||
+        pairing.failure != null
+    androidx.activity.compose.BackHandler(enabled = inFlightOrFailedPairing || viewModel.storedPairing != null) {
+        if (inFlightOrFailedPairing) {
+            viewModel.clearPairing()
+        } else if (viewModel.storedPairing != null) {
+            viewModel.deferPairing()
+        }
+    }
+
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
         Column(
             modifier = Modifier.widthIn(max = 520.dp)
@@ -203,6 +214,14 @@ fun ConnectionScreen(viewModel: AppViewModel) {
                             color = palette.muted,
                             textAlign = TextAlign.Center,
                         )
+                    } else if (pairing.network == "relay") {
+                        Spacer(Modifier.height(10.dp))
+                        Text(
+                            text = stringResource(R.string.connect_relay_hint),
+                            style = MoMoType.caption,
+                            color = palette.muted,
+                            textAlign = TextAlign.Center,
+                        )
                     }
                     Spacer(Modifier.height(24.dp))
                     TextButton(onClick = {
@@ -252,8 +271,9 @@ fun ConnectionScreen(viewModel: AppViewModel) {
             title = { Text(stringResource(R.string.connect_help)) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(stringResource(R.string.connect_lan_hint), style = MoMoType.body)
+                    Text(stringResource(R.string.connect_relay_hint), style = MoMoType.body)
                     Text(stringResource(R.string.connect_tailscale_hint), style = MoMoType.body)
+                    Text(stringResource(R.string.connect_lan_hint), style = MoMoType.body)
                     TextButton(onClick = { openTailscale(context) }) {
                         Text(stringResource(R.string.connect_tailscale_login))
                     }

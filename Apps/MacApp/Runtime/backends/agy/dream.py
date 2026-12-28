@@ -19,7 +19,7 @@ import time
 from types import SimpleNamespace
 from typing import Any
 
-from .acp_client import AcpTimeoutError, AgyAcpClient, McpOnlyPolicy
+from .acp_client import AcpTimeoutError, AgyAcpClient, McpOnlyPolicy, open_acp_session_with_retry
 from .mcp_bridge import (
     DREAM_MCP_READ_TOOLS,
     EphemeralMcpHttpServer,
@@ -96,6 +96,14 @@ class DreamReadGuard:
     def should_abort(self) -> bool:
         return self.abort_event.is_set()
 
+    def _trip_stall_locked(self, reason: str) -> tuple[bool, str]:
+        self.stalled = True
+        self.stalled_calls += 1
+        self.stall_reason = reason
+        if self.stalled_calls >= self.hard_stall_calls:
+            self.abort_event.set()
+        return False, reason
+
     def check_read(self, tool_name: str, tool_args: dict[str, Any]) -> tuple[bool, str]:
         canonical = json.dumps(tool_args if isinstance(tool_args, dict) else {}, sort_keys=True, ensure_ascii=False)
         key = (str(tool_name or "").strip(), canonical)
@@ -103,25 +111,15 @@ class DreamReadGuard:
             next_repeat = self._counts.get(key, 0) + 1
             next_total = self.total_reads + 1
             if next_repeat > self.max_repeat_reads:
-                self.stalled = True
-                self.stalled_calls += 1
-                self.stall_reason = (
+                return self._trip_stall_locked(
                     f"工具 {key[0]} 连续重复相同参数的读取已达上限（{self.max_repeat_reads} 次），"
                     "请立即停止读取并直接输出最终 JSON proposals 与 memory_review 回执。"
                 )
-                if self.stalled_calls >= self.hard_stall_calls:
-                    self.abort_event.set()
-                return False, self.stall_reason
             if next_total > self.max_total_reads:
-                self.stalled = True
-                self.stalled_calls += 1
-                self.stall_reason = (
+                return self._trip_stall_locked(
                     f"本次记忆整理读取次数已达上限（{self.max_total_reads} 次），"
                     "请立即停止读取并直接输出最终 JSON proposals 与 memory_review 回执。"
                 )
-                if self.stalled_calls >= self.hard_stall_calls:
-                    self.abort_event.set()
-                return False, self.stall_reason
             self._counts[key] = next_repeat
             self.total_reads = next_total
             return True, ""
@@ -530,28 +528,30 @@ class AgyDreamRunner:
                     system_prompt_append=sys_prompt,
                     model=model,
                     mcp_servers=active_mcp_servers,
+                    stop=stop,
                 )
 
             tmp = stack.enter_context(tempfile.TemporaryDirectory(prefix="momo-agy-dream-"))
             work_dir = Path(tmp)
-            client = (
-                self._client_factory(work_dir)
-                if self._client_factory
-                else AgyAcpClient(
-                    cwd=work_dir,
-                    env=self._env,
-                    add_dirs=self._add_dirs,
-                    dangerously_skip_permissions=False,
-                )
+            client, sid = open_acp_session_with_retry(
+                lambda: (
+                    self._client_factory(work_dir)
+                    if self._client_factory
+                    else AgyAcpClient(
+                        cwd=work_dir,
+                        env=self._env,
+                        add_dirs=self._add_dirs,
+                        dangerously_skip_permissions=False,
+                    )
+                ),
+                cwd=work_dir,
+                system_prompt_append=sys_prompt,
+                model=model,
+                mcp_servers=active_mcp_servers,
+                stop=stop,
+                label="AGY dream",
             )
             try:
-                client.start()
-                sid = client.new_session(
-                    cwd=work_dir,
-                    system_prompt_append=sys_prompt,
-                    model=model,
-                    mcp_servers=active_mcp_servers,
-                )
                 try:
                     return _run_session(client, sid)
                 finally:

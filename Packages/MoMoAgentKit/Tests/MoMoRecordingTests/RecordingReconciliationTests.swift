@@ -130,7 +130,8 @@ import MoMoContracts
         await #expect(throws: RecordingError.receiverMismatch) {
             try await store.bindReceiver(deviceID: fixture.receiverID, libraryInstanceID: newLibrary)
         }
-        try await store.replaceReceiverAfterUserConfirmation(deviceID: fixture.receiverID, libraryInstanceID: newLibrary)
+        let outcome = try await store.reconcileObservedReceiver(deviceID: fixture.receiverID, libraryInstanceID: newLibrary)
+        #expect(outcome == .rotated(previousLibraryID: fixture.libraryID))
         #expect(try await store.confirmedReceipt(chunkID: chunk.envelope.manifest.chunkID) == nil)
         let stale = try await store.applyReconciliationResponse(response(request) { _ in .received(receipt) })
         #expect(stale.ignored)
@@ -285,7 +286,8 @@ import MoMoContracts
 
         // Even after switching to a new receiver library, already-removed chunks (no audio on Watch) are not audited;
         // only the 17 chunks still holding local audio are reconciled against the new library.
-        try await reopened.replaceReceiverAfterUserConfirmation(deviceID: fixture.receiverID, libraryInstanceID: UUID())
+        let outcome = try await reopened.reconcileObservedReceiver(deviceID: fixture.receiverID, libraryInstanceID: UUID())
+        #expect(outcome == .rotated(previousLibraryID: fixture.libraryID))
         let rebound = try #require(await reopened.nextReconciliationRequest(sourceDeviceID: source, beginNewRound: true))
         #expect(rebound.items.map(\.chunkID) == added.prefix(16).map { $0.envelope.manifest.chunkID })
         #expect(rebound.libraryInstanceID != fixture.libraryID)

@@ -303,7 +303,7 @@ public struct DesktopTransportTelemetry: Sendable, Equatable {
             if reply.status == 200 { finish(reply.id, result: .success(reply.body)) }
             else {
                 let error = (try? JSONSerialization.jsonObject(with: reply.body)) as? [String: Any]
-                let message = (error?["error"] as? [String: Any])?["message"] as? String ?? "电脑操作未完成。"
+                let message = (error?["error"] as? [String: Any])?["message"] as? String ?? String(localized: "电脑操作未完成。")
                 finish(reply.id, result: .failure(DesktopRTCError.remote(reply.status, message)))
             }
         } else { close() }

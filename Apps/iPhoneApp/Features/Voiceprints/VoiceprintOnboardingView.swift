@@ -27,27 +27,29 @@ struct VoiceprintOnboardingView: View {
     private var headingText: String {
         if completedSamples > 0 {
             if let targetProfile, !targetProfile.isOwner {
-                return "已记住「\(targetProfile.name)」的声音"
+                return String(localized: "已记住「\(targetProfile.name)」的声音")
             }
-            return "已记住你的声音"
+            return String(localized: "已记住你的声音")
         }
         if let targetProfile, !targetProfile.isOwner {
-            return "让「\(targetProfile.name)」读出这句话"
+            return String(localized: "让「\(targetProfile.name)」读出这句话")
         }
-        return "读出这句话"
+        return String(localized: "读出这句话")
     }
 
     private var currentPrompt: String {
         if let targetProfile, !targetProfile.isOwner {
-            return "你好，我是\(targetProfile.name)，今天我们来聊聊接下来的安排。"
+            return String(localized: "你好，我是\(targetProfile.name)，今天我们来聊聊接下来的安排。")
         }
         return prompts[min(completedSamples, prompts.count - 1)]
     }
 
-    private let prompts = [
-        "你好，我是这台设备的主人，今天来聊聊接下来的安排。",
-        "平时我会用手表和耳机随手记下想法，希望你一眼认出我的声音。"
-    ]
+    private var prompts: [String] {
+        [
+            String(localized: "你好，我是这台设备的主人，今天来聊聊接下来的安排。"),
+            String(localized: "平时我会用手表和耳机随手记下想法，希望你一眼认出我的声音。")
+        ]
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -156,7 +158,7 @@ struct VoiceprintOnboardingView: View {
         error = nil
         let granted = await AVAudioApplication.requestRecordPermission()
         guard granted else {
-            error = "请在系统设置中允许麦克风权限。"
+            error = String(localized: "请在系统设置中允许麦克风权限。")
             return
         }
         let session = AVAudioSession.sharedInstance()
@@ -174,7 +176,7 @@ struct VoiceprintOnboardingView: View {
             let rec = try AVAudioRecorder(url: url, settings: settings)
             rec.isMeteringEnabled = true
             guard rec.record() else {
-                error = "无法启动录音，请重试。"
+                error = String(localized: "无法启动录音，请重试。")
                 return
             }
             self.recorder = rec
@@ -214,11 +216,11 @@ struct VoiceprintOnboardingView: View {
         defer { try? FileManager.default.removeItem(at: url) }
 
         guard let client = remoteAgent.backendDataClient else {
-            error = "未连接到 Mac。"
+            error = String(localized: "未连接到 Mac。")
             return
         }
         guard let data = try? Data(contentsOf: url), !data.isEmpty else {
-            error = "未录到声音，请重试。"
+            error = String(localized: "未录到声音，请重试。")
             return
         }
 

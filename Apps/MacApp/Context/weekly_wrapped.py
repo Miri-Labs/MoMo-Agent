@@ -5,9 +5,11 @@ import base64
 import collections
 from contextlib import closing
 import datetime as dt
+import hashlib
 import io
 import json
 import logging
+import os
 from pathlib import Path
 import re
 import shutil
@@ -1083,8 +1085,16 @@ function momo({ mood = "blink", body = "#F4F4F4", eye = "#171717", accent = "#17
 - 零外部 URL/CDN/字体链接；`<audio>` 和 `<img>` 只能用 `{{AUDIO_CLIP:...}}` 与 `{{STICKER:...}}` 占位符。"""
 
 
-def build_weekly_wrapped_prompt(facts: dict, recent_ledgers: list[dict] | None = None) -> str:
+def build_weekly_wrapped_prompt(
+    facts: dict,
+    recent_ledgers: list[dict] | None = None,
+    *,
+    language: str | None = None,
+) -> str:
+    from app_language import prompt_language_directive
+
     facts_json = json.dumps(facts, ensure_ascii=False, indent=2)
+    lang_directive = prompt_language_directive(language, scope="weekly_wrapped")
     ledgers = recent_ledgers or []
     if ledgers:
         ledger_block = (
@@ -1138,7 +1148,7 @@ def build_weekly_wrapped_prompt(facts: dict, recent_ledgers: list[dict] | None =
 ===HTML===
 <!DOCTYPE html>
 ...完整单文件 HTML...
-</html>
+</html>{lang_directive}
 """
 
 
@@ -1307,18 +1317,51 @@ def hydrate_and_validate_html(
     return final_html, checks
 
 
-def build_chat_attachment(edition_id: str, window: dict, html: str, *, source_key: str) -> dict:
+def _store_story_asset(asset_directory: Path, payload: bytes) -> str:
+    digest = hashlib.sha256(payload).hexdigest()
+    asset_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    target = asset_directory / digest
+    if target.is_file() and not target.is_symlink():
+        return digest
+    fd, tmp_name = tempfile.mkstemp(prefix=".asset-", dir=asset_directory)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(payload)
+        os.replace(tmp_name, target)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return digest
+
+
+def build_chat_attachment(
+    edition_id: str,
+    window: dict,
+    html: str,
+    *,
+    source_key: str,
+    asset_directory: Path | None = None,
+) -> dict:
     """Build an AgentAttachment-compatible dictionary for ProductStore.append_assistant."""
     start = str(window.get("start") or edition_id)
     end = str(window.get("end") or "")
     name = f"MoMo-周记-{start}_{end}.html" if end else f"MoMo-周记-{edition_id}.html"
     raw = html.encode("utf-8")
     att_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"momo-weekly-wrapped:{source_key}:{edition_id}:{len(raw)}"))
-    return {
+    attachment = {
         "id": att_id,
         "name": name,
         "kind": "document",
         "media_type": "text/html",
         "byte_count": len(raw),
-        "text": html,
+        "presentation": "story",
     }
+    if asset_directory is not None:
+        attachment["asset_sha256"] = _store_story_asset(Path(asset_directory), raw)
+    else:
+        attachment["text"] = html
+    return attachment

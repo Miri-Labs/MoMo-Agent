@@ -56,10 +56,10 @@ public enum VoiceprintError: Error, LocalizedError {
     case insufficientSpeech, invalidName, missingPerson, duplicateName
     public var errorDescription: String? {
         switch self {
-        case .insufficientSpeech: String(localized: "请选一段至少 0.8 秒、没有重叠说话的片段来校正声纹。")
-        case .invalidName: String(localized: "请输入 1 至 80 个字符的姓名。")
-        case .missingPerson: String(localized: "这个人物已被删除，请重新选择。")
-        case .duplicateName: String(localized: "已有同名人物，请选择已有的人物。")
+        case .insufficientSpeech: String(localized: "请选一段至少 0.8 秒、没有重叠说话的片段来校正声纹。", bundle: AppLanguage.resourceBundle)
+        case .invalidName: String(localized: "请输入 1 至 80 个字符的姓名。", bundle: AppLanguage.resourceBundle)
+        case .missingPerson: String(localized: "这个人物已被删除，请重新选择。", bundle: AppLanguage.resourceBundle)
+        case .duplicateName: String(localized: "已有同名人物，请选择已有的人物。", bundle: AppLanguage.resourceBundle)
         }
     }
 }
@@ -1168,7 +1168,7 @@ extension ArchiveStore {
                 [.text(cluster.uuidString), .text(cluster.uuidString)]).first?.integer(0) ?? 0
             number = Int(n)
         }
-        let label = person?.name ?? String(localized: "说话人 \(max(1, number))")
+        let label = person?.name ?? String(localized: "说话人 \(max(1, number))", bundle: AppLanguage.resourceBundle)
         return (label, SpeakerAttribution(clusterID: cluster, personID: person?.id, isUser: person?.owner ?? false,
             confirmed: confirmed, canLearn: learnable))
     }
@@ -1207,14 +1207,14 @@ extension ArchiveStore {
             func owner() throws -> UUID {
                 if let known = people.first(where: \.owner) { return known.id }
                 let id = UUID()
-                try database.execute("INSERT INTO voice_profiles(id,name,is_owner) VALUES(?,?,1)", [.text(id.uuidString), .text(String(localized: "我"))])
+                try database.execute("INSERT INTO voice_profiles(id,name,is_owner) VALUES(?,?,1)", [.text(id.uuidString), .text(String(localized: "我", bundle: AppLanguage.resourceBundle))])
                 people = try voicePeople()
                 return id
             }
             var resolvedNewPerson: UUID?
             if case .person(let raw) = feedback {
                 let name = try voiceName(raw)
-                guard name.caseInsensitiveCompare(String(localized: "我")) != .orderedSame,
+                guard name.caseInsensitiveCompare(String(localized: "我", bundle: AppLanguage.resourceBundle)) != .orderedSame,
                       !people.contains(where: { $0.owner && $0.name.caseInsensitiveCompare(name) == .orderedSame }) else {
                     throw VoiceprintError.duplicateName
                 }
@@ -1367,7 +1367,7 @@ extension ArchiveStore {
         try speakerTransaction {
             let people = try voicePeople()
             guard let person = people.first(where: { $0.id == personID }) else { throw VoiceprintError.missingPerson }
-            guard person.owner || name.caseInsensitiveCompare(String(localized: "我")) != .orderedSame else { throw VoiceprintError.duplicateName }
+            guard person.owner || name.caseInsensitiveCompare(String(localized: "我", bundle: AppLanguage.resourceBundle)) != .orderedSame else { throw VoiceprintError.duplicateName }
             guard !people.contains(where: { $0.id != personID && $0.name.caseInsensitiveCompare(name) == .orderedSame }) else { throw VoiceprintError.duplicateName }
             try database.execute("UPDATE voice_profiles SET name=? WHERE id=?", [.text(name), .text(personID.uuidString)])
             invalidateVoiceprintCache()

@@ -15,10 +15,10 @@ private enum PhoneMailProvider: String, CaseIterable, Identifiable {
         }
     }
 
-    var shortSummary: String { "邮件" }
+    var shortSummary: String { String(localized: "邮件") }
 
     var capabilitySummary: String {
-        "由 Mac 后端只读同步最近 7 天收件箱邮件，帮助 MoMo 整理记忆与今日回顾。"
+        String(localized: "由 Mac 后端只读同步最近 7 天收件箱邮件，帮助 MoMo 整理记忆与今日回顾。")
     }
 }
 
@@ -49,6 +49,13 @@ struct PhoneConnectorsView: View {
         case mail = "邮箱"
         case collab = "办公协作"
         var id: Self { self }
+        var title: LocalizedStringKey {
+            switch self {
+            case .all: "全部"
+            case .mail: "邮箱"
+            case .collab: "办公协作"
+            }
+        }
     }
 
     let remoteAgent: PhoneRemoteAgent
@@ -280,7 +287,7 @@ struct PhoneConnectorsView: View {
                         Button {
                             categoryFilter = item
                         } label: {
-                            Text(LocalizedStringKey(item.rawValue))
+                            Text(item.title)
                                 .font(.footnote.weight(selected ? .medium : .regular))
                                 .foregroundStyle(selected ? MoMoPalette.ink : .secondary)
                                 .padding(.horizontal, 10)
@@ -605,15 +612,15 @@ struct PhoneConnectorsView: View {
 
     private func askMoMoForFeishu(reconnect: Bool) {
         guard let store = remoteAgent.store else {
-            feishuNotice = "MoMo 尚未连接，请稍后再试。"
+            feishuNotice = String(localized: "MoMo 尚未连接，请稍后再试。")
             return
         }
         let prompt = reconnect
-            ? "帮我检查一下飞书连接器的状态和同步情况，如有问题请帮我修好，需要我授权时告诉我。"
-            : "帮我接入飞书连接器，只读同步我的飞书群聊消息和云文档。"
+            ? String(localized: "帮我检查一下飞书连接器的状态和同步情况，如有问题请帮我修好，需要我授权时告诉我。")
+            : String(localized: "帮我接入飞书连接器，只读同步我的飞书群聊消息和云文档。")
         do {
             try store.enqueueIndependentMessage(prompt)
-            feishuNotice = "已发送给 MoMo，返回聊天页即可继续完成飞书配置。"
+            feishuNotice = String(localized: "已发送给 MoMo，返回聊天页即可继续完成飞书配置。")
             Task { await store.refresh(userInitiated: true) }
         } catch {
             feishuNotice = error.localizedDescription
@@ -747,9 +754,9 @@ private struct PhoneEmailConnectSetupSheet: View {
 
     private var sheetTitle: String {
         if let provider = request.targetProvider {
-            return "连接 \(provider.displayName)"
+            return String(localized: "连接 \(provider.displayName)")
         }
-        return "更新 Composio 密钥"
+        return String(localized: "更新 Composio 密钥")
     }
 
     var body: some View {
@@ -1103,9 +1110,9 @@ private struct PhoneFeishuManageSheet: View {
     }
 
     private func syncSummary(_ fs: ConnectorsStatusSnapshot.FeishuStatus) -> String {
-        var parts = ["\(fs.itemCount) 条"]
+        var parts = [String(localized: "\(fs.itemCount) 条")]
         if let synced = fs.lastSynced {
-            parts.append("同步于 \(Self.syncFormatter.string(from: Date(timeIntervalSince1970: synced)))")
+            parts.append(String(localized: "同步于 \(Self.syncFormatter.string(from: Date(timeIntervalSince1970: synced)))"))
         }
         return parts.joined(separator: " · ")
     }
@@ -1281,9 +1288,9 @@ private struct PhoneEmailManageSheet: View {
     }
 
     private func syncSummary(_ status: ConnectorsStatusSnapshot.EmailStatus) -> String {
-        var parts = ["\(status.itemCount) 封邮件"]
+        var parts = [String(localized: "\(status.itemCount) 封邮件")]
         if let synced = status.lastSynced {
-            parts.append("同步于 \(Self.syncFormatter.string(from: Date(timeIntervalSince1970: synced)))")
+            parts.append(String(localized: "同步于 \(Self.syncFormatter.string(from: Date(timeIntervalSince1970: synced)))"))
         }
         return parts.joined(separator: " · ")
     }

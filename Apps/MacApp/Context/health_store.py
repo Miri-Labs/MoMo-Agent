@@ -230,6 +230,29 @@ def sync_health(store, payload):
                 'INSERT OR REPLACE INTO health_snapshots VALUES (?,?,?,?)',
                 (device, revision, encoded, time.time()),
             )
+            if state == 'disabled':
+                rows = store.db.execute(
+                    'SELECT day_key, payload, updated_at, is_finalized FROM timeline_day_contexts WHERE device_id=?',
+                    (device,),
+                ).fetchall()
+                now_ts = time.time()
+                for row in rows:
+                    try:
+                        doc = json.loads(row['payload'])
+                    except (TypeError, ValueError):
+                        continue
+                    if doc.get('exercise') is None:
+                        continue
+                    doc['exercise'] = None
+                    doc['updated_at'] = max(float(doc.get('updated_at') or 0.0), now_ts)
+                    if doc.get('weather') is None and doc.get('sun') is None:
+                        store.db.execute('DELETE FROM timeline_day_contexts WHERE day_key=?', (row['day_key'],))
+                    else:
+                        scrubbed = json.dumps(doc, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
+                        store.db.execute(
+                            'UPDATE timeline_day_contexts SET payload=?, updated_at=? WHERE day_key=?',
+                            (scrubbed, doc['updated_at'], row['day_key']),
+                        )
     return dict(device_id=device, revision=revision)
 
 

@@ -25,6 +25,11 @@ public struct WatchCaptureStatus: Codable, Equatable, Sendable {
     public let lowPowerMode: Bool?
     public let thermalState: Int?
     public let freeStorageBytes: Int64?
+    /// Optional coarse region anchor recorded when Watch location context is enabled.
+    public let locationLatitude: Double?
+    public let locationLongitude: Double?
+    public let locationAccuracy: Double?
+    public let locationSampledAt: TimeInterval?
 
     private static let validBatteryStates: Set<String> = ["unknown", "unplugged", "charging", "full"]
 
@@ -32,7 +37,9 @@ public struct WatchCaptureStatus: Codable, Equatable, Sendable {
                 capturedDuration: TimeInterval, sealedDuration: TimeInterval, pendingChunkCount: Int, pendingBytes: Int64,
                 lastSampleFrame: Int64? = nil, timebaseHz: Double? = nil, lastSampleAge: TimeInterval? = nil,
                 audioBatchVersion: Int? = nil, batteryLevel: Double? = nil, batteryState: String? = nil,
-                lowPowerMode: Bool? = nil, thermalState: Int? = nil, freeStorageBytes: Int64? = nil) throws {
+                lowPowerMode: Bool? = nil, thermalState: Int? = nil, freeStorageBytes: Int64? = nil,
+                locationLatitude: Double? = nil, locationLongitude: Double? = nil,
+                locationAccuracy: Double? = nil, locationSampledAt: TimeInterval? = nil) throws {
         self.receiverLibraryInstanceID = receiverLibraryInstanceID; self.sessionID = sessionID; self.epochID = epochID
         self.activity = activity; self.capturedDuration = capturedDuration; self.sealedDuration = sealedDuration
         self.pendingChunkCount = pendingChunkCount; self.pendingBytes = pendingBytes
@@ -41,6 +48,8 @@ public struct WatchCaptureStatus: Codable, Equatable, Sendable {
         self.batteryLevel = batteryLevel; self.batteryState = batteryState
         self.lowPowerMode = lowPowerMode; self.thermalState = thermalState
         self.freeStorageBytes = freeStorageBytes
+        self.locationLatitude = locationLatitude; self.locationLongitude = locationLongitude
+        self.locationAccuracy = locationAccuracy; self.locationSampledAt = locationSampledAt
         try validate()
     }
 
@@ -55,6 +64,9 @@ public struct WatchCaptureStatus: Codable, Equatable, Sendable {
               batteryState.map({ Self.validBatteryStates.contains($0) }) ?? true,
               thermalState.map({ (0...3).contains($0) }) ?? true,
               freeStorageBytes.map({ $0 >= 0 }) ?? true,
+              Self.hasConsistentLocationFields(
+                  latitude: locationLatitude, longitude: locationLongitude,
+                  accuracy: locationAccuracy, sampledAt: locationSampledAt),
               (lastSampleFrame == nil) == (timebaseHz == nil),
               epochID == nil || sessionID != nil,
               lastSampleFrame == nil || epochID != nil,
@@ -66,10 +78,27 @@ public struct WatchCaptureStatus: Codable, Equatable, Sendable {
         }
     }
 
+    private static func hasConsistentLocationFields(
+        latitude: Double?, longitude: Double?, accuracy: Double?, sampledAt: TimeInterval?
+    ) -> Bool {
+        let presentCount = [latitude != nil, longitude != nil, accuracy != nil, sampledAt != nil].filter { $0 }.count
+        if presentCount == 0 { return true }
+        guard presentCount == 4,
+              let latitude, let longitude, let accuracy, let sampledAt,
+              latitude.isFinite, (-90.0...90.0).contains(latitude),
+              longitude.isFinite, (-180.0...180.0).contains(longitude),
+              accuracy.isFinite, accuracy >= 0,
+              sampledAt.isFinite, sampledAt > 0 else {
+            return false
+        }
+        return true
+    }
+
     private enum CodingKeys: String, CodingKey {
         case receiverLibraryInstanceID, sessionID, epochID, activity, capturedDuration, sealedDuration
         case pendingChunkCount, pendingBytes, lastSampleFrame, timebaseHz, lastSampleAge, audioBatchVersion
         case batteryLevel, batteryState, lowPowerMode, thermalState, freeStorageBytes
+        case locationLatitude, locationLongitude, locationAccuracy, locationSampledAt
     }
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -84,7 +113,11 @@ public struct WatchCaptureStatus: Codable, Equatable, Sendable {
                       batteryState: c.decodeIfPresent(String.self, forKey: .batteryState),
                       lowPowerMode: c.decodeIfPresent(Bool.self, forKey: .lowPowerMode),
                       thermalState: c.decodeIfPresent(Int.self, forKey: .thermalState),
-                      freeStorageBytes: c.decodeIfPresent(Int64.self, forKey: .freeStorageBytes))
+                      freeStorageBytes: c.decodeIfPresent(Int64.self, forKey: .freeStorageBytes),
+                      locationLatitude: c.decodeIfPresent(Double.self, forKey: .locationLatitude),
+                      locationLongitude: c.decodeIfPresent(Double.self, forKey: .locationLongitude),
+                      locationAccuracy: c.decodeIfPresent(Double.self, forKey: .locationAccuracy),
+                      locationSampledAt: c.decodeIfPresent(TimeInterval.self, forKey: .locationSampledAt))
     }
 }
 

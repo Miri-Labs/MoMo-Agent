@@ -29,4 +29,11 @@ import Testing
         #expect(files.contains("3"))
         #expect(!files.contains("%@"))
     }
+
+    @Test func listSeparatorMatchesLocaleConventions() {
+        #expect(AppLanguage.chinese.listSeparator == "、")
+        #expect(AppLanguage.japanese.listSeparator == "、")
+        #expect(AppLanguage.english.listSeparator == ", ")
+        #expect(AppLanguage.korean.listSeparator == ", ")
+    }
 }

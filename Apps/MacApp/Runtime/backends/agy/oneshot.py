@@ -17,7 +17,15 @@ import time
 from typing import Any
 
 from backends.protocols import OneshotRequest, OneshotResponse
-from .acp_client import AcpError, AcpTimeoutError, AgyAcpClient, DenyAllPolicy, McpOnlyPolicy
+from .acp_client import (
+    AcpError,
+    AcpTimeoutError,
+    AgyAcpClient,
+    DenyAllPolicy,
+    McpOnlyPolicy,
+    call_with_optional_stop,
+    retry_acp_cold_start,
+)
 from .mcp_bridge import EphemeralMcpHttpServer
 
 DEFAULT_ONESHOT_MODEL = "gemini-4-hydrogen-medium"
@@ -79,6 +87,17 @@ def extract_json_payload(raw_text: str, *, prefer_object: bool = False) -> Any:
     raise ValueError("No valid JSON payload found in model output")
 
 
+_JSON_TYPE_CHECKS: dict[str, Callable[[Any], bool]] = {
+    "null": lambda v: v is None,
+    "boolean": lambda v: isinstance(v, bool),
+    "integer": lambda v: isinstance(v, int) and not isinstance(v, bool),
+    "number": lambda v: isinstance(v, (int, float)) and not isinstance(v, bool),
+    "string": lambda v: isinstance(v, str),
+    "array": lambda v: isinstance(v, list),
+    "object": lambda v: isinstance(v, dict),
+}
+
+
 def validate_json_schema(instance: Any, schema: dict[str, Any], *, path: str = "$") -> list[str]:
     """Lightweight zero-dependency JSON Schema subset validator (type/required/properties/items/enum)."""
     errors: list[str] = []
@@ -86,47 +105,24 @@ def validate_json_schema(instance: Any, schema: dict[str, Any], *, path: str = "
         return errors
 
     if "enum" in schema and instance not in schema["enum"]:
-        errors.append(f"{path}: value {instance!r} not in enum {schema['enum']!r}")
-        return errors
+        return [f"{path}: value {instance!r} not in enum {schema['enum']!r}"]
 
-    expected_type = schema.get("type")
-    if expected_type is not None:
+    if (expected_type := schema.get("type")) is not None:
         types = expected_type if isinstance(expected_type, list) else [expected_type]
-        type_ok = False
-        for t in types:
-            if t == "null" and instance is None:
-                type_ok = True
-            elif t == "boolean" and isinstance(instance, bool):
-                type_ok = True
-            elif t == "integer" and isinstance(instance, int) and not isinstance(instance, bool):
-                type_ok = True
-            elif t == "number" and isinstance(instance, (int, float)) and not isinstance(instance, bool):
-                type_ok = True
-            elif t == "string" and isinstance(instance, str):
-                type_ok = True
-            elif t == "array" and isinstance(instance, list):
-                type_ok = True
-            elif t == "object" and isinstance(instance, dict):
-                type_ok = True
-        if not type_ok:
-            errors.append(f"{path}: expected type {expected_type!r}, got {type(instance).__name__}")
-            return errors
+        if not any((fn := _JSON_TYPE_CHECKS.get(t)) is not None and fn(instance) for t in types):
+            return [f"{path}: expected type {expected_type!r}, got {type(instance).__name__}"]
 
     if isinstance(instance, dict):
-        for req_key in schema.get("required") or ():
-            if req_key not in instance:
-                errors.append(f"{path}: missing required property '{req_key}'")
+        errors.extend(f"{path}: missing required property '{req}'" for req in (schema.get("required") or ()) if req not in instance)
         props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
         for k, v in instance.items():
             if k in props:
                 errors.extend(validate_json_schema(v, props[k], path=f"{path}.{k}"))
             elif schema.get("additionalProperties") is False:
                 errors.append(f"{path}: unexpected property '{k}'")
-    elif isinstance(instance, list):
-        item_schema = schema.get("items")
-        if isinstance(item_schema, dict):
-            for idx, elem in enumerate(instance):
-                errors.extend(validate_json_schema(elem, item_schema, path=f"{path}[{idx}]"))
+    elif isinstance(instance, list) and isinstance(item_schema := schema.get("items"), dict):
+        for idx, elem in enumerate(instance):
+            errors.extend(validate_json_schema(elem, item_schema, path=f"{path}[{idx}]"))
     return errors
 
 
@@ -200,6 +196,10 @@ class AgyAcpPool:
             self._reap_timer = None
         self.reap_idle()
 
+    def _is_slot_usable(self, slot: _PooledSlot, now: float) -> bool:
+        expired = self._idle_timeout is not None and (now - slot.idle_since) >= self._idle_timeout
+        return slot.client.alive and slot.sessions_used < self._max_sessions and not expired
+
     def reap_idle(self) -> int:
         """Close idle pooled ACP clients that exceeded `idle_timeout` (or exited unexpectedly)."""
         now = time.monotonic()
@@ -209,15 +209,11 @@ class AgyAcpPool:
                 return 0
             keep: list[_PooledSlot] = []
             for slot in self._idle_slots:
-                is_expired = (
-                    self._idle_timeout is not None
-                    and (now - slot.idle_since) >= self._idle_timeout
-                )
-                if not slot.client.alive or slot.sessions_used >= self._max_sessions or is_expired:
+                if self._is_slot_usable(slot, now):
+                    keep.append(slot)
+                else:
                     self._all_slots.discard(slot)
                     expired.append(slot)
-                else:
-                    keep.append(slot)
             self._idle_slots = keep
             if self._idle_slots:
                 self._schedule_reaper_locked()
@@ -225,9 +221,10 @@ class AgyAcpPool:
             slot.close()
         return len(expired)
 
-    def _spawn_slot(self) -> _PooledSlot:
+    def _spawn_slot(self, *, stop: threading.Event | None = None) -> _PooledSlot:
         tmpdir = tempfile.TemporaryDirectory(prefix="momo-agy-oneshot-")
         work_dir = Path(tmpdir.name)
+        client: AgyAcpClient | None = None
         try:
             if self._client_factory is not None:
                 client = self._client_factory(work_dir)
@@ -238,8 +235,11 @@ class AgyAcpPool:
                     add_dirs=self._add_dirs,
                     dangerously_skip_permissions=self._dangerously_skip_permissions,
                 )
-            client.start()
+            call_with_optional_stop(client.start, stop=stop)
         except Exception:
+            if client is not None:
+                with contextlib.suppress(Exception):
+                    client.close()
             with contextlib.suppress(Exception):
                 tmpdir.cleanup()
             raise
@@ -258,11 +258,14 @@ class AgyAcpPool:
         acquired = False
         while not acquired:
             if stop is not None and stop.is_set():
-                raise AcpTimeoutError("AgyAcpPool slot acquisition cancelled")
+                raise AcpTimeoutError("AgyAcpPool slot acquisition cancelled", reason="cancelled")
             if deadline is not None:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    raise AcpTimeoutError(f"Timed out waiting for AGY ACP pool slot after {timeout:.1f}s")
+                    raise AcpTimeoutError(
+                        f"Timed out waiting for AGY ACP pool slot after {timeout:.1f}s",
+                        reason="acquire_timeout",
+                    )
                 wait_step: float | None = min(0.2, remaining)
             else:
                 wait_step = 0.2 if stop is not None else None
@@ -272,19 +275,15 @@ class AgyAcpPool:
                 if self._closed:
                     raise AcpError("AgyAcpPool is closed")
             if stop is not None and stop.is_set():
-                raise AcpTimeoutError("AgyAcpPool slot acquisition cancelled")
+                raise AcpTimeoutError("AgyAcpPool slot acquisition cancelled", reason="cancelled")
             while True:
                 with self._lock:
                     if self._closed:
                         raise AcpError("AgyAcpPool is closed")
                     slot = self._idle_slots.pop() if self._idle_slots else None
                 if slot is None:
-                    return self._spawn_slot()
-                expired = (
-                    self._idle_timeout is not None
-                    and (time.monotonic() - slot.idle_since) >= self._idle_timeout
-                )
-                if slot.client.alive and slot.sessions_used < self._max_sessions and not expired:
+                    return self._spawn_slot(stop=stop)
+                if self._is_slot_usable(slot, time.monotonic()):
                     return slot
                 self._discard_slot(slot)
         except Exception:
@@ -322,17 +321,29 @@ class AgyAcpPool:
         acquire_timeout: float | None = None,
         stop: threading.Event | None = None,
     ) -> Any:
-        slot = self._acquire_slot(timeout=acquire_timeout, stop=stop)
-        sid = ""
-        healthy = True
         servers = list(mcp_servers) if mcp_servers is not None else list(self._mcp_servers)
+
+        def _open_slot_session(_rem: float | None) -> tuple[_PooledSlot, str]:
+            # Keep `acquire_timeout` strictly for semaphore queue wait so contention on a
+            # max_clients=1 pool never starves `new_session` or evicts a healthy warm slot.
+            slot = self._acquire_slot(timeout=acquire_timeout, stop=stop)
+            try:
+                sid = call_with_optional_stop(
+                    slot.client.new_session,
+                    cwd=slot.work_dir,
+                    system_prompt_append=system_prompt_append,
+                    model=model,
+                    mcp_servers=servers,
+                    stop=stop,
+                )
+            except Exception:
+                self._release_slot(slot, healthy=False)
+                raise
+            return slot, sid
+
+        slot, sid = retry_acp_cold_start(_open_slot_session, stop=stop, label="AGY pool")
+        healthy = True
         try:
-            sid = slot.client.new_session(
-                cwd=slot.work_dir,
-                system_prompt_append=system_prompt_append,
-                model=model,
-                mcp_servers=servers,
-            )
             slot.sessions_used += 1
             return fn(slot.client, sid)
         except AcpError:
@@ -363,25 +374,22 @@ _SHARED_POOLS: dict[str, AgyAcpPool] = {}
 _SHARED_CURATOR_POOLS: dict[str, AgyAcpPool] = {}
 
 
-def shared_oneshot_pool(data_dir: Path) -> AgyAcpPool:
+def _get_shared_pool(bucket: dict[str, AgyAcpPool], data_dir: Path) -> AgyAcpPool:
     key = str(Path(data_dir).resolve())
     with _SHARED_POOLS_LOCK:
-        pool = _SHARED_POOLS.get(key)
+        pool = bucket.get(key)
         if pool is None or pool._closed:
-            pool = AgyAcpPool(max_clients=1)
-            _SHARED_POOLS[key] = pool
+            pool = bucket[key] = AgyAcpPool(max_clients=1)
         return pool
+
+
+def shared_oneshot_pool(data_dir: Path) -> AgyAcpPool:
+    return _get_shared_pool(_SHARED_POOLS, data_dir)
 
 
 def shared_curator_pool(data_dir: Path) -> AgyAcpPool:
     """Dedicated 1-slot warm ACP pool for Interest Reading curation so web search loops never starve oneshots."""
-    key = str(Path(data_dir).resolve())
-    with _SHARED_POOLS_LOCK:
-        pool = _SHARED_CURATOR_POOLS.get(key)
-        if pool is None or pool._closed:
-            pool = AgyAcpPool(max_clients=1)
-            _SHARED_CURATOR_POOLS[key] = pool
-        return pool
+    return _get_shared_pool(_SHARED_CURATOR_POOLS, data_dir)
 
 
 def close_shared_curator_pool(data_dir: Path) -> None:
@@ -442,7 +450,6 @@ class AgyOneshotRunner:
         pool = self._pool or shared_oneshot_pool(self.data_dir)
         policy = DenyAllPolicy()
         total_timeout = float(request.timeout_seconds or 90.0)
-        deadline = time.monotonic() + total_timeout
 
         sys_parts = [
             "You are running in non-interactive oneshot completion mode. Do NOT call any tools.",
@@ -466,12 +473,14 @@ class AgyOneshotRunner:
         )
 
         def _exec(client: AgyAcpClient, sid: str) -> OneshotResponse:
-            rem_timeout = max(1.0, deadline - time.monotonic())
+            # Start the execution deadline after acquiring the pool slot so queue wait
+            # on a max_clients=1 pool never starves `session/prompt` into premature timeouts.
+            exec_deadline = time.monotonic() + total_timeout
             turn = client.prompt(
                 sid,
                 request.prompt,
                 policy=policy,
-                timeout=rem_timeout,
+                timeout=total_timeout,
                 stop=request.stop,
             )
             if request.json_schema is None:
@@ -495,7 +504,7 @@ class AgyOneshotRunner:
                 except ValueError as exc:
                     last_err = str(exc)
                 if attempt == 0 and (request.stop is None or not request.stop.is_set()):
-                    repair_rem = deadline - time.monotonic()
+                    repair_rem = exec_deadline - time.monotonic()
                     if repair_rem <= 0.0:
                         raise AcpTimeoutError(f"AGY oneshot deadline exhausted before JSON repair ({total_timeout:.1f}s)")
                     repair = client.prompt(

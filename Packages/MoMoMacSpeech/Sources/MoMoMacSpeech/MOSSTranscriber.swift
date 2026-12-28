@@ -303,12 +303,14 @@ public final class MOSSTranscriber: @unchecked Sendable {
     public func dictate(
         samples: [Float],
         hotwords: [String] = [],
+        languageHint: String? = nil,
         cancelToken: CancellationToken? = nil
     ) throws -> (text: String, durationSec: Double, elapsedSec: Double) {
         let dur = Double(samples.count) / Double(config.sampleRate)
         let res = try transcribe(
             samples: samples,
             hotwords: hotwords,
+            languageHint: languageHint,
             allowBisectRetry: dur > maxSinglePassSec,
             cancelToken: cancelToken
         )

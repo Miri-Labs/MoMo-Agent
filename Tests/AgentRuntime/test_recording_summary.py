@@ -10,7 +10,7 @@ import uuid
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'Apps/MacApp/Context')]
-from context_store import ContextStore, Conflict, digest
+from context_store import ContextStore, Conflict, canonical, digest
 import recording_summary as summary
 from context_server import ContextService
 
@@ -183,29 +183,30 @@ class RecordingSummaryTests(unittest.TestCase):
         self.assertEqual('done', summary.read(self.store, live['id'])['state'])
         self.assertEqual(1, len(self.native.runs))
 
-        # Adjust finished timestamp deterministically to `now + 100`.
+        # Adjust finished timestamp deterministically to `now + 350` (right after settle).
+        finished_at = now + summary.LIVE_WINDOW_SETTLE_SECONDS + 50.0
         with self.store.write():
-            self.store.db.execute('UPDATE recording_summaries SET finished=? WHERE id=?', (now + 100.0, live['id']))
+            self.store.db.execute('UPDATE recording_summaries SET finished=? WHERE id=?', (finished_at, live['id']))
 
-        # 2. Rapid streaming backfill revisions arrive every few seconds on the same window_id;
+        # 2. Rapid streaming backfill revisions arrive on the same growing window_id (`window_end_at >= prior`);
         # intermediate revisions coalesce via `superseded` and hold until RECOMPUTE_COOLDOWN_SECONDS.
         rev2 = summary.enqueue(
             self.store,
             {**self.body, 'revision': digest('live-2'), 'text': '正在开会讨论第一句。补充第二句。'},
             auto_background=True,
-            window_end_at=now - summary.LIVE_WINDOW_SETTLE_SECONDS - 60.0,
+            window_end_at=now,
         )
         rev3 = summary.enqueue(
             self.store,
             {**self.body, 'revision': digest('live-3'), 'text': '正在开会讨论第一句。补充第二句。补充第三句定稿。'},
             auto_background=True,
-            window_end_at=now - summary.LIVE_WINDOW_SETTLE_SECONDS - 60.0,
+            window_end_at=now,
         )
         self.assertEqual('superseded', summary.read(self.store, rev2['id'])['state'])
-        self.assertIsNone(summary.next_job(self.store, now=now + 200.0))
+        self.assertIsNone(summary.next_job(self.store, now=finished_at + 100.0))
 
         # After cooldown elapses, only the single latest revision executes.
-        due = summary.next_job(self.store, now=now + 100.0 + summary.RECOMPUTE_COOLDOWN_SECONDS + 1.0)
+        due = summary.next_job(self.store, now=finished_at + summary.RECOMPUTE_COOLDOWN_SECONDS + 1.0)
         self.assertIsNotNone(due)
         self.assertEqual(rev3['id'], due['id'])
 
@@ -215,7 +216,7 @@ class RecordingSummaryTests(unittest.TestCase):
             {**self.body, 'revision': digest('live-4'), 'text': '用户手动点开详情页立即生成最新总结。'},
             auto_background=False,
         )
-        immediate = summary.next_job(self.store, now=now + 105.0)
+        immediate = summary.next_job(self.store, now=finished_at + 105.0)
         self.assertIsNotNone(immediate)
         self.assertEqual(rev4['id'], immediate['id'])
 
@@ -328,6 +329,506 @@ class RecordingSummaryTests(unittest.TestCase):
             with self.store.write():
                 self.store.db.execute("UPDATE recording_summaries SET state='done',result='ok' WHERE id=?", (job['id'],))
         self.assertEqual([explicit['id'], in_prog['id'], new_auto['id'], old_auto['id']], order)
+
+    def test_non_retryable_content_rejection_circuit_breaks_without_burning_retries(self):
+        sys.path.insert(0, str(ROOT / 'Apps/MacApp/Runtime'))
+        from provider_notice import is_non_retryable_content_error
+
+        self.assertTrue(is_non_retryable_content_error("Error code: 422 - {'error': {'type': 'unprocessable_entity_error', 'message': 'input new_sensitive (1026)'}}"))
+        self.assertTrue(is_non_retryable_content_error("output new_sensitive (1027)"))
+        self.assertTrue(is_non_retryable_content_error("data_inspection_failed"))
+        self.assertFalse(is_non_retryable_content_error("Error code: 429 - rate_limit_exceeded"))
+        self.assertFalse(is_non_retryable_content_error("TimeoutError: read timed out"))
+
+        receipt = summary.enqueue(self.store, self.body)
+
+        def reject_request(path, body=None, operation=None):
+            res = self.native(path, body, operation)
+            if path.startswith('/v1/runs/'):
+                res = {**res, 'status': 'failed', 'error': 'content_rejected', 'non_retryable': True}
+            return res
+
+        summary.advance(self.store, summary.next_job(self.store), reject_request)
+        self.assertEqual(1, len(self.native.runs))
+        row = summary.read(self.store, receipt['id'])
+        self.assertEqual('needs_review', row['state'])
+        self.assertEqual('content_rejected', row['error'])
+        self.assertIsNone(summary.next_job(self.store))
+
+        # Sibling memory_review consumer also fails terminally on content_rejected without retrying.
+        import memory_review
+        with self.assertRaises(Conflict):
+            memory_review.handle_failed_run(
+                self.store,
+                'memory_reviews',
+                {'id': 'mr-1', 'attempt': 0},
+                {'error': 'content_rejected', 'non_retryable': True},
+            )
+
+    def test_speaker_prefixed_mac_summary_matches_iphone_bare_lookup_and_enqueue_without_rerun(self):
+        mac_lib = str(uuid.uuid4())
+        phone_lib = str(uuid.uuid4())
+        mac_text = '[说话人 2] 讨论了发布计划，核心架构已确认。\n\n[说话人 1] 。\n\n[说话人 1] 决定周五交付。'
+        iphone_bare = '讨论了发布计划，核心架构已确认。\n\n决定周五交付。'
+        norm_fp = summary.content_fingerprint(mac_text)
+        self.assertEqual(norm_fp, digest(iphone_bare))
+        self.assertEqual(norm_fp, summary.content_fingerprint(iphone_bare))
+
+        # 1. Mac auto-background summarizes the speaker-prefixed transcript.
+        mac_receipt = summary.enqueue(
+            self.store,
+            dict(library_id=mac_lib, window_id='1792049198-28800', revision=norm_fp, text=mac_text),
+            auto_background=True,
+            window_end_at=1_792_049_198.0,
+        )
+        self.advance()
+        self.assertEqual('done', summary.read(self.store, mac_receipt['id'])['state'])
+        self.assertEqual(1, len(self.native.runs))
+
+        # 2. iPhone lookup with bare text SHA-256 hits immediately (same library AND restored different library), read-only.
+        phone_rev = digest('ios-summary-revision-1')
+        before_changes = self.store.db.total_changes
+        same_lib_lookup = summary.completed_summaries(self.store, mac_lib, {phone_rev: digest(iphone_bare)})
+        cross_lib_lookup = summary.completed_summaries(self.store, phone_lib, {phone_rev: digest(iphone_bare)})
+        self.assertEqual(self.store.db.total_changes, before_changes)
+        self.assertEqual('讨论了发布计划，决定周五交付。', same_lib_lookup[digest(iphone_bare)]['text'])
+        self.assertEqual('讨论了发布计划，决定周五交付。', cross_lib_lookup[digest(iphone_bare)]['text'])
+
+        # 3. iPhone explicit detail tap (`POST /v1/summaries`) reuses Mac's done summary immediately with 0 extra LLM runs.
+        phone_receipt = summary.enqueue(
+            self.store,
+            dict(library_id=phone_lib, window_id='1792049198-28800', revision=phone_rev, text=iphone_bare),
+            auto_background=False,
+        )
+        self.assertEqual('done', phone_receipt['state'])
+        self.assertEqual(phone_rev, phone_receipt['revision'])
+        self.assertEqual('讨论了发布计划，决定周五交付。', phone_receipt['text'])
+        self.assertEqual(1, len(self.native.runs))
+        self.assertIsNone(summary.next_job(self.store))
+
+    def test_speaker_relabel_preserves_mac_summary_and_does_not_orphan_pending_auto_job(self):
+        lib = str(uuid.uuid4())
+        session = str(uuid.uuid4())
+        device = str(uuid.uuid4())
+        base_ts = 1_795_000_000.0
+        span1_id = str(uuid.uuid4())
+        span2_id = str(uuid.uuid4())
+        spans_v1 = [
+            dict(id=span1_id, text='[说话人 302] 不吃早饭了，先去公司处理发布。', recorded_at=base_ts, end_at=base_ts + 12.0, timezone_offset=28800),
+            dict(id=span2_id, text='[说话人 303] 好的，那我们十点对齐进度。', recorded_at=base_ts + 15.0, end_at=base_ts + 25.0, timezone_offset=28800),
+        ]
+        payload1 = dict(
+            library_id=lib, session_id=session, device_id=device, generation=1, version=1, deleted=False,
+            recorded_at=base_ts, spans=spans_v1, text_sha256=digest('\n'.join(s['text'] for s in spans_v1)),
+        )
+        self.store.sync_source(payload1)
+        self.store.list_sources(summarize=True)
+
+        # Relabel speakers BEFORE the pending summary runs: orphan pruner must keep the job alive.
+        spans_v2 = [
+            dict(id=span1_id, text='[我] 不吃早饭了，先去公司处理发布。', speaker='我', is_owner=True, recorded_at=base_ts, end_at=base_ts + 12.0, timezone_offset=28800),
+            dict(id=span2_id, text='[明樟] 好的，那我们十点对齐进度。', speaker='明樟', is_owner=False, recorded_at=base_ts + 15.0, end_at=base_ts + 25.0, timezone_offset=28800),
+        ]
+        payload2 = dict(payload1, version=2, spans=spans_v2, text_sha256=digest('\n'.join(s['text'] for s in spans_v2)))
+        self.store.sync_source(payload2)
+        self.assertEqual(0, summary.prune_orphaned_auto_jobs(self.store))
+
+        # Run summary to completion.
+        job = summary.next_job(self.store, now=base_ts + summary.LIVE_WINDOW_SETTLE_SECONDS + 60.0)
+        self.assertIsNotNone(job)
+        summary.advance(self.store, job, self.native)
+
+        # Relabel again after completion: Mac list_sources MUST still return the completed summary and enqueue 0 new runs.
+        spans_v3 = [
+            dict(id=span1_id, text='[我] 不吃早饭了，先去公司处理发布。', speaker='我', is_owner=True, recorded_at=base_ts, end_at=base_ts + 12.0, timezone_offset=28800),
+            dict(id=span2_id, text='[同事A] 好的，那我们十点对齐进度。', speaker='同事A', is_owner=False, recorded_at=base_ts + 15.0, end_at=base_ts + 25.0, timezone_offset=28800),
+        ]
+        payload3 = dict(payload1, version=3, spans=spans_v3, text_sha256=digest('\n'.join(s['text'] for s in spans_v3)))
+        self.store.sync_source(payload3)
+        listed = self.store.list_sources(summarize=True)['items']
+        self.assertEqual(1, len(listed))
+        self.assertEqual('讨论了发布计划，决定周五交付。', listed[0]['windows'][0]['summary'])
+        self.assertIsNone(summary.next_job(self.store, now=base_ts + 10_000.0))
+
+    def test_active_mac_auto_job_and_iphone_manual_tap_finish_in_single_llm_run(self):
+        lib = str(uuid.uuid4())
+        mac_text = '[说话人 1] 第一段讨论技术方案。\n\n[说话人 2] 第二段敲定交付时间。'
+        iphone_text = '第一段讨论技术方案。\n\n第二段敲定交付时间。'
+        canon_fp = summary.content_fingerprint(mac_text)
+        now = 1_795_000_000.0
+
+        # 1. Unadmitted auto job waiting for settle window: explicit iPhone tap takes over immediately in 1 run.
+        summary.enqueue(
+            self.store,
+            dict(library_id=lib, window_id='1795000000-28800', revision=canon_fp, text=mac_text),
+            auto_background=True,
+            window_end_at=now - 10.0,
+        )
+        self.assertIsNone(summary.next_job(self.store, now=now))
+        phone_rev = digest('phone-rev-takeover')
+        phone_receipt = summary.enqueue(
+            self.store,
+            dict(library_id=lib, window_id='1795000000-28800', revision=phone_rev, text=iphone_text),
+            auto_background=False,
+        )
+        due = summary.next_job(self.store, now=now)
+        self.assertEqual(phone_receipt['id'], due['id'])
+        summary.advance(self.store, due, self.native)
+        self.assertEqual('done', summary.read(self.store, phone_receipt['id'])['state'])
+        self.assertEqual(1, len(self.native.runs))
+        self.assertIsNone(summary.next_job(self.store, now=now + 1000.0))
+
+        # 2. Already-running Mac auto job + concurrent iPhone tap: never supersedes running job; accept_result fulfills both.
+        mac_text2 = '[说话人 1] 第二场会议讨论性能调优。\n\n[说话人 2] 确认下周压测。'
+        iphone_text2 = '第二场会议讨论性能调优。\n\n确认下周压测。'
+        fp2 = summary.content_fingerprint(mac_text2)
+        mac_job2 = summary.enqueue(
+            self.store,
+            dict(library_id=lib, window_id='1795003600-28800', revision=fp2, text=mac_text2),
+            auto_background=True,
+            window_end_at=now - 600.0,
+        )
+        self.native.status = 'running'
+        summary.advance(self.store, summary.next_job(self.store, now=now), self.native)
+        self.assertEqual('running', summary.read(self.store, mac_job2['id'])['state'])
+
+        phone_rev2 = digest('phone-rev-running-fanout')
+        phone_receipt2 = summary.enqueue(
+            self.store,
+            dict(library_id=lib, window_id='1795003600-28800', revision=phone_rev2, text=iphone_text2),
+            auto_background=False,
+        )
+        self.assertEqual('running', summary.read(self.store, mac_job2['id'])['state'])
+        self.native.status = 'completed'
+        for r in self.native.runs.values():
+            r['status'] = 'completed'
+        summary.advance(self.store, summary.next_job(self.store, now=now), self.native)
+        phone_done2 = summary.read(self.store, phone_receipt2['id'])
+        self.assertEqual('done', phone_done2['state'])
+        self.assertEqual(phone_rev2, phone_done2['revision'])
+        self.assertEqual('讨论了发布计划，决定周五交付。', phone_done2['text'])
+        self.assertEqual(2, len(self.native.runs))
+        self.assertIsNone(summary.next_job(self.store, now=now + 1000.0))
+
+    def test_backfill_canonical_fingerprints_normalizes_legacy_rows_and_heals_corrupted_rows(self):
+        lib = str(uuid.uuid4())
+        session = str(uuid.uuid4())
+        device = str(uuid.uuid4())
+        base_ts = 1_795_000_000.0
+
+        long_span_text = '[说话人 1] ' + ('长会议讨论架构与发版计划。' * 150)
+        long_raw_fp = digest(long_span_text)
+        long_canon_fp = summary.content_fingerprint(long_span_text)
+        payload = dict(
+            library_id=lib, session_id=session, device_id=device, generation=1, version=1, deleted=False,
+            recorded_at=base_ts,
+            spans=[dict(id=str(uuid.uuid4()), text=long_span_text, recorded_at=base_ts, end_at=base_ts + 60.0, timezone_offset=28800)],
+            text_sha256=long_raw_fp,
+        )
+        self.store.sync_source(payload)
+
+        s0_text = '[说话人 5] 简短站会记录内容足够二十字。'
+        s0_id = summary.summary_id(lib, digest(s0_text))
+        s1_id = summary.summary_id(lib, long_raw_fp)
+        corrupt_text = '[说话人 9] 今天十二点的两小时会议讨论核心增长计划。'
+        corrupt_rev = summary.content_fingerprint(corrupt_text)
+        corrupt_id = summary.summary_id(lib, corrupt_rev)
+
+        with self.store.write():
+            self.store.db.execute(
+                """INSERT INTO recording_summaries(id,fingerprint,input,state,parts,stage,result,finished,auto_background)
+                   VALUES(?,?,?,'done',?,0,'站会总结',?,1)""",
+                (s0_id, digest(s0_text), canonical({'library_id': lib, 'window_id': '100-28800', 'revision': digest(s0_text)}), canonical([s0_text]), base_ts),
+            )
+            self.store.db.execute(
+                """INSERT INTO recording_summaries(id,fingerprint,input,state,parts,stage,result,finished,auto_background)
+                   VALUES(?,?,?,'done','["## 阶段摘要"]',1,'长会议总结',?,1)""",
+                (s1_id, long_raw_fp, canonical({'library_id': lib, 'window_id': f'{int(base_ts)}-28800', 'revision': long_raw_fp}), base_ts + 10),
+            )
+            self.store.db.execute(
+                """INSERT INTO recording_summaries(id,fingerprint,input,state,parts,stage,auto_background)
+                   VALUES(?,?,?,'superseded','["[说话人 9] 错位旧文本"]',0,1)""",
+                (corrupt_id, digest('[说话人 9] 错位旧文本'), canonical({'library_id': lib, 'window_id': '200-28800', 'revision': corrupt_rev})),
+            )
+
+        changed = summary.backfill_canonical_fingerprints(self.store)
+        self.assertGreaterEqual(changed, 3)
+        self.assertEqual(0, summary.backfill_canonical_fingerprints(self.store))
+
+        s0_lookup = summary.completed_summaries(self.store, lib, {digest('r0'): summary.content_fingerprint(s0_text)})
+        s1_lookup = summary.completed_summaries(self.store, lib, {digest('r1'): long_canon_fp})
+        self.assertEqual('站会总结', s0_lookup[summary.content_fingerprint(s0_text)]['text'])
+        self.assertEqual('长会议总结', s1_lookup[long_canon_fp]['text'])
+
+        healed = summary.enqueue(
+            self.store,
+            dict(library_id=lib, window_id='200-28800', revision=corrupt_rev, text=corrupt_text),
+            auto_background=True,
+        )
+        self.assertEqual('pending', healed['state'])
+
+    def test_explain_query_plan_uses_state_fingerprint_index(self):
+        plan_rows = self.store.db.execute(
+            """EXPLAIN QUERY PLAN
+               SELECT fingerprint, id, result FROM recording_summaries
+               WHERE state='done'
+                 AND fingerprint IN (SELECT value FROM json_each(?))
+                 AND result IS NOT NULL AND result != ''""",
+            (canonical([digest('probe')]),),
+        ).fetchall()
+        plan_text = ' | '.join(str(r[3]) for r in plan_rows)
+        self.assertIn('recording_summaries_state_fp', plan_text, f'Expected index scan, got: {plan_text}')
+
+    def test_list_sources_skips_stale_skeleton_enqueue_when_source_mutates_concurrently(self):
+        import context_store as cs
+        lib = str(uuid.uuid4())
+        session = str(uuid.uuid4())
+        device = str(uuid.uuid4())
+        base_ts = 1_795_000_000.0
+        span_v1 = dict(id=str(uuid.uuid4()), text='[说话人 1] 第一版会议讨论需要总结的完整内容。', recorded_at=base_ts, end_at=base_ts + 20.0, timezone_offset=28800)
+        p1 = dict(library_id=lib, session_id=session, device_id=device, generation=1, version=1, deleted=False,
+                  recorded_at=base_ts, spans=[span_v1], text_sha256=digest(span_v1['text']))
+        r1 = self.store.sync_source(p1)
+        self.store.list_sources(summarize=False)
+
+        span_v2 = dict(id=str(uuid.uuid4()), text='[说话人 1] 第二版完全不同的会议转录文字内容。', recorded_at=base_ts, end_at=base_ts + 25.0, timezone_offset=28800)
+        p2 = dict(p1, version=2, spans=[span_v2], text_sha256=digest(span_v2['text']))
+        r2 = self.store.sync_source(p2)
+        row2 = self.store.db.execute("SELECT revision, updated FROM sources WHERE id=?", (r2['source_id'],)).fetchone()
+        day_start = cs.read_early_transcript_hour(self.directory)
+        local_zone = (cs.time.tzname, cs.time.timezone, cs.time.daylight)
+        cache_key = (*self.store._db_id, r2['source_id'], day_start, local_zone)
+        stale_skel = cs.ContextStore._build_source_skeleton(r1['source_id'], len(span_v1['text']), span_v1['text'], p1, day_start)
+        with cs._CACHE_LOCK:
+            cs._SOURCE_SKELETON_CACHE[cache_key] = (row2['revision'], row2['updated'], stale_skel)
+
+        self.store.list_sources(summarize=True)
+        bad_rows = self.store.db.execute(
+            "SELECT id FROM recording_summaries WHERE auto_background=1 AND json_extract(input,'$.revision') != fingerprint"
+        ).fetchall()
+        self.assertEqual([], bad_rows, "Stale skeleton cache must never enqueue mismatched revision/text rows")
+
+    def test_list_completed_summaries_paginates_losslessly_and_deduplicates_fingerprints(self):
+        lib = str(uuid.uuid4())
+        fp_zero = summary.content_fingerprint('最早的历史总结内容超过二十字用于测试零时间戳。')
+        fp_tie1 = summary.content_fingerprint('同时间戳第一条会议总结内容超过二十字用于测试。')
+        fp_tie2 = summary.content_fingerprint('同时间戳第二条会议总结内容超过二十字用于测试。')
+        fp_dup = summary.content_fingerprint('重复指纹会议总结内容超过二十字用于测试最新覆盖。')
+        fp_pending = summary.content_fingerprint('尚未完成的待处理录音总结内容超过二十字用于测试。')
+
+        ts_tie = 1_795_100_000.1234567
+        with self.store.write():
+            rows = [
+                (summary.summary_id(lib, digest('z')), fp_zero, 'done', '零时间戳总结', 0.0),
+                (summary.summary_id(lib, digest('d1')), fp_dup, 'done', '旧版重复总结', 1_795_099_000.5),
+                (summary.summary_id(lib, digest('t1')), fp_tie1, 'done', '同秒总结一', ts_tie),
+                (summary.summary_id(lib, digest('t2')), fp_tie2, 'done', '同秒总结二', ts_tie),
+                (summary.summary_id(lib, digest('d2')), fp_dup, 'done', '新版重复总结', 1_795_100_500.25),
+                (summary.summary_id(lib, digest('p1')), fp_pending, 'pending', None, None),
+            ]
+            for sid, fp, state, res, fin in rows:
+                self.store.db.execute(
+                    """INSERT INTO recording_summaries(id,fingerprint,input,state,parts,result,finished)
+                       VALUES(?,?,?,?,'[]',?,?)""",
+                    (sid, fp, canonical({'library_id': lib, 'window_id': '100-28800', 'revision': fp}), state, res, fin),
+                )
+
+        collected = {}
+        cursor = ""
+        pages = 0
+        while True:
+            page = summary.list_completed_summaries(self.store, after=cursor, limit=2)
+            pages += 1
+            for item in page['items']:
+                collected[item['fingerprint']] = item['text']
+            cursor = page['cursor'] or ""
+            if not page['has_more']:
+                break
+            self.assertLess(pages, 10)
+
+        self.assertGreaterEqual(pages, 3)
+        self.assertEqual(collected, {
+            fp_zero: '零时间戳总结',
+            fp_tie1: '同秒总结一',
+            fp_tie2: '同秒总结二',
+            fp_dup: '新版重复总结',
+        })
+        self.assertNotIn(fp_pending, collected)
+
+        tail = summary.list_completed_summaries(self.store, after=cursor, limit=10)
+        self.assertEqual(tail['items'], [])
+        self.assertFalse(tail['has_more'])
+        self.assertEqual(tail['cursor'], cursor)
+
+        for bad_cursor in ("not-a-cursor", "nan:1", "inf:1", "-inf:0", "1.0:-1", "1.0:abc"):
+            with self.assertRaises(ValueError):
+                summary.list_completed_summaries(self.store, after=bad_cursor, limit=10)
+
+    def test_explain_query_plan_uses_state_finished_index_for_completed_feed_and_watermark(self):
+        for sql, params in (
+            (
+                """EXPLAIN QUERY PLAN
+                   SELECT rowid, id, fingerprint, result, finished
+                   FROM recording_summaries
+                   WHERE state='done' AND finished IS NOT NULL
+                     AND (finished, rowid) > (?, ?)
+                     AND result IS NOT NULL AND result != ''
+                   ORDER BY finished ASC, rowid ASC LIMIT ?""",
+                (1_795_000_000.0, 5, 100),
+            ),
+            (
+                """EXPLAIN QUERY PLAN
+                   SELECT COUNT(*), COALESCE(MAX(finished), 0.0)
+                   FROM recording_summaries WHERE state='done'""",
+                (),
+            ),
+        ):
+            plan_rows = self.store.db.execute(sql, params).fetchall()
+            plan_text = ' | '.join(str(r[3]) for r in plan_rows)
+            self.assertIn('recording_summaries_state_finished', plan_text, f'Expected index scan, got: {plan_text}')
+            self.assertNotIn('TEMP B-TREE', plan_text, f'Unexpected sort temp B-tree: {plan_text}')
+
+    def test_http_completed_summaries_endpoint_and_status_watermark(self):
+        data_dir = self.directory / 'http-svc'
+        data_dir.mkdir()
+        (data_dir / 'api-key').write_text('test-pairing-key')
+        service = ContextService(
+            data_dir,
+            dict(
+                data_url='http://127.0.0.1:0',
+                base_url='http://127.0.0.1:1',
+                workspace_id=str(uuid.uuid4()),
+                assistant_id=str(uuid.uuid4()),
+            ),
+        )
+        thread = threading.Thread(target=service.server.serve_forever, daemon=True)
+        thread.start()
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        port = service.server.server_address[1]
+
+        def get_json(path):
+            req = urllib.request.Request(
+                f'http://127.0.0.1:{port}{path}',
+                headers={'Authorization': 'Bearer test-pairing-key'},
+            )
+            with opener.open(req, timeout=5) as resp:
+                return resp.status, json.loads(resp.read().decode('utf-8'))
+
+        try:
+            status_code, status_before = get_json('/v1/status')
+            self.assertEqual(status_code, 200)
+            self.assertEqual(status_before.get('summaries_watermark'), '0:0.0')
+
+            svc_store = ContextStore(data_dir / 'context')
+            try:
+                receipt = summary.enqueue(svc_store, self.body)
+                summary.advance(svc_store, summary.next_job(svc_store), self.native)
+                self.assertEqual(summary.read(svc_store, receipt['id'])['state'], 'done')
+            finally:
+                svc_store.close()
+
+            status_code, status_after = get_json('/v1/status')
+            self.assertEqual(status_code, 200)
+            self.assertTrue(status_after.get('summaries_watermark', '').startswith('1:'))
+            self.assertNotEqual(status_after['summaries_watermark'], status_before['summaries_watermark'])
+
+            feed_code, feed = get_json('/v1/summaries/completed?limit=50')
+            self.assertEqual(feed_code, 200)
+            self.assertFalse(feed['has_more'])
+            self.assertEqual(len(feed['items']), 1)
+            self.assertEqual(feed['items'][0]['fingerprint'], summary.content_fingerprint(self.body['text']))
+            self.assertEqual(feed['items'][0]['text'], '讨论了发布计划，决定周五交付。')
+            self.assertIsNotNone(feed['cursor'])
+
+            _, empty_feed = get_json(f"/v1/summaries/completed?after={urllib.parse.quote(feed['cursor'])}&limit=50")
+            self.assertEqual(empty_feed['items'], [])
+            self.assertFalse(empty_feed['has_more'])
+        finally:
+            service.server.shutdown()
+            service.server.server_close()
+            thread.join()
+
+    def test_completed_feed_carries_stable_event_identity_and_legacy_source_id_fallback(self):
+        session_id = str(uuid.uuid4())
+        first_span_id = str(uuid.uuid4())
+        source_id = f"{self.body['library_id']}/{session_id}"
+        rev_new = digest('new-event-summary-body')
+        rev_legacy = digest('legacy-window-summary-body')
+
+        # 1. Modern enqueue with explicit session_id + first_span_id + window_end_at
+        r_new = summary.enqueue(
+            self.store,
+            dict(self.body, revision=rev_new, window_id='1798256400-28800', text='今天去婚庆公司谈了三十人轻婚礼，下午又和朋友网吧五排。'),
+            window_end_at=1798276140.0,
+            source_id=source_id,
+            session_id=session_id,
+            first_span_id=first_span_id,
+        )
+        summary.advance(self.store, summary.next_job(self.store), self.native)
+        self.assertEqual(summary.read(self.store, r_new['id'])['state'], 'done')
+
+        # 2. Legacy enqueue with only source_id + window_id + window_end_at (no first_span_id)
+        r_legacy = summary.enqueue(
+            self.store,
+            dict(self.body, revision=rev_legacy, window_id='1798248180-28800', text='上午吉他课练习滑音节拍与左手按弦手型纠偏。'),
+            window_end_at=1798253700.0,
+            source_id=source_id,
+        )
+        summary.advance(self.store, summary.next_job(self.store), self.native)
+        self.assertEqual(summary.read(self.store, r_legacy['id'])['state'], 'done')
+
+        feed = summary.list_completed_summaries(self.store, limit=50)
+        self.assertEqual(len(feed['items']), 2)
+        by_id = {item['id']: item for item in feed['items']}
+        modern = by_id[r_new['id']]
+        self.assertEqual(modern['session_id'], session_id)
+        self.assertEqual(modern['first_span_id'], first_span_id)
+        self.assertEqual(modern['window_id'], '1798256400-28800')
+        self.assertEqual(modern['window_end_at'], 1798276140.0)
+
+        legacy = by_id[r_legacy['id']]
+        self.assertEqual(legacy['session_id'], session_id)
+        self.assertNotIn('first_span_id', legacy)
+        self.assertEqual(legacy['window_id'], '1798248180-28800')
+        self.assertEqual(legacy['window_end_at'], 1798253700.0)
+
+    def test_shrunk_post_split_window_bypasses_recompute_cooldown(self):
+        now = 1_798_277_500.0
+        win_id = '1798256400-28800'
+        end_full = 1_798_276_140.0  # 17:09
+        end_split = 1_798_261_440.0  # 13:04 (shrunk after Layer 2 split)
+        end_grown = 1_798_276_800.0  # 17:20 (growing window)
+
+        # 1. Pre-split full summary finishes at `now - 60s` (inside 30-min recompute cooldown).
+        r_full = summary.enqueue(
+            self.store,
+            dict(self.body, revision=digest('full-1709'), window_id=win_id, text='婚庆咨询与下午网吧五排完整内容。'),
+            auto_background=True,
+            window_end_at=end_full,
+        )
+        summary.advance(self.store, summary.next_job(self.store, now=now), self.native)
+        with self.store.write():
+            self.store.db.execute("UPDATE recording_summaries SET finished=? WHERE id=?", (now - 60.0, r_full['id']))
+
+        # 2. A growing window (17:20 > 17:09) still respects the 30-min recompute cooldown.
+        summary.enqueue(
+            self.store,
+            dict(self.body, revision=digest('grown-1720'), window_id=win_id, text='婚庆咨询与下午网吧五排继续延长。'),
+            auto_background=True,
+            window_end_at=end_grown,
+        )
+        self.assertIsNone(summary.next_job(self.store, now=now))
+
+        # 3. A shrunk post-split first half (13:04 < 17:09) MUST bypass cooldown immediately so it isn't blank for 30m!
+        r_split = summary.enqueue(
+            self.store,
+            dict(self.body, revision=digest('split-1304'), window_id=win_id, text='上午婚庆咨询三十人草坪方案。'),
+            auto_background=True,
+            window_end_at=end_split,
+        )
+        picked = summary.next_job(self.store, now=now)
+        self.assertIsNotNone(picked)
+        self.assertEqual(picked['id'], r_split['id'])
 
 
 if __name__ == '__main__': unittest.main()

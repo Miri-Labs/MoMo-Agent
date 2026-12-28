@@ -638,6 +638,7 @@ struct LifeIllustrationStickerStage: View {
     @State private var isZoomPanning = false
     @State private var hapticCycleTick = 0
     @State private var hapticFanTick = 0
+    @State private var reportingIllustration: ContentReportTarget?
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -785,6 +786,9 @@ struct LifeIllustrationStickerStage: View {
             exitResetTask?.cancel()
             exitResetTask = nil
         }
+        .sheet(item: $reportingIllustration) { target in
+            ContentReportSheet(target: target)
+        }
     }
 
     private func whisperHeader(index: Int, count: Int) -> some View {
@@ -858,8 +862,21 @@ struct LifeIllustrationStickerStage: View {
         let tilt = activeTilt(isFront: isFront)
         let sheen = activeSheen(isFront: isFront)
 
+        let isReportedHidden = ContentSafetyReportStore.shared.isHidden("illustration:\(item.id)")
+
         Group {
-            if let url = fullURL ?? thumbURL {
+            if isReportedHidden {
+                VStack(spacing: 10) {
+                    Image(systemName: "eye.slash")
+                        .font(.system(size: 28))
+                        .foregroundStyle(MoMoPalette.muted)
+                    Text("已报告并隐藏此内容")
+                        .font(.footnote)
+                        .foregroundStyle(MoMoPalette.muted)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(MoMoPalette.paper.opacity(0.85), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            } else if let url = fullURL ?? thumbURL {
                 LifeIllustrationBareStickerImage(
                     url: url,
                     placeholderURL: thumbURL,
@@ -884,11 +901,11 @@ struct LifeIllustrationStickerStage: View {
         }
         .contentShape(Rectangle())
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(item.summary ?? item.caption)
+        .accessibilityLabel(isReportedHidden ? String(localized: "已报告并隐藏此内容") : (item.summary ?? item.caption))
         .accessibilityIdentifier(isFront && !isFanned ? "lifeIllustration.viewer.image" : "lifeIllustration.stack.card.\(item.id)")
         .accessibilityAddTraits(isFanned ? [.isButton] : [])
         .onTapGesture(count: 2) {
-            guard isFront, !isFanned else { return }
+            guard isFront, !isFanned, !isReportedHidden else { return }
             toggleDoubleTapZoom()
         }
         .onTapGesture {
@@ -926,13 +943,21 @@ struct LifeIllustrationStickerStage: View {
         }
         #endif
         .contextMenu {
-            if !isZoomed {
-                Button("放大查看", systemImage: "plus.magnifyingglass") {
-                    toggleDoubleTapZoom()
+            if !isReportedHidden {
+                if !isZoomed {
+                    Button("放大查看", systemImage: "plus.magnifyingglass") {
+                        toggleDoubleTapZoom()
+                    }
                 }
-            }
-            Button("查看转录", systemImage: "text.alignleft") {
-                onShowSource(item)
+                Button("查看转录", systemImage: "text.alignleft") {
+                    onShowSource(item)
+                }
+                Button("报告不当内容", systemImage: "flag") {
+                    reportingIllustration = ContentReportTarget(
+                        id: "illustration:\(item.id)",
+                        kind: .illustration
+                    )
+                }
             }
             Button("删除", systemImage: "trash", role: .destructive) {
                 onDelete(item)

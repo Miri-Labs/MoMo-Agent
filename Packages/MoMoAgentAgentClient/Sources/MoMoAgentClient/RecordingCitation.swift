@@ -38,10 +38,10 @@ public enum RecordingCitationError: LocalizedError {
     case unavailable, ambiguous, changed, invalidPage
     public var errorDescription: String? {
         switch self {
-        case .unavailable: "这段录音尚未同步到 Mac，或已被删除。"
-        case .ambiguous: "找到多份录音，无法确定这条引用的来源。"
-        case .changed: "这条引用的原文已变更或尚未同步。"
-        case .invalidPage: "原文读取未完成，请重试。"
+        case .unavailable: String(localized: "这段录音尚未同步到 Mac，或已被删除。")
+        case .ambiguous: String(localized: "找到多份录音，无法确定这条引用的来源。")
+        case .changed: String(localized: "这条引用的原文已变更或尚未同步。")
+        case .invalidPage: String(localized: "原文读取未完成，请重试。")
         }
     }
 }

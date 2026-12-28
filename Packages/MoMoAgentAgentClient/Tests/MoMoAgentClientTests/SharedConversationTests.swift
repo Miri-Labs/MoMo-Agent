@@ -205,6 +205,53 @@ import XCTest
         XCTAssertFalse(try restored(status: "completed", output: "Hello back", answer: true).waitingForReply)
     }
 
+    func testSegmentedReplyWaitReasonKeepsTypingWaveAliveBetweenBubblesAndClearsOnCompletionOrBargeIn() async throws {
+        let (_, connection, client, folder) = try fixture()
+        let file = folder.appendingPathComponent("segmented-waiting.json")
+        let seed = try RemoteTaskStore(file: file, connection: connection, client: client)
+        await seed.refresh(); seed.setDraft("Tell me more"); let id = try seed.enqueue(); seed.background()
+        var journal = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as! [String: Any]
+        var tasks = journal["tasks"] as! [[String: Any]]
+        let session = tasks[0]["sessionID"] as! String
+        let user1: [String: Any] = ["id": "u1", "seq": 1, "role": "user", "content": "Tell me more", "created_at": 1.0,
+                                    "run_id": "run-seg-1", "operation_id": id.uuidString]
+        let bubble1: [String: Any] = ["id": "a1", "seq": 2, "role": "assistant", "content": "第一条气泡先落地～",
+                                      "created_at": 2.0, "run_id": "run-seg-1"]
+        let bubble2: [String: Any] = ["id": "a2", "seq": 3, "role": "assistant", "content": "第二条气泡紧随其后。",
+                                      "created_at": 3.2, "run_id": "run-seg-1"]
+        let user2: [String: Any] = ["id": "u2", "seq": 4, "role": "user", "content": "先等等", "created_at": 3.5,
+                                    "run_id": "run-seg-2"]
+
+        func restored(status: String, waitReason: String?, messages: [[String: Any]]) throws -> RemoteTaskStore {
+            var run: [String: Any] = ["run_id": "run-seg-1", "session_id": session, "status": status]
+            if let waitReason { run["wait_reason"] = waitReason }
+            tasks[0]["run"] = run
+            journal["tasks"] = tasks
+            journal["messages"] = messages
+            journal["messageCursor"] = messages.count
+            try JSONSerialization.data(withJSONObject: journal).write(to: file)
+            return try RemoteTaskStore(file: file, connection: connection, client: client)
+        }
+
+        // After Bubble 1 arrives with wait_reason="segmented_reply", 3-dot wave MUST stay lit.
+        let pacing = try restored(status: "running", waitReason: "segmented_reply", messages: [user1, bubble1])
+        XCTAssertTrue(pacing.waitingForReply, "Centered 3-dot wave must stay visible between segmented bubbles")
+        XCTAssertTrue(pacing.hasActiveTask)
+
+        // Without segmented_reply wait_reason, an assistant bubble clears waitingForReply as before.
+        let regular = try restored(status: "running", waitReason: nil, messages: [user1, bubble1])
+        XCTAssertFalse(regular.waitingForReply)
+
+        // Once the final bubble lands and run settles as completed (wait_reason cleared), wave turns off.
+        let finished = try restored(status: "completed", waitReason: nil, messages: [user1, bubble1, bubble2])
+        XCTAssertFalse(finished.waitingForReply)
+        XCTAssertFalse(finished.hasActiveTask)
+
+        // If the user barges in with a newer user message, the older pacing run is immediately superseded.
+        let bargedIn = try restored(status: "running", waitReason: "segmented_reply", messages: [user1, bubble1, user2])
+        XCTAssertFalse(bargedIn.waitingForReply, "Newer user message must supersede older segmented pacing run")
+    }
+
     func testRepeatedVisibleFramesCoalesceReadReceiptsWithoutHoldingSend() async throws {
         let (wire, connection, client, folder) = try fixture()
         let store = try RemoteTaskStore(file: folder.appendingPathComponent("read.json"), connection: connection, client: client)
@@ -433,7 +480,56 @@ import XCTest
         let restored = try RemoteTaskStore(file: folder.appendingPathComponent("journal.json"), connection: connection, client: client)
         XCTAssertEqual(restored.lastSeenMessageSequence, 7)
         XCTAssertEqual(restored.firstUnreadMessageID, store.messages.first { $0.role == "assistant" && $0.sourceSession == nil && $0.seq > 7 }?.id)
+        let expectedUnread = store.messages.filter { $0.role == "assistant" && $0.sourceSession == nil && $0.seq > 7 }.count
+        XCTAssertGreaterThan(expectedUnread, 0)
+        XCTAssertEqual(restored.unreadMessageCount, expectedUnread)
         XCTAssertEqual(store.messageCursor, 205)
+    }
+
+    func testUnreadMessageCountBaselinesHistoryOnFreshJoinAndFlushesOfflineReadOnReconnect() async throws {
+        let (wire, connection, client, folder) = try fixture()
+        let file = folder.appendingPathComponent("unread.json")
+        let store = try RemoteTaskStore(file: file, connection: connection, client: client)
+        var states: [(count: Int, synced: Bool)] = []
+        store.onUnreadStateChanged = { states.append(($0, $1)) }
+        XCTAssertEqual(store.unreadMessageCount, 0)
+
+        // Fresh device with no server read_through baselines already-existing history as 0 unread.
+        await store.refresh()
+        XCTAssertEqual(store.unreadMessageCount, 0, "Fresh pairing must not turn historical messages into unread badges")
+        XCTAssertEqual(states.last?.count, 0)
+        XCTAssertEqual(states.last?.synced, true)
+
+        // Baseline persists across app relaunch before the user ever views chat.
+        store.background()
+        let reopened = try RemoteTaskStore(file: file, connection: connection, client: client)
+        XCTAssertEqual(reopened.unreadMessageCount, 0)
+
+        // Explicit visible read through seq 7 clears history baseline and tracks remaining unread replies accurately.
+        let markedPartial = await store.markVisibleMessagesRead(through: 7)
+        XCTAssertTrue(markedPartial)
+        let remainingAfter7 = store.messages.filter { $0.role == "assistant" && $0.sourceSession == nil && $0.seq > 7 }.count
+        XCTAssertGreaterThan(remainingAfter7, 0)
+        XCTAssertEqual(store.unreadMessageCount, remainingAfter7)
+        XCTAssertEqual(states.last?.count, remainingAfter7)
+
+        // Reading the remaining messages while offline updates local unread count to 0 immediately
+        // and automatically flushes /read to the server once connectivity returns.
+        await wire.setHTTPStatus(500)
+        let latestSeq = try XCTUnwrap(store.messages.filter { $0.sourceSession == nil }.map(\.seq).max())
+        let offlineAck = await store.markVisibleMessagesRead(through: latestSeq)
+        XCTAssertFalse(offlineAck)
+        XCTAssertEqual(store.unreadMessageCount, 0)
+        XCTAssertEqual(states.last?.count, 0)
+
+        await wire.setHTTPStatus(nil)
+        await store.refresh(userInitiated: true)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while await wire.readSeq.last != latestSeq, ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        let sentReads = await wire.readSeq
+        XCTAssertEqual(sentReads.last, latestSeq, "Offline read watermark must flush to Mac on reconnect")
     }
 
     func testLateLegacyBackfillStaysBeforeSharedChatWithoutRewindingCursor() async throws {

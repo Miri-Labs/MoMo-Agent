@@ -16,18 +16,8 @@ import (
 	"time"
 )
 
-// A session-scoped datagram bridge lets native libwebrtc use the embedded
-// tailnet without an OS VPN. It never exposes a host listener to the LAN and
-// never falls back to the ordinary network. DTLS/SRTP remain end-to-end.
-//
-// Upgraded for low-latency high-framerate desktop video:
-// - Supports pinning all local libwebrtc host candidate endpoints (comma-separated)
-//   plus their 127.0.0.1 loopback port aliases so multi-interface macOS/iOS hosts
-//   never suffer silent packet drops when the kernel rewrites loopback source IPs.
-// - Tracks the active verified local endpoint for return traffic while strictly
-//   rejecting any unpinned local port or remote peer.
-// - Zero-allocation ReadFromUDPAddrPort / cached remote UDPAddr hot path with
-//   2 MiB socket buffers to prevent 60fps keyframe bursts from dropping in kernel queues.
+// Session-scoped datagram bridge for native libwebrtc over the embedded tailnet.
+// Pins all local candidate endpoints + 127.0.0.1 aliases and uses zero-alloc ReadFromUDPAddrPort.
 type momoMediaBridge struct {
 	owner          int
 	local          *net.UDPConn
@@ -51,16 +41,9 @@ var momoMediaID atomic.Int32
 
 func (b *momoMediaBridge) close() { b.once.Do(func() { b.local.Close(); b.tail.Close() }) }
 
-// isAllowedLocalSource checks whether an inbound local UDP packet is from a pinned
-// libwebrtc socket and manages active-socket promotion safely across multi-interface hosts.
-//
-// Per RFC 7983, WebRTC multiplexes STUN (first byte 0..3), DTLS (20..63), and SRTP/SRTCP
-// (128..191) on one UDP socket. On multi-NIC macOS/iOS hosts (e.g. Wi-Fi + Ethernet/5G/TUN),
-// unselected interfaces continue sending periodic STUN probes; those probes must NEVER hijack
-// b.source away from the ICE-nominated socket carrying DTLS/SRTP video.
 func (b *momoMediaBridge) isAllowedLocalSource(addr netip.AddrPort, firstByte byte) (netip.AddrPort, *net.UDPAddr, bool) {
 	now := time.Now()
-	// RFC 7983: byte 0..3 = STUN; 20..63 = DTLS; 128..191 = SRTP/SRTCP.
+	// RFC 7983: 0..3 = STUN, 20..63 = DTLS, 128..191 = SRTP/SRTCP.
 	isMedia := (firstByte >= 20 && firstByte <= 63) || (firstByte >= 128 && firstByte <= 191)
 
 	b.mu.RLock()
@@ -70,9 +53,9 @@ func (b *momoMediaBridge) isAllowedLocalSource(addr netip.AddrPort, firstByte by
 	}
 	if addr == b.source {
 		r, ru := b.remote, b.remoteUDP
-		needTimestamp := b.lastActive.IsZero() || now.Sub(b.lastActive) > 250*time.Millisecond || (isMedia && !b.mediaLocked)
+		needTS := b.lastActive.IsZero() || now.Sub(b.lastActive) > 250*time.Millisecond || (isMedia && !b.mediaLocked)
 		b.mu.RUnlock()
-		if needTimestamp {
+		if needTS {
 			b.mu.Lock()
 			if b.source == addr {
 				b.lastActive = now
@@ -84,36 +67,29 @@ func (b *momoMediaBridge) isAllowedLocalSource(addr netip.AddrPort, firstByte by
 		}
 		return r, ru, true
 	}
-	_, ok := b.allowedSources[addr]
-	if !ok {
+	if _, ok := b.allowedSources[addr]; !ok {
 		b.mu.RUnlock()
 		return netip.AddrPort{}, nil, false
 	}
-	sameSocketAlias := addr.Port() == b.source.Port()
-	active := !b.lastActive.IsZero()
-	age := now.Sub(b.lastActive)
-	locked := b.mediaLocked
+	samePort, active, age, locked := addr.Port() == b.source.Port(), !b.lastActive.IsZero(), now.Sub(b.lastActive), b.mediaLocked
 	r, ru := b.remote, b.remoteUDP
 	b.mu.RUnlock()
 
-	if !sameSocketAlias && !isMedia && active {
+	if !samePort && !isMedia && active {
 		holdWindow := 1500 * time.Millisecond
 		if locked {
 			holdWindow = 2500 * time.Millisecond
 		}
 		if age < holdWindow {
-			// Ignore background STUN probes from secondary interfaces while the active
-			// socket is alive so inbound video packets stay pinned to the nominated socket.
 			return netip.AddrPort{}, nil, false
 		}
 	}
 
 	b.mu.Lock()
-	b.source = addr
-	b.lastActive = now
+	b.source, b.lastActive = addr, now
 	if isMedia {
 		b.mediaLocked = true
-	} else if !sameSocketAlias {
+	} else if !samePort {
 		b.mediaLocked = false
 	}
 	b.mu.Unlock()
@@ -129,6 +105,11 @@ func (b *momoMediaBridge) replyTarget(from netip.AddrPort) (netip.AddrPort, bool
 	return b.source, true
 }
 
+func isTimeoutErr(err error) bool {
+	ne, ok := err.(net.Error)
+	return ok && ne.Timeout()
+}
+
 func (b *momoMediaBridge) pump(toTail bool) {
 	defer b.close()
 	buf := make([]byte, 65536)
@@ -142,50 +123,37 @@ func (b *momoMediaBridge) pump(toTail bool) {
 			if n == 0 {
 				continue
 			}
-			addr = netip.AddrPortFrom(addr.Addr().Unmap(), addr.Port())
-			remote, remoteUDP, ok := b.isAllowedLocalSource(addr, buf[0])
+			remote, remoteUDP, ok := b.isAllowedLocalSource(netip.AddrPortFrom(addr.Addr().Unmap(), addr.Port()), buf[0])
 			if !ok {
 				continue
 			}
-			now := time.Now()
-			if now.Sub(lastDeadline) > 250*time.Millisecond {
+			if now := time.Now(); now.Sub(lastDeadline) > 250*time.Millisecond {
 				_ = b.tail.SetWriteDeadline(now.Add(500 * time.Millisecond))
 				lastDeadline = now
 			}
 			if remoteUDP == nil {
 				remoteUDP = net.UDPAddrFromAddrPort(remote)
 			}
-			_, err = b.tail.WriteTo(buf[:n], remoteUDP)
-			// Congestion drops a datagram; WebRTC owns loss recovery and rate control.
-			if err != nil {
-				if ne, ok := err.(net.Error); !ok || !ne.Timeout() {
-					return
-				}
+			if _, err = b.tail.WriteTo(buf[:n], remoteUDP); err != nil && !isTimeoutErr(err) {
+				return
 			}
 		} else {
 			n, from, err := b.tail.ReadFrom(buf)
 			if err != nil {
 				return
 			}
-			var addr netip.AddrPort
+			var ap netip.AddrPort
 			if ua, ok := from.(*net.UDPAddr); ok {
-				addr = netip.AddrPortFrom(ua.AddrPort().Addr().Unmap(), ua.AddrPort().Port())
-			} else {
-				parsed, perr := netip.ParseAddrPort(from.String())
-				if perr != nil {
-					continue
-				}
-				addr = netip.AddrPortFrom(parsed.Addr().Unmap(), parsed.Port())
+				ap = ua.AddrPort()
+			} else if ap, err = netip.ParseAddrPort(from.String()); err != nil {
+				continue
 			}
-			src, ok := b.replyTarget(addr)
+			src, ok := b.replyTarget(netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()))
 			if !ok {
 				continue
 			}
-			_, err = b.local.WriteToUDPAddrPort(buf[:n], src)
-			if err != nil {
-				if ne, ok := err.(net.Error); !ok || !ne.Timeout() {
-					return
-				}
+			if _, err = b.local.WriteToUDPAddrPort(buf[:n], src); err != nil && !isTimeoutErr(err) {
+				return
 			}
 		}
 	}
@@ -197,8 +165,7 @@ func localMediaAddress(ip netip.Addr) bool {
 	}
 	list, _ := net.InterfaceAddrs()
 	for _, a := range list {
-		p, err := netip.ParsePrefix(a.String())
-		if err == nil && p.Addr() == ip {
+		if p, err := netip.ParsePrefix(a.String()); err == nil && p.Addr() == ip {
 			return true
 		}
 	}
@@ -210,8 +177,8 @@ func (b *momoMediaBridge) configure(source, remote netip.AddrPort) error {
 }
 
 func (b *momoMediaBridge) configureSources(sources []netip.AddrPort, remote netip.AddrPort) error {
-	if len(sources) == 0 || len(sources) > 16 ||
-		!remote.IsValid() || remote.Port() == 0 || !netip.MustParsePrefix("100.64.0.0/10").Contains(remote.Addr()) {
+	if len(sources) == 0 || len(sources) > 16 || !remote.IsValid() || remote.Port() == 0 ||
+		!netip.MustParsePrefix("100.64.0.0/10").Contains(remote.Addr()) {
 		return errors.New("invalid media endpoints")
 	}
 	allowed := make(map[netip.AddrPort]struct{}, len(sources)*2)
@@ -222,8 +189,6 @@ func (b *momoMediaBridge) configureSources(sources []netip.AddrPort, remote neti
 			return errors.New("invalid media endpoints")
 		}
 		allowed[s] = struct{}{}
-		// Kernel loopback routing on macOS/iOS may deliver packets from an interface-bound
-		// local socket with source IP 127.0.0.1 on the exact same port.
 		allowed[netip.AddrPortFrom(loopback4, s.Port())] = struct{}{}
 	}
 	primary := netip.AddrPortFrom(sources[0].Addr().Unmap(), sources[0].Port())
@@ -240,11 +205,7 @@ func (b *momoMediaBridge) configureSources(sources []netip.AddrPort, remote neti
 		}
 		return nil
 	}
-	b.source = primary
-	b.allowedSources = allowed
-	b.remote = remote
-	b.remoteUDP = net.UDPAddrFromAddrPort(remote)
-	b.configured = true
+	b.source, b.allowedSources, b.remote, b.remoteUDP, b.configured = primary, allowed, remote, net.UDPAddrFromAddrPort(remote), true
 	return nil
 }
 
@@ -279,7 +240,6 @@ func TsnetMoMoMediaOpen(sd C.int, out **C.char) C.int {
 		tail.Close()
 		return s.recErr(err)
 	}
-	// Enlarge local UDP buffers so 60fps HEVC/H.264 keyframe bursts never overflow lo0.
 	_ = local.SetReadBuffer(2 * 1024 * 1024)
 	_ = local.SetWriteBuffer(2 * 1024 * 1024)
 	b := &momoMediaBridge{owner: int(sd), local: local, tail: tail}
@@ -304,21 +264,18 @@ func TsnetMoMoMediaConfigure(sd C.int, id C.int, source *C.char, remote *C.char)
 	if b == nil || b.owner != int(sd) {
 		return s.recErr(errors.New("unknown media session"))
 	}
-	rawSources := strings.Split(C.GoString(source), ",")
-	parsedSources := make([]netip.AddrPort, 0, len(rawSources))
-	for _, token := range rawSources {
-		trimmed := strings.TrimSpace(token)
-		if trimmed == "" {
-			continue
+	var parsedSources []netip.AddrPort
+	for _, token := range strings.Split(C.GoString(source), ",") {
+		if trimmed := strings.TrimSpace(token); trimmed != "" {
+			src, err := netip.ParseAddrPort(trimmed)
+			if err != nil {
+				return s.recErr(errors.New("invalid media endpoint"))
+			}
+			parsedSources = append(parsedSources, src)
 		}
-		src, err := netip.ParseAddrPort(trimmed)
-		if err != nil {
-			return s.recErr(errors.New("invalid media endpoint"))
-		}
-		parsedSources = append(parsedSources, src)
 	}
-	dst, e2 := netip.ParseAddrPort(C.GoString(remote))
-	if len(parsedSources) == 0 || e2 != nil {
+	dst, err := netip.ParseAddrPort(C.GoString(remote))
+	if len(parsedSources) == 0 || err != nil {
 		return s.recErr(errors.New("invalid media endpoint"))
 	}
 	return s.recErr(b.configureSources(parsedSources, dst))
@@ -339,6 +296,7 @@ func TsnetMoMoMediaClose(sd C.int, id C.int) C.int {
 	}
 	return 0
 }
+
 func closeMoMoMedia(sd C.int) {
 	momoMedia.Lock()
 	defer momoMedia.Unlock()

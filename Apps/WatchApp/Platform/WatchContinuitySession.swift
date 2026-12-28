@@ -10,6 +10,13 @@ enum WatchContinuityStatus: Equatable, Sendable {
     case unavailable
 }
 
+struct WatchCoarseLocationAnchor: Equatable, Sendable {
+    let latitude: Double
+    let longitude: Double
+    let horizontalAccuracy: Double
+    let timestamp: Date
+}
+
 struct WatchLocationSessionDiagnostic: Equatable, Sendable {
     let authorizationDenied: Bool
     let authorizationDeniedGlobally: Bool
@@ -21,6 +28,7 @@ struct WatchLocationSessionDiagnostic: Equatable, Sendable {
 protocol WatchContinuityManaging: AnyObject {
     var isActive: Bool { get }
     var status: WatchContinuityStatus { get }
+    var latestLocationAnchor: WatchCoarseLocationAnchor? { get }
     var onUpdate: (@MainActor () -> Void)? { get set }
     func ensureActive() async
     func stop() async
@@ -32,6 +40,7 @@ protocol WatchLocationContinuityBackend: AnyObject {
     var supportsBackgroundLocation: Bool { get }
     var isApplicationActive: Bool { get }
     var onAuthorizationChange: (@MainActor (CLAuthorizationStatus) -> Void)? { get set }
+    var onLocationAnchor: (@MainActor (WatchCoarseLocationAnchor) -> Void)? { get set }
     var onLocationError: (@MainActor (Error) -> Void)? { get set }
     var onSessionDiagnostic: (@MainActor (WatchLocationSessionDiagnostic) -> Void)? { get set }
     func requestWhenInUseAuthorization()
@@ -52,6 +61,7 @@ final class LiveWatchLocationContinuityBackend: NSObject, WatchLocationContinuit
     private var updatingLocation = false
 
     var onAuthorizationChange: (@MainActor (CLAuthorizationStatus) -> Void)?
+    var onLocationAnchor: (@MainActor (WatchCoarseLocationAnchor) -> Void)?
     var onLocationError: (@MainActor (Error) -> Void)?
     var onSessionDiagnostic: (@MainActor (WatchLocationSessionDiagnostic) -> Void)?
 
@@ -154,8 +164,25 @@ extension LiveWatchLocationContinuityBackend: CLLocationManagerDelegate {
     }
 
     nonisolated func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
-        // Coordinates are intentionally never stored or transmitted; coarse updates only keep
-        // Watch recording alive across calls/interruptions without starting HealthKit workouts.
+        guard let latest = locations.last(where: { fix in
+            let lat = fix.coordinate.latitude
+            let lon = fix.coordinate.longitude
+            return CLLocationCoordinate2DIsValid(fix.coordinate)
+                && lat.isFinite && (-90.0...90.0).contains(lat)
+                && lon.isFinite && (-180.0...180.0).contains(lon)
+                && fix.horizontalAccuracy.isFinite && fix.horizontalAccuracy >= 0
+                && fix.timestamp.timeIntervalSince1970.isFinite
+                && fix.timestamp.timeIntervalSince1970 > 0
+        }) else { return }
+        let anchor = WatchCoarseLocationAnchor(
+            latitude: latest.coordinate.latitude,
+            longitude: latest.coordinate.longitude,
+            horizontalAccuracy: latest.horizontalAccuracy,
+            timestamp: latest.timestamp
+        )
+        Task { @MainActor [weak self] in
+            self?.onLocationAnchor?(anchor)
+        }
     }
 
     nonisolated func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
@@ -165,10 +192,11 @@ extension LiveWatchLocationContinuityBackend: CLLocationManagerDelegate {
     }
 }
 
-/// Maintains a low-power watchOS CoreLocation background continuity session
+/// Maintains an optional low-power watchOS CoreLocation context session
 /// (`CLBackgroundActivitySession` + coarse 3 km `CLLocationManager` updates) alongside
-/// continuous audio recording so watchOS keeps the process alive across phone calls,
-/// Siri, and alarms without creating a workout session or polluting Apple Fitness rings.
+/// Watch audio recording: records coarse region anchors for timeline/life-journal context
+/// while also keeping capture eligible to auto-resume across calls, Siri, and alarms
+/// without creating HealthKit workouts or affecting Apple Fitness rings.
 @MainActor
 final class WatchContinuitySession: WatchContinuityManaging {
     private let backend: any WatchLocationContinuityBackend
@@ -177,6 +205,7 @@ final class WatchContinuitySession: WatchContinuityManaging {
     private var authorizationRequested = false
 
     private(set) var status: WatchContinuityStatus = .inactive
+    private(set) var latestLocationAnchor: WatchCoarseLocationAnchor?
     var isActive: Bool { status == .active }
     var onUpdate: (@MainActor () -> Void)?
 
@@ -185,6 +214,9 @@ final class WatchContinuitySession: WatchContinuityManaging {
         self.backend = resolvedBackend
         resolvedBackend.onAuthorizationChange = { [weak self] authorization in
             self?.handleAuthorizationChange(authorization)
+        }
+        resolvedBackend.onLocationAnchor = { [weak self] anchor in
+            self?.handleLocationAnchor(anchor)
         }
         resolvedBackend.onLocationError = { [weak self] error in
             self?.handleLocationError(error)
@@ -202,8 +234,13 @@ final class WatchContinuitySession: WatchContinuityManaging {
     func stop() async {
         desiredActive = false
         authorizationRequested = false
+        let clearedAnchor = latestLocationAnchor != nil
+        latestLocationAnchor = nil
         deactivate(newStatus: .inactive)
-        logger.info("Watch continuity location session stopped")
+        if clearedAnchor {
+            onUpdate?()
+        }
+        logger.info("Watch coarse location continuity session stopped")
     }
 
     private func reconcileAuthorization(_ authorization: CLAuthorizationStatus, allowPrompt: Bool) {
@@ -262,7 +299,7 @@ final class WatchContinuitySession: WatchContinuityManaging {
     private func activate() {
         backend.startBackgroundLocation()
         updateStatus(.active)
-        logger.info("Watch continuity location session started (coarse 3km keep-alive)")
+        logger.info("Watch coarse location context session started (3km)")
     }
 
     private func deactivate(newStatus: WatchContinuityStatus) {
@@ -278,6 +315,14 @@ final class WatchContinuitySession: WatchContinuityManaging {
 
     private func handleAuthorizationChange(_ authorization: CLAuthorizationStatus) {
         reconcileAuthorization(authorization, allowPrompt: false)
+    }
+
+    private func handleLocationAnchor(_ anchor: WatchCoarseLocationAnchor) {
+        guard desiredActive, status == .active else { return }
+        if latestLocationAnchor != anchor {
+            latestLocationAnchor = anchor
+            onUpdate?()
+        }
     }
 
     private func handleSessionDiagnostic(_ diagnostic: WatchLocationSessionDiagnostic) {

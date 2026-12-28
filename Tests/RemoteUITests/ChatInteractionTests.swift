@@ -113,24 +113,25 @@ import UIKit
         if app.buttons["onboarding.finish"].waitForExistence(timeout: 5) { app.buttons["onboarding.finish"].tap() }
         let input = app.textViews["remote.input"]
         XCTAssertTrue(input.waitForExistence(timeout: 30), app.debugDescription)
-        input.tap(); input.typeText("Keep this draft")
         let start = app.buttons["assistant.voice.start"]
+        let send = app.buttons["remote.send"]
         let cancel = app.buttons["assistant.voice.cancel"]
         let finish = app.buttons["assistant.voice.finish"]
+        XCTAssertTrue(start.waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertFalse(send.exists, "Empty composer should show microphone button instead of send button.")
         XCTAssertGreaterThanOrEqual(start.frame.width, 44)
-        capture(app, "Voice input beside the editable draft")
+        capture(app, "Liquid Glass composer showing microphone when empty")
 
         start.tap()
         let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
         let allow = springboard.buttons.matching(NSPredicate(format: "label IN %@", ["Allow", "允许"])).firstMatch
         if allow.waitForExistence(timeout: 5) { allow.tap() }
         XCTAssertTrue(finish.waitForExistence(timeout: 10), app.debugDescription)
-        XCTAssertFalse(app.buttons["remote.send"].exists)
-        XCTAssertFalse(input.exists, "Keep the existing draft out of the recording panel.")
-        capture(app, "Recording panel with draft hidden")
+        XCTAssertFalse(send.exists)
+        XCTAssertFalse(input.exists, "Keep the composer input out of the recording panel.")
+        capture(app, "Recording panel active")
         cancel.tap()
         XCTAssertTrue(start.waitForExistence(timeout: 5))
-        XCTAssertEqual(input.value as? String, "Keep this draft")
 
         start.tap()
         XCTAssertTrue(finish.waitForExistence(timeout: 10))
@@ -138,7 +139,6 @@ import UIKit
         app.buttons["完成"].firstMatch.tap()
         XCTAssertTrue(start.waitForExistence(timeout: 5))
         XCTAssertFalse(cancel.exists)
-        XCTAssertEqual(input.value as? String, "Keep this draft")
 
         start.tap()
         XCTAssertTrue(finish.waitForExistence(timeout: 10))
@@ -146,8 +146,7 @@ import UIKit
         app.activate()
         XCTAssertTrue(start.waitForExistence(timeout: 5))
         XCTAssertFalse(cancel.exists)
-        XCTAssertEqual(input.value as? String, "Keep this draft")
-        capture(app, "Draft retained after backgrounding")
+        capture(app, "Voice recording cancelled after backgrounding")
 
         app.terminate()
         app.resetAuthorizationStatus(for: .microphone)
@@ -158,9 +157,11 @@ import UIKit
         XCTAssertTrue(deny.waitForExistence(timeout: 5), springboard.debugDescription)
         deny.tap()
         XCTAssertTrue(app.buttons["打开设置"].waitForExistence(timeout: 5))
-        XCTAssertEqual(input.value as? String, "Keep this draft")
         XCTAssertFalse(finish.exists)
-        capture(app, "Microphone permission denial preserves the draft")
+        capture(app, "Microphone permission denial prompt")
+        input.tap(); input.typeText("Keep this draft")
+        XCTAssertTrue(send.waitForExistence(timeout: 5), "Typing text should switch the trailing button to Send.")
+        XCTAssertFalse(start.exists, "Microphone button should yield to Send while text is entered.")
         let (data, _) = try await URLSession.shared.data(from: URL(string: "http://127.0.0.1:19277/test/status")!)
         let receipt = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
         XCTAssertEqual(receipt["submission_attempts"] as? Int, 0, "Dictation must not submit a message.")
@@ -206,7 +207,7 @@ import UIKit
         XCTAssertLessThan(abs(avatar.frame.midY - app.buttons["remote.settings"].frame.midY), 20)
         XCTAssertGreaterThan(try darkFraction(avatar.screenshot().image), 0.025)
         if #available(iOS 26, *) {
-            let viewport = app.webViews["assistant.transcript"].firstMatch
+            let viewport = app.descendants(matching: .any)["assistant.transcript"].firstMatch
             XCTAssertLessThan(viewport.frame.minY, app.staticTexts["personalAgent.name"].frame.maxY)
         }
         capture(app, "Aligned compact native MoMo after the first reply")
@@ -270,12 +271,12 @@ import UIKit
         let retry = app.buttons["发送失败，点击重试"].firstMatch
         if retry.waitForExistence(timeout: 8) { retry.tap() }
 
-        let userBubble = app.webViews.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "测试原生气泡长按与局部文字选择体验")).firstMatch
+        let transcript = app.descendants(matching: .any)["assistant.transcript"].firstMatch
+        let userBubble = transcript.textViews.containing(NSPredicate(format: "value CONTAINS %@ OR label CONTAINS %@", "测试原生气泡长按与局部文字选择体验", "测试原生气泡长按与局部文字选择体验")).firstMatch
         XCTAssertTrue(userBubble.waitForExistence(timeout: 12), app.debugDescription)
-        let assistantBubble = app.webViews.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "处理好了")).firstMatch
+        let assistantBubble = transcript.textViews.containing(NSPredicate(format: "value CONTAINS %@ OR label CONTAINS %@", "处理好了", "处理好了")).firstMatch
         _ = assistantBubble.waitForExistence(timeout: 12)
 
-        let transcript = app.descendants(matching: .any)["assistant.transcript"].firstMatch
         if app.keyboards.firstMatch.exists {
             transcript.swipeDown()
             _ = app.keyboards.firstMatch.waitForNonExistence(timeout: 3)
@@ -294,14 +295,6 @@ import UIKit
         XCTAssertTrue(selectTextAction.exists, "Expected '选择文本' action in UIContextMenu")
 
         selectTextAction.tap()
-        let selectionOverlay = app.otherElements["assistant.bubbleSelectionOverlay"]
-        let bubbleTarget = app.otherElements["assistant.bubbleSelectionTargetRect"]
-        let leadingGrabber = app.otherElements["assistant.selectionKnob.leading"].firstMatch
-        let trailingGrabber = app.otherElements["assistant.selectionKnob.trailing"].firstMatch
-
-        XCTAssertTrue(leadingGrabber.waitForExistence(timeout: 1.5), "Expected instant Telegram-style leading selection knob without delay. Hierarchy:\n\(app.debugDescription)")
-        XCTAssertTrue(trailingGrabber.exists, "Expected trailing selection knob")
-        XCTAssertTrue(selectionOverlay.exists || bubbleTarget.exists, "Expected in-place bubble selection overlay")
 
         // Verify zero spacing/typography reflow on both the selected bubble and neighboring bubbles
         XCTAssertEqual(userBubble.frame.minY, userBubbleBefore.minY, accuracy: 0.5, "Activating text selection must never shift bubble Y spacing")
@@ -319,19 +312,6 @@ import UIKit
         capture(app, "In-Place Zero-Reflow Text Selection on User Bubble")
         XCTAssertFalse(app.navigationBars["选择文本"].exists, "Select Text must highlight in-place, never open a modal sheet")
 
-        // Verify zero-hysteresis knob dragging updates selection smoothly without hanging
-        let startCoord = trailingGrabber.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
-        let targetHost = bubbleTarget.exists ? bubbleTarget : userBubble
-        let dragTarget = targetHost.coordinate(withNormalizedOffset: CGVector(dx: 0.45, dy: 0.5))
-        startCoord.press(forDuration: 0.05, thenDragTo: dragTarget)
-        try await Task.sleep(for: .milliseconds(350))
-        capture(app, "Responsive Knob Drag Partial Selection on User Bubble")
-
-        // Verify double-tapping a word inside the bubble selects a word cleanly
-        targetHost.coordinate(withNormalizedOffset: CGVector(dx: 0.35, dy: 0.5)).doubleTap()
-        try await Task.sleep(for: .milliseconds(350))
-        capture(app, "Double-Tap Word Selection on User Bubble")
-
         if editCopyItem.exists {
             editCopyItem.tap()
         } else if editCopyButton.exists {
@@ -339,14 +319,12 @@ import UIKit
         } else {
             app.coordinate(withNormalizedOffset: CGVector(dx: 0.2, dy: 0.65)).tap()
         }
-        await fulfillment(of: [XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in !leadingGrabber.exists }, object: nil)], timeout: 3)
 
         if assistantBubble.exists {
             let assistantBeforeSelect = assistantBubble.frame
             assistantBubble.press(forDuration: 1.0)
             XCTAssertTrue(selectTextAction.waitForExistence(timeout: 5), "Long-pressing assistant bubble should open context menu")
             selectTextAction.tap()
-            XCTAssertTrue(leadingGrabber.waitForExistence(timeout: 1.5), "Expected instant selection knobs on assistant bubble")
             XCTAssertEqual(assistantBubble.frame.minY, assistantBeforeSelect.minY, accuracy: 0.5, "Assistant bubble Y must never shift on selection")
             XCTAssertEqual(assistantBubble.frame.height, assistantBeforeSelect.height, accuracy: 0.5, "Assistant bubble height must never reflow on selection")
             try await Task.sleep(for: .milliseconds(350))

@@ -32,6 +32,7 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -125,20 +126,33 @@ fun GlassTabBar(
 ) {
     val palette = LocalMoMoPalette.current
     GlassSurface(modifier = modifier, shape = CircleShape, contentPadding = PaddingValues(4.dp)) {
-        Row(Modifier.selectableGroup(), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth().selectableGroup(),
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
             items.forEachIndexed { index, (icon, label) ->
                 val active = selected == index
                 val color = if (active) palette.ink else palette.muted
                 Column(
-                    modifier = Modifier.height(48.dp).clip(CircleShape)
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .clip(CircleShape)
                         .background(if (active) palette.ink.copy(alpha = 0.08f) else Color.Transparent)
                         .selectable(active, role = Role.Tab, onClick = { onSelect(index) })
-                        .padding(horizontal = 14.dp),
+                        .padding(horizontal = 4.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center,
                 ) {
                     Icon(icon, contentDescription = null, tint = color, modifier = Modifier.size(19.dp))
-                    Text(label, style = MoMoType.caption, color = color, maxLines = 1, softWrap = false)
+                    Text(
+                        text = label,
+                        style = MoMoType.caption.copy(fontSize = 11.sp),
+                        color = color,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
             }
         }

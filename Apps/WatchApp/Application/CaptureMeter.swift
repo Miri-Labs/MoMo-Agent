@@ -7,6 +7,9 @@ final class CaptureMeter {
     static let columns = 29
     nonisolated let deliveryGate = CaptureLevelGate()
     private(set) var history = Array(repeating: Float.zero, count: columns)
+    /// Coalesced edge-triggered flags keep 10 Hz meter updates from invalidating outer capture views.
+    private(set) var hasSignal = false
+    private(set) var isVoiceActive = false
     @ObservationIgnored private var samples = Array(repeating: Float.zero, count: columns)
     @ObservationIgnored private var visible = true
     @ObservationIgnored private var presented = true
@@ -19,18 +22,22 @@ final class CaptureMeter {
     func setVisible(_ value: Bool, at uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         guard value != visible else { return }
         visible = value
-        deliveryGate.setEnabled(value && presented)
-        if value {
-            visibleSince = uptime
-            history = samples
-        }
+        syncVisibility(becameActive: value, at: uptime)
     }
 
     func setPresented(_ value: Bool) {
         guard value != presented else { return }
         presented = value
-        deliveryGate.setEnabled(visible && value)
-        if value { visibleSince = ProcessInfo.processInfo.systemUptime; history = samples }
+        syncVisibility(becameActive: value, at: ProcessInfo.processInfo.systemUptime)
+    }
+
+    private func syncVisibility(becameActive: Bool, at uptime: TimeInterval) {
+        deliveryGate.setEnabled(visible && presented)
+        if becameActive {
+            visibleSince = uptime
+            if history != samples { history = samples }
+            updateActivityFlags()
+        }
     }
 
     /// Advance only the display envelope between encoder callbacks; capture history stays unchanged.
@@ -96,12 +103,24 @@ final class CaptureMeter {
 
     private func publishHistoryIfChanged() {
         // Sub-threshold values draw the same idle dots; do not invalidate SwiftUI for them.
-        if visible, history != samples { history = samples }
+        if visible, history != samples {
+            history = samples
+            updateActivityFlags()
+        }
+    }
+
+    private func updateActivityFlags() {
+        let recent = samples.suffix(6)
+        let nextSignal = recent.contains { $0 > 0.02 }
+        if hasSignal != nextSignal { hasSignal = nextSignal }
+        let nextVoice = recent.contains { $0 > 0.06 }
+        if isVoiceActive != nextVoice { isVoiceActive = nextVoice }
     }
 
     func reset() {
         samples = Array(repeating: 0, count: Self.columns)
         history = samples
+        updateActivityFlags()
         lastTick = nil
         visibleSince = nil
     }
@@ -116,6 +135,7 @@ final class CaptureMeter {
         ]
         samples = wave
         history = wave
+        updateActivityFlags()
         lastTick = nil
         showcaseFrozen = true
     }

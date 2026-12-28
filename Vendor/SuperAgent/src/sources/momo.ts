@@ -22,7 +22,7 @@ const LoopbackBridgeUrlSchema = z.string().url().refine(raw => {
   }
 }, 'MoMo bridgeUrl must be an HTTP(S) loopback URL (127.0.0.1, localhost, or ::1)')
 
-export const MomoStreamSchema = z.enum(['chat', 'transcripts', 'life_signals'])
+export const MomoStreamSchema = z.enum(['chat', 'transcripts', 'life_signals', 'scheduled_task'])
 export type MomoStream = z.infer<typeof MomoStreamSchema>
 
 export const MomoConfigSchema = z.object({
@@ -158,7 +158,9 @@ export function momoLink(address: Record<string, string>): ChannelLink {
     ? { zh: '随身录音主动推送', en: 'Voice transcript proactive channel' }
     : address.stream === 'life_signals'
       ? { zh: '生活上下文主动推送', en: 'Life signal proactive channel' }
-      : { zh: 'MoMo 对话', en: 'MoMo chat' }
+      : address.stream === 'scheduled_task'
+        ? { zh: '定时任务主动推送', en: 'Scheduled task channel' }
+        : { zh: 'MoMo 对话', en: 'MoMo chat' }
   return { url: '', label }
 }
 

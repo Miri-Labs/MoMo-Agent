@@ -482,6 +482,10 @@ def init_audio_pipeline_schema(db: sqlite3.Connection) -> None:
         "CREATE INDEX IF NOT EXISTS idx_audio_chunks_acoustic_pending ON audio_chunks(recorded_at DESC, chunk_seq DESC) WHERE acoustic_status = 'pending'"
     )
     db.execute("CREATE INDEX IF NOT EXISTS idx_audio_chunks_source_time ON audio_chunks(source_id, recorded_at, chunk_seq, chunk_id)")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_audio_chunks_session_created ON audio_chunks(session_id, created_at, library_id, source_id)")
+    db.execute(
+        "CREATE INDEX IF NOT EXISTS idx_audio_chunks_source_acoustic ON audio_chunks(source_id) WHERE acoustic_tags IS NOT NULL"
+    )
     db.execute(
         """
         CREATE TABLE IF NOT EXISTS transcription_windows (
@@ -662,11 +666,19 @@ class MacSpeechBridgeClient:
             payload["end_sec"] = end_sec
         return self._call("POST", "/internal/v1/embed", payload, timeout=60.0)
 
-    def dictate(self, audio_path: str, hotwords: list[str] | None = None) -> dict[str, Any]:
+    def dictate(
+        self,
+        audio_path: str,
+        hotwords: list[str] | None = None,
+        language_hint: str | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"audio_path": audio_path, "hotwords": hotwords or []}
+        if language_hint:
+            payload["language_hint"] = language_hint
         return self._call(
             "POST",
             "/internal/v1/dictate",
-            {"audio_path": audio_path, "hotwords": hotwords or []},
+            payload,
             timeout=120.0,
         )
 
@@ -878,17 +890,49 @@ class AudioPipeline:
         except OSError:
             return False
 
+    def _resolve_canonical_session_source(self, *, library_id: str, session_id: str) -> tuple[str, str]:
+        """Anchor every recording canonically on `session_id` so iPhone reinstalls never split a session."""
+        row = self.db.execute(
+            "SELECT library_id, source_id FROM audio_chunks WHERE session_id=? ORDER BY created_at ASC LIMIT 1",
+            (session_id,),
+        ).fetchone()
+        if row:
+            existing_lib = str(row["library_id"] or "").strip().lower()
+            existing_src = str(row["source_id"] or "").strip().lower()
+            if existing_lib and existing_src == f"{existing_lib}/{session_id}":
+                return existing_lib, existing_src
+        src_row = self.db.execute(
+            "SELECT id FROM sources WHERE deleted=0 AND id LIKE ? ORDER BY updated ASC LIMIT 1",
+            (f"%/{session_id}",),
+        ).fetchone()
+        if src_row:
+            existing_src = str(src_row["id"] or "").strip().lower()
+            parts = existing_src.split("/", 1)
+            if len(parts) == 2 and parts[1] == session_id:
+                try:
+                    canonical_lib = str(uuid.UUID(parts[0])).lower()
+                    return canonical_lib, f"{canonical_lib}/{session_id}"
+                except ValueError:
+                    pass
+        return library_id, f"{library_id}/{session_id}"
+
     def _verify_or_repair_existing_chunk(
         self,
         *,
         existing: sqlite3.Row,
+        session_id: str,
         source_id: str,
         actual_sha: str,
         audio_bytes: bytes,
     ) -> dict[str, Any]:
         chunk_id = existing["chunk_id"]
-        if existing["source_id"] != source_id:
-            raise ValueError("Chunk already belongs to another source")
+        existing_source_id = existing["source_id"]
+        if existing_source_id != source_id:
+            # Allow deduplication across pre-existing split sources strictly within the same session_id,
+            # while still rejecting cross-session chunk_id collisions.
+            if str(existing["session_id"] or "").strip().lower() != session_id:
+                raise ValueError("Chunk already belongs to another source")
+            source_id = existing_source_id
         if existing["sha256"] != actual_sha:
             raise ValueError(
                 f"Conflicting audio payload for chunk_id {chunk_id}: "
@@ -927,125 +971,143 @@ class AudioPipeline:
             "transcription_status": tx_status,
         }
 
+    _AUDIO_CHUNK_INSERT_COLS = (
+        "chunk_id, library_id, session_id, source_id, device_id, chunk_seq, "
+        "recorded_at, duration_sec, timezone_offset, source_kind, codec, sample_rate, "
+        "sha256, byte_size, relative_path, vad_status, speech_seconds, vad_intervals, "
+        "transcription_status, created_at, updated_at"
+    )
+
+    @staticmethod
+    def _parse_audio_chunk_payload(meta: dict[str, Any], audio_bytes: bytes) -> dict[str, Any]:
+        if not isinstance(meta, dict):
+            raise ValueError("Chunk metadata must be a JSON object")
+        if not audio_bytes or len(audio_bytes) > 7_500_000:
+            raise ValueError("Audio chunk size must be between 1 byte and 7.5 MB")
+        library_id = str(uuid.UUID(str(meta["library_id"]))).lower()
+        session_id = str(uuid.UUID(str(meta["session_id"]))).lower()
+        device_id = str(uuid.UUID(str(meta.get("device_id") or meta["library_id"]))).lower()
+        chunk_seq = int(meta["chunk_seq"])
+        if chunk_seq < 0:
+            raise ValueError("chunk_seq must be >= 0")
+        chunk_id = str(meta.get("chunk_id") or f"{session_id}:{chunk_seq:06d}").strip().lower()
+        recorded_at = float(meta["recorded_at"])
+        duration_sec = float(meta.get("duration_sec") or 60.0)
+        if duration_sec <= 0 or duration_sec > 3600:
+            raise ValueError("duration_sec out of range")
+        tz_offset = int(meta["timezone_offset"]) if meta.get("timezone_offset") is not None else None
+        actual_sha = hashlib.sha256(audio_bytes).hexdigest()
+        expected_sha = str(meta.get("sha256") or "").strip().lower()
+        if expected_sha and expected_sha != actual_sha:
+            raise ValueError(f"Audio chunk SHA-256 mismatch: expected {expected_sha[:12]}, got {actual_sha[:12]}")
+        return {
+            "chunk_id": chunk_id,
+            "library_id": library_id,
+            "session_id": session_id,
+            "source_id": f"{library_id}/{session_id}",
+            "device_id": device_id,
+            "chunk_seq": chunk_seq,
+            "recorded_at": recorded_at,
+            "duration_sec": duration_sec,
+            "tz_offset": tz_offset,
+            "source_kind": str(meta.get("source_kind") or "watch").strip()[:32],
+            "codec": str(meta.get("codec") or "aac").strip().lower()[:16],
+            "sample_rate": int(meta.get("sample_rate") or 16000),
+            "actual_sha": actual_sha,
+            "audio_bytes": audio_bytes,
+        }
+
+    def _stage_audio_chunk_file(self, item: dict[str, Any]) -> str:
+        ext = "wav" if item["codec"] in ("wav", "pcm", "pcmint16", "pcmfloat32") else "m4a"
+        day_str = _dt.datetime.fromtimestamp(item["recorded_at"]).strftime("%Y-%m-%d")
+        safe_cid = re.sub(r"[^a-z0-9_-]", "", item["chunk_id"])[:16] or "chunk"
+        dest_file = self.audio_root / day_str / item["session_id"] / f"{int(item['recorded_at'])}_{safe_cid}_{item['actual_sha'][:8]}.{ext}"
+        self._atomic_write_bytes(dest_file, item["audio_bytes"])
+        return str(dest_file.relative_to(self.store.directory))
+
+    def _insert_audio_chunk_row(self, item: dict[str, Any], rel_path: str, now: float, *, or_ignore: bool = False) -> int:
+        verb = "INSERT OR IGNORE" if or_ignore else "INSERT"
+        return self.db.execute(
+            f"{verb} INTO audio_chunks({self._AUDIO_CHUNK_INSERT_COLS}) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'pending',0.0,'[]','pending',?,?)",
+            (
+                item["chunk_id"], item["library_id"], item["session_id"], item["source_id"],
+                item["device_id"], item["chunk_seq"], item["recorded_at"], item["duration_sec"],
+                item["tz_offset"], item["source_kind"], item["codec"], item["sample_rate"],
+                item["actual_sha"], len(item["audio_bytes"]), rel_path, now, now,
+            ),
+        ).rowcount
+
+    @staticmethod
+    def _chunk_accepted_result(item: dict[str, Any], *, deduplicated: bool = False) -> dict[str, Any]:
+        return {
+            "accepted": True,
+            "deduplicated": deduplicated,
+            "chunk_id": item["chunk_id"],
+            "source_id": item["source_id"],
+            "sha256": item["actual_sha"],
+            "transcription_status": "pending",
+        }
+
+    @staticmethod
+    def _chunk_failed_result(chunk_id: str, error: Any, *, source_id: str = "", sha256: str = "") -> dict[str, Any]:
+        return {
+            "accepted": False,
+            "deduplicated": False,
+            "chunk_id": chunk_id,
+            "source_id": source_id,
+            "sha256": sha256,
+            "transcription_status": "failed",
+            "status": 400,
+            "error": str(error),
+        }
+
     def ingest_audio_chunk(
         self,
         *,
         meta: dict[str, Any],
         audio_bytes: bytes,
     ) -> dict[str, Any]:
-        if not audio_bytes or len(audio_bytes) > 7_500_000:
-            raise ValueError("Audio chunk size must be between 1 byte and 7.5 MB")
-        library_id = str(uuid.UUID(str(meta["library_id"]))).lower()
-        session_id = str(uuid.UUID(str(meta["session_id"]))).lower()
-        device_id = str(uuid.UUID(str(meta.get("device_id") or meta["library_id"]))).lower()
-        chunk_id = str(meta.get("chunk_id") or f"{session_id}:{int(meta['chunk_seq']):06d}").strip().lower()
-        chunk_seq = int(meta["chunk_seq"])
-        if chunk_seq < 0:
-            raise ValueError("chunk_seq must be >= 0")
-        recorded_at = float(meta["recorded_at"])
-        duration_sec = float(meta.get("duration_sec") or 60.0)
-        if duration_sec <= 0 or duration_sec > 3600:
-            raise ValueError("duration_sec out of range")
-        tz_offset = meta.get("timezone_offset")
-        if tz_offset is not None:
-            tz_offset = int(tz_offset)
-        source_kind = str(meta.get("source_kind") or "watch").strip()[:32]
-        codec = str(meta.get("codec") or "aac").strip().lower()[:16]
-        sample_rate = int(meta.get("sample_rate") or 16000)
-
-        actual_sha = hashlib.sha256(audio_bytes).hexdigest()
-        expected_sha = str(meta.get("sha256") or "").strip().lower()
-        if expected_sha and expected_sha != actual_sha:
-            raise ValueError(f"Audio chunk SHA-256 mismatch: expected {expected_sha[:12]}, got {actual_sha[:12]}")
-
-        source_id = f"{library_id}/{session_id}"
+        item = self._parse_audio_chunk_payload(meta, audio_bytes)
+        item["library_id"], item["source_id"] = self._resolve_canonical_session_source(
+            library_id=item["library_id"], session_id=item["session_id"]
+        )
+        cid, session_id, source_id, actual_sha = item["chunk_id"], item["session_id"], item["source_id"], item["actual_sha"]
         # Identify chunks strictly by immutable chunk_id so out-of-order Watch delivery never overwrites another chunk.
         existing = self.db.execute(
-            "SELECT chunk_id, source_id, sha256, vad_status, transcription_status, relative_path, error FROM audio_chunks WHERE chunk_id=?",
-            (chunk_id,),
+            "SELECT chunk_id, session_id, source_id, sha256, vad_status, transcription_status, relative_path, error FROM audio_chunks WHERE chunk_id=?",
+            (cid,),
         ).fetchone()
         if existing:
             return self._verify_or_repair_existing_chunk(
-                existing=existing,
-                source_id=source_id,
-                actual_sha=actual_sha,
-                audio_bytes=audio_bytes,
+                existing=existing, session_id=session_id, source_id=source_id, actual_sha=actual_sha, audio_bytes=audio_bytes
             )
 
-        ext = "wav" if codec in ("wav", "pcm", "pcmint16", "pcmfloat32") else "m4a"
-        day_str = _dt.datetime.fromtimestamp(recorded_at).strftime("%Y-%m-%d")
-        dest_dir = self.audio_root / day_str / session_id
-        safe_cid = re.sub(r"[^a-z0-9_-]", "", chunk_id)[:16] or "chunk"
-        dest_file = dest_dir / f"{int(recorded_at)}_{safe_cid}_{actual_sha[:8]}.{ext}"
-        self._atomic_write_bytes(dest_file, audio_bytes)
-        rel_path = str(dest_file.relative_to(self.store.directory))
-
+        rel_path = self._stage_audio_chunk_file(item)
         now = time.time()
         try:
             with self.store.write():
-                self.db.execute(
-                    """
-                    INSERT INTO audio_chunks(
-                        chunk_id, library_id, session_id, source_id, device_id, chunk_seq,
-                        recorded_at, duration_sec, timezone_offset, source_kind, codec, sample_rate,
-                        sha256, byte_size, relative_path, vad_status, speech_seconds, vad_intervals,
-                        transcription_status, created_at, updated_at
-                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'pending',0.0,'[]','pending',?,?)
-                    """,
-                    (
-                        chunk_id,
-                        library_id,
-                        session_id,
-                        source_id,
-                        device_id,
-                        chunk_seq,
-                        recorded_at,
-                        duration_sec,
-                        tz_offset,
-                        source_kind,
-                        codec,
-                        sample_rate,
-                        actual_sha,
-                        len(audio_bytes),
-                        rel_path,
-                        now,
-                        now,
-                    ),
-                )
+                self._insert_audio_chunk_row(item, rel_path, now, or_ignore=False)
                 # Ensure a source stub exists so Mac UI / iPhone immediately know this recording is being processed
                 self._ensure_source_stub(
-                    source_id=source_id,
-                    library_id=library_id,
-                    session_id=session_id,
-                    device_id=device_id,
-                    recorded_at=recorded_at,
-                    end_at=recorded_at + duration_sec,
-                    timezone_offset=tz_offset,
+                    source_id=source_id, library_id=item["library_id"], session_id=session_id,
+                    device_id=item["device_id"], recorded_at=item["recorded_at"],
+                    end_at=item["recorded_at"] + item["duration_sec"], timezone_offset=item["tz_offset"],
                 )
                 self.store.advance()
         except sqlite3.IntegrityError:
             # Concurrent duplicate upload raced past the pre-check; fall back to verify/repair instead of HTTP 500.
             raced = self.db.execute(
-                "SELECT chunk_id, source_id, sha256, vad_status, transcription_status, relative_path, error FROM audio_chunks WHERE chunk_id=?",
-                (chunk_id,),
+                "SELECT chunk_id, session_id, source_id, sha256, vad_status, transcription_status, relative_path, error FROM audio_chunks WHERE chunk_id=?",
+                (cid,),
             ).fetchone()
             if raced:
                 return self._verify_or_repair_existing_chunk(
-                    existing=raced,
-                    source_id=source_id,
-                    actual_sha=actual_sha,
-                    audio_bytes=audio_bytes,
+                    existing=raced, session_id=session_id, source_id=source_id, actual_sha=actual_sha, audio_bytes=audio_bytes
                 )
             raise
 
-        return {
-            "accepted": True,
-            "deduplicated": False,
-            "chunk_id": chunk_id,
-            "source_id": source_id,
-            "sha256": actual_sha,
-            "transcription_status": "pending",
-        }
+        return self._chunk_accepted_result(item, deduplicated=False)
 
     def ingest_audio_chunks_batch(
         self,
@@ -1063,74 +1125,30 @@ class AudioPipeline:
         parsed: list[dict[str, Any] | None] = [None] * len(items)
         results: list[dict[str, Any] | None] = [None] * len(items)
         candidate_ids: list[str] = []
+        canonical_by_session: dict[str, tuple[str, str]] = {}
 
         for idx, (meta, audio_bytes) in enumerate(items):
             raw_cid = str((meta or {}).get("chunk_id") or "").strip().lower()
             try:
-                if not isinstance(meta, dict):
-                    raise ValueError("Chunk metadata must be a JSON object")
-                if not audio_bytes or len(audio_bytes) > 7_500_000:
-                    raise ValueError("Audio chunk size must be between 1 byte and 7.5 MB")
-                library_id = str(uuid.UUID(str(meta["library_id"]))).lower()
-                session_id = str(uuid.UUID(str(meta["session_id"]))).lower()
-                device_id = str(uuid.UUID(str(meta.get("device_id") or meta["library_id"]))).lower()
-                chunk_id = str(meta.get("chunk_id") or f"{session_id}:{int(meta['chunk_seq']):06d}").strip().lower()
-                chunk_seq = int(meta["chunk_seq"])
-                if chunk_seq < 0:
-                    raise ValueError("chunk_seq must be >= 0")
-                recorded_at = float(meta["recorded_at"])
-                duration_sec = float(meta.get("duration_sec") or 60.0)
-                if duration_sec <= 0 or duration_sec > 3600:
-                    raise ValueError("duration_sec out of range")
-                tz_offset = meta.get("timezone_offset")
-                if tz_offset is not None:
-                    tz_offset = int(tz_offset)
-                source_kind = str(meta.get("source_kind") or "watch").strip()[:32]
-                codec = str(meta.get("codec") or "aac").strip().lower()[:16]
-                sample_rate = int(meta.get("sample_rate") or 16000)
-
-                actual_sha = hashlib.sha256(audio_bytes).hexdigest()
-                expected_sha = str(meta.get("sha256") or "").strip().lower()
-                if expected_sha and expected_sha != actual_sha:
-                    raise ValueError(f"Audio chunk SHA-256 mismatch: expected {expected_sha[:12]}, got {actual_sha[:12]}")
-
-                source_id = f"{library_id}/{session_id}"
-                parsed[idx] = {
-                    "idx": idx,
-                    "chunk_id": chunk_id,
-                    "library_id": library_id,
-                    "session_id": session_id,
-                    "source_id": source_id,
-                    "device_id": device_id,
-                    "chunk_seq": chunk_seq,
-                    "recorded_at": recorded_at,
-                    "duration_sec": duration_sec,
-                    "tz_offset": tz_offset,
-                    "source_kind": source_kind,
-                    "codec": codec,
-                    "sample_rate": sample_rate,
-                    "actual_sha": actual_sha,
-                    "audio_bytes": audio_bytes,
-                }
-                candidate_ids.append(chunk_id)
+                item = self._parse_audio_chunk_payload(meta, audio_bytes)
+                sid = item["session_id"]
+                canonical = canonical_by_session.get(sid)
+                if canonical is None:
+                    canonical = self._resolve_canonical_session_source(library_id=item["library_id"], session_id=sid)
+                    canonical_by_session[sid] = canonical
+                item["library_id"], item["source_id"] = canonical
+                item["idx"] = idx
+                parsed[idx] = item
+                candidate_ids.append(item["chunk_id"])
             except (ValueError, KeyError, TypeError) as exc:
-                results[idx] = {
-                    "accepted": False,
-                    "deduplicated": False,
-                    "chunk_id": raw_cid,
-                    "source_id": "",
-                    "sha256": "",
-                    "transcription_status": "failed",
-                    "status": 400,
-                    "error": str(exc),
-                }
+                results[idx] = self._chunk_failed_result(raw_cid, exc)
 
         existing_map: dict[str, sqlite3.Row] = {}
         if candidate_ids:
             uniq_ids = list(dict.fromkeys(candidate_ids))
             placeholders = ",".join("?" for _ in uniq_ids)
             for row in self.db.execute(
-                f"SELECT chunk_id, source_id, sha256, vad_status, transcription_status, relative_path, error "
+                f"SELECT chunk_id, session_id, source_id, sha256, vad_status, transcription_status, relative_path, error "
                 f"FROM audio_chunks WHERE chunk_id IN ({placeholders})",
                 tuple(uniq_ids),
             ).fetchall():
@@ -1142,59 +1160,28 @@ class AudioPipeline:
         for item in parsed:
             if item is None:
                 continue
-            idx = item["idx"]
-            cid = item["chunk_id"]
+            idx, cid = item["idx"], item["chunk_id"]
             if cid in existing_map:
                 try:
                     results[idx] = self._verify_or_repair_existing_chunk(
-                        existing=existing_map[cid],
-                        source_id=item["source_id"],
-                        actual_sha=item["actual_sha"],
-                        audio_bytes=item["audio_bytes"],
+                        existing=existing_map[cid], session_id=item["session_id"], source_id=item["source_id"],
+                        actual_sha=item["actual_sha"], audio_bytes=item["audio_bytes"],
                     )
                 except ValueError as exc:
-                    results[idx] = {
-                        "accepted": False,
-                        "deduplicated": False,
-                        "chunk_id": cid,
-                        "source_id": item["source_id"],
-                        "sha256": item["actual_sha"],
-                        "transcription_status": "failed",
-                        "status": 400,
-                        "error": str(exc),
-                    }
+                    results[idx] = self._chunk_failed_result(cid, exc, source_id=item["source_id"], sha256=item["actual_sha"])
                 continue
             if cid in seen_new_ids:
                 prev = seen_new_ids[cid]
                 if prev["actual_sha"] != item["actual_sha"] or prev["source_id"] != item["source_id"]:
-                    results[idx] = {
-                        "accepted": False,
-                        "deduplicated": False,
-                        "chunk_id": cid,
-                        "source_id": item["source_id"],
-                        "sha256": item["actual_sha"],
-                        "transcription_status": "failed",
-                        "status": 400,
-                        "error": f"Conflicting duplicate chunk_id {cid} inside batch",
-                    }
+                    results[idx] = self._chunk_failed_result(
+                        cid, f"Conflicting duplicate chunk_id {cid} inside batch",
+                        source_id=item["source_id"], sha256=item["actual_sha"],
+                    )
                 else:
-                    results[idx] = {
-                        "accepted": True,
-                        "deduplicated": True,
-                        "chunk_id": cid,
-                        "source_id": item["source_id"],
-                        "sha256": item["actual_sha"],
-                        "transcription_status": "pending",
-                    }
+                    results[idx] = self._chunk_accepted_result(item, deduplicated=True)
                 continue
 
-            ext = "wav" if item["codec"] in ("wav", "pcm", "pcmint16", "pcmfloat32") else "m4a"
-            day_str = _dt.datetime.fromtimestamp(item["recorded_at"]).strftime("%Y-%m-%d")
-            dest_dir = self.audio_root / day_str / item["session_id"]
-            safe_cid = re.sub(r"[^a-z0-9_-]", "", cid)[:16] or "chunk"
-            dest_file = dest_dir / f"{int(item['recorded_at'])}_{safe_cid}_{item['actual_sha'][:8]}.{ext}"
-            self._atomic_write_bytes(dest_file, item["audio_bytes"])
-            item["rel_path"] = str(dest_file.relative_to(self.store.directory))
+            item["rel_path"] = self._stage_audio_chunk_file(item)
             seen_new_ids[cid] = item
             pending_inserts.append(item)
 
@@ -1205,85 +1192,36 @@ class AudioPipeline:
                 stub_sources: set[str] = set()
                 inserted_any = False
                 for item in pending_inserts:
-                    cur = self.db.execute(
-                        """
-                        INSERT OR IGNORE INTO audio_chunks(
-                            chunk_id, library_id, session_id, source_id, device_id, chunk_seq,
-                            recorded_at, duration_sec, timezone_offset, source_kind, codec, sample_rate,
-                            sha256, byte_size, relative_path, vad_status, speech_seconds, vad_intervals,
-                            transcription_status, created_at, updated_at
-                        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'pending',0.0,'[]','pending',?,?)
-                        """,
-                        (
-                            item["chunk_id"],
-                            item["library_id"],
-                            item["session_id"],
-                            item["source_id"],
-                            item["device_id"],
-                            item["chunk_seq"],
-                            item["recorded_at"],
-                            item["duration_sec"],
-                            item["tz_offset"],
-                            item["source_kind"],
-                            item["codec"],
-                            item["sample_rate"],
-                            item["actual_sha"],
-                            len(item["audio_bytes"]),
-                            item["rel_path"],
-                            now,
-                            now,
-                        ),
-                    )
-                    if cur.rowcount == 0:
+                    if self._insert_audio_chunk_row(item, item["rel_path"], now, or_ignore=True) == 0:
                         raced_items.append(item)
                         continue
                     inserted_any = True
                     if item["source_id"] not in stub_sources:
                         stub_sources.add(item["source_id"])
                         self._ensure_source_stub(
-                            source_id=item["source_id"],
-                            library_id=item["library_id"],
-                            session_id=item["session_id"],
-                            device_id=item["device_id"],
-                            recorded_at=item["recorded_at"],
-                            end_at=item["recorded_at"] + item["duration_sec"],
-                            timezone_offset=item["tz_offset"],
+                            source_id=item["source_id"], library_id=item["library_id"], session_id=item["session_id"],
+                            device_id=item["device_id"], recorded_at=item["recorded_at"],
+                            end_at=item["recorded_at"] + item["duration_sec"], timezone_offset=item["tz_offset"],
                         )
-                    results[item["idx"]] = {
-                        "accepted": True,
-                        "deduplicated": False,
-                        "chunk_id": item["chunk_id"],
-                        "source_id": item["source_id"],
-                        "sha256": item["actual_sha"],
-                        "transcription_status": "pending",
-                    }
+                    results[item["idx"]] = self._chunk_accepted_result(item, deduplicated=False)
                 if inserted_any:
                     self.store.advance()
 
             for item in raced_items:
                 raced = self.db.execute(
-                    "SELECT chunk_id, source_id, sha256, vad_status, transcription_status, relative_path, error FROM audio_chunks WHERE chunk_id=?",
+                    "SELECT chunk_id, session_id, source_id, sha256, vad_status, transcription_status, relative_path, error FROM audio_chunks WHERE chunk_id=?",
                     (item["chunk_id"],),
                 ).fetchone()
                 if raced:
                     try:
                         results[item["idx"]] = self._verify_or_repair_existing_chunk(
-                            existing=raced,
-                            source_id=item["source_id"],
-                            actual_sha=item["actual_sha"],
-                            audio_bytes=item["audio_bytes"],
+                            existing=raced, session_id=item["session_id"], source_id=item["source_id"],
+                            actual_sha=item["actual_sha"], audio_bytes=item["audio_bytes"],
                         )
                     except ValueError as exc:
-                        results[item["idx"]] = {
-                            "accepted": False,
-                            "deduplicated": False,
-                            "chunk_id": item["chunk_id"],
-                            "source_id": item["source_id"],
-                            "sha256": item["actual_sha"],
-                            "transcription_status": "failed",
-                            "status": 400,
-                            "error": str(exc),
-                        }
+                        results[item["idx"]] = self._chunk_failed_result(
+                            item["chunk_id"], exc, source_id=item["source_id"], sha256=item["actual_sha"],
+                        )
 
         return {"results": [r for r in results if r is not None]}
 
@@ -2194,7 +2132,8 @@ class AudioPipeline:
             return _mark_window_failure(str(exc), retryable=False)
 
         elapsed = time.perf_counter() - t0
-        segments = resp.get("segments") or []
+        from timeline_events import clean_ingested_segments
+        segments = clean_ingested_segments(resp.get("segments") or [])
         speaker_embeddings = resp.get("speaker_embeddings") or []
 
         # Map each concatenated window offset back to exact wall-clock timestamps & owning chunk_id
@@ -2429,7 +2368,10 @@ class AudioPipeline:
                     }
 
                 kept_spans = [sp for sp in existing_spans if not _belongs_to_this_window(sp)]
-                merged_spans = sorted(kept_spans + new_spans, key=lambda s: float(s.get("recorded_at") or 0.0))
+                merged_spans = sorted(
+                    kept_spans + new_spans,
+                    key=lambda s: (float(s.get("recorded_at") or 0.0), str(s.get("id") or "").lower()),
+                )
 
                 # Recompute pending ranges from remaining non-done chunks in this source
                 rem_rows = self.db.execute(
@@ -2687,7 +2629,11 @@ class AudioPipeline:
         try:
             settings = self.read_settings()
             hotwords = self.voiceprints.build_hotwords(settings.get("custom_hotwords") or [])
-            return speech_bridge.dictate(str(tmp_path), hotwords=hotwords)
+            return speech_bridge.dictate(
+                str(tmp_path),
+                hotwords=hotwords,
+                language_hint=settings.get("language_hint"),
+            )
         finally:
             try:
                 tmp_path.unlink()

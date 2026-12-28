@@ -4,7 +4,18 @@ import MoMoAgentClient
 import MoMoContracts
 
 struct DesktopMemory: View {
-    private static let learnedPreferencesSelectionID = "__learned_preferences__"
+    fileprivate static let learnedPreferencesSelectionID = "__learned_preferences__"
+
+    private struct ChipSelection: Equatable {
+        let categoryID: String
+        let chipID: String
+    }
+
+    private enum StageRoute: Equatable {
+        case overview
+        case category(String)
+        case graph
+    }
 
     @Bindable var model: DesktopModel
     @Binding var notebookTarget: String?
@@ -13,25 +24,35 @@ struct DesktopMemory: View {
     @Binding var inspectorWidth: CGFloat
     @State private var selectedMemoryID: String? = ProcessInfo.processInfo.environment["MOMO_UI_PREVIEW"] == "1"
         ? ProcessInfo.processInfo.environment["MOMO_PREVIEW_MEMORY_ID"] : nil
-    @State private var revealInExplorerID: String? = nil
+    @State private var stageRoute: StageRoute = ProcessInfo.processInfo.environment["MOMO_UI_PREVIEW"] == "1"
+        && ProcessInfo.processInfo.environment["MOMO_PREVIEW_MEMORY_MODE"] == "graph"
+        ? .graph : .overview
+    @State private var graphReturnCategoryID: String? = nil
+    @State private var graphWalk = MemoryGraphWalkState(scope: .threads, window: .sevenDays)
+    @State private var selectedChip: ChipSelection? = nil
     @State private var readerBackStack: [String] = []
     @State private var readerForwardStack: [String] = []
     @State private var inspecting: ContextMemory?
     @State private var deletingMemory: ContextMemory?
     @State private var expandedFolderIDs: Set<String>? = nil
-    @State private var searching = false
     @State private var searchQuery = ""
     @State private var readingSource: ContextSource?
     @State private var learnedPreferencesActiveCount: Int? = nil
+    @FocusState private var searchFieldFocused: Bool
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reducedMotion
 
     private var vault: MemoryVaultSnapshot {
         model.vaultSnapshot
     }
 
+    private var trimmedQuery: String {
+        searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     private var filteredTree: MemoryVaultTree {
-        vault.filteredTree(matching: searchQuery)
+        vault.filteredTree(matching: trimmedQuery)
     }
 
     private func showsSingleFlatCoreOnly(_ tree: MemoryVaultTree) -> Bool {
@@ -41,12 +62,21 @@ struct DesktopMemory: View {
             && tree.rootFolders[0].subfolders.isEmpty
     }
 
-    private func resolvedSelectedMemory(wide: Bool, tree: MemoryVaultTree) -> ContextMemory? {
+    private func resolvedSelectedMemory(tree: MemoryVaultTree) -> ContextMemory? {
         if let selectedMemoryID, let direct = vault.byID[selectedMemoryID] {
             return direct
         }
-        guard wide else { return nil }
         return tree.flatOrderedItems.first
+    }
+
+    private var showsOverviewSections: Bool {
+        trimmedQuery.isEmpty && !vault.overview.categories.isEmpty
+    }
+
+    private func showsDirectoryExpandToggle(_ tree: MemoryVaultTree) -> Bool {
+        !showsSingleFlatCoreOnly(tree)
+            && !vault.tree.allFolderIDs.isEmpty
+            && trimmedQuery.isEmpty
     }
 
     private var allFoldersExpanded: Bool {
@@ -55,15 +85,17 @@ struct DesktopMemory: View {
     }
 
     private func toggleAllFolders() {
-        if allFoldersExpanded {
-            expandedFolderIDs = []
-        } else {
-            expandedFolderIDs = vault.tree.allFolderIDs
+        withAnimation(reducedMotion ? nil : MemoryMotion.folderSpring) {
+            if allFoldersExpanded {
+                expandedFolderIDs = []
+            } else {
+                expandedFolderIDs = vault.tree.allFolderIDs
+            }
         }
     }
 
     private func isFolderExpanded(_ folderID: String) -> Bool {
-        if !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if !trimmedQuery.isEmpty {
             return true
         }
         let current = expandedFolderIDs ?? vault.tree.defaultExpandedFolderIDs
@@ -77,7 +109,16 @@ struct DesktopMemory: View {
         } else {
             current.insert(folderID)
         }
-        expandedFolderIDs = current
+        withAnimation(reducedMotion ? nil : MemoryMotion.folderSpring) {
+            expandedFolderIDs = current
+        }
+    }
+
+    private func toggleChipSelection(categoryID: String, chipID: String) {
+        let candidate = ChipSelection(categoryID: categoryID, chipID: chipID)
+        withAnimation(reducedMotion ? nil : MemoryMotion.expandSpring) {
+            selectedChip = selectedChip == candidate ? nil : candidate
+        }
     }
 
     private func expandAncestorsIfNeeded(for memory: ContextMemory) {
@@ -100,22 +141,66 @@ struct DesktopMemory: View {
         }
     }
 
-    private func navigateToNote(_ targetID: String, currentID: String?) {
-        guard targetID != currentID else { return }
-        if let currentID {
-            readerBackStack.append(currentID)
-        }
+    private func openNoteInInspector(_ targetID: String) {
+        readerBackStack.removeAll()
         readerForwardStack.removeAll()
         if let target = vault.byID[targetID] {
             expandAncestorsIfNeeded(for: target)
         }
         selectedMemoryID = targetID
-        revealInExplorerID = targetID
+        withAnimation(reducedMotion ? nil : DesktopRightInspectorContainer<EmptyView>.toggleAnimation) {
+            detailOpen = true
+        }
+    }
+
+    private func openLearnedPreferencesInInspector() {
+        readerBackStack.removeAll()
+        readerForwardStack.removeAll()
+        selectedMemoryID = Self.learnedPreferencesSelectionID
+        withAnimation(reducedMotion ? nil : DesktopRightInspectorContainer<EmptyView>.toggleAnimation) {
+            detailOpen = true
+        }
+    }
+
+    private func navigateToNote(_ targetID: String, currentID: String?) {
+        if targetID != currentID {
+            if let currentID, currentID != Self.learnedPreferencesSelectionID {
+                readerBackStack.append(currentID)
+            }
+            readerForwardStack.removeAll()
+            if let target = vault.byID[targetID] {
+                expandAncestorsIfNeeded(for: target)
+            }
+            selectedMemoryID = targetID
+        }
+        withAnimation(reducedMotion ? nil : DesktopRightInspectorContainer<EmptyView>.toggleAnimation) {
+            detailOpen = true
+        }
+    }
+
+    private func openGraph(scope: MemoryGraphScope, returnCategoryID: String?) {
+        graphReturnCategoryID = returnCategoryID
+        var nextWalk = MemoryGraphWalkState(scope: scope, window: graphWalk.window)
+        if let snap = model.memoryGraph {
+            nextWalk.align(with: snap)
+        }
+        graphWalk = nextWalk
+        withAnimation(reducedMotion ? nil : MemoryMotion.subtleFade) {
+            stageRoute = .graph
+        }
+    }
+
+    private func closeGraph() {
+        let target: StageRoute = graphReturnCategoryID.map(StageRoute.category) ?? .overview
+        graphReturnCategoryID = nil
+        withAnimation(reducedMotion ? nil : MemoryMotion.subtleFade) {
+            stageRoute = target
+        }
     }
 
     static func dispatchInstruction(_ fullPrompt: String, model: DesktopModel) async throws {
         guard let store = model.taskStore else {
-            throw NSError(domain: "MoMoMemory", code: 1, userInfo: [NSLocalizedDescriptionKey: "MoMo 尚未连接，暂时无法发送修改指令"])
+            throw NSError(domain: "MoMoMemory", code: 1, userInfo: [NSLocalizedDescriptionKey: String(localized: "MoMo 尚未连接，暂时无法发送修改指令")])
         }
         try store.enqueueIndependentMessage(fullPrompt)
         Task {
@@ -125,120 +210,28 @@ struct DesktopMemory: View {
 
     private var showsLearnedPreferencesEntry: Bool {
         guard model.taskStore != nil else { return false }
-        let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        return query.isEmpty || String(localized: "学到的偏好", bundle: AppLanguage.resourceBundle).localizedStandardContains(query)
-    }
-
-    fileprivate func buildFlatEntries(tree: MemoryVaultTree, activeID: String?) -> [VaultSidebarEntry] {
-        let metaByID = vault.rowMetaByID
-        var entries: [VaultSidebarEntry] = []
-        entries.reserveCapacity(vault.activeMemories.count + tree.allFolderIDs.count + 2)
-
-        for memory in tree.rootItems {
-            let meta = metaByID[memory.id]
-            entries.append(.note(
-                memory: memory,
-                title: meta?.title ?? memory.id,
-                symbol: meta?.symbol ?? "doc.text",
-                shortJournalDate: meta?.shortJournalDate,
-                isSelected: activeID == memory.id,
-                depth: 0
-            ))
-        }
-
-        let flatCoreOnly = showsSingleFlatCoreOnly(tree)
-        let includeLearned = showsLearnedPreferencesEntry
-        var emittedLearned = false
-
-        func emitFolder(_ node: MemoryVaultFolderNode, showHeader: Bool) {
-            let isCore = node.id == "core"
-            let expanded = !showHeader || isFolderExpanded(node.id)
-            if showHeader {
-                entries.append(.folder(
-                    sectionID: node.id,
-                    title: node.name,
-                    accentKind: node.accentKind,
-                    depth: node.depth,
-                    itemCount: node.totalItemCount + (isCore && includeLearned ? 1 : 0),
-                    isExpanded: expanded
-                ))
-            }
-            guard expanded else {
-                if isCore && includeLearned { emittedLearned = true }
-                return
-            }
-
-            let childDepth = showHeader ? (node.depth + 1) : 0
-            if isCore && includeLearned {
-                emittedLearned = true
-                entries.append(.learnedPreferences(
-                    title: String(localized: "学到的偏好", bundle: AppLanguage.resourceBundle),
-                    activeCount: learnedPreferencesActiveCount,
-                    isSelected: activeID == Self.learnedPreferencesSelectionID,
-                    depth: childDepth
-                ))
-            }
-            for sub in node.subfolders {
-                emitFolder(sub, showHeader: true)
-            }
-            for memory in node.directItems {
-                let meta = metaByID[memory.id]
-                entries.append(.note(
-                    memory: memory,
-                    title: meta?.title ?? memory.id,
-                    symbol: meta?.symbol ?? "doc.text",
-                    shortJournalDate: meta?.shortJournalDate,
-                    isSelected: activeID == memory.id,
-                    depth: childDepth
-                ))
-            }
-        }
-
-        for root in tree.rootFolders {
-            emitFolder(root, showHeader: !flatCoreOnly)
-        }
-        if includeLearned && !emittedLearned {
-            let expanded = isFolderExpanded("core")
-            entries.append(.folder(
-                sectionID: "core",
-                title: String(localized: "核心记忆", bundle: AppLanguage.resourceBundle),
-                accentKind: "core",
-                depth: 0,
-                itemCount: 1,
-                isExpanded: expanded
-            ))
-            if expanded {
-                entries.append(.learnedPreferences(
-                    title: String(localized: "学到的偏好", bundle: AppLanguage.resourceBundle),
-                    activeCount: learnedPreferencesActiveCount,
-                    isSelected: activeID == Self.learnedPreferencesSelectionID,
-                    depth: 1
-                ))
-            }
-        }
-        return entries
+        return trimmedQuery.isEmpty
+            || String(localized: "学到的偏好", bundle: AppLanguage.resourceBundle).localizedStandardContains(trimmedQuery)
     }
 
     var body: some View {
         let colors = MemoryNotebookPalette(scheme: scheme)
+        let v2 = MemoryV2Palette(scheme: scheme)
         let tree = filteredTree
         let showingLearnedPreferences = selectedMemoryID == Self.learnedPreferencesSelectionID
-        let active = showingLearnedPreferences ? nil : resolvedSelectedMemory(wide: true, tree: tree)
-        let sidebarActiveID: String? = detailOpen
+        let active = showingLearnedPreferences ? nil : resolvedSelectedMemory(tree: tree)
+        let inspectorActiveID: String? = detailOpen
             ? (showingLearnedPreferences ? Self.learnedPreferencesSelectionID : active?.id)
             : nil
 
         HStack(spacing: 0) {
-            vaultExplorerSidebar(tree: tree, activeID: sidebarActiveID)
+            mainStagePane(tree: tree, activeID: inspectorActiveID, colors: colors, v2: v2)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(MoMoPalette.pane)
 
             DesktopRightInspectorContainer(isOpen: $detailOpen, width: $inspectorWidth) {
                 documentWorkspacePane(
                     active: active,
                     showingLearnedPreferences: showingLearnedPreferences,
-                    tree: tree,
-                    wide: true,
                     colors: colors,
                     onClose: {
                         withAnimation(reducedMotion ? nil : DesktopRightInspectorContainer<EmptyView>.toggleAnimation) {
@@ -248,10 +241,52 @@ struct DesktopMemory: View {
                 )
             }
         }
-        .background(MoMoPalette.pane)
+        .background(v2.canvas)
         .task(id: isActive) {
             guard isActive else { return }
             await model.loadContextIfStale(maxAge: 8)
+            await model.refreshOverviewForCurrentDayIfNeeded()
+        }
+        .task(id: "\(isActive)|\(stageRoute == .graph)|\(model.activeWorkspaceID?.uuidString ?? "none")") {
+            guard isActive, stageRoute == .graph else { return }
+            if let snap = model.memoryGraph {
+                graphWalk.align(with: snap)
+            }
+            if model.memoryGraph == nil || (model.memoryGraph?.version ?? 0) < 2 {
+                await model.refreshMemoryGraph(force: false)
+            }
+        }
+        .onChange(of: model.memoryGraph) { _, updated in
+            guard let updated else { return }
+            withAnimation(reducedMotion ? nil : .spring(duration: 0.36, bounce: 0.06)) {
+                graphWalk.align(with: updated)
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in
+            Task { await model.refreshOverviewForCurrentDayIfNeeded() }
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            if newPhase == .active && isActive {
+                Task { await model.refreshOverviewForCurrentDayIfNeeded() }
+            }
+        }
+        .onChange(of: vault.tree) { _, updatedTree in
+            if case let .category(catID) = stageRoute,
+               !updatedTree.rootFolders.contains(where: { $0.id.caseInsensitiveCompare(catID) == .orderedSame }) {
+                stageRoute = .overview
+            }
+            if let returnCatID = graphReturnCategoryID,
+               !updatedTree.rootFolders.contains(where: { $0.id.caseInsensitiveCompare(returnCatID) == .orderedSame }) {
+                graphReturnCategoryID = nil
+            }
+        }
+        .onChange(of: vault.overview) { _, updatedOverview in
+            if let selectedChip,
+               !updatedOverview.categories.contains(where: {
+                   $0.id == selectedChip.categoryID && $0.chips.contains(where: { $0.id == selectedChip.chipID })
+               }) {
+                self.selectedChip = nil
+            }
         }
         .task(id: "\(isActive)|\(model.taskStore.map { ObjectIdentifier($0).debugDescription } ?? "none")|\(model.learnedPreferencesRefreshToken)") {
             guard isActive, let store = model.taskStore else { return }
@@ -307,8 +342,59 @@ struct DesktopMemory: View {
         }
     }
 
-    private var explorerToolbar: some View {
-        HStack(spacing: 4) {
+    // MARK: - Main Stage Router (Overview / Category Detail / Orbit Graph)
+
+    @ViewBuilder
+    private func mainStagePane(
+        tree: MemoryVaultTree,
+        activeID: String?,
+        colors: MemoryNotebookPalette,
+        v2: MemoryV2Palette
+    ) -> some View {
+        switch stageRoute {
+        case .overview:
+            overviewStage(tree: tree, activeID: activeID, colors: colors, v2: v2)
+
+        case let .category(categoryID):
+            MacMemoryCategoryDetailStage(
+                categoryID: categoryID,
+                vault: vault,
+                activeID: activeID,
+                hasTaskStore: model.taskStore != nil,
+                learnedPreferencesActiveCount: learnedPreferencesActiveCount,
+                colors: colors,
+                v2: v2,
+                onBack: {
+                    withAnimation(reducedMotion ? nil : MemoryMotion.subtleFade) {
+                        stageRoute = .overview
+                    }
+                },
+                onOpenGraph: { scope in
+                    openGraph(scope: scope, returnCategoryID: categoryID)
+                },
+                onActivateNote: { memory in
+                    openNoteInInspector(memory.id)
+                },
+                onActivateLearnedPreferences: {
+                    openLearnedPreferencesInInspector()
+                },
+                onOpenPopup: { memory in
+                    inspecting = memory
+                },
+                onDelete: { memory in
+                    deletingMemory = memory
+                }
+            )
+
+        case .graph:
+            graphStage()
+        }
+    }
+
+    // MARK: - Overview + Directory Stage (Aligned with iOS RemoteMemoryView v2)
+
+    private var overviewToolbar: some View {
+        HStack(spacing: 8) {
             HStack(spacing: 7) {
                 Text("记忆")
                     .font(.system(size: 15, weight: .medium))
@@ -316,8 +402,8 @@ struct DesktopMemory: View {
                     .foregroundStyle(MoMoPalette.ink)
                     .accessibilityAddTraits(.isHeader)
 
-                if !vault.activeMemories.isEmpty {
-                    Text("\(vault.activeMemories.count)")
+                if !vault.flatVisibleItems.isEmpty {
+                    Text("\(vault.flatVisibleItems.count)")
                         .font(.system(size: 11.5, weight: .regular))
                         .monospacedDigit()
                         .foregroundStyle(MoMoPalette.muted)
@@ -327,37 +413,30 @@ struct DesktopMemory: View {
                 }
             }
 
-            Spacer(minLength: 4)
+            Spacer(minLength: 8)
 
-            VaultIconButton(
-                symbol: searching ? "xmark" : "magnifyingglass",
-                isActive: searching,
-                help: searching ? String(localized: "关闭搜索") : String(localized: "搜索笔记"),
-                accessibilityLabel: searching ? String(localized: "关闭搜索") : String(localized: "搜索记忆")
+            MacGraphEntryPillButton(
+                title: String(localized: "记忆图谱"),
+                accessibilityID: "remote.memoryGraphButton"
             ) {
-                searching.toggle()
-                if !searching { searchQuery = "" }
-            }
-
-            if !vault.tree.allFolderIDs.isEmpty && !showsSingleFlatCoreOnly(vault.tree) {
-                VaultIconButton(
-                    symbol: allFoldersExpanded ? "rectangle.compress.vertical" : "rectangle.expand.vertical",
-                    isActive: false,
-                    help: allFoldersExpanded ? String(localized: "全部折叠") : String(localized: "全部展开"),
-                    accessibilityLabel: allFoldersExpanded ? String(localized: "全部折叠") : String(localized: "全部展开")
-                ) {
-                    toggleAllFolders()
-                }
+                openGraph(scope: .threads, returnCategoryID: nil)
             }
         }
     }
 
-    private func vaultExplorerSidebar(tree: MemoryVaultTree, activeID: String?) -> some View {
-        VStack(spacing: 0) {
+    private func overviewStage(
+        tree: MemoryVaultTree,
+        activeID: String?,
+        colors: MemoryNotebookPalette,
+        v2: MemoryV2Palette
+    ) -> some View {
+        let flatCoreOnly = showsSingleFlatCoreOnly(tree)
+
+        return VStack(spacing: 0) {
             ZStack {
                 DesktopWindowDragRegion()
-                explorerToolbar
-                    .padding(.horizontal, 14)
+                overviewToolbar
+                    .padding(.horizontal, 16)
             }
             .frame(height: 44)
             .overlay(alignment: .bottom) {
@@ -367,108 +446,301 @@ struct DesktopMemory: View {
                     .allowsHitTesting(false)
             }
 
-            if searching {
-                HStack(spacing: 7) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(MoMoPalette.muted)
-                    TextField("搜索笔记、项目、人物…", text: $searchQuery)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 12.5))
-                    if !searchQuery.isEmpty {
-                        Button {
-                            searchQuery = ""
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(MoMoPalette.muted)
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: tree.isEmpty ? 16 : 12) {
+                    if !vault.tree.isEmpty || !searchQuery.isEmpty {
+                        MemorySearchBarView(
+                            query: $searchQuery,
+                            isFocused: $searchFieldFocused,
+                            colors: colors,
+                            v2: v2,
+                            showsCancelButton: false
+                        )
+                    }
+
+                    if let error = model.memoryError {
+                        HStack(spacing: 8) {
+                            Text(error)
+                                .phoneText(.caption)
+                                .foregroundStyle(MoMoPalette.failure)
+                                .lineLimit(2)
+                            Spacer()
+                            Button("重试") {
+                                Task { await model.loadContext() }
+                            }
+                            .font(.caption)
                         }
-                        .buttonStyle(.plain)
+                        .padding(.horizontal, 4)
+                    }
+
+                    if model.contextLoading && vault.tree.isEmpty && !showsLearnedPreferencesEntry {
+                        ProgressView("正在读取记忆")
+                            .padding(.top, 48)
+                            .frame(maxWidth: .infinity, alignment: .center)
+                    } else if tree.isEmpty {
+                        if showsLearnedPreferencesEntry {
+                            MacLearnedPreferencesRow(
+                                activeCount: learnedPreferencesActiveCount,
+                                isSelected: activeID == Self.learnedPreferencesSelectionID,
+                                colors: colors,
+                                onActivate: openLearnedPreferencesInInspector
+                            )
+                            .memoryV2Sheet(cornerRadius: 20, palette: v2)
+                        }
+                        ContentUnavailableView {
+                            Label(
+                                vault.tree.isEmpty ? String(localized: "还没有记忆") : String(localized: "没有匹配的笔记"),
+                                systemImage: vault.tree.isEmpty ? "brain" : "magnifyingglass"
+                            )
+                        } description: {
+                            Text(
+                                vault.tree.isEmpty
+                                    ? String(localized: "日常对话与录音沉淀后，MoMo 会在后台自动整理与归档。")
+                                    : String(localized: "试试其他关键词。")
+                            )
+                        }
+                        .padding(.top, 24)
+                        .accessibilityIdentifier("remote.memoryEmpty")
+                    } else {
+                        if showsOverviewSections {
+                            VStack(alignment: .leading, spacing: 11) {
+                                ForEach(vault.overview.categories) { card in
+                                    let activeChip: MemoryOverviewSnapshot.CategoryCard.Chip? = {
+                                        guard let selectedChip, selectedChip.categoryID == card.id else { return nil }
+                                        return card.chips.first(where: { $0.id == selectedChip.chipID })
+                                    }()
+                                    MemoryOverviewCategoryCard(
+                                        card: card,
+                                        activeChip: activeChip,
+                                        colors: colors,
+                                        v2: v2,
+                                        onOpenCategory: {
+                                            withAnimation(reducedMotion ? nil : MemoryMotion.subtleFade) {
+                                                stageRoute = .category(card.id)
+                                            }
+                                        },
+                                        onSelectChip: { chipID in
+                                            toggleChipSelection(categoryID: card.id, chipID: chipID)
+                                        }
+                                    ) { chip, tone in
+                                        Button {
+                                            openNoteInInspector(chip.id)
+                                        } label: {
+                                            MemoryChipPreviewCardContent(
+                                                chip: chip,
+                                                tone: tone,
+                                                colors: colors,
+                                                v2: v2,
+                                                pathTitles: vault.pathTitles
+                                            )
+                                        }
+                                        .buttonStyle(MemoryTactileScaleButtonStyle(pressedScale: 0.985))
+                                        .accessibilityIdentifier("remote.memoryOverviewPreview.\(chip.id)")
+                                    }
+                                }
+                            }
+
+                            MemoryDirectorySectionHeader(
+                                showsExpandToggle: showsDirectoryExpandToggle(tree),
+                                allFoldersExpanded: allFoldersExpanded,
+                                showsTopSpacingForOverview: showsOverviewSections,
+                                colors: colors,
+                                v2: v2,
+                                onToggleAll: toggleAllFolders
+                            )
+                        } else if showsDirectoryExpandToggle(tree) {
+                            MemoryDirectorySectionHeader(
+                                showsExpandToggle: true,
+                                allFoldersExpanded: allFoldersExpanded,
+                                showsTopSpacingForOverview: false,
+                                colors: colors,
+                                v2: v2,
+                                onToggleAll: toggleAllFolders
+                            )
+                        }
+
+                        if !tree.rootItems.isEmpty {
+                            MemoryNotesSheetCard(
+                                notes: tree.rootItems,
+                                cornerRadius: 20,
+                                colors: colors,
+                                v2: v2
+                            ) { memory in
+                                MacMemoryDirectoryRow(
+                                    memory: memory,
+                                    query: trimmedQuery,
+                                    pathTitles: vault.pathTitles,
+                                    colors: colors,
+                                    isSelected: activeID == memory.id,
+                                    onActivate: { openNoteInInspector(memory.id) },
+                                    onOpenPopup: { inspecting = memory },
+                                    onDelete: { deletingMemory = memory }
+                                )
+                            }
+                        }
+
+                        let hasCoreFolder = tree.rootFolders.contains(where: { $0.id == "core" })
+                        if showsLearnedPreferencesEntry && !hasCoreFolder {
+                            MacLearnedPreferencesRow(
+                                activeCount: learnedPreferencesActiveCount,
+                                isSelected: activeID == Self.learnedPreferencesSelectionID,
+                                colors: colors,
+                                onActivate: openLearnedPreferencesInInspector
+                            )
+                            .padding(.vertical, 2)
+                            .memoryV2Sheet(cornerRadius: 20, palette: v2)
+                        }
+
+                        ForEach(tree.rootFolders) { rootFolder in
+                            let showHeader = !flatCoreOnly
+                            MemoryVaultRootFolderCard(
+                                rootFolder: rootFolder,
+                                showHeader: showHeader,
+                                isExpanded: !showHeader || isFolderExpanded(rootFolder.id),
+                                isFolderExpanded: isFolderExpanded,
+                                showLearnedRow: showsLearnedPreferencesEntry && rootFolder.id == "core",
+                                colors: colors,
+                                v2: v2,
+                                onToggleFolder: toggleFolder,
+                                learnedRow: {
+                                    MacLearnedPreferencesRow(
+                                        activeCount: learnedPreferencesActiveCount,
+                                        isSelected: activeID == Self.learnedPreferencesSelectionID,
+                                        colors: colors,
+                                        onActivate: openLearnedPreferencesInInspector
+                                    )
+                                },
+                                noteRow: { memory in
+                                    MacMemoryDirectoryRow(
+                                        memory: memory,
+                                        query: trimmedQuery,
+                                        pathTitles: vault.pathTitles,
+                                        colors: colors,
+                                        isSelected: activeID == memory.id,
+                                        onActivate: { openNoteInInspector(memory.id) },
+                                        onOpenPopup: { inspecting = memory },
+                                        onDelete: { deletingMemory = memory }
+                                    )
+                                }
+                            )
+                        }
+
+                        if model.memoryReviewStatus?.running == true {
+                            Text("正在整理…")
+                                .font(.caption2)
+                                .foregroundStyle(colors.secondaryInk)
+                                .padding(.horizontal, 6)
+                                .padding(.top, 2)
+                        }
                     }
                 }
-                .padding(.horizontal, 10)
-                .frame(height: 30)
-                .momoElevatedCard(cornerRadius: 999, isFocused: true, shadowStrength: 0.45)
-                .padding(.horizontal, 12)
-                .padding(.top, 8)
-                .padding(.bottom, 4)
+                .frame(maxWidth: 720, alignment: .leading)
+                .padding(.horizontal, 20)
+                .padding(.top, 12)
+                .padding(.bottom, 32)
+                .frame(maxWidth: .infinity, alignment: .center)
             }
-
-            if let error = model.memoryError {
-                HStack(spacing: 8) {
-                    Text(error)
-                        .phoneText(.caption)
-                        .foregroundStyle(MoMoPalette.failure)
-                        .lineLimit(2)
-                    Spacer()
-                    Button("重试") {
-                        Task { await model.loadContext() }
-                    }
-                    .font(.caption)
+            .momoScrollEdgeFade(top: 10, surface: v2.canvas)
+            .onExitCommand {
+                if !searchQuery.isEmpty {
+                    searchQuery = ""
+                } else {
+                    searchFieldFocused = false
                 }
-                .padding(.horizontal, 14)
-            }
-
-            if model.contextLoading && vault.activeMemories.isEmpty && !showsLearnedPreferencesEntry {
-                ProgressView("正在读取记忆")
-                    .padding(32)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-            } else if tree.isEmpty && !showsLearnedPreferencesEntry {
-                ContentUnavailableView(
-                    vault.activeMemories.isEmpty ? "还没有记忆" : "没有匹配的笔记",
-                    systemImage: vault.activeMemories.isEmpty ? "folder" : "magnifyingglass",
-                    description: Text(vault.activeMemories.isEmpty ? "日常对话与录音沉淀后，MoMo 会在后台自动整理与归档。" : "换个关键词试试。")
-                )
-                .padding(.top, 32)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-            } else {
-                let entries = buildFlatEntries(tree: tree, activeID: activeID)
-                MacVaultSidebarListView(
-                    entries: entries,
-                    revealMemoryID: revealInExplorerID,
-                    onConsumedReveal: {
-                        if revealInExplorerID != nil {
-                            revealInExplorerID = nil
-                        }
-                    },
-                    onToggleFolder: { sectionID in
-                        toggleFolder(sectionID)
-                    },
-                    onActivateNote: { memory in
-                        readerBackStack.removeAll()
-                        readerForwardStack.removeAll()
-                        selectedMemoryID = memory.id
-                        withAnimation(reducedMotion ? nil : DesktopRightInspectorContainer<EmptyView>.toggleAnimation) {
-                            detailOpen = true
-                        }
-                    },
-                    onActivateLearnedPreferences: {
-                        readerBackStack.removeAll()
-                        readerForwardStack.removeAll()
-                        selectedMemoryID = Self.learnedPreferencesSelectionID
-                        withAnimation(reducedMotion ? nil : DesktopRightInspectorContainer<EmptyView>.toggleAnimation) {
-                            detailOpen = true
-                        }
-                    },
-                    onOpenPopup: { item in
-                        inspecting = item
-                    },
-                    onDelete: { item in
-                        deletingMemory = item
-                    }
-                )
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
+        .background(v2.canvas)
         .frame(maxHeight: .infinity, alignment: .top)
+    }
+
+    // MARK: - Orbit Graph Stage (Aligned with iOS MemoryOrbitGraphView)
+
+    private func graphStage() -> some View {
+        let palette = OrbitGraphPalette(dark: scheme == .dark)
+
+        return VStack(spacing: 0) {
+            ZStack {
+                DesktopWindowDragRegion()
+                HStack(spacing: 10) {
+                    Button(action: closeGraph) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "chevron.left")
+                                .font(.system(size: 11.5, weight: .semibold))
+                            Text("返回")
+                                .font(.system(size: 12.5, weight: .medium))
+                        }
+                        .foregroundStyle(palette.label2)
+                        .padding(.horizontal, 10)
+                        .frame(height: 28)
+                        .background(palette.fill, in: Capsule())
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(MemoryTactileScaleButtonStyle(pressedScale: 0.95))
+                    .accessibilityLabel(String(localized: "返回"))
+                    .accessibilityIdentifier("memoryGraph.backButton")
+
+                    Spacer(minLength: 8)
+
+                    MemoryOrbitWindowMenu(
+                        walk: $graphWalk,
+                        snapshot: model.memoryGraph,
+                        palette: palette,
+                        compact: true,
+                        onRefresh: {
+                            Task { await model.refreshMemoryGraph(force: true) }
+                        }
+                    )
+                }
+                .padding(.horizontal, 16)
+
+                MemoryOrbitScopePicker(
+                    walk: $graphWalk,
+                    snapshot: model.memoryGraph,
+                    palette: palette,
+                    compact: true
+                )
+            }
+            .frame(height: 44)
+            .overlay(alignment: .bottom) {
+                Rectangle()
+                    .fill(MoMoPalette.borderSubtle)
+                    .frame(height: 0.5)
+                    .allowsHitTesting(false)
+            }
+
+            MemoryOrbitGraphSurface(
+                snapshot: model.memoryGraph,
+                memories: vault.activeMemories,
+                isRefreshing: model.isRefreshingMemoryGraph,
+                failure: model.memoryGraphFailure,
+                unsupported: false,
+                walk: $graphWalk,
+                showsTopBar: false,
+                onRefresh: {
+                    Task { await model.refreshMemoryGraph(force: true) }
+                },
+                onOpenNote: { targetID in
+                    openNoteInInspector(targetID)
+                }
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .background(palette.bg)
+        .onExitCommand {
+            if graphWalk.inspectedEdgeTargetID != nil {
+                withAnimation(reducedMotion ? nil : .spring(duration: 0.28, bounce: 0.06)) {
+                    graphWalk.clearEdgeInspection()
+                }
+            } else {
+                closeGraph()
+            }
+        }
     }
 
     @ViewBuilder
     private func documentWorkspacePane(
         active: ContextMemory?,
         showingLearnedPreferences: Bool,
-        tree: MemoryVaultTree,
-        wide: Bool,
         colors: MemoryNotebookPalette,
         onClose: (() -> Void)? = nil
     ) -> some View {
@@ -488,14 +760,16 @@ struct DesktopMemory: View {
                             .foregroundStyle(MoMoPalette.ink)
                         Spacer(minLength: 8)
                         if let onClose {
-                            VaultIconButton(
-                                symbol: "xmark",
-                                isActive: false,
-                                help: String(localized: "关闭", bundle: AppLanguage.resourceBundle),
-                                accessibilityLabel: String(localized: "关闭", bundle: AppLanguage.resourceBundle)
-                            ) {
-                                onClose()
+                            Button(action: onClose) {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(colors.secondaryInk)
+                                    .frame(width: 26, height: 26)
+                                    .contentShape(Rectangle())
                             }
+                            .buttonStyle(.plain)
+                            .help(String(localized: "关闭", bundle: AppLanguage.resourceBundle))
+                            .accessibilityLabel(String(localized: "关闭", bundle: AppLanguage.resourceBundle))
                         }
                     }
                     .padding(.horizontal, 18)
@@ -520,23 +794,16 @@ struct DesktopMemory: View {
             let incoming = vault.backlinksByTargetID[memory.id] ?? []
             let sourceMap = model.transcriptSnapshot.sourceByIDRevision
 
-            let backAction: (() -> Void)? = {
-                if let prevID = readerBackStack.last {
-                    return {
-                        _ = readerBackStack.popLast()
-                        readerForwardStack.append(memory.id)
-                        if let prev = vault.byID[prevID] {
-                            expandAncestorsIfNeeded(for: prev)
-                        }
-                        selectedMemoryID = prevID
-                        revealInExplorerID = prevID
+            let backAction: (() -> Void)? = readerBackStack.last.map { prevID in
+                {
+                    _ = readerBackStack.popLast()
+                    readerForwardStack.append(memory.id)
+                    if let prev = vault.byID[prevID] {
+                        expandAncestorsIfNeeded(for: prev)
                     }
+                    selectedMemoryID = prevID
                 }
-                if !wide {
-                    return { selectedMemoryID = nil }
-                }
-                return nil
-            }()
+            }
             let forwardAction: (() -> Void)? = (!readerBackStack.isEmpty || !readerForwardStack.isEmpty) ? {
                 guard let nextID = readerForwardStack.popLast() else { return }
                 readerBackStack.append(memory.id)
@@ -544,9 +811,8 @@ struct DesktopMemory: View {
                     expandAncestorsIfNeeded(for: next)
                 }
                 selectedMemoryID = nextID
-                revealInExplorerID = nextID
             } : nil
-            let backText: String? = readerBackStack.isEmpty ? (!wide ? String(localized: "目录") : nil) : String(localized: "后退")
+            let backText: String? = readerBackStack.isEmpty ? nil : String(localized: "后退")
 
             VStack(spacing: 0) {
                 DesktopNoteTopBar(
@@ -612,6 +878,285 @@ struct DesktopMemory: View {
     }
 }
 
+// MARK: - Mac Memory Subviews (Leaf Hover Isolation & Category Detail)
+
+private struct MacGraphEntryPillButton: View {
+    let title: String
+    let accessibilityID: String
+    let action: () -> Void
+    @State private var hovered = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Image(systemName: "point.3.connected.trianglepath.dotted")
+                    .font(.system(size: 11.5, weight: .medium))
+                Text(title)
+                    .font(.system(size: 12, weight: .medium))
+            }
+            .foregroundStyle(hovered ? MoMoPalette.ink : MoMoPalette.muted)
+            .padding(.horizontal, 10)
+            .frame(height: 27)
+            .background(
+                hovered ? MoMoPalette.activeFill : MoMoPalette.ink.opacity(0.055),
+                in: Capsule()
+            )
+            .contentShape(Capsule())
+        }
+        .buttonStyle(MemoryTactileScaleButtonStyle(pressedScale: 0.95))
+        .onHover { hovered = $0 }
+        .help(title)
+        .accessibilityLabel(title)
+        .accessibilityIdentifier(accessibilityID)
+    }
+}
+
+private struct MacMemoryDirectoryRow: View {
+    let memory: ContextMemory
+    let query: String
+    let pathTitles: [String: String]
+    let colors: MemoryNotebookPalette
+    let isSelected: Bool
+    let onActivate: () -> Void
+    let onOpenPopup: () -> Void
+    let onDelete: () -> Void
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: onActivate) {
+            MemoryDirectoryNoteRowContent(
+                memory: memory,
+                query: query,
+                pathTitles: pathTitles,
+                colors: colors,
+                isSelected: isSelected,
+                isHovered: isHovered
+            )
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+        .accessibilityIdentifier("remote.memoryRow." + memory.id)
+        .contextMenu {
+            Button("复制 Markdown", systemImage: "doc.on.doc") {
+                MemoryCardDigest.copyToPasteboard(memory.text)
+            }
+            Button("在独立窗口预览", systemImage: "macwindow") {
+                onOpenPopup()
+            }
+            Divider()
+            Button(memory.kind == "person" ? String(localized: "删除该人物") : String(localized: "忘记这条记忆"), role: .destructive) {
+                onDelete()
+            }
+        }
+    }
+}
+
+private struct MacLearnedPreferencesRow: View {
+    let activeCount: Int?
+    let isSelected: Bool
+    let colors: MemoryNotebookPalette
+    let onActivate: () -> Void
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: onActivate) {
+            MemoryLearnedPreferencesRowContent(
+                activeCount: activeCount,
+                colors: colors,
+                isSelected: isSelected,
+                isHovered: isHovered
+            )
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+        .accessibilityIdentifier("remote.memoryRow.learnedPreferences")
+    }
+}
+
+private struct MacMemoryCategoryDetailStage: View {
+    let categoryID: String
+    let vault: MemoryVaultSnapshot
+    let activeID: String?
+    let hasTaskStore: Bool
+    let learnedPreferencesActiveCount: Int?
+    let colors: MemoryNotebookPalette
+    let v2: MemoryV2Palette
+    let onBack: () -> Void
+    let onOpenGraph: (MemoryGraphScope) -> Void
+    let onActivateNote: (ContextMemory) -> Void
+    let onActivateLearnedPreferences: () -> Void
+    let onOpenPopup: (ContextMemory) -> Void
+    let onDelete: (ContextMemory) -> Void
+
+    @State private var searchQuery = ""
+    @FocusState private var searchFocused: Bool
+    @Environment(\.colorScheme) private var scheme
+
+    private var trimmedQuery: String {
+        searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var sourceFolder: MemoryVaultFolderNode? {
+        vault.tree.rootFolders.first {
+            $0.id.caseInsensitiveCompare(categoryID) == .orderedSame
+        }
+    }
+
+    private var displayedFolder: MemoryVaultFolderNode? {
+        guard let sourceFolder else { return nil }
+        guard !trimmedQuery.isEmpty else { return sourceFolder }
+        return MemoryPresentationHelper.filterFolder(sourceFolder, matching: trimmedQuery)
+    }
+
+    var body: some View {
+        let kind = MemoryOverviewSnapshot.categoryKind(forRootSegment: categoryID)
+        let tone = MemoryCategoryVisualTone.tone(for: kind).tokens(dark: scheme == .dark)
+        let title = MemoryPresentationHelper.categoryDisplayTitle(for: kind, rawFolderSegment: sourceFolder?.name ?? categoryID)
+        let symbol = MemoryPresentationHelper.categorySymbol(for: kind)
+        let totalCount = sourceFolder?.totalItemCount ?? 0
+        let unit = MemoryPresentationHelper.categoryDisplayUnit(for: kind, count: totalCount)
+        let showsGraphButton = kind == .people || kind == .projects || kind == .life || kind == .topics || kind == .custom
+
+        VStack(spacing: 0) {
+            ZStack {
+                DesktopWindowDragRegion()
+                HStack(spacing: 8) {
+                    Button(action: onBack) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "chevron.left")
+                                .font(.system(size: 11.5, weight: .semibold))
+                            Text("记忆")
+                                .font(.system(size: 12.5, weight: .medium))
+                        }
+                        .foregroundStyle(colors.secondaryInk)
+                        .padding(.horizontal, 10)
+                        .frame(height: 28)
+                        .background(v2.subbarSurface, in: Capsule())
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(MemoryTactileScaleButtonStyle(pressedScale: 0.95))
+                    .accessibilityLabel(String(localized: "返回"))
+
+                    HStack(spacing: 6) {
+                        Image(systemName: symbol)
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(tone.accentInk.swiftUIColor)
+                            .accessibilityHidden(true)
+                        Text(title)
+                            .font(.system(size: 14.5, weight: .semibold))
+                            .foregroundStyle(colors.ink)
+                            .lineLimit(1)
+                        if totalCount > 0 {
+                            Text("\(totalCount) \(unit)")
+                                .font(.system(size: 11.5, weight: .regular))
+                                .monospacedDigit()
+                                .foregroundStyle(colors.secondaryInk)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(v2.subbarSurface, in: Capsule())
+                        }
+                    }
+
+                    Spacer(minLength: 8)
+
+                    if showsGraphButton {
+                        let scope: MemoryGraphScope = (kind == .people) ? .people : .threads
+                        MacGraphEntryPillButton(
+                            title: kind == .people ? String(localized: "人物图谱") : String(localized: "主线图谱"),
+                            accessibilityID: kind == .people
+                                ? "remote.memoryCategoryGraphButton.people"
+                                : "remote.memoryCategoryGraphButton.threads"
+                        ) {
+                            onOpenGraph(scope)
+                        }
+                    }
+                }
+                .padding(.horizontal, 16)
+            }
+            .frame(height: 44)
+            .overlay(alignment: .bottom) {
+                Rectangle()
+                    .fill(MoMoPalette.borderSubtle)
+                    .frame(height: 0.5)
+                    .allowsHitTesting(false)
+            }
+
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 14) {
+                    if totalCount > 6 || !searchQuery.isEmpty {
+                        MemorySearchBarView(
+                            query: $searchQuery,
+                            isFocused: $searchFocused,
+                            colors: colors,
+                            v2: v2,
+                            showsCancelButton: false
+                        )
+                    }
+
+                    let showLearnedHere = hasTaskStore
+                        && sourceFolder?.id == "core"
+                        && (trimmedQuery.isEmpty
+                            || String(localized: "学到的偏好", bundle: AppLanguage.resourceBundle).localizedStandardContains(trimmedQuery))
+
+                    if showLearnedHere {
+                        MacLearnedPreferencesRow(
+                            activeCount: learnedPreferencesActiveCount,
+                            isSelected: activeID == DesktopMemory.learnedPreferencesSelectionID,
+                            colors: colors,
+                            onActivate: onActivateLearnedPreferences
+                        )
+                        .memoryV2Sheet(cornerRadius: 18, palette: v2)
+                    }
+
+                    if let folder = displayedFolder {
+                        MemoryCategorySubfolderSections(
+                            folder: folder,
+                            kind: kind,
+                            tone: tone,
+                            colors: colors,
+                            v2: v2
+                        ) { memory in
+                            MacMemoryDirectoryRow(
+                                memory: memory,
+                                query: trimmedQuery,
+                                pathTitles: vault.pathTitles,
+                                colors: colors,
+                                isSelected: activeID == memory.id,
+                                onActivate: { onActivateNote(memory) },
+                                onOpenPopup: { onOpenPopup(memory) },
+                                onDelete: { onDelete(memory) }
+                            )
+                        }
+                    } else if !showLearnedHere {
+                        ContentUnavailableView {
+                            Label(String(localized: "没有匹配的笔记"), systemImage: "magnifyingglass")
+                        } description: {
+                            Text("试试其他关键词。")
+                        }
+                        .padding(.top, 36)
+                    }
+                }
+                .frame(maxWidth: 720, alignment: .leading)
+                .padding(.horizontal, 20)
+                .padding(.top, 12)
+                .padding(.bottom, 32)
+                .frame(maxWidth: .infinity, alignment: .center)
+            }
+            .momoScrollEdgeFade(top: 10, surface: v2.canvas)
+        }
+        .background(v2.canvas)
+        .onExitCommand {
+            if !searchQuery.isEmpty {
+                searchQuery = ""
+            } else if searchFocused {
+                searchFocused = false
+            } else {
+                onBack()
+            }
+        }
+    }
+}
+
 // MARK: - Pinned Top Breadcrumb & Action Bar (Outside ScrollView)
 
 private struct DesktopNoteTopBar: View {
@@ -644,7 +1189,7 @@ private struct DesktopNoteTopBar: View {
                 try await handler(fullPrompt)
                 instructionDraft = ""
                 showingInstructionBar = false
-                instructionReceipt = "已交给 MoMo 修正记忆与说话人（可在对话页查看进度，完成后自动同步）"
+                instructionReceipt = String(localized: "已交给 MoMo 修正记忆与说话人（可在对话页查看进度，完成后自动同步）")
             } catch {
                 instructionError = error.localizedDescription
             }
@@ -871,599 +1416,12 @@ private struct DesktopNoteTopBar: View {
     }
 }
 
-// MARK: - Native AppKit 120fps Vault Sidebar List (NSTableView in NSScrollView)
-
-fileprivate enum VaultSidebarEntry: Identifiable, Equatable {
-    case folder(
-        sectionID: String,
-        title: String,
-        accentKind: String,
-        depth: Int,
-        itemCount: Int,
-        isExpanded: Bool
-    )
-    case note(
-        memory: ContextMemory,
-        title: String,
-        symbol: String,
-        shortJournalDate: String?,
-        isSelected: Bool,
-        depth: Int
-    )
-    case learnedPreferences(
-        title: String,
-        activeCount: Int?,
-        isSelected: Bool,
-        depth: Int
-    )
-
-    var id: String {
-        switch self {
-        case .folder(let sectionID, _, _, _, _, _):
-            return "folder:\(sectionID)"
-        case .note(let memory, _, _, _, _, _):
-            return memory.id
-        case .learnedPreferences:
-            return "special:learned_preferences"
-        }
-    }
-
-    static func == (lhs: VaultSidebarEntry, rhs: VaultSidebarEntry) -> Bool {
-        switch (lhs, rhs) {
-        case let (.folder(s1, t1, a1, d1, c1, e1), .folder(s2, t2, a2, d2, c2, e2)):
-            return s1 == s2 && t1 == t2 && a1 == a2 && d1 == d2 && c1 == c2 && e1 == e2
-        case let (.note(m1, t1, sym1, d1, sel1, dep1), .note(m2, t2, sym2, d2, sel2, dep2)):
-            return m1.id == m2.id && m1.revision == m2.revision && t1 == t2 && sym1 == sym2
-                && d1 == d2 && sel1 == sel2 && dep1 == dep2
-        case let (.learnedPreferences(t1, c1, s1, d1), .learnedPreferences(t2, c2, s2, d2)):
-            return t1 == t2 && c1 == c2 && s1 == s2 && d1 == d2
-        default:
-            return false
-        }
-    }
-}
+// MARK: - Native AppKit 120fps Tiled Note Document Reader (NSTextView as NSScrollView.documentView)
 
 private enum MacVaultPalette {
-    static func nsAccent(for kind: String) -> NSColor {
-        NSColor(name: nil) { appearance in
-            let dark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            let hex: UInt32
-            switch kind {
-            case "briefing": hex = dark ? 0xDCDCDC : 0x2E2E2E
-            case "project": hex = dark ? 0xB8C2CC : 0x4A5562
-            case "journal": hex = dark ? 0xBEBBB6 : 0x57534E
-            case "person": hex = dark ? 0xC9BBAE : 0x695B50
-            case "topic": hex = dark ? 0xB0B7C0 : 0x525B66
-            default: hex = dark ? 0xA3A3A3 : 0x666666
-            }
-            return NSColor(
-                srgbRed: CGFloat((hex >> 16) & 0xFF) / 255.0,
-                green: CGFloat((hex >> 8) & 0xFF) / 255.0,
-                blue: CGFloat(hex & 0xFF) / 255.0,
-                alpha: 1.0
-            )
-        }
-    }
-
     nonisolated static var ink: NSColor { NSColor(named: "PhoneInk") ?? .labelColor }
     nonisolated static var muted: NSColor { NSColor(named: "PhoneMuted") ?? .secondaryLabelColor }
-    nonisolated static var surface: NSColor { NSColor(named: "PhoneSurface") ?? .quaternaryLabelColor }
-    nonisolated static var line: NSColor { NSColor(named: "PhoneLine") ?? .separatorColor }
 }
-
-private final class MacVaultRowCellView: NSTableCellView {
-    var entry: VaultSidebarEntry?
-    var isHovered: Bool = false {
-        didSet {
-            if oldValue != isHovered {
-                needsDisplay = true
-            }
-        }
-    }
-
-    override var isFlipped: Bool { true }
-
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        wantsLayer = true
-        layerContentsRedrawPolicy = .onSetNeedsDisplay
-        setAccessibilityRole(.button)
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    func configure(with entry: VaultSidebarEntry, hovered: Bool) {
-        self.entry = entry
-        self.isHovered = hovered
-        switch entry {
-        case let .folder(sectionID, title, _, _, itemCount, _):
-            setAccessibilityLabel("\(title)、\(itemCount)")
-            setAccessibilityIdentifier("remote.memoryFolder.\(sectionID)")
-        case let .note(memory, title, _, _, _, _):
-            setAccessibilityLabel(title)
-            setAccessibilityIdentifier("remote.memoryRow.\(memory.id)")
-        case let .learnedPreferences(title, _, _, _):
-            setAccessibilityLabel(title)
-            setAccessibilityIdentifier("remote.memoryRow.learnedPreferences")
-        }
-        needsDisplay = true
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        guard let entry else { return }
-        let b = bounds
-        let outerInset: CGFloat = 8
-        let stepIndent: CGFloat = 14
-
-        switch entry {
-        case let .folder(sectionID, title, accentKind, depth, itemCount, isExpanded):
-            if depth > 0 {
-                MacVaultPalette.ink.withAlphaComponent(0.08).setFill()
-                for level in 0..<depth {
-                    NSRect(x: outerInset + 9 + CGFloat(level) * stepIndent, y: 0, width: 0.5, height: b.height).fill()
-                }
-            }
-            let indent = CGFloat(depth) * stepIndent
-            let pillRect = NSRect(x: outerInset + indent, y: 1.5, width: max(10, b.width - outerInset * 2 - indent), height: max(10, b.height - 2.5))
-            if isHovered {
-                MacVaultPalette.ink.withAlphaComponent(0.048).setFill()
-                NSBezierPath(roundedRect: pillRect, xRadius: 7, yRadius: 7).fill()
-            }
-
-            let chevronName = isExpanded ? "chevron.down" : "chevron.right"
-            drawSymbol(chevronName, pointSize: 8.5, weight: .medium, color: MacVaultPalette.muted.withAlphaComponent(0.75), in: NSRect(x: pillRect.minX + 6, y: pillRect.minY, width: 11, height: pillRect.height))
-
-            let folderSym = DreamMemoryCategory.folderSymbol(for: sectionID, depth: depth)
-            drawSymbol(folderSym, pointSize: 11, weight: .regular, color: MacVaultPalette.nsAccent(for: accentKind), in: NSRect(x: pillRect.minX + 21, y: pillRect.minY, width: 15, height: pillRect.height))
-
-            let countStr = "\(itemCount)" as NSString
-            let countAttrs: [NSAttributedString.Key: Any] = [
-                .font: NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .regular),
-                .foregroundColor: MacVaultPalette.muted.withAlphaComponent(0.72)
-            ]
-            let countSize = countStr.size(withAttributes: countAttrs)
-            let countX = pillRect.maxX - 7 - countSize.width
-            countStr.draw(at: NSPoint(x: countX, y: pillRect.midY - countSize.height * 0.5), withAttributes: countAttrs)
-
-            let titleX = pillRect.minX + 39
-            let titleWidth = max(10, countX - titleX - 6)
-            drawTruncatedText(title, font: .systemFont(ofSize: 12.5, weight: .semibold), color: MacVaultPalette.ink.withAlphaComponent(depth == 0 ? 0.72 : 0.64), in: NSRect(x: titleX, y: pillRect.minY, width: titleWidth, height: pillRect.height))
-
-        case let .note(memory, title, symbol, shortJournalDate, isSelected, depth):
-            if depth > 0 {
-                MacVaultPalette.ink.withAlphaComponent(0.08).setFill()
-                for level in 0..<depth {
-                    NSRect(x: outerInset + 9 + CGFloat(level) * stepIndent, y: 0, width: 0.5, height: b.height).fill()
-                }
-            }
-            let indent = CGFloat(depth) * stepIndent
-            let pillRect = NSRect(x: outerInset + indent, y: 0.5, width: max(10, b.width - outerInset * 2 - indent), height: max(10, b.height - 1))
-            if isSelected {
-                MacVaultPalette.ink.withAlphaComponent(0.085).setFill()
-                NSBezierPath(roundedRect: pillRect, xRadius: 7, yRadius: 7).fill()
-                MacVaultPalette.ink.withAlphaComponent(0.85).setFill()
-                let barRect = NSRect(x: pillRect.minX, y: pillRect.minY + 6, width: 2, height: max(4, pillRect.height - 12))
-                NSBezierPath(roundedRect: barRect, xRadius: 1, yRadius: 1).fill()
-            } else if isHovered {
-                MacVaultPalette.ink.withAlphaComponent(0.048).setFill()
-                NSBezierPath(roundedRect: pillRect, xRadius: 7, yRadius: 7).fill()
-            }
-
-            let symColor = isSelected ? MacVaultPalette.ink : MacVaultPalette.muted.withAlphaComponent(0.82)
-            drawSymbol(symbol, pointSize: 11, weight: .regular, color: symColor, in: NSRect(x: pillRect.minX + 8, y: pillRect.minY, width: 12, height: pillRect.height))
-
-            var rightEdge = pillRect.maxX - 8
-            if let date = shortJournalDate {
-                let trail = date as NSString
-                let attrs: [NSAttributedString.Key: Any] = [
-                    .font: NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .regular),
-                    .foregroundColor: MacVaultPalette.muted.withAlphaComponent(0.82)
-                ]
-                let sz = trail.size(withAttributes: attrs)
-                rightEdge -= sz.width
-                trail.draw(at: NSPoint(x: rightEdge, y: pillRect.midY - sz.height * 0.5), withAttributes: attrs)
-                rightEdge -= 5
-            }
-
-            let titleX = pillRect.minX + 25
-            let titleWidth = max(10, rightEdge - titleX)
-            let titleColor = isSelected ? MacVaultPalette.ink : MacVaultPalette.ink.withAlphaComponent(0.84)
-            drawTruncatedText(title, font: .systemFont(ofSize: 14.5, weight: isSelected ? .medium : .regular), color: titleColor, in: NSRect(x: titleX, y: pillRect.minY, width: titleWidth, height: pillRect.height))
-
-        case let .learnedPreferences(title, activeCount, isSelected, depth):
-            if depth > 0 {
-                MacVaultPalette.ink.withAlphaComponent(0.08).setFill()
-                for level in 0..<depth {
-                    NSRect(x: outerInset + 9 + CGFloat(level) * stepIndent, y: 0, width: 0.5, height: b.height).fill()
-                }
-            }
-            let indent = CGFloat(depth) * stepIndent
-            let pillRect = NSRect(x: outerInset + indent, y: 0.5, width: max(10, b.width - outerInset * 2 - indent), height: max(10, b.height - 1))
-            if isSelected {
-                MacVaultPalette.ink.withAlphaComponent(0.085).setFill()
-                NSBezierPath(roundedRect: pillRect, xRadius: 7, yRadius: 7).fill()
-                MacVaultPalette.ink.withAlphaComponent(0.85).setFill()
-                let barRect = NSRect(x: pillRect.minX, y: pillRect.minY + 6, width: 2, height: max(4, pillRect.height - 12))
-                NSBezierPath(roundedRect: barRect, xRadius: 1, yRadius: 1).fill()
-            } else if isHovered {
-                MacVaultPalette.ink.withAlphaComponent(0.048).setFill()
-                NSBezierPath(roundedRect: pillRect, xRadius: 7, yRadius: 7).fill()
-            }
-
-            let symColor = isSelected ? MacVaultPalette.ink : MacVaultPalette.muted.withAlphaComponent(0.82)
-            drawSymbol("slider.horizontal.3", pointSize: 11, weight: .regular, color: symColor, in: NSRect(x: pillRect.minX + 8, y: pillRect.minY, width: 12, height: pillRect.height))
-
-            var rightEdge = pillRect.maxX - 8
-            if let activeCount, activeCount > 0 {
-                let trail = "\(activeCount)" as NSString
-                let attrs: [NSAttributedString.Key: Any] = [
-                    .font: NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .regular),
-                    .foregroundColor: MacVaultPalette.muted.withAlphaComponent(0.82)
-                ]
-                let sz = trail.size(withAttributes: attrs)
-                rightEdge -= sz.width
-                trail.draw(at: NSPoint(x: rightEdge, y: pillRect.midY - sz.height * 0.5), withAttributes: attrs)
-                rightEdge -= 5
-            }
-
-            let titleX = pillRect.minX + 25
-            let titleWidth = max(10, rightEdge - titleX)
-            let titleColor = isSelected ? MacVaultPalette.ink : MacVaultPalette.ink.withAlphaComponent(0.84)
-            drawTruncatedText(title, font: .systemFont(ofSize: 14.5, weight: isSelected ? .medium : .regular), color: titleColor, in: NSRect(x: titleX, y: pillRect.minY, width: titleWidth, height: pillRect.height))
-        }
-    }
-
-    private func drawSymbol(_ name: String, pointSize: CGFloat, weight: NSFont.Weight, color: NSColor, in box: NSRect) {
-        let cfg = NSImage.SymbolConfiguration(pointSize: pointSize, weight: weight)
-            .applying(.init(paletteColors: [color]))
-        guard let img = NSImage(systemSymbolName: name, accessibilityDescription: nil)?.withSymbolConfiguration(cfg) else { return }
-        let sz = img.size
-        let rect = NSRect(
-            x: box.midX - sz.width * 0.5,
-            y: box.midY - sz.height * 0.5,
-            width: sz.width,
-            height: sz.height
-        )
-        img.draw(in: rect)
-    }
-
-    private func drawTruncatedText(_ string: String, font: NSFont, color: NSColor, in box: NSRect) {
-        let style = NSMutableParagraphStyle()
-        style.lineBreakMode = .byTruncatingTail
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: font,
-            .foregroundColor: color,
-            .paragraphStyle: style
-        ]
-        let ns = string as NSString
-        let lineH = ceil(font.ascender - font.descender + font.leading)
-        let rect = NSRect(x: box.minX, y: floor(box.midY - lineH * 0.5), width: box.width, height: lineH + 2)
-        ns.draw(with: rect, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine], attributes: attrs)
-    }
-}
-
-private final class MacVaultNSTableView: NSTableView {
-    var contextMenuProvider: ((Int) -> NSMenu?)?
-    var onRowPrimaryClick: ((Int) -> Void)?
-    var hoveredRow: Int = -1
-    var isLiveScrollingNow: Bool = false
-    private var trackingAreaRef: NSTrackingArea?
-
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        if let existing = trackingAreaRef {
-            removeTrackingArea(existing)
-        }
-        let area = NSTrackingArea(
-            rect: .zero,
-            options: [.mouseEnteredAndExited, .mouseMoved, .activeInKeyWindow, .inVisibleRect],
-            owner: self,
-            userInfo: nil
-        )
-        addTrackingArea(area)
-        trackingAreaRef = area
-    }
-
-    func setHoveredRow(_ next: Int) {
-        guard hoveredRow != next else { return }
-        let old = hoveredRow
-        hoveredRow = next
-        if old >= 0, old < numberOfRows, let oldCell = view(atColumn: 0, row: old, makeIfNecessary: false) as? MacVaultRowCellView {
-            oldCell.isHovered = false
-        }
-        if next >= 0, next < numberOfRows, let newCell = view(atColumn: 0, row: next, makeIfNecessary: false) as? MacVaultRowCellView {
-            newCell.isHovered = true
-        }
-    }
-
-    override func mouseMoved(with event: NSEvent) {
-        guard !isLiveScrollingNow else { return }
-        let pt = convert(event.locationInWindow, from: nil)
-        setHoveredRow(row(at: pt))
-    }
-
-    override func mouseExited(with event: NSEvent) {
-        setHoveredRow(-1)
-    }
-
-    func refreshHoverFromWindowMouse() {
-        guard !isLiveScrollingNow, let window else {
-            setHoveredRow(-1)
-            return
-        }
-        let pt = convert(window.mouseLocationOutsideOfEventStream, from: nil)
-        setHoveredRow(visibleRect.contains(pt) ? row(at: pt) : -1)
-    }
-
-    override func mouseDown(with event: NSEvent) {
-        let pt = convert(event.locationInWindow, from: nil)
-        let clicked = row(at: pt)
-        if clicked >= 0, event.modifierFlags.intersection([.control]).isEmpty {
-            onRowPrimaryClick?(clicked)
-            return
-        }
-        super.mouseDown(with: event)
-    }
-
-    override func menu(for event: NSEvent) -> NSMenu? {
-        let pt = convert(event.locationInWindow, from: nil)
-        let clicked = row(at: pt)
-        guard clicked >= 0 else { return nil }
-        return contextMenuProvider?(clicked)
-    }
-}
-
-private struct MacVaultSidebarListView: NSViewRepresentable {
-    let entries: [VaultSidebarEntry]
-    let revealMemoryID: String?
-    let onConsumedReveal: () -> Void
-    let onToggleFolder: (String) -> Void
-    let onActivateNote: (ContextMemory) -> Void
-    let onActivateLearnedPreferences: () -> Void
-    let onOpenPopup: (ContextMemory) -> Void
-    let onDelete: (ContextMemory) -> Void
-
-    final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate {
-        var entries: [VaultSidebarEntry] = []
-        var onToggleFolder: (String) -> Void
-        var onActivateNote: (ContextMemory) -> Void
-        var onActivateLearnedPreferences: () -> Void
-        var onOpenPopup: (ContextMemory) -> Void
-        var onDelete: (ContextMemory) -> Void
-        weak var tableView: MacVaultNSTableView?
-        private var scrollObservers: [NSObjectProtocol] = []
-
-        init(
-            onToggleFolder: @escaping (String) -> Void,
-            onActivateNote: @escaping (ContextMemory) -> Void,
-            onActivateLearnedPreferences: @escaping () -> Void,
-            onOpenPopup: @escaping (ContextMemory) -> Void,
-            onDelete: @escaping (ContextMemory) -> Void
-        ) {
-            self.onToggleFolder = onToggleFolder
-            self.onActivateNote = onActivateNote
-            self.onActivateLearnedPreferences = onActivateLearnedPreferences
-            self.onOpenPopup = onOpenPopup
-            self.onDelete = onDelete
-        }
-
-        deinit {
-            for obs in scrollObservers {
-                NotificationCenter.default.removeObserver(obs)
-            }
-        }
-
-        func bindScrollNotifications(scrollView: NSScrollView, tableView: MacVaultNSTableView) {
-            let nc = NotificationCenter.default
-            scrollObservers.append(
-                nc.addObserver(forName: NSScrollView.willStartLiveScrollNotification, object: scrollView, queue: .main) { [weak tableView] _ in
-                    MainActor.assumeIsolated {
-                        tableView?.isLiveScrollingNow = true
-                        tableView?.setHoveredRow(-1)
-                    }
-                }
-            )
-            scrollObservers.append(
-                nc.addObserver(forName: NSScrollView.didEndLiveScrollNotification, object: scrollView, queue: .main) { [weak tableView] _ in
-                    MainActor.assumeIsolated {
-                        tableView?.isLiveScrollingNow = false
-                        tableView?.refreshHoverFromWindowMouse()
-                    }
-                }
-            )
-        }
-
-        func numberOfRows(in tableView: NSTableView) -> Int {
-            entries.count
-        }
-
-        func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
-            guard entries.indices.contains(row) else { return 36 }
-            switch entries[row] {
-            case let .folder(_, _, _, depth, _, _): return depth == 0 ? 34 : 32
-            case .note, .learnedPreferences: return 36
-            }
-        }
-
-        func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-            guard entries.indices.contains(row) else { return nil }
-            let id = NSUserInterfaceItemIdentifier("VaultRowCell")
-            let cell = (tableView.makeView(withIdentifier: id, owner: nil) as? MacVaultRowCellView) ?? {
-                let c = MacVaultRowCellView(frame: .zero)
-                c.identifier = id
-                return c
-            }()
-            let hovered = (tableView as? MacVaultNSTableView)?.hoveredRow == row
-            cell.configure(with: entries[row], hovered: hovered)
-            return cell
-        }
-
-        func shouldSelectRow(_ row: Int) -> Bool {
-            false
-        }
-
-        func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool {
-            false
-        }
-
-        func handlePrimaryClick(row: Int) {
-            guard entries.indices.contains(row) else { return }
-            switch entries[row] {
-            case let .folder(sectionID, _, _, _, _, _):
-                onToggleFolder(sectionID)
-            case let .note(memory, _, _, _, _, _):
-                onActivateNote(memory)
-            case .learnedPreferences:
-                onActivateLearnedPreferences()
-            }
-        }
-
-        func buildContextMenu(for row: Int) -> NSMenu? {
-            guard entries.indices.contains(row) else { return nil }
-            let targetMemory: ContextMemory
-            switch entries[row] {
-            case .folder, .learnedPreferences:
-                return nil
-            case let .note(memory, _, _, _, _, _):
-                targetMemory = memory
-            }
-            let menu = NSMenu()
-            let copyItem = NSMenuItem(title: "复制 Markdown", action: #selector(contextCopy(_:)), keyEquivalent: "")
-            copyItem.target = self
-            copyItem.representedObject = targetMemory
-            menu.addItem(copyItem)
-
-            let popupItem = NSMenuItem(title: "在独立窗口预览", action: #selector(contextOpenPopup(_:)), keyEquivalent: "")
-            popupItem.target = self
-            popupItem.representedObject = targetMemory
-            menu.addItem(popupItem)
-
-            menu.addItem(.separator())
-
-            let deleteTitle = targetMemory.kind == "person" ? "删除该人物" : "忘记这条记忆"
-            let deleteItem = NSMenuItem(title: deleteTitle, action: #selector(contextDelete(_:)), keyEquivalent: "")
-            deleteItem.target = self
-            deleteItem.representedObject = targetMemory
-            menu.addItem(deleteItem)
-            return menu
-        }
-
-        @objc private func contextCopy(_ sender: NSMenuItem) {
-            guard let mem = sender.representedObject as? ContextMemory else { return }
-            MemoryCardDigest.copyToPasteboard(mem.text)
-        }
-
-        @objc private func contextOpenPopup(_ sender: NSMenuItem) {
-            guard let mem = sender.representedObject as? ContextMemory else { return }
-            onOpenPopup(mem)
-        }
-
-        @objc private func contextDelete(_ sender: NSMenuItem) {
-            guard let mem = sender.representedObject as? ContextMemory else { return }
-            onDelete(mem)
-        }
-    }
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator(
-            onToggleFolder: onToggleFolder,
-            onActivateNote: onActivateNote,
-            onActivateLearnedPreferences: onActivateLearnedPreferences,
-            onOpenPopup: onOpenPopup,
-            onDelete: onDelete
-        )
-    }
-
-    func makeNSView(context: Context) -> NSScrollView {
-        let scrollView = NSScrollView()
-        scrollView.drawsBackground = false
-        scrollView.hasVerticalScroller = true
-        scrollView.hasHorizontalScroller = false
-        scrollView.autohidesScrollers = true
-        scrollView.scrollerStyle = .overlay
-        scrollView.borderType = .noBorder
-        scrollView.contentInsets = NSEdgeInsets(top: 2, left: 0, bottom: 18, right: 0)
-        scrollView.automaticallyAdjustsContentInsets = false
-
-        let tableView = MacVaultNSTableView()
-        tableView.style = .plain
-        tableView.headerView = nil
-        tableView.backgroundColor = .clear
-        tableView.intercellSpacing = NSSize(width: 0, height: 1)
-        tableView.selectionHighlightStyle = .none
-        tableView.allowsEmptySelection = true
-        tableView.focusRingType = .none
-        tableView.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
-
-        let col = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("VaultMainColumn"))
-        col.resizingMask = .autoresizingMask
-        tableView.addTableColumn(col)
-
-        let coord = context.coordinator
-        coord.entries = entries
-        coord.tableView = tableView
-        tableView.dataSource = coord
-        tableView.delegate = coord
-        tableView.onRowPrimaryClick = { [weak coord] row in
-            coord?.handlePrimaryClick(row: row)
-        }
-        tableView.contextMenuProvider = { [weak coord] row in
-            coord?.buildContextMenu(for: row)
-        }
-
-        scrollView.documentView = tableView
-        coord.bindScrollNotifications(scrollView: scrollView, tableView: tableView)
-        return scrollView
-    }
-
-    func updateNSView(_ scrollView: NSScrollView, context: Context) {
-        let coord = context.coordinator
-        coord.onToggleFolder = onToggleFolder
-        coord.onActivateNote = onActivateNote
-        coord.onActivateLearnedPreferences = onActivateLearnedPreferences
-        coord.onOpenPopup = onOpenPopup
-        coord.onDelete = onDelete
-
-        guard let tableView = coord.tableView else { return }
-        if coord.entries != entries {
-            let oldEntries = coord.entries
-            coord.entries = entries
-            if oldEntries.count == entries.count,
-               zip(oldEntries, entries).allSatisfy({ $0.id == $1.id }) {
-                // Only selection/title changed in-place: update visible cells in O(visible) without touching scroll position!
-                let visibleRange = tableView.rows(in: tableView.visibleRect)
-                if visibleRange.length > 0 {
-                    for row in visibleRange.location..<NSMaxRange(visibleRange) where entries.indices.contains(row) {
-                        if let cell = tableView.view(atColumn: 0, row: row, makeIfNecessary: false) as? MacVaultRowCellView {
-                            cell.configure(with: entries[row], hovered: tableView.hoveredRow == row)
-                        }
-                    }
-                }
-            } else {
-                tableView.reloadData()
-            }
-        }
-
-        if let targetID = revealMemoryID {
-            if let idx = entries.firstIndex(where: { entry in
-                switch entry {
-                case .folder, .learnedPreferences: return false
-                case .note(let m, _, _, _, _, _): return m.id == targetID
-                }
-            }) {
-                tableView.scrollRowToVisible(idx)
-            }
-            DispatchQueue.main.async {
-                onConsumedReveal()
-            }
-        }
-    }
-}
-
-// MARK: - Native AppKit 120fps Tiled Note Document Reader (NSTextView as NSScrollView.documentView)
 
 private enum MacFullNoteComposer {
     final class ComposedNote: NSObject, @unchecked Sendable {
@@ -1778,7 +1736,7 @@ private enum MacFullNoteComposer {
             // Evidence links
             if !memory.evidence.isEmpty {
                 result.append(NSAttributedString(
-                    string: "原音证据 · \(memory.evidence.count)\n",
+                    string: String(localized: "原音证据 · \(memory.evidence.count)") + "\n",
                     attributes: [
                         .font: NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .medium),
                         .kern: 0.2,
@@ -1814,7 +1772,7 @@ private enum MacFullNoteComposer {
                         attrs[.link] = url
                         attrs[.cursor] = NSCursor.pointingHand
                     }
-                    line.append(NSAttributedString(string: "查看原音", attributes: attrs))
+                    line.append(NSAttributedString(string: String(localized: "查看原音"), attributes: attrs))
                     line.append(NSAttributedString(string: "\n", attributes: [.font: NSFont.systemFont(ofSize: 12), .paragraphStyle: evStyle]))
                     result.append(line)
                 }
@@ -2035,44 +1993,6 @@ private struct MacNoteDocumentReader: NSViewRepresentable {
         if noteChanged {
             scrollView.contentView.scroll(to: .zero)
             scrollView.reflectScrolledClipView(scrollView.contentView)
-        }
-    }
-}
-
-// MARK: - Small Toolbar Icon Button
-
-private struct VaultIconButton: View {
-    let symbol: String
-    let isActive: Bool
-    let help: String
-    let accessibilityLabel: String
-    var accessibilityID: String? = nil
-    var disabled: Bool = false
-    let action: () -> Void
-    @State private var hovered = false
-
-    var body: some View {
-        let button = Button(action: action) {
-            Image(systemName: symbol)
-                .font(.system(size: 12, weight: isActive ? .semibold : .regular))
-                .foregroundStyle(isActive || hovered ? MoMoPalette.ink : MoMoPalette.muted)
-                .frame(width: 26, height: 26)
-                .background(
-                    isActive ? MoMoPalette.activeFill : (hovered ? MoMoPalette.hoverFill : .clear),
-                    in: RoundedRectangle(cornerRadius: 6.5, style: .continuous)
-                )
-                .contentShape(RoundedRectangle(cornerRadius: 6.5, style: .continuous))
-        }
-        .buttonStyle(MoMoPressableButtonStyle(scale: 0.94))
-        .onHover { hovered = $0 }
-        .disabled(disabled)
-        .help(help)
-        .accessibilityLabel(accessibilityLabel)
-
-        if let accessibilityID {
-            button.accessibilityIdentifier(accessibilityID)
-        } else {
-            button
         }
     }
 }

@@ -6,6 +6,7 @@ from pathlib import Path
 import sys
 import tempfile
 import threading
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -732,6 +733,173 @@ class AgyAcpClientTests(unittest.TestCase):
         self.assertIn("non-MCP", denied[0][1])
         self.assertIn("momo/momo_write_notebook", denied[1][1])
         self.assertIn("other/momo_dispatch_worker", denied[2][1])
+
+    def test_retry_acp_cold_start_and_open_session_recovery_and_guards(self) -> None:
+        from backends.agy.acp_client import (
+            call_with_optional_stop,
+            is_model_catalog_error,
+            is_transient_acp_error,
+            is_transient_resume_error,
+            open_acp_session_with_retry,
+            retry_acp_cold_start,
+        )
+
+        # 1. Classification guards: cancelled/acquire_timeout, permanent quota/login, and local FS errors never retry,
+        #    while session/new "budget exhausted" AcpTimeoutError IS retryable (must not collide with quota "exhausted").
+        self.assertFalse(is_transient_acp_error(AcpTimeoutError("cancelled", reason="cancelled")))
+        self.assertFalse(is_transient_acp_error(AcpTimeoutError("slot wait", reason="acquire_timeout")))
+        self.assertTrue(is_transient_acp_error(AcpTimeoutError("timed out", reason="total_timeout")))
+        self.assertTrue(is_transient_acp_error(AcpTimeoutError("ACP session/new budget exhausted before set_model (30.0s)")))
+        self.assertFalse(is_transient_acp_error(FileNotFoundError("missing binary")))
+        self.assertFalse(is_transient_acp_error(IsADirectoryError("not a file")))
+        self.assertTrue(is_transient_acp_error(AcpRpcError(-32602, "Unknown model ID: gemini-4-neon-high")))
+        self.assertTrue(is_transient_acp_error(AcpRpcError(-32000, "Authentication required")))
+        self.assertFalse(is_transient_acp_error(AcpRpcError(-32000, "quota_exceeded: limit reached")))
+        self.assertFalse(is_transient_acp_error(AcpRpcError(-32000, "RESOURCE_EXHAUSTED")))
+        self.assertTrue(is_model_catalog_error(AcpRpcError(-32602, "Unknown model ID: gemini-4-neon-high")))
+        self.assertFalse(is_model_catalog_error(AcpRpcError(-32603, "internal error")))
+
+        # Resume-error classification separates process/network faults from missing/corrupt sessions across ALL codes.
+        self.assertTrue(is_transient_resume_error(AcpProcessExitedError("exited")))
+        self.assertTrue(is_transient_resume_error(AcpTimeoutError("timed out", reason="total_timeout")))
+        self.assertTrue(is_transient_resume_error(AcpRpcError(-32000, "Authentication required")))
+        self.assertTrue(is_transient_resume_error(AcpRpcError(-32602, "Unknown model ID: gemini-4-neon-high")))
+        self.assertFalse(is_transient_resume_error(AcpTimeoutError("cancelled", reason="cancelled")))
+        self.assertFalse(is_transient_resume_error(AcpRpcError(-32602, "Session not found: sess-old")))
+        self.assertFalse(is_transient_resume_error(AcpRpcError(-32000, "Session not found: sess-old")))
+        self.assertFalse(is_transient_resume_error(AcpRpcError(-32603, "corrupt session state")))
+
+        # 2. open_acp_session_with_retry closes poisoned clients BEFORE on_retry/next spawn and succeeds on fresh respawn.
+        events: list[str] = []
+        created: list[object] = []
+
+        def _flaky_factory():
+            idx = len(created) + 1
+
+            class _StubClient:
+                def __init__(self) -> None:
+                    self.seq = idx
+                    self.closed = False
+
+                def start(self) -> dict:
+                    events.append(f"start:{self.seq}")
+                    if self.seq == 1:
+                        raise AcpProcessExitedError("cold boot crash")
+                    return {}
+
+                def new_session(self, **kwargs) -> str:
+                    events.append(f"new_session:{self.seq}")
+                    if self.seq == 2:
+                        raise AcpRpcError(-32602, "Unknown model ID: gemini-4-neon-high")
+                    return f"sid-{self.seq}"
+
+                def close(self) -> None:
+                    self.closed = True
+                    events.append(f"close:{self.seq}")
+
+            c = _StubClient()
+            created.append(c)
+            return c
+
+        retries_logged: list[tuple[int, int]] = []
+        client, sid = open_acp_session_with_retry(
+            _flaky_factory,
+            cwd=self.worktree,
+            model="gemini-4-neon-high",
+            retries=2,
+            backoffs=(0.01, 0.01),
+            on_retry=lambda att, total, _wait, _exc: (
+                events.append(f"on_retry:{att}"),
+                retries_logged.append((att, total)),
+            ),
+        )
+        self.assertEqual(sid, "sid-3")
+        self.assertEqual(len(created), 3)
+        self.assertTrue(created[0].closed)  # type: ignore[attr-defined]
+        self.assertTrue(created[1].closed)  # type: ignore[attr-defined]
+        self.assertFalse(client.closed)  # type: ignore[attr-defined]
+        self.assertEqual(retries_logged, [(1, 3), (2, 3)])
+        self.assertEqual(
+            events,
+            ["start:1", "close:1", "on_retry:1", "start:2", "new_session:2", "close:2", "on_retry:2", "start:3", "new_session:3"],
+        )
+
+        # 3. Real AgyAcpClient: set_model cancellation sets reason="cancelled" (not retried as transient),
+        #    and call_with_optional_stop skips `stop` on AgyAcpClient subclasses with fixed legacy signatures.
+        real_client = self._make_client()
+        try:
+            real_client.start()
+            real_sid = real_client.new_session(cwd=self.worktree)
+            stop_set_model = threading.Event()
+            threading.Timer(0.05, stop_set_model.set).start()
+            with self.assertRaises(AcpTimeoutError) as sm_cancel:
+                real_client.set_model(real_sid, "always-32602-high", retries=2, retry_delay=5.0, stop=stop_set_model)
+            self.assertEqual(sm_cancel.exception.reason, "cancelled")
+            self.assertFalse(is_transient_acp_error(sm_cancel.exception))
+        finally:
+            real_client.close()
+
+        class _LegacySubclassClient(AgyAcpClient):
+            def new_session(self, *, cwd=None, system_prompt_append="", model="", mode="", mcp_servers=(), timeout=30.0) -> str:
+                return "legacy-sub-sid"
+
+        legacy_sub = _LegacySubclassClient(cwd=self.worktree)
+        self.assertEqual(
+            call_with_optional_stop(legacy_sub.new_session, cwd=self.worktree, stop=threading.Event()),
+            "legacy-sub-sid",
+        )
+
+        # 4. Permanent error fails on attempt 1 without retrying, still closing the client.
+        perm_attempts = [0]
+        perm_closed = [0]
+
+        def _perm_factory():
+            perm_attempts[0] += 1
+
+            class _PermClient:
+                def start(self) -> dict:
+                    return {}
+
+                def new_session(self, **kwargs) -> str:
+                    raise AcpRpcError(-32000, "You are not logged into Antigravity")
+
+                def close(self) -> None:
+                    perm_closed[0] += 1
+
+            return _PermClient()
+
+        with self.assertRaises(AcpRpcError):
+            open_acp_session_with_retry(_perm_factory, cwd=self.worktree, retries=2, backoffs=(0.01, 0.01))
+        self.assertEqual(perm_attempts[0], 1)
+        self.assertEqual(perm_closed[0], 1)
+
+        # 5. Stop event cancels mid-backoff immediately; exhausted deadline does not sleep/retry.
+        stop_ev = threading.Event()
+        threading.Timer(0.05, stop_ev.set).start()
+        t0 = time.monotonic()
+        with self.assertRaises(AcpTimeoutError) as cancel_ctx:
+            retry_acp_cold_start(
+                lambda _rem: (_ for _ in ()).throw(AcpRpcError(-32602, "Unknown model ID: x")),
+                retries=2,
+                backoffs=(5.0, 5.0),
+                stop=stop_ev,
+            )
+        self.assertEqual(cancel_ctx.exception.reason, "cancelled")
+        self.assertLess(time.monotonic() - t0, 1.0)
+
+        tight_calls = [0]
+        with self.assertRaises(AcpRpcError):
+            def _tight_fail(_rem):
+                tight_calls[0] += 1
+                raise AcpRpcError(-32602, "Unknown model ID: x")
+
+            retry_acp_cold_start(
+                _tight_fail,
+                retries=2,
+                backoffs=(1.0, 1.0),
+                deadline=time.monotonic() + 0.1,
+            )
+        self.assertEqual(tight_calls[0], 1)
 
 
 if __name__ == "__main__":

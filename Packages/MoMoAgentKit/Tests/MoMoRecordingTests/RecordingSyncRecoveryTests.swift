@@ -121,7 +121,8 @@ struct RecordingSyncRecoveryTests {
         let old = try legacy.scoped(receiverDeviceID: fixture.receiverID, libraryInstanceID: fixture.libraryID)
         try await store.validateDeletionReceiver(old)
         let nextLibrary = UUID()
-        try await store.replaceReceiverAfterUserConfirmation(deviceID: fixture.receiverID, libraryInstanceID: nextLibrary)
+        let outcome = try await store.reconcileObservedReceiver(deviceID: fixture.receiverID, libraryInstanceID: nextLibrary)
+        #expect(outcome == .rotated(previousLibraryID: fixture.libraryID))
         await #expect(throws: RecordingError.receiverMismatch) {
             try await store.markControlPreserved(.captureMark(mark), receiverDeviceID: fixture.receiverID, libraryInstanceID: fixture.libraryID)
         }

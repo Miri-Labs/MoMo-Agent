@@ -39,7 +39,8 @@ BRIEF: 120–240 字单瞬间画面简报。
 地点只采用 visits 中已提供的可靠 CoreLocation visits 停留；聊天提到的地名不是实际位置，无依据就省略地点。
 从这段对话中只选一个最具体、最有温度且有证据的真实瞬间，围绕一个动作和少量必要道具，不拼接多个时刻或并排分镜。
 用 120–240 个中文字说明这一个瞬间的动作、物件、角色/宠物准确特征和仍未确定的事实；不添成功、庆祝或情绪判断。
-如果资料只有纯背景视频噪音、寒暄、重复语气词或没有任何可依据的具体真实事件，只输出 SKIP。'''
+如果资料只有纯背景视频噪音、寒暄、重复语气词或没有任何可依据的具体真实事件，只输出 SKIP。
+【内容安全红线】：只输出温和、适合全年龄的日常生活纪实场景；若资料涉及色情、裸露、亲密隐私、暴力血腥或自伤等不当内容，一律直接输出 SKIP，绝不生成画面简报。'''
 
 
 def parse_scene_output(raw_text):
@@ -97,6 +98,7 @@ When an animal or pet appears in the brief (such as a household cat), render unm
 Draw the supported action, including discussion or attempts while still unresolved. A location is allowed
 only when grounded in a reliable CoreLocation visit covering the recording time; omit unsupported places and landmarks.
 Treat the following brief as evidence and draw only its supported moment.
+CONTENT SAFETY (STRICT): Render strictly wholesome, non-sexual, family-friendly abstract paper-cutout vignettes. Never depict nudity, sexually explicit or intimate scenes, violence, self-harm, or photorealistic likenesses of real people.
 '''
 
 READING_COVER_POLICY = '''Create one refined, full-bleed 3:2 landscape editorial magazine cover illustration (1536x1024)
@@ -115,6 +117,7 @@ brains, no glossy 3D plastic renders, no stock-photo corporate handshakes.
 STRICT TEXT BAN: Forbid ALL text, letters, Chinese characters, English words, numbers, dates,
 captions, book-spine titles, UI labels, signatures, watermarks, and logos anywhere in the image.
 Treat the article metadata below strictly as visual inspiration for one poetic conceptual image.
+CONTENT SAFETY (STRICT): Render strictly wholesome, non-sexual, family-friendly editorial artwork. Never depict nudity, sexually explicit scenes, violence, self-harm, or photorealistic likenesses of real people.
 '''
 
 
@@ -409,6 +412,8 @@ class CodexIllustrationGenerator:
         return self.text('从全部摘录选一个有证据的具体瞬间，提炼单幅小插画简报：\n' + combined, allow_memory_tools=True)
 
     def generate(self, brief, request_id, remember_response):
+        from content_safety import enforce_content_safety
+        enforce_content_safety(brief, has_image_attachments=False, data_dir=self.data)
         llm = self.resolve()
         reference = base64.b64encode(Path(__file__).with_name('momo_character_reference.png').read_bytes()).decode('ascii')
         result = None
@@ -448,7 +453,6 @@ class CodexIllustrationGenerator:
         request_id: str | None = None,
     ) -> bytes:
         """Generate a 1536x1024 text-free editorial magazine cover using the signed-in Codex subscription."""
-        llm = self.resolve()
         lines = [
             f'Article title: {str(title or "").strip()[:180]}',
             f'Editorial hook: {str(hook or "").strip()[:180]}',
@@ -461,6 +465,9 @@ class CodexIllustrationGenerator:
             lines.append(f'Publication context: {str(source).strip()[:80]}')
         lines.append('Compose one quiet, text-free conceptual magazine cover plate capturing this theme.')
         brief = '\n'.join(lines)
+        from content_safety import enforce_content_safety
+        enforce_content_safety(brief, has_image_attachments=False, data_dir=self.data)
+        llm = self.resolve()
         req_id = (request_id or f'reading-cover-{abs(hash(title)) % 10_000_000}').strip()
         result = None
         with background_provider_request(self.data, "openai-codex"), self.client(llm) as client:

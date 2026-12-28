@@ -25,7 +25,7 @@ public enum RecordingError: Error, Equatable, LocalizedError {
         case .deletedSession: String(localized: "这次录音已被删除，不能继续写入。", bundle: AppLanguage.resourceBundle)
         case .invalidAudio: String(localized: "录音片段未通过完整性检查，原音已保留。", bundle: AppLanguage.resourceBundle)
         case .receiverNotBound: String(localized: "正在等待手机资料库身份，原音已保留。", bundle: AppLanguage.resourceBundle)
-        case .receiverMismatch: String(localized: "手机资料库身份已变化，请先确认接收方。", bundle: AppLanguage.resourceBundle)
+        case .receiverMismatch: String(localized: "手机资料库身份已变化，正在同步当前资料库。", bundle: AppLanguage.resourceBundle)
         case .receiptMismatch: String(localized: "手机回执与录音片段不匹配，原音已保留。", bundle: AppLanguage.resourceBundle)
         case .invalidDirectory: String(localized: "录音目录异常，无法安全读取。", bundle: AppLanguage.resourceBundle)
         case .unsupportedSchema: String(localized: "录音资料由较新版本创建，请更新应用后重试。", bundle: AppLanguage.resourceBundle)
@@ -138,8 +138,9 @@ public actor RecordingStore {
         try db.execute("CREATE INDEX IF NOT EXISTS idx_receipts_application_id ON receipts(application_id)")
         try db.execute("CREATE INDEX IF NOT EXISTS idx_chunks_state ON chunks(state)")
         try db.execute("CREATE INDEX IF NOT EXISTS idx_chunks_session ON chunks(session_id)")
+        try db.execute("CREATE TABLE IF NOT EXISTS retired_receiver_libraries (library_id TEXT PRIMARY KEY)")
         let chunkColumns = Set(try db.rows("PRAGMA table_info(chunks)") { RecordingDatabase.text($0, 1) })
-        if !chunkColumns.contains("epoch_id") || !chunkColumns.contains("frame_end") || !chunkColumns.contains("byte_count") {
+        if !chunkColumns.contains("epoch_id") || !chunkColumns.contains("frame_end") || !chunkColumns.contains("byte_count") || !chunkColumns.contains("speech_priority") {
             try db.transaction {
                 if !chunkColumns.contains("epoch_id") {
                     try db.execute("ALTER TABLE chunks ADD COLUMN epoch_id TEXT")
@@ -150,10 +151,14 @@ public actor RecordingStore {
                 if !chunkColumns.contains("byte_count") {
                     try db.execute("ALTER TABLE chunks ADD COLUMN byte_count INTEGER")
                 }
+                if !chunkColumns.contains("speech_priority") {
+                    try db.execute("ALTER TABLE chunks ADD COLUMN speech_priority INTEGER NOT NULL DEFAULT 0")
+                }
             }
         }
         try db.execute("CREATE INDEX IF NOT EXISTS idx_chunks_session_epoch_frame ON chunks(session_id, epoch_id, frame_end)")
         try db.execute("CREATE INDEX IF NOT EXISTS idx_chunks_state_bytes ON chunks(state, byte_count)")
+        try db.execute("CREATE INDEX IF NOT EXISTS idx_chunks_state_priority ON chunks(state, speech_priority)")
         let hasLegacyReconciliationState = (try db.rows("""
             SELECT EXISTS(SELECT 1 FROM reconciliation_receipt_holds)
                 OR EXISTS(SELECT 1 FROM reconciliation_file_actions WHERE action='retry')
@@ -284,6 +289,13 @@ public actor RecordingStore {
         return seconds
     }
 
+    public enum ReceiverBindingOutcome: Sendable, Equatable {
+        case matched
+        case boundFirstTime
+        case rotated(previousLibraryID: UUID)
+        case ignoredRetiredLibrary
+    }
+
     public func bindReceiver(deviceID: UUID, libraryInstanceID: UUID) throws {
         if let bound = try boundReceiver() {
             guard bound.0 == deviceID, bound.1 == libraryInstanceID else { throw RecordingError.receiverMismatch }
@@ -292,10 +304,27 @@ public actor RecordingStore {
         try database.execute("INSERT INTO receiver(id, device_id, library_id) VALUES (1, ?, ?)", [.text(deviceID.uuidString), .text(libraryInstanceID.uuidString)])
     }
 
-    /// Only a user-confirmed pairing change may replace the receiver. Old receipts cannot authorize cleanup.
-    public func replaceReceiverAfterUserConfirmation(deviceID: UUID, libraryInstanceID: UUID) throws {
-        if let bound = try boundReceiver(), bound.0 == deviceID, bound.1 == libraryInstanceID { return }
+    /// Monotonically reconciles a live receiver identity from the sole paired iPhone over WCSession:
+    /// retired old libraries are ignored cleanly; any fresh library rotates immediately while retiring
+    /// the prior library and restoring uncleaned chunks to `ready` so Watch audio is never lost.
+    @discardableResult
+    public func reconcileObservedReceiver(deviceID: UUID, libraryInstanceID: UUID) throws -> ReceiverBindingOutcome {
+        let bound = try boundReceiver()
+        if let bound, bound.deviceID == deviceID, bound.libraryInstanceID == libraryInstanceID {
+            return .matched
+        }
+        let retired = try database.rows("SELECT 1 FROM retired_receiver_libraries WHERE library_id=? LIMIT 1", [.text(libraryInstanceID.uuidString)]) { _ in 1 }
+        if !retired.isEmpty {
+            return .ignoredRetiredLibrary
+        }
+        guard let bound else {
+            try database.execute("INSERT INTO receiver(id, device_id, library_id) VALUES (1, ?, ?)", [.text(deviceID.uuidString), .text(libraryInstanceID.uuidString)])
+            return .boundFirstTime
+        }
         try database.transaction {
+            if bound.libraryInstanceID != libraryInstanceID {
+                try database.execute("INSERT OR IGNORE INTO retired_receiver_libraries(library_id) VALUES (?)", [.text(bound.libraryInstanceID.uuidString)])
+            }
             try database.execute("DELETE FROM receipts")
             try database.execute("DELETE FROM reconciliation_requests")
             try database.execute("DELETE FROM reconciliation_round")
@@ -306,6 +335,7 @@ public actor RecordingStore {
             try database.execute("UPDATE chunks SET state='ready' WHERE state='acknowledged'")
             try database.execute("INSERT INTO receiver(id, device_id, library_id) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET device_id=excluded.device_id, library_id=excluded.library_id", [.text(deviceID.uuidString), .text(libraryInstanceID.uuidString)])
         }
+        return .rotated(previousLibraryID: bound.libraryInstanceID)
     }
 
     public func boundReceiver() throws -> (deviceID: UUID, libraryInstanceID: UUID)? {
@@ -847,8 +877,9 @@ public actor RecordingStore {
         }
         guard try !isDeleted(envelope.manifest.sessionID) else { throw RecordingError.deletedSession(envelope.manifest.sessionID) }
         let manifest = envelope.manifest
+        let speechPriority: Int64 = manifest.isLikelySilent ? 1 : 0
         try database.execute(
-            "INSERT INTO chunks(id,session_id,envelope,manifest_hash,state,epoch_id,frame_end,byte_count) VALUES(?,?,?,?,'ready',?,?,?)",
+            "INSERT INTO chunks(id,session_id,envelope,manifest_hash,state,epoch_id,frame_end,byte_count,speech_priority) VALUES(?,?,?,?,'ready',?,?,?,?)",
             [
                 .text(manifest.chunkID.uuidString),
                 .text(manifest.sessionID.uuidString),
@@ -856,7 +887,8 @@ public actor RecordingStore {
                 .text(envelope.manifestSHA256),
                 .text(manifest.epochID.uuidString),
                 .integer(manifest.frames.end),
-                .integer(manifest.byteCount)
+                .integer(manifest.byteCount),
+                .integer(speechPriority)
             ]
         )
     }

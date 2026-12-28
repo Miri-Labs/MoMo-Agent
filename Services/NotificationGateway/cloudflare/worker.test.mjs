@@ -175,6 +175,7 @@ test("enroll is first-write-wins, isolates instances, and delivers verified APNs
     instance_id: instanceA,
     topic: "com.xiyee.momoagent.ios",
     environment: "production",
+    badge: true,
   });
 
   const deviceId = crypto.randomUUID();
@@ -396,4 +397,68 @@ test("optional top-level preview populates aps.alert.body while keeping momo pay
   const apnsBody = JSON.parse(apnsCalls[0].init.body);
   assert.deepEqual(apnsBody.aps.alert, { title: "MoMo", body: "已帮你把明早 9:00 会议记进日历啦！" });
   assert.equal("preview" in apnsBody.momo, false);
+  assert.equal("badge" in apnsBody.aps, false);
+});
+
+test("optional top-level badge sets aps.badge, validates range, and allows fresh count on retry", async () => {
+  const { pem } = await generateTestApnsKeyPair();
+  const { call, apnsCalls, responses } = createHarness({ APNS_KEY_PEM: pem });
+  const instanceId = crypto.randomUUID();
+  const cred = (await (await call("/v1/enroll", { method: "POST", body: { instance_id: instanceId } })).json()).credential;
+  const deviceId = crypto.randomUUID();
+  const headers = { Authorization: `Bearer ${cred}` };
+
+  await call(`/v1/devices/${deviceId}`, {
+    method: "PUT",
+    headers,
+    body: {
+      token: "d".repeat(64),
+      revision: 1,
+      topic: "com.xiyee.momoagent.ios",
+      environment: "production",
+      registered_at: Date.now() / 1000,
+    },
+  });
+
+  const basePayload = {
+    v: 1,
+    kind: "final",
+    instance_id: instanceId,
+    assistant_id: crypto.randomUUID(),
+    conversation_id: "conversation-badge",
+    run_id: "run-badge",
+    message_id: "msg-badge",
+    delivery_id: crypto.randomUUID(),
+  };
+
+  for (const bad of [-1, 1000, 1.5, "2", true]) {
+    const resp = await call("/v1/notifications", {
+      method: "POST",
+      headers,
+      body: { device_id: deviceId, revision: 1, badge: bad, payload: basePayload },
+    });
+    assert.equal(resp.status, 400);
+  }
+
+  // First attempt fails transiently with badge=1, retry succeeds with updated badge=3 (no 409 Conflict).
+  responses.push({ status: 503, body: { reason: "ServiceUnavailable" } });
+  const r1 = await call("/v1/notifications", {
+    method: "POST",
+    headers,
+    body: { device_id: deviceId, revision: 1, badge: 1, payload: basePayload },
+  });
+  assert.equal((await r1.json()).state, "retry");
+
+  responses.push({ status: 200 });
+  const r2 = await call("/v1/notifications", {
+    method: "POST",
+    headers,
+    body: { device_id: deviceId, revision: 1, badge: 3, payload: basePayload },
+  });
+  assert.deepEqual(await r2.json(), { state: "accepted" });
+  assert.equal(apnsCalls.length, 2);
+  assert.equal(JSON.parse(apnsCalls[0].init.body).aps.badge, 1);
+  const finalApns = JSON.parse(apnsCalls[1].init.body);
+  assert.equal(finalApns.aps.badge, 3);
+  assert.equal("badge" in finalApns.momo, false);
 });

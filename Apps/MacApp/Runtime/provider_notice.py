@@ -173,9 +173,35 @@ def looks_like_provider_issue_line(line: str) -> bool:
     return bool(line and _LOG_ISSUE_PREFILTER_RE.search(line))
 
 _HTTP_STATUS_RE = re.compile(
-    r"(?:\bstatus(?:[_\s-]*code)?\s*[:=]\s*|\bHTTP(?:/\d(?:\.\d)?)?\s+|\bError\s+code:\s*)(401|402|403|429|502|503|504|529)\b",
+    r"(?:\bstatus(?:[_\s-]*code)?\s*[:=]\s*|\bHTTP(?:/\d(?:\.\d)?)?\s+|\bError\s+code:\s*)(401|402|403|422|429|502|503|504|529)\b",
     re.IGNORECASE,
 )
+
+_CONTENT_REJECTION_PATTERNS = (
+    r"\bunprocessable[_\s-]*entity[_\s-]*error\b",
+    r"\bnew_sensitive\b",
+    r"\bdata_inspection_failed\b",
+    r"\bcontent[_\s-]*(?:filter|moderation|policy|blocked|violation)\b",
+    r"\bsafety[_\s-]*(?:filter|violation|blocked)\b",
+    r"敏感内容|内容安全|审核未通过",
+)
+
+
+def is_non_retryable_content_error(raw_error: object, *, status_code: int | None = None) -> bool:
+    """Return True for deterministic HTTP 422 / content-moderation rejections that must not be retried."""
+    if raw_error is None and status_code is None:
+        return False
+    text, status = _extract_error_signals(raw_error, status_code)
+    if status is None:
+        resp_obj = getattr(raw_error, "response", None)
+        resp_status = getattr(resp_obj, "status_code", None)
+        if isinstance(resp_status, int):
+            status = resp_status
+    if status == 422:
+        return True
+    if not text:
+        return False
+    return any(re.search(pat, text, re.IGNORECASE) for pat in _CONTENT_REJECTION_PATTERNS)
 
 
 def canonical_provider(provider: str | None) -> str:
@@ -222,6 +248,11 @@ def provider_scope(data_dir, provider=None, *, base_url=None):
         base_url = custom_base_url(configured or family, model, dotenv)
     if not base_url:
         return family
+    with contextlib.suppress(Exception):
+        from model_catalog import canonical_custom_endpoint_url
+        canonical_url = canonical_custom_endpoint_url(base_url)
+        if canonical_url:
+            base_url = canonical_url
     try:
         parsed = urlsplit(base_url)
         host = (parsed.hostname or "").lower()

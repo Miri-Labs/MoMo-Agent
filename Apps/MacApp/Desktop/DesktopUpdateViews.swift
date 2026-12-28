@@ -420,7 +420,7 @@ struct DesktopFloatingUpdateCard: View {
         }
     }
 
-    private func closeButton(help: String, action: @escaping () -> Void) -> some View {
+    private func closeButton(help: LocalizedStringKey, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: "xmark")
                 .font(.system(size: 10.5, weight: .semibold))

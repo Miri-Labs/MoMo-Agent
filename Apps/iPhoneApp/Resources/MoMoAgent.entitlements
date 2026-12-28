@@ -6,5 +6,7 @@
     <string>$(MOMO_PUSH_ENVIRONMENT)</string>
 	<key>com.apple.developer.healthkit</key>
 	<true/>
+	<key>com.apple.developer.weatherkit</key>
+	<true/>
 </dict>
 </plist>

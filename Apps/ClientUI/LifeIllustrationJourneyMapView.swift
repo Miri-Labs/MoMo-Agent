@@ -57,6 +57,7 @@ struct LifeIllustrationJourneyMapView: View {
     }
 
     private var resolvedDay: JourneyDaySnapshot {
+        let reportStore = ContentSafetyReportStore.shared
         let day = referenceDay ?? store.items.first { $0.id == initialID }?.primaryDay ?? ""
         let rawItems: [LifeIllustration]
         if let referenceDay, !referenceDay.isEmpty {
@@ -67,7 +68,8 @@ struct LifeIllustrationJourneyMapView: View {
         } else {
             rawItems = store.items.filter { $0.belongs(to: day) }.sorted { $0.windowStart < $1.windowStart }
         }
-        return layoutCache.snapshot(for: day, items: rawItems, store: store)
+        let visibleItems = rawItems.filter { !reportStore.isHidden("illustration:\($0.id)") }
+        return layoutCache.snapshot(for: day, items: visibleItems, store: store)
     }
 
     private var items: [LifeIllustration] { resolvedDay.items }

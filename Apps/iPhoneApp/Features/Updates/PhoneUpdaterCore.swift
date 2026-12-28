@@ -158,14 +158,39 @@ enum PhoneInstallDistribution: Equatable, Sendable {
     case appStoreProduction
 
     static func detect(bundle: Bundle = .main) -> PhoneInstallDistribution {
+        let configured = bundle.object(forInfoDictionaryKey: "MoMoDistributionChannel") as? String
+        let receiptFilename = bundle.appStoreReceiptURL?.lastPathComponent
         #if DEBUG
-        return .developmentOrTestFlight
+        return resolve(configuredChannel: configured, receiptFilename: receiptFilename, isDebugBuild: true)
         #else
-        if bundle.appStoreReceiptURL?.lastPathComponent == "sandboxReceipt" {
+        return resolve(configuredChannel: configured, receiptFilename: receiptFilename, isDebugBuild: false)
+        #endif
+    }
+
+    static func resolve(
+        configuredChannel: String?,
+        receiptFilename: String?,
+        isDebugBuild: Bool
+    ) -> PhoneInstallDistribution {
+        if let configured = configuredChannel?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased() {
+            switch configured {
+            case "appstore", "app-store", "production":
+                return .appStoreProduction
+            case "testflight", "beta", "development":
+                return .developmentOrTestFlight
+            default:
+                break
+            }
+        }
+        if isDebugBuild {
+            return .developmentOrTestFlight
+        }
+        if receiptFilename == "sandboxReceipt" {
             return .developmentOrTestFlight
         }
         return .appStoreProduction
-        #endif
     }
 
     /// Never prompt App Store production installs with TestFlight beta links.
@@ -272,9 +297,14 @@ enum PhoneUpdateManifestParser {
         "github.com",
     ]
 
+    static let appStoreAllowedHosts: Set<String> = [
+        "apps.apple.com",
+    ]
+
     private struct ManifestDTO: Decodable {
         let schemaVersion: Int
         let ios: IOSDTO?
+        let iosAppStore: IOSDTO?
     }
 
     private struct IOSDTO: Decodable {
@@ -287,7 +317,10 @@ enum PhoneUpdateManifestParser {
         let publishedAt: String?
     }
 
-    static func parse(_ data: Data) throws -> PhoneAvailableUpdate {
+    static func parse(
+        _ data: Data,
+        for distribution: PhoneInstallDistribution = .developmentOrTestFlight
+    ) throws -> PhoneAvailableUpdate {
         let dto: ManifestDTO
         do {
             dto = try JSONDecoder().decode(ManifestDTO.self, from: data)
@@ -297,22 +330,28 @@ enum PhoneUpdateManifestParser {
         guard dto.schemaVersion == 1 else {
             throw PhoneUpdateManifestError.unsupportedSchemaVersion(dto.schemaVersion)
         }
-        guard let ios = dto.ios else {
+        let selected: (dto: IOSDTO, defaultChannel: PhoneUpdateChannel)
+        if distribution == .appStoreProduction, let appStoreDTO = dto.iosAppStore {
+            selected = (appStoreDTO, .appstore)
+        } else if let ios = dto.ios {
+            selected = (ios, .testflight)
+        } else {
             throw PhoneUpdateManifestError.missingIOSManifest
         }
+        let ios = selected.dto
         guard let semVer = PhoneSemVer(parsing: ios.latestVersion) else {
             throw PhoneUpdateManifestError.invalidVersion(ios.latestVersion)
         }
         guard ios.latestBuild > 0 else {
             throw PhoneUpdateManifestError.invalidBuild
         }
-        let rawChannel = (ios.channel ?? PhoneUpdateChannel.testflight.rawValue)
+        let rawChannel = (ios.channel ?? selected.defaultChannel.rawValue)
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
         guard let channel = PhoneUpdateChannel(rawValue: rawChannel) else {
             throw PhoneUpdateManifestError.unsupportedChannel(rawChannel)
         }
-        guard let updateURL = validatedUpdateURL(ios.url) else {
+        guard let updateURL = validatedUpdateURL(ios.url, channel: channel) else {
             throw PhoneUpdateManifestError.invalidUpdateURL(ios.url)
         }
 
@@ -342,14 +381,15 @@ enum PhoneUpdateManifestParser {
         )
     }
 
-    static func validatedUpdateURL(_ raw: String) -> URL? {
+    static func validatedUpdateURL(_ raw: String, channel: PhoneUpdateChannel = .testflight) -> URL? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let url = URL(string: trimmed),
               url.scheme?.lowercased() == "https",
-              let host = url.host?.lowercased(),
-              allowedHosts.contains(host) else {
+              let host = url.host?.lowercased() else {
             return nil
         }
+        let hosts = channel == .appstore ? appStoreAllowedHosts : allowedHosts
+        guard hosts.contains(host) else { return nil }
         return url
     }
 

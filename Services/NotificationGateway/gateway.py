@@ -57,10 +57,13 @@ class APNs:
             self.token = self.jwt.encode({'iss':self.team,'iat':int(self.token_at)},self.key,algorithm='ES256',headers={'kid':self.key_id})
         return self.token
 
-    async def send(self, device, payload, preview=None):
+    async def send(self, device, payload, preview=None, badge=None):
         base = 'https://api.sandbox.push.apple.com' if self.environment=='development' else 'https://api.push.apple.com'
         alert_body = preview if isinstance(preview, str) and preview else COPY[payload['kind']]
-        body = {'aps':{'content-available':1,'alert':{'title':'MoMo','body':alert_body},'sound':'default','thread-id':payload['conversation_id']},'momo':payload}
+        aps = {'content-available':1,'alert':{'title':'MoMo','body':alert_body},'sound':'default','thread-id':payload['conversation_id']}
+        if type(badge) is int and 0 <= badge <= 999:
+            aps['badge'] = badge
+        body = {'aps':aps,'momo':payload}
         collapse = hashlib.sha256((payload['conversation_id']+payload['kind']).encode()).hexdigest()
         for attempt in range(2):
             response = await self.client.post(base+'/3/device/'+device['token'],json=body,headers={
@@ -117,7 +120,7 @@ class Gateway:
         instance=self.authorize(request)
         try:
             if request.path=='/v1/status' and request.method=='GET':
-                return web.json_response(dict(configured=self.provider.ready,instance_id=instance,topic=self.provider.topic,environment=self.provider.environment))
+                return web.json_response(dict(configured=self.provider.ready,instance_id=instance,topic=self.provider.topic,environment=self.provider.environment,badge=True))
             if request.path.startswith('/v1/devices/'):
                 ident=request.match_info['device']; uuid.UUID(ident)
                 value=await request.json(); revision=value.get('revision')
@@ -149,7 +152,7 @@ class Gateway:
 
     async def notify(self, instance, value):
         keys = set(value)
-        if not {'device_id','revision','payload'} <= keys or keys - {'device_id','revision','payload','preview'}:
+        if not {'device_id','revision','payload'} <= keys or keys - {'device_id','revision','payload','preview','badge'}:
             raise ValueError('Invalid notification')
         ident=value['device_id']; uuid.UUID(ident)
         if type(value['revision']) is not int or value['revision']<1: raise ValueError('Invalid revision')
@@ -159,6 +162,11 @@ class Gateway:
                 raise ValueError('Invalid preview')
             cleaned = re.sub(r'[\x00-\x1f\x7f]', ' ', value['preview']).strip()
             preview = cleaned or None
+        badge = None
+        if 'badge' in value and value['badge'] is not None:
+            if type(value['badge']) is not int or not 0 <= value['badge'] <= 999:
+                raise ValueError('Invalid badge')
+            badge = value['badge']
         payload=value['payload']
         required={'v','kind','instance_id','assistant_id','conversation_id','run_id','delivery_id'}
         optional={'message_id','control_id','execution_generation'}
@@ -185,10 +193,12 @@ class Gateway:
             if count>=60: return {'state':'retry','retry_after':60}
             self.rate[instance]=(window,count+1)
             try:
+                send_kwargs = {}
                 if preview is not None:
-                    result=await asyncio.wait_for(self.provider.send(dict(device),payload,preview=preview),12)
-                else:
-                    result=await asyncio.wait_for(self.provider.send(dict(device),payload),12)
+                    send_kwargs['preview'] = preview
+                if badge is not None:
+                    send_kwargs['badge'] = badge
+                result=await asyncio.wait_for(self.provider.send(dict(device),payload,**send_kwargs),12)
             except Exception: result={'state':'retry','retry_after':60}
             state=result.get('state','retry')
             with self.db:

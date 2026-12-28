@@ -9,3 +9,4 @@ MOMO_WATCH_WIDGET_KIND = com.momoagent.watch.beta.capture
 MOMO_WATCH_URL_SCHEME = momoagent-beta
 MOMO_MAC_DATA_FOLDER = MoMoAgent Beta
 MOMO_MAC_LOCAL_PORT = 8775
+MOMO_DISTRIBUTION_CHANNEL = testflight

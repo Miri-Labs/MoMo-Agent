@@ -116,7 +116,7 @@ def child_environment(data: Path) -> dict[str, str]:
         "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
         "http_proxy", "https_proxy", "all_proxy", "no_proxy",
         "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE",
-        "MOMO_APP_VERSION", "MOMO_APP_BUILD", "MOMO_LOG_LEVEL",
+        "MOMO_APP_VERSION", "MOMO_APP_BUILD", "MOMO_APP_LANGUAGE", "MOMO_LOG_LEVEL",
         "MOMO_DIAGNOSTICS_UPLOAD_URL",
     )
     environment = {key: os.environ[key] for key in allowed if key in os.environ}
@@ -357,14 +357,73 @@ def diagnostics_command(
     print(json.dumps(result, ensure_ascii=False, indent=2))
 
 
+def migration_command(
+    command: str,
+    data: Path,
+    *,
+    input_path: Path | None = None,
+    output_path: Path | None = None,
+    include_audio: bool = True,
+    include_models: bool = True,
+    day_start_hour: int | None = None,
+    emit_progress: bool = False,
+) -> None:
+    if str(RUNTIME_DIR) not in sys.path:
+        sys.path.insert(0, str(RUNTIME_DIR))
+    from data_migration import estimate_export, export_backup, import_backup, inspect_backup
+
+    def _progress(event: dict) -> None:
+        if emit_progress:
+            print("MOMO_MIGRATION " + json.dumps(event, ensure_ascii=False), file=sys.stderr, flush=True)
+
+    if command == "estimate-export":
+        result = estimate_export(data)
+    elif command == "export":
+        if output_path is None:
+            raise ValueError("Missing required --output path for export")
+        result = export_backup(
+            data,
+            output_path,
+            include_audio=include_audio,
+            include_models=include_models,
+            day_start_hour=day_start_hour,
+            progress=_progress if emit_progress else None,
+        )
+    elif command == "inspect":
+        if input_path is None:
+            raise ValueError("Missing required --input path for inspect")
+        result = inspect_backup(input_path)
+    elif command == "import":
+        if input_path is None:
+            raise ValueError("Missing required --input path for import")
+        result = import_backup(
+            data,
+            input_path,
+            progress=_progress if emit_progress else None,
+        )
+    else:
+        raise ValueError(f"Unsupported migration command: {command}")
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="MoMo Agent embedded Agent runtime")
-    parser.add_argument("command", choices=["init", "prepare", "serve", "status", "engine", "diagnostics", "_gateway"])
+    parser.add_argument(
+        "command",
+        choices=[
+            "init", "prepare", "serve", "status", "engine", "diagnostics", "_gateway",
+            "estimate-export", "export", "inspect", "import",
+        ],
+    )
     parser.add_argument("--data-dir", type=Path, default=DEFAULT_DATA)
     parser.add_argument("--port", type=int, default=8765, help="Local API port for init")
-    parser.add_argument("--progress", action="store_true", help="Emit preparation phase events for the desktop app")
+    parser.add_argument("--progress", action="store_true", help="Emit progress events for the desktop app")
     parser.add_argument("--upload", action="store_true", help="Upload redacted diagnostics zip and print bundle ID")
-    parser.add_argument("--output", type=Path, default=None, help="Output zip path for diagnostics export")
+    parser.add_argument("--input", type=Path, default=None, help="Input .momobackup archive path for inspect/import")
+    parser.add_argument("--output", type=Path, default=None, help="Output file path for diagnostics or export")
+    parser.add_argument("--exclude-audio", action="store_true", help="Exclude raw recording audio from migration export")
+    parser.add_argument("--exclude-models", action="store_true", help="Exclude local speech models from migration export")
+    parser.add_argument("--day-start-hour", type=int, default=None, help="Timeline day start hour to record in export manifest")
     parser.add_argument("--note", default="", help="Optional problem note attached to diagnostics bundle")
     parser.add_argument("--platform", default="macOS", help="Originating client platform label")
     parser.add_argument("--upload-url", default=None, help="Override diagnostics upload gateway URL")
@@ -395,6 +454,17 @@ def main() -> None:
                 note=args.note,
                 platform_label=args.platform,
                 upload_url=args.upload_url,
+            )
+        elif args.command in ("estimate-export", "export", "inspect", "import"):
+            migration_command(
+                args.command,
+                data,
+                input_path=args.input,
+                output_path=args.output,
+                include_audio=not args.exclude_audio,
+                include_models=not args.exclude_models,
+                day_start_hour=args.day_start_hour,
+                emit_progress=args.progress,
             )
         else:
             if args.engine or args.proactive:

@@ -205,10 +205,10 @@ public enum DesktopRTCError: Error, LocalizedError, Sendable {
     case invalidSignal, closed, timeout, unavailable, remote(Int, String)
     public var errorDescription: String? {
         switch self {
-        case .invalidSignal: "电脑连接信息无效。"
-        case .closed: "电脑连接已断开。"
-        case .timeout: "连接电脑超时，请重试。"
-        case .unavailable: "视频通道尚未就绪。"
+        case .invalidSignal: String(localized: "电脑连接信息无效。")
+        case .closed: String(localized: "电脑连接已断开。")
+        case .timeout: String(localized: "连接电脑超时，请重试。")
+        case .unavailable: String(localized: "视频通道尚未就绪。")
         case .remote(_, let text): text
         }
     }

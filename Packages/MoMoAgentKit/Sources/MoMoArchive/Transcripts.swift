@@ -1,11 +1,45 @@
 import Foundation
 import MoMoContracts
 
-enum TranscriptText {
+public enum TranscriptText {
     static let discardedPunctuation = Data("{\"discarded\":\"punctuation\"}".utf8)
-    static func hasContent(_ text: String) -> Bool {
+    public static func hasContent(_ text: String) -> Bool {
         let ignored = CharacterSet.punctuationCharacters.union(.whitespacesAndNewlines)
         return text.unicodeScalars.contains { !ignored.contains($0) }
+    }
+
+    private static let nonSpeakerBracketPrefixes = ["MoMo ", "近期", "日期参考", "说话人归属提醒", "本次新增", "⚠️"]
+
+    /// Strips a leading `[speaker]` bracket when it matches `speaker`, an anonymous diarization label,
+    /// or any plausible non-date speaker tag when `stripAnySpeaker` is true.
+    public static func stripLeadingSpeakerBracket(_ text: String, speaker: String? = nil, stripAnySpeaker: Bool = false) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("["), let close = trimmed.firstIndex(of: "]") else { return trimmed }
+        let tag = String(trimmed[trimmed.index(after: trimmed.startIndex)..<close]).trimmingCharacters(in: .whitespaces)
+        let shouldStrip: Bool
+        if let speaker, !speaker.isEmpty, tag == speaker {
+            shouldStrip = true
+        } else if stripAnySpeaker {
+            let isDateOrClock = tag.range(of: #"^(\d{4}-\d{2}-\d{2}|\d{1,2}:\d{2})"#, options: .regularExpression) != nil
+            shouldStrip = !tag.isEmpty && tag.count <= 32 && !tag.contains("[") && !tag.contains("\n") && !tag.contains("\r")
+                && !nonSpeakerBracketPrefixes.contains(where: { tag.hasPrefix($0) }) && !isDateOrClock
+        } else {
+            shouldStrip = (speaker == nil || speaker?.isEmpty == true) && (
+                tag == "身份待确认"
+                    || tag.range(of: #"^(说话人|发言人|speaker|spk)[\s#-]*(\d+|[a-z])$"#, options: [.regularExpression, .caseInsensitive]) != nil
+            )
+        }
+        return shouldStrip ? String(trimmed[trimmed.index(after: close)...]).trimmingCharacters(in: .whitespacesAndNewlines) : trimmed
+    }
+
+    /// Canonical spoken-content SHA-256 matching Mac `recording_summary.content_fingerprint`.
+    public static func canonicalContentFingerprint(for text: String) -> String {
+        let paragraphs = text.components(separatedBy: "\n\n").compactMap { raw -> String? in
+            let body = stripLeadingSpeakerBracket(raw, stripAnySpeaker: true)
+            return hasContent(body) ? body : nil
+        }
+        let normalized = paragraphs.isEmpty ? text.trimmingCharacters(in: .whitespacesAndNewlines) : paragraphs.joined(separator: "\n\n")
+        return ContentHash.sha256(Data(normalized.utf8))
     }
 }
 
@@ -459,28 +493,28 @@ extension ArchiveStore {
 
     @discardableResult
     func storeDocument(_ document: TranscriptDocument, invalidatesExistingSources: Bool = false,
-                       appendingSpans: [TranscriptSpan]? = nil,
                        knownPrevious: TranscriptDocument?? = nil,
                        trustedPreviousBlockPrefix: (fullSpanCount: Int, blockIDs: [Int64])? = nil,
-                       preencodedDocument: Data? = nil) throws -> (encodedBytes: Int, compactedPrefix: (fullSpanCount: Int, blockIDs: [Int64])?) {
+                       preencodedDocument: Data? = nil,
+                       searchDelta: (upserted: [TranscriptSpan], deletedIDs: Set<UUID>)? = nil) throws -> (encodedBytes: Int, compactedPrefix: (fullSpanCount: Int, blockIDs: [Int64])?) {
         if document.spans.contains(where: { !TranscriptText.hasContent($0.text) }) {
             try database.execute("DELETE FROM metadata WHERE key=?", [.text(Self.discardedPunctuationMigrationKey)])
         }
         let previous = try knownPrevious ?? currentTranscriptOrNil(sessionID: document.sessionID)
         removeTranscriptReadCache(document.sessionID)
-        if appendingSpans == nil, trustedPreviousBlockPrefix == nil {
+        if trustedPreviousBlockPrefix == nil, searchDelta == nil {
             transcriptBlockPrefixCache.removeValue(forKey: document.sessionID)
         }
         if verifiedRecordingFilesCache[document.sessionID]?.independentOfTranscriptVersion != true {
             verifiedRecordingFilesCache.removeValue(forKey: document.sessionID)
         }
         var compactedPrefix: (fullSpanCount: Int, blockIDs: [Int64])?
-        if let previous {
+        if let previous, previous.version != document.version {
             let previousCompacted = try compactTranscriptVersion(
                 previous,
                 trustedPrefix: trustedPreviousBlockPrefix
             )
-            if appendingSpans != nil || trustedPreviousBlockPrefix != nil {
+            if trustedPreviousBlockPrefix != nil || searchDelta != nil {
                 // Out-of-order chunks or tail speaker relabeling can modify spans after a shared
                 // leading prefix; carry forward all full 16-span blocks within the unchanged prefix.
                 let commonPrefixCount = zip(previous.spans, document.spans).prefix(while: { $0 == $1 }).count
@@ -497,10 +531,17 @@ extension ArchiveStore {
             .map { SQLValue.text(String($0.text.prefix(160))) } ?? .null
         try database.execute("UPDATE sessions SET transcript_version=?,transcript_preview=? WHERE id=?",
             [.integer(document.version), preview, .text(document.sessionID.uuidString)])
-        // Append recognition never changes earlier spans. Speaker-only updates preserve span IDs and text.
-        if let appendingSpans {
-            for span in appendingSpans {
-                try database.execute("INSERT INTO transcript_search(session_id,span_id,text,version) VALUES(?,?,?,?)", [.text(document.sessionID.uuidString), .text(span.id.uuidString), .text(span.text), .integer(document.version)])
+        // Delta updates touch only changed/deleted rows; full snapshots preserve unchanged texts.
+        if let searchDelta, previous != nil {
+            for id in searchDelta.deletedIDs {
+                try database.execute("DELETE FROM transcript_search WHERE session_id=? AND span_id=?",
+                    [.text(document.sessionID.uuidString), .text(id.uuidString)])
+            }
+            for span in searchDelta.upserted {
+                try database.execute("""
+                    INSERT INTO transcript_search(session_id,span_id,text,version) VALUES(?,?,?,?)
+                    ON CONFLICT(session_id,span_id) DO UPDATE SET text=excluded.text, version=excluded.version
+                    """, [.text(document.sessionID.uuidString), .text(span.id.uuidString), .text(span.text), .integer(document.version)])
             }
         } else if let previous,
                   previous.spans.count <= document.spans.count,
@@ -528,7 +569,7 @@ extension ArchiveStore {
             try database.execute("UPDATE plans SET state='invalidated',document=X'',files_cleaned=0 WHERE id IN (SELECT plan_id FROM plan_sources WHERE session_id=?)", [.text(document.sessionID.uuidString)])
             hasPendingFileDeletions = true
         }
-        return (encoded.count, (appendingSpans != nil || trustedPreviousBlockPrefix != nil) ? (compactedPrefix ?? (0, [])) : nil)
+        return (encoded.count, (trustedPreviousBlockPrefix != nil || searchDelta != nil) ? (compactedPrefix ?? (0, [])) : nil)
     }
 
     func invalidateAgentSources(sessionID: UUID) throws {

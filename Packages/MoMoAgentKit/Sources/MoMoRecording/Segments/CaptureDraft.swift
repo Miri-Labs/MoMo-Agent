@@ -18,6 +18,7 @@ struct CaptureDraft: Codable {
     let wallClockAnchor: Date
     let timezoneOffset: Int
     var closingFrameCount: Int64?
+    var audioActivity: ChunkAudioActivity?
 
     func envelope(audioURL: URL, verifyFullDecode: Bool = true) throws -> ManifestEnvelope {
         guard version == 1, maximumFrames > 0, maximumFrames <= 4_800_000,
@@ -53,7 +54,8 @@ struct CaptureDraft: Codable {
             sourceBuild: sourceBuild, sequence: sequence, frames: FrameRange(start: startFrame, count: frames),
             timebaseHz: sampleRate, wallClockAnchor: wallClockAnchor, timezoneOffset: timezoneOffset,
             codec: .aac, sampleRate: sampleRate, channels: 1, decodedFrameCount: frames,
-            byteCount: Int64(bytes), audioSHA256: ContentHash.sha256(fileAt: audioURL), sourceKind: sourceKind))
+            byteCount: Int64(bytes), audioSHA256: ContentHash.sha256(fileAt: audioURL), sourceKind: sourceKind,
+            audioActivity: audioActivity))
     }
 }
 

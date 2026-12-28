@@ -27,16 +27,18 @@
 	<string>$(MARKETING_VERSION)</string>
 	<key>CFBundleVersion</key>
 	<string>$(CURRENT_PROJECT_VERSION)</string>
-	<key>NSExtension</key>
-	<dict>
-		<key>NSExtensionPointIdentifier</key>
-		<string>com.apple.widgetkit-extension</string>
-	</dict>
+	<key>ITSAppUsesNonExemptEncryption</key>
+	<false/>
 	<key>MoMoWatchAppGroup</key>
 	<string>$(MOMO_WATCH_APP_GROUP)</string>
 	<key>MoMoWatchURLScheme</key>
 	<string>$(MOMO_WATCH_URL_SCHEME)</string>
 	<key>MoMoWatchWidgetKind</key>
 	<string>$(MOMO_WATCH_WIDGET_KIND)</string>
+	<key>NSExtension</key>
+	<dict>
+		<key>NSExtensionPointIdentifier</key>
+		<string>com.apple.widgetkit-extension</string>
+	</dict>
 </dict>
 </plist>

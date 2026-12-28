@@ -374,10 +374,10 @@ def evidence_for(context, start, end, source_entries=None, include_summaries=Tru
     passages, versions, pending = [], {}, False
     matched_source_acoustics = []
     if include_summaries:
-        summaries = {row['fingerprint']: row['result'] for row in context.db.execute(
-            "SELECT fingerprint,result FROM recording_summaries WHERE state='done' AND result IS NOT NULL")}
+        import recording_summary
+        done_by_fp, _ = recording_summary.load_summary_index(context)
     else:
-        summaries = {}
+        done_by_fp = {}
     entries = _preload_source_entries(context) if source_entries is None else source_entries
     for entry in entries:
         source_id, revision, all_spans, pending_ranges, min_ts, max_ts = entry[:6]
@@ -404,8 +404,11 @@ def evidence_for(context, start, end, source_entries=None, include_summaries=Tru
                     groups[-1].append(span)
                 else:
                     groups.append([span])
-            fingerprints = [digest('\n\n'.join(span['text'] for span in group)) for group in groups]
-            complete_summaries = [summaries[fingerprint] for fingerprint in fingerprints if fingerprint in summaries]
+            for group in groups:
+                w_text = '\n\n'.join(span['text'] for span in group)
+                summary_text = done_by_fp.get(recording_summary.content_fingerprint(w_text))
+                if summary_text:
+                    complete_summaries.append(summary_text)
         passages.append(dict(source_id=source_id, source_revision=revision,
                              summary='\n\n'.join(complete_summaries) or None, spans=spans))
     visits = visit_evidence(context, start, end)
@@ -618,73 +621,115 @@ class LifeIllustrations:
 
     def _enrich_saved_geography(self, context, row):
         if row['latitude'] is not None:
-            return
+            return False
         visits = visit_evidence(context, row['window_start'], row['window_end'])
         primary = recording_location(context, row['window_start'], row['window_end'], visits)
         if not primary:
-            return
+            return False
         evidence = json.loads(row['evidence'])
         evidence['map_location'] = primary
         place_start, place_end = completed_place_interval(primary)
         with self.write():
-            self.db.execute('''UPDATE slots SET place=?,latitude=?,longitude=?,place_start=?,place_end=?,
-                evidence=?,updated_at=? WHERE id=? AND state='ready' ''',
+            updated = self.db.execute('''UPDATE slots SET place=?,latitude=?,longitude=?,place_start=?,place_end=?,
+                evidence=?,updated_at=? WHERE id=? AND state='ready' AND latitude IS NULL''',
                 (primary.get('title'), primary['latitude'], primary['longitude'], place_start, place_end, canonical(evidence),
-                 max(time.time(), row['updated_at'] + 0.000001), row['id']))
+                 max(time.time(), row['updated_at'] + 0.000001), row['id'])).rowcount
+            if not updated:
+                return False
             self.publish(self.db.execute('SELECT * FROM slots WHERE id=?', (row['id'],)).fetchone())
+            return True
 
-    def _enrich_saved_clock(self, context, identity):
+    @staticmethod
+    def _evidence_needs_clock_enrichment(evidence):
+        for passage in evidence.get('passages', []):
+            for saved in passage.get('spans', []):
+                if source_clock(saved)[1] != 'recorded_offset':
+                    return True
+                end = saved.get('end_at')
+                if not (finite_number(end) and saved['recorded_at'] <= end <= saved['recorded_at'] + 86400):
+                    return True
+        return False
+
+    def _enrich_saved_clock(self, context, row, source_spans_cache=None):
         # A saved image freezes its story, not missing recording-clock metadata.
-        # Match both stable source/span identity and original start time; never
-        # infer clock evidence from a nearby span or from a new generation date.
-        with self.write():
-            row = self.db.execute('SELECT * FROM slots WHERE id=?', (identity,)).fetchone()
-            if not row or row['state'] != 'ready':
-                return row
-            evidence = json.loads(row['evidence'])
-            for passage in evidence.get('passages', []):
-                source = context.db.execute('SELECT payload FROM sources WHERE id=? AND deleted=0',
-                                            (passage.get('source_id'),)).fetchone()
-                if not source:
+        # Fast-path in memory BEFORE opening a write lock or querying context.sqlite:
+        # 99%+ of ready slots already carry recorded_offset + valid end_at.
+        evidence = json.loads(row['evidence'])
+        if not self._evidence_needs_clock_enrichment(evidence):
+            return row, False
+        changed = False
+        for passage in evidence.get('passages', []):
+            source_id = passage.get('source_id')
+            if source_spans_cache is not None and source_id in source_spans_cache:
+                current = source_spans_cache[source_id]
+            else:
+                source = context.db.execute(
+                    'SELECT payload FROM sources WHERE id=? AND deleted=0', (source_id,)
+                ).fetchone()
+                current = (
+                    {span['id']: span for span in json.loads(source['payload']).get('spans', [])}
+                    if source else None
+                )
+                if source_spans_cache is not None:
+                    source_spans_cache[source_id] = current
+            if not current:
+                continue
+            for saved in passage.get('spans', []):
+                span = current.get(saved.get('id'))
+                if not span or span.get('recorded_at') != saved.get('recorded_at'):
                     continue
-                current = {span['id']: span for span in json.loads(source['payload']).get('spans', [])}
-                for saved in passage.get('spans', []):
-                    span = current.get(saved.get('id'))
-                    if not span or span.get('recorded_at') != saved.get('recorded_at'):
-                        continue
-                    if source_clock(span)[1] == 'recorded_offset':
-                        saved['timezone_offset'] = span['timezone_offset']
-                    end = span.get('end_at')
-                    if finite_number(end) and span['recorded_at'] <= end <= span['recorded_at'] + 86400:
-                        saved['end_at'] = end
-            encoded = canonical(evidence)
-            if encoded != canonical(json.loads(row['evidence'])):
+                if source_clock(span)[1] == 'recorded_offset' and saved.get('timezone_offset') != span['timezone_offset']:
+                    saved['timezone_offset'] = span['timezone_offset']
+                    changed = True
+                end = span.get('end_at')
+                if finite_number(end) and span['recorded_at'] <= end <= span['recorded_at'] + 86400 and saved.get('end_at') != end:
+                    saved['end_at'] = end
+                    changed = True
+        if not changed:
+            return row, False
+        encoded = canonical(evidence)
+        with self.write():
+            latest = self.db.execute('SELECT * FROM slots WHERE id=?', (row['id'],)).fetchone()
+            if not latest or latest['state'] != 'ready':
+                return latest, False
+            if encoded != canonical(json.loads(latest['evidence'])):
                 self.db.execute('UPDATE slots SET evidence=?,updated_at=? WHERE id=?',
-                                (encoded, max(time.time(), row['updated_at'] + 0.000001), identity))
-                row = self.db.execute('SELECT * FROM slots WHERE id=?', (identity,)).fetchone()
+                                (encoded, max(time.time(), latest['updated_at'] + 0.000001), row['id']))
+                latest = self.db.execute('SELECT * FROM slots WHERE id=?', (row['id'],)).fetchone()
                 # Existing cursor holders must discover the changed dates/anchors.
                 # This is metadata only: no queue admission, image or state change.
-                self.publish(row)
-            return row
+                self.publish(latest)
+                return latest, True
+            return latest, False
 
     def reconcile(self, context):
-        signature = canonical(['saved-clock-and-geography-v2', context.revision, [tuple(row) for row in context.db.execute(
-            "SELECT device_id,revision FROM phone_source_snapshots WHERE kind='visits' ORDER BY device_id")]])
+        visits_revisions = [tuple(row) for row in context.db.execute(
+            "SELECT device_id,revision FROM phone_source_snapshots WHERE kind='visits' ORDER BY device_id")]
+        visits_sig = canonical(visits_revisions)
+        signature = canonical(['saved-clock-and-geography-v2', context.revision, visits_revisions])
         previous = self.db.execute("SELECT value FROM metadata WHERE key='reconciled_sources'").fetchone()
         if previous and previous['value'] == signature:
-            return
+            return False
+        prev_visits_row = self.db.execute("SELECT value FROM metadata WHERE key='reconciled_visits'").fetchone()
+        visits_changed = (prev_visits_row is None or prev_visits_row['value'] != visits_sig)
         rows = self.db.execute("SELECT * FROM slots WHERE state NOT IN ('deleted','invalid','skipped')").fetchall()
         source_entries = _preload_source_entries(context) if any(row['state'] in ('pending', 'preparing') for row in rows) else []
         deleted_sources = {row['id'] for row in context.db.execute('SELECT id FROM sources WHERE deleted=1')}
+        source_spans_cache = {}
+        published_change = False
         for row in rows:
             if deleted_sources.intersection(json.loads(row['source_versions'])):
                 self.delete(row['id'], state='deleted')
+                published_change = True
                 continue
             # Saved pixels remain immutable; reliable locations arriving later may enrich their map metadata.
             if row['state'] == 'ready':
-                current = self._enrich_saved_clock(context, row['id'])
-                if current and current['state'] == 'ready':
-                    self._enrich_saved_geography(context, current)
+                current, clock_changed = self._enrich_saved_clock(context, row, source_spans_cache=source_spans_cache)
+                if clock_changed:
+                    published_change = True
+                if visits_changed and current and current['state'] == 'ready' and current['latitude'] is None:
+                    if self._enrich_saved_geography(context, current):
+                        published_change = True
                 continue
             if row['state'] not in ('pending', 'preparing'):
                 continue
@@ -709,7 +754,10 @@ class LifeIllustrations:
                      canonical(route), row['id']))
             elif canonical(versions) != row['source_versions']:
                 self.db.execute("UPDATE slots SET source_versions=? WHERE id=? AND state NOT IN ('deleted','invalid')", (canonical(versions), row['id']))
-        self.db.execute("INSERT OR REPLACE INTO metadata VALUES('reconciled_sources',?)", (signature,))
+        with self.write():
+            self.db.execute("INSERT OR REPLACE INTO metadata VALUES('reconciled_sources',?)", (signature,))
+            self.db.execute("INSERT OR REPLACE INTO metadata VALUES('reconciled_visits',?)", (visits_sig,))
+        return published_change
 
     @staticmethod
     def _group_spans_into_episodes(spans, cut_intervals=()):
@@ -998,6 +1046,13 @@ class LifeIllustrations:
         except Exception as error:
             current = self.db.execute('SELECT state,attempt FROM slots WHERE id=?', (row['id'],)).fetchone()
             if current['state'] not in ('preparing', 'submitting'):
+                return False
+            from content_safety import ContentPolicyBlockedError
+            if isinstance(error, ContentPolicyBlockedError):
+                self.db.execute(
+                    "UPDATE slots SET state='skipped',brief=NULL,summary=NULL,error='content_policy_blocked',updated_at=? WHERE id=? AND state=?",
+                    (now, row['id'], current['state']),
+                )
                 return False
             from provider_notice import BackgroundProviderPaused
             if (isinstance(error, BackgroundProviderPaused) and

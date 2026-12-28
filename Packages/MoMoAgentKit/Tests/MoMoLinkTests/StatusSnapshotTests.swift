@@ -199,6 +199,34 @@ struct StatusSnapshotTests {
                 activity: .idle, capturedDuration: 0, sealedDuration: 0, pendingChunkCount: 0, pendingBytes: 0,
                 freeStorageBytes: -1)
         }
+
+        // Coarse Watch location anchor fields round-trip cleanly and fail closed when partial or out of range.
+        #expect(decodedLegacy.locationLatitude == nil)
+        #expect(decodedLegacy.locationLongitude == nil)
+        #expect(decodedLegacy.locationAccuracy == nil)
+        #expect(decodedLegacy.locationSampledAt == nil)
+
+        let withLocation = try WatchCaptureStatus(
+            receiverLibraryInstanceID: UUID(), sessionID: UUID(), epochID: UUID(),
+            activity: .recording, capturedDuration: 20, sealedDuration: 15,
+            pendingChunkCount: 1, pendingBytes: 4096, lastSampleFrame: 320_000, timebaseHz: 16_000,
+            lastSampleAge: 0.2, audioBatchVersion: 1,
+            locationLatitude: 31.2304, locationLongitude: 121.4737,
+            locationAccuracy: 1500, locationSampledAt: 1_766_000_000
+        )
+        let locRoundTrip = try WireJSON.decode(WatchCaptureStatus.self, from: WireJSON.encode(withLocation))
+        #expect(locRoundTrip == withLocation)
+
+        #expect(throws: ContractError.invalidField("watch_status")) {
+            try WatchCaptureStatus(receiverLibraryInstanceID: nil, sessionID: nil, epochID: nil,
+                activity: .idle, capturedDuration: 0, sealedDuration: 0, pendingChunkCount: 0, pendingBytes: 0,
+                locationLatitude: 31.2304)
+        }
+        #expect(throws: ContractError.invalidField("watch_status")) {
+            try WatchCaptureStatus(receiverLibraryInstanceID: nil, sessionID: nil, epochID: nil,
+                activity: .idle, capturedDuration: 0, sealedDuration: 0, pendingChunkCount: 0, pendingBytes: 0,
+                locationLatitude: 95.0, locationLongitude: 121.4737, locationAccuracy: 1000, locationSampledAt: 1_766_000_000)
+        }
     }
 
     private func watchSnapshot(device: UUID = UUID(), store: UUID = UUID(), revision: Int64 = 1,

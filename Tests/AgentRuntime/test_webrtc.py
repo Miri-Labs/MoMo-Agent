@@ -5,7 +5,6 @@ adds a real, locally managed TURN relay. No public relay or model service is use
 """
 import asyncio
 import json
-import os
 from pathlib import Path
 import secrets
 import sys
@@ -20,7 +19,7 @@ from aiohttp.test_utils import TestServer
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'Apps/MacApp/Access'))
 from access_server import AccessService, errors, control_application
-from rtc_transport import Peer, permitted_route, validate_ice
+from rtc_transport import permitted_route
 
 
 class RouteTests(unittest.TestCase):
@@ -83,14 +82,8 @@ class RouteTests(unittest.TestCase):
         for path in ['/admin', '/transport/v1/config', '/v1/runs/../stop', 'https://other/v1/runs', '//other/v1/runs', '/v1/runs/r1#fragment', '/context/v1/runs']:
             self.assertIsNone(permitted_route('POST', path), path)
 
-    def test_standard_ice_configuration_has_no_vendor_names(self):
-        servers = [{'urls': ['stun:stun.example:3478', 'turns:relay.example:443?transport=tcp'], 'username': 'user', 'credential': 'secret'}]
-        self.assertEqual(servers, validate_ice(servers))
-        for value in [[{'urls': 'https://relay.example'}], [{'urls': 'turn:user@relay.example'}], [{'urls': 'turn:relay.example', 'credential': 'x\ny'}]]:
-            with self.assertRaises(ValueError): validate_ice(value)
 
-
-class RTCIntegrationTests(unittest.IsolatedAsyncioTestCase):
+class AccessBoundaryIntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.temp = tempfile.TemporaryDirectory(); self.data = Path(self.temp.name)
         self.requests = []; self.operations = {}; self.live_detached = asyncio.Event()
@@ -111,7 +104,7 @@ class RTCIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.service.store.decide(self.device['id'], True)
 
     async def asyncTearDown(self):
-        await self.service.rtc.close(); await self.public.close(); await self.backend_server.close()
+        await self.public.close(); await self.backend_server.close()
         await self.session.close(); self.service.store.db.close(); self.temp.cleanup()
 
     async def backend(self, request):
@@ -145,7 +138,7 @@ class RTCIntegrationTests(unittest.IsolatedAsyncioTestCase):
             return response
         if request.path == '/v1/runs/revoke':
             async def revoke():
-                await asyncio.sleep(.2); self.service.store.revoke(self.device['id']); await self.service.rtc.prune()
+                await asyncio.sleep(.2); self.service.store.revoke(self.device['id'])
             asyncio.create_task(revoke())
         return web.json_response(dict(run_id='r1', status='queued'))
 
@@ -200,105 +193,6 @@ class RTCIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual('image/png', response.content_type)
             self.assertEqual('private, no-store', response.headers['Cache-Control'])
             self.assertEqual(b'\x89PNG\r\n\x1a\nfixture', await response.read())
-
-    async def test_signaling_requires_approved_device_and_matches_identity(self):
-        for token in ['', 'r' * 64, secrets.token_urlsafe(48)]:
-            async with self.session.get(self.endpoint + '/transport/v1/config', headers={'Authorization': 'Bearer ' + token}) as response:
-                self.assertEqual(response.status, 401)
-        headers = {'Authorization': 'Bearer ' + self.token}
-        async with self.session.get(self.endpoint + '/transport/v1/config', headers=headers) as response:
-            value = await response.json(); self.assertEqual(response.status, 200)
-            self.assertEqual(value['identity']['instance_id'], self.service.connection['instance_id'])
-        async with self.session.post(self.endpoint + '/transport/v1/offer', headers=headers, json={
-            'protocol': 'momo-rpc-v1', 'type': 'offer', 'nonce': 'x' * 32, 'identity': {},
-            'sdp': 'm=application 9 UDP/DTLS/SCTP webrtc-datachannel\na=fingerprint:test\n'}) as response:
-            self.assertEqual(response.status, 401)
-        self.assertFalse(self.service.rtc.peers)
-
-    async def test_data_channel_cannot_forward_control_or_replace_root_headers(self):
-        class Channel:
-            readyState = 'open'
-            bufferedAmount = 0
-            def __init__(self): self.sent = []
-            def send(self, value): self.sent.append(json.loads(value))
-        class Connection:
-            async def close(self): pass
-        peer = Peer(self.service.rtc, Connection(), self.token, 'x' * 32, {})
-        channel = Channel(); peer.channel = channel
-        for path, headers in [('/devices/revoke', {}), ('/v1/capabilities', {'Authorization': 'Bearer root'}), ('/v1/capabilities', {'Accept': 'a\r\nb'})]:
-            await peer.forward(str(uuid.uuid4()), dict(method='GET', path=path, headers=headers))
-        self.assertEqual(['error'] * 3, [frame['kind'] for frame in channel.sent])
-        self.assertFalse(self.requests)
-        self.service.store.revoke(self.device['id'])
-        with self.assertRaises(PermissionError): await peer.send(dict(kind='chunk'))
-
-    async def test_ice_file_is_private_and_reconfiguration_closes_only_network(self):
-        await self.service.rtc.configure(dict(enabled=False, ice_servers=[]))
-        self.assertEqual(0o600, self.service.rtc.file.stat().st_mode & 0o777)
-        self.assertFalse(self.service.rtc.configuration()['available'])
-        self.assertTrue(self.service.store.authorized(self.token))
-        self.assertFalse(self.requests)
-
-    async def test_disabled_remote_access_blocks_a_peer_that_was_already_admitted(self):
-        class Connection:
-            async def close(self): pass
-        peer = Peer(self.service.rtc, Connection(), self.token, 'x' * 32, {})
-        self.service.tunnel.enabled = False
-        await peer.forward('already-admitted', dict(method='POST', path='/v1/runs', body='e30='))
-        self.assertTrue(peer.closed)
-        self.assertFalse(self.requests)
-        self.assertTrue(self.service.store.authorized(self.token))
-
-    async def test_malformed_frame_closes_network_without_agent_side_effects(self):
-        class Channel:
-            label = 'momo-rpc-v1'; ordered = True; maxRetransmits = None; maxPacketLifeTime = None
-            readyState = 'open'
-            def __init__(self): self.handlers = {}
-            def on(self, name, handler=None):
-                if handler is not None: self.handlers[name] = handler
-                else: return lambda callback: self.handlers.__setitem__(name, callback)
-            def send(self, value): pass
-        class Connection:
-            async def close(self): pass
-        peer = Peer(self.service.rtc, Connection(), self.token, 'x' * 32, {})
-        channel = Channel(); peer.attach(channel)
-        channel.handlers['message']('{"kind":"request","id":42}')
-        await asyncio.sleep(0)
-        self.assertTrue(peer.closed); self.assertFalse(self.requests)
-
-    async def native(self, mode):
-        executable = os.environ.get('MOMO_RTC_PROBE')
-        if not executable: self.skipTest('Set MOMO_RTC_PROBE to run native interoperability')
-        fixture = self.data / 'native.json'
-        fixture.write_text(json.dumps(dict(connection=self.service.public_connection(self.endpoint), credential=self.token)))
-        fixture.chmod(0o600)
-        process = await asyncio.create_subprocess_exec(executable, str(fixture), mode, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-        try: out, err = await asyncio.wait_for(process.communicate(), 45)
-        except TimeoutError:
-            process.kill(); await process.wait(); raise
-        if process.returncode != 0: print('Native probe failed: ' + err.decode()[-3000:], flush=True)
-        self.assertEqual(process.returncode, 0, err.decode()[-3000:])
-        return json.loads(out)
-
-    async def test_native_direct_rpc_cursor_and_https_resume(self):
-        result = await self.native('direct'); self.assertEqual(result['route'], 'direct')
-        submissions = [r for r in self.requests if r[0] == 'POST' and r[1] == '/v1/runs']
-        self.assertEqual(2, len(submissions)); self.assertEqual(1, len(self.operations))
-        self.assertFalse(any(r[1].endswith('/stop') for r in self.requests))
-        await asyncio.wait_for(self.live_detached.wait(), 2)
-
-    async def test_native_unreachable_relay_falls_back_to_https(self):
-        await self.service.rtc.configure(dict(ice_transport_policy='relay', ice_servers=[{'urls': ['turn:127.0.0.1:9?transport=udp'], 'username': 'test', 'credential': 'test'}]))
-        result = await self.native('fallback'); self.assertTrue(result['fallback'])
-
-    async def test_native_revocation_closes_active_channel(self):
-        self.assertTrue((await self.native('revoke'))['revocation']); self.assertFalse(self.service.rtc.peers)
-
-    async def test_native_real_turn_relay(self):
-        url = os.environ.get('MOMO_TEST_TURN_URL')
-        if not url: self.skipTest('Set MOMO_TEST_TURN_URL for real TURN allocation')
-        await self.service.rtc.configure(dict(ice_transport_policy='relay', ice_servers=[{'urls': [url], 'username': os.environ['MOMO_TEST_TURN_USER'], 'credential': os.environ['MOMO_TEST_TURN_PASSWORD']}]))
-        self.assertEqual((await self.native('relay'))['route'], 'relay')
 
 
 if __name__ == '__main__': unittest.main()

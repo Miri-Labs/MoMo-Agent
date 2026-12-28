@@ -210,5 +210,64 @@ class ConversationEventsTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(b'', (await stream.read()).strip())
             self.assertFalse(self.store.events.listeners)
 
+    async def test_chunked_sse_write_survives_slow_consumer_within_per_chunk_timeout(self):
+        """A multi-chunk SSE frame whose total transfer exceeds write_timeout must succeed as long as each 64 KiB chunk makes progress, while a stalled chunk still aborts and cleans up listeners."""
+        from unittest.mock import patch
+        body_text = 'x' * (192 * 1024)
+        self.store.append_assistant('slow-sse-msg', body_text, 1)
+        written = bytearray()
+        frame_done = asyncio.Event()
+
+        class SlowStreamResponse(web.StreamResponse):
+            async def write(self, data):
+                # Each 64 KiB chunk completes in 0.08s (< 0.25s write_timeout),
+                # whereas a monolithic 192 KiB write would take ~0.32s (> 0.25s) and fail.
+                delay = 0.08 * max(1, (len(data) + 65535) // 65536)
+                await asyncio.sleep(delay)
+                written.extend(data)
+                if b'"message.created"' in written and written.endswith(b'\n\n'):
+                    frame_done.set()
+
+        class DummyRequest:
+            query = type('Q', (), {'__iter__': lambda s: iter(['after']), 'getall': lambda s, k: ['0'], '__getitem__': lambda s, k: '0'})()
+
+        async def _noop_prepare(self_resp, req):
+            return None
+
+        with patch.object(web, 'StreamResponse', SlowStreamResponse), \
+             patch.object(SlowStreamResponse, 'prepare', _noop_prepare):
+            task = asyncio.create_task(
+                self.store.events.subscribe(DummyRequest(), lambda: True, heartbeat=10, write_timeout=0.25)
+            )
+            await asyncio.wait_for(frame_done.wait(), timeout=2.0)
+            self.store.events.close()
+            await asyncio.wait_for(task, timeout=2.0)
+
+        self.assertFalse(self.store.events.listeners)
+        decoded = written.decode('utf-8')
+        frames = [json.loads(line[6:]) for line in decoded.splitlines() if line.startswith('data: ')]
+        msg_frame = next(f for f in frames if f.get('kind') == 'message.created')
+        self.assertEqual(msg_frame['message']['content'], body_text)
+
+        # Negative control: a genuinely stalled chunk (> write_timeout) must abort and remove its listener.
+        self.store.events._closing = False
+        forced_close = False
+
+        class StalledStreamResponse(web.StreamResponse):
+            async def write(self, data):
+                await asyncio.sleep(1.0)
+            def force_close(self):
+                nonlocal forced_close
+                forced_close = True
+
+        with patch.object(web, 'StreamResponse', StalledStreamResponse), \
+             patch.object(StalledStreamResponse, 'prepare', _noop_prepare):
+            await asyncio.wait_for(
+                self.store.events.subscribe(DummyRequest(), lambda: True, heartbeat=10, write_timeout=0.10),
+                timeout=1.0,
+            )
+        self.assertTrue(forced_close)
+        self.assertFalse(self.store.events.listeners)
+
 
 if __name__=='__main__':unittest.main()

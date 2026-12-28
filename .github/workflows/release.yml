@@ -19,6 +19,10 @@ on:
         description: "Attach existing TestFlight build for Config/App.xcconfig to public beta group"
         type: boolean
         default: false
+      build_ios_appstore:
+        description: "Archive, audit & upload iOS + Watch App Store build (MOMO_DISTRIBUTION_CHANNEL=appstore)"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -380,9 +384,9 @@ jobs:
           fi
 
   release-ios-testflight:
-    name: Archive & Upload iOS + Watch to TestFlight
+    name: Archive & Upload iOS + Watch (TestFlight / App Store)
     needs: check-version
-    if: github.event_name == 'push' && github.ref_type == 'tag' && github.event.created && !github.event.deleted
+    if: (github.event_name == 'push' && github.ref_type == 'tag' && github.event.created && !github.event.deleted) || (github.event_name == 'workflow_dispatch' && (inputs.build_ios_appstore == true || inputs.build_ios_appstore == 'true'))
     concurrency:
       group: release-testflight
       cancel-in-progress: false
@@ -418,7 +422,7 @@ jobs:
         if: steps.has_ios.outputs.ready == 'true'
         uses: astral-sh/setup-uv@v5
 
-      - name: Reject reused TestFlight version or build
+      - name: Reject reused iOS build (or TestFlight version)
         if: steps.has_ios.outputs.ready == 'true'
         env:
           ASC_P8: ${{ secrets.ASC_API_KEY_P8_BASE64 }}
@@ -426,6 +430,7 @@ jobs:
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
           VERSION: ${{ needs.check-version.outputs.version }}
           BUILD: ${{ needs.check-version.outputs.build }}
+          IS_APPSTORE: ${{ github.event_name == 'workflow_dispatch' && (inputs.build_ios_appstore == true || inputs.build_ios_appstore == 'true') }}
         run: |
           uv run --no-project --with cryptography python3 - <<'PY'
           import base64, json, os, time, urllib.parse, urllib.request
@@ -456,7 +461,8 @@ jobs:
               return bool(data)
 
           version, build = os.environ["VERSION"], os.environ["BUILD"]
-          if exists("preReleaseVersions", version, **{"filter[platform]": "IOS"}):
+          is_appstore = os.environ.get("IS_APPSTORE", "").lower() == "true"
+          if not is_appstore and exists("preReleaseVersions", version, **{"filter[platform]": "IOS"}):
               raise SystemExit(f"TestFlight version {version} already exists on App Store Connect.")
           if exists("builds", build):
               raise SystemExit(f"Build {build} already exists on App Store Connect.")
@@ -546,15 +552,20 @@ jobs:
             rm -f "$tmp" "${tmp}.plist"
           done
 
-      - name: Archive, export & upload iOS + Watch to TestFlight
+      - name: Archive, audit, export & upload iOS + Watch to App Store Connect
         if: steps.has_ios.outputs.ready == 'true'
         env:
           TEAM_ID: ${{ secrets.APPLE_TEAM_ID || 'KHGQ8M69XJ' }}
           ASC_P8: ${{ secrets.ASC_API_KEY_P8_BASE64 }}
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          IS_APPSTORE: ${{ github.event_name == 'workflow_dispatch' && (inputs.build_ios_appstore == true || inputs.build_ios_appstore == 'true') }}
         run: |
           set -euo pipefail
+          DISTRIBUTION_CHANNEL="testflight"
+          if [ "$IS_APPSTORE" = "true" ]; then
+            DISTRIBUTION_CHANNEL="appstore"
+          fi
           cat > "$RUNNER_TEMP/ReleaseArchive.xcconfig" <<EOF
           DEVELOPMENT_TEAM = ${TEAM_ID}
           CODE_SIGN_STYLE = Manual
@@ -564,6 +575,7 @@ jobs:
           MOMO_PHONE_BUNDLE_ID = com.xiyee.momoagent.ios
           MOMO_WATCH_APP_GROUP = group.com.xiyee.momoagent.watch
           MOMO_PUSH_ENVIRONMENT = production
+          MOMO_DISTRIBUTION_CHANNEL = ${DISTRIBUTION_CHANNEL}
           MOMO_PHONE_ENTITLEMENTS = Apps/iPhoneApp/Resources/MoMoAgent.entitlements
           MOMO_PROFILE_MoMoAgent = MoMoAgent iOS AppStore
           MOMO_PROFILE_MoMoAgentWatch = MoMoAgent Watch AppStore
@@ -604,6 +616,14 @@ jobs:
           fi
           tail -n 20 "$RUNNER_TEMP/ios-archive.log"
 
+          if [ "$IS_APPSTORE" = "true" ]; then
+            ARCHIVED_APP="$(find "$RUNNER_TEMP/MoMoAgent.xcarchive/Products/Applications" -maxdepth 1 -name '*.app' | head -n 1)"
+            python3 -B Tests/Support/verify-release-bundle.py \
+              --app "$ARCHIVED_APP" \
+              --variant appstore \
+              --output "$RUNNER_TEMP/appstore-bundle-audit.json"
+          fi
+
           if ! xcodebuild -exportArchive \
             -archivePath "$RUNNER_TEMP/MoMoAgent.xcarchive" \
             -exportPath "$RUNNER_TEMP/ios-export" \
@@ -627,7 +647,7 @@ jobs:
           rm -rf "$KEYS_DIR"
 
       - name: Attach TestFlight build to public beta group
-        if: steps.has_ios.outputs.ready == 'true'
+        if: steps.has_ios.outputs.ready == 'true' && github.event_name == 'push'
         env:
           ASC_P8: ${{ secrets.ASC_API_KEY_P8_BASE64 }}
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}

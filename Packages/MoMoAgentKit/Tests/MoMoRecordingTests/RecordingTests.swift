@@ -45,7 +45,8 @@ struct RecordingFixture {
     await #expect(throws: RecordingError.receiverMismatch) {
         try await store.bindReceiver(deviceID: fixture.receiverID, libraryInstanceID: nextLibrary)
     }
-    try await store.replaceReceiverAfterUserConfirmation(deviceID: fixture.receiverID, libraryInstanceID: nextLibrary)
+    let outcome = try await store.reconcileObservedReceiver(deviceID: fixture.receiverID, libraryInstanceID: nextLibrary)
+    #expect(outcome == .rotated(previousLibraryID: fixture.libraryID))
     #expect(try await store.cleanupAcknowledgedChunks().isEmpty)
     #expect(try await store.pendingChunks().count == 1)
     #expect(try await store.pendingReceiptApplications().isEmpty)
@@ -324,4 +325,37 @@ func sealingRetriesAnInterruptedCopyFromTheVerifiedClosedSource(hasPartialAudio:
     try buffer.append([1, 2, 3])
     #expect(throws: PCMBufferError.overflow(rejectedFrames: 2)) { try buffer.append([4, 5]) }
     #expect(buffer.drain() == [1, 2, 3])
+}
+
+@Test func observedReceiverRotatesMonotonicallyWithoutDeletingAudioOrPingPongingBack() async throws {
+    let fixture = try RecordingFixture()
+    defer { fixture.clean() }
+    let store = try fixture.store()
+    let chunk = try await store.sealChunk(audioAt: fixture.source, envelope: fixture.envelope)
+
+    // 1. First bind and matched observation.
+    #expect(try await store.reconcileObservedReceiver(deviceID: fixture.receiverID, libraryInstanceID: fixture.libraryID) == .boundFirstTime)
+    #expect(try await store.reconcileObservedReceiver(deviceID: fixture.receiverID, libraryInstanceID: fixture.libraryID) == .matched)
+    let oldReceipt = try fixture.receipt()
+    _ = try await store.applyReceipt(oldReceipt)
+
+    // 2. Reinstalled iPhone presents a fresh (deviceID, libraryID): rotates automatically, retires old library,
+    //    restores uncleaned chunk to ready without deleting audio, and rejects stale receipts/deletions.
+    let newDeviceID = UUID(), newLibraryID = UUID()
+    #expect(try await store.reconcileObservedReceiver(deviceID: newDeviceID, libraryInstanceID: newLibraryID) == .rotated(previousLibraryID: fixture.libraryID))
+    let bound = try await store.boundReceiver()
+    #expect(bound?.deviceID == newDeviceID && bound?.libraryInstanceID == newLibraryID)
+    #expect(try await store.cleanupAcknowledgedChunks().isEmpty)
+    #expect(try await store.pendingChunks().count == 1)
+    #expect(FileManager.default.fileExists(atPath: chunk.audioURL.path))
+    await #expect(throws: RecordingError.receiverMismatch) { try await store.applyReceipt(oldReceipt) }
+    let oldDelete = try DeleteSession(sessionID: fixture.envelope.manifest.sessionID, generation: 1,
+                                      receiverDeviceID: fixture.receiverID, libraryInstanceID: fixture.libraryID)
+    await #expect(throws: RecordingError.receiverMismatch) { try await store.validateDeletionReceiver(oldDelete) }
+
+    // 3. Monotonicity across restart: delayed message carrying retired oldLibraryID must never ping-pong back.
+    let reopened = try fixture.store()
+    #expect(try await reopened.reconcileObservedReceiver(deviceID: fixture.receiverID, libraryInstanceID: fixture.libraryID) == .ignoredRetiredLibrary)
+    let boundAfterReplay = try await reopened.boundReceiver()
+    #expect(boundAfterReplay?.deviceID == newDeviceID && boundAfterReplay?.libraryInstanceID == newLibraryID)
 }

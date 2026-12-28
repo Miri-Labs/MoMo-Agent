@@ -41,10 +41,8 @@ extension ArchiveStore {
         guard let sessionID = watch.sessionID else { return (false, observation) }
         guard try !sessionIsDeleted(sessionID) else { return (false, nil) }
         let key: [SQLValue] = [.text(sessionID.uuidString)]
-        if let session = try database.rows("SELECT source_device,source_kind FROM sessions WHERE id=?", key).first {
-            guard session.string(0) == snapshot.sourceDeviceID.uuidString, session.string(1) == SourceKind.watch.rawValue else {
-                throw ArchiveStatusError.sourceMismatch
-            }
+        guard try validateSessionOwnership(sessionID: sessionID, sourceDeviceID: snapshot.sourceDeviceID, requiredKind: .watch) != .mismatch else {
+            throw ArchiveStatusError.sourceMismatch
         }
         let sources = try database.rows("SELECT DISTINCT source_device FROM capture_events WHERE session_id=?", key)
         guard sources.allSatisfy({ $0.string(0) == snapshot.sourceDeviceID.uuidString }) else {
@@ -63,13 +61,16 @@ extension ArchiveStore {
                     observedAt: known.double(4).map(Date.init(timeIntervalSince1970:)), restored: known.integer(5) == 1))
             }
         }
-        try database.execute("""
-            INSERT INTO watch_status(session_id,source_device,source_store,revision,payload,observed_at,restored)
-            VALUES(?,?,?,?,?,?,?) ON CONFLICT(session_id) DO UPDATE SET
-            revision=excluded.revision,payload=excluded.payload,observed_at=excluded.observed_at,restored=excluded.restored
-            """, key + [.text(snapshot.sourceDeviceID.uuidString), .text(snapshot.sourceStoreInstanceID.uuidString),
-                         .integer(snapshot.revision), .blob(data), restored ? .null : .double(observedAt.timeIntervalSince1970),
-                         .integer(restored ? 1 : 0)])
+        try database.transaction {
+            try validateSessionOwnership(sessionID: sessionID, sourceDeviceID: snapshot.sourceDeviceID, requiredKind: .watch, adoptIfUnbound: true)
+            try database.execute("""
+                INSERT INTO watch_status(session_id,source_device,source_store,revision,payload,observed_at,restored)
+                VALUES(?,?,?,?,?,?,?) ON CONFLICT(session_id) DO UPDATE SET
+                revision=excluded.revision,payload=excluded.payload,observed_at=excluded.observed_at,restored=excluded.restored
+                """, key + [.text(snapshot.sourceDeviceID.uuidString), .text(snapshot.sourceStoreInstanceID.uuidString),
+                             .integer(snapshot.revision), .blob(data), restored ? .null : .double(observedAt.timeIntervalSince1970),
+                             .integer(restored ? 1 : 0)])
+        }
         return (true, observation)
     }
 

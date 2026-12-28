@@ -193,7 +193,7 @@ private struct SourceExcerptView: View {
                             Double(last.frames.end) / last.manifest.timebaseHz)
                     }
                     playbackUnavailable = timeline.parts.contains(where: \.audioAvailable) ? nil
-                        : String(localized: "这段原音尚未收到，转录文字仍可阅读。")
+                        : String(localized: "这段原音尚未收到。")
                 } catch is CancellationError { return }
                 catch { playbackUnavailable = await AudioPlaybackFailure.message(for: error, source: source, archive: archive) }
                 checkingAudio = false
@@ -225,11 +225,11 @@ enum AudioPlaybackFailure {
                 let state = try await archive.recordingSummary(sessionID: source.sessionID).audioState
                 switch state {
                 case .expired, .partiallyExpired:
-                    return String(localized: "这段原音已按保留设置清理，转录文字仍可阅读。")
+                    return String(localized: "原音已清理")
                 case .expiryPending:
-                    return String(localized: "这段原音正在按保留设置清理，转录文字仍可阅读。")
+                    return String(localized: "原音正在清理")
                 case .missingUnexpected:
-                    return String(localized: "原音文件意外缺失或校验失败，请到转录资料检查。")
+                    return String(localized: "部分原音文件缺失")
                 case .unavailable:
                     return String(localized: "这段原音尚未收到。")
                 case .available:

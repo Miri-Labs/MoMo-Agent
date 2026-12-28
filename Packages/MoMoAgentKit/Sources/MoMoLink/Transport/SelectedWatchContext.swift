@@ -11,6 +11,16 @@ public struct SelectedWatchContext: Sendable, Equatable {
     public var isAvailable: Bool {
         activation == .activated && peerState == .available && directoryURL != nil
     }
+
+    /// Live interactive messages remain valid for the paired Watch even while Apple's background
+    /// companion-install flag reports `companionNotInstalled`.
+    public var canExchangeLiveStatus: Bool {
+        isAvailable || (activation == .activated && peerState == .companionNotInstalled)
+    }
+
+    public func canPresentStatus(origin: StatusReceptionOrigin) -> Bool {
+        isAvailable || (origin != .restoredApplicationContext && canExchangeLiveStatus)
+    }
 }
 
 /// Stamp callbacks before leaving WCSession's serial delegate queue. MainActor delivery may reorder them.

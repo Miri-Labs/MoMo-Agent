@@ -259,7 +259,8 @@ class DeliverableAttachmentTests(unittest.TestCase):
         self.assertIn('100 MiB', total_errors[0])
         self.assertIn('part-c.zip', total_errors[0])
 
-        # Two 3.5 MiB images in one message: first fits inline, second spills to asset_sha256 cleanly.
+        # Two 3.5 MiB images in one message: when asset_directory is configured, BOTH offload to
+        # asset_sha256 so snapshots and SSE streams never inline multi-megabyte binary blobs.
         part_a = b'\x89PNG\r\n\x1a\n' + (b'1' * (3_500_000 - 8))
         part_b = b'\x89PNG\r\n\x1a\n' + (b'2' * (3_500_000 - 8))
         self.file('a.png', part_a)
@@ -268,9 +269,272 @@ class DeliverableAttachmentTests(unittest.TestCase):
         pair = self.collect('附件：`a.png`\n附件：`b.png`', asset_directory=assets, delivery_errors=pair_errors)
         self.assertEqual(pair_errors, [])
         self.assertEqual([item['name'] for item in pair], ['a.png', 'b.png'])
-        self.assertIn('data', pair[0])
+        self.assertNotIn('data', pair[0])
         self.assertNotIn('data', pair[1])
+        self.assertEqual((assets / pair[0]['asset_sha256']).read_bytes(), part_a)
         self.assertEqual((assets / pair[1]['asset_sha256']).read_bytes(), part_b)
+
+    @staticmethod
+    def _make_test_png(padding_bytes: int = 0) -> bytes:
+        import hashlib, struct, zlib
+        w, h = 64, 64
+        raw_rows = b''.join(b'\x00' + bytes((x * 4) % 256 for x in range(w * 3)) for _ in range(h))
+        def chunk(tag, data):
+            return struct.pack('>I', len(data)) + tag + data + struct.pack('>I', zlib.crc32(tag + data) & 0xFFFFFFFF)
+        chunks = [
+            b'\x89PNG\r\n\x1a\n',
+            chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 2, 0, 0, 0)),
+            chunk(b'IDAT', zlib.compress(raw_rows)),
+        ]
+        if padding_bytes > 0:
+            pad = bytearray()
+            hv = b'test-dream-png'
+            while len(pad) < padding_bytes:
+                hv = hashlib.sha256(hv).digest()
+                pad.extend(hv)
+            chunks.append(chunk(b'moMo', bytes(pad[:padding_bytes])))
+        chunks.append(chunk(b'IEND', b''))
+        return b''.join(chunks)
+
+    def test_asset_directory_offloads_binary_and_image_deliverables_with_compact_preview(self):
+        from unittest.mock import patch
+        import conversation_store
+        assets = self.root / 'assets'
+        png_bytes = self._make_test_png(1_800_000)
+        small_png_bytes = self._make_test_png(0)
+        self.assertLessEqual(len(small_png_bytes), 64_000)
+        pdf_bytes = b'%PDF-1.4\n' + (b'p' * 500_000)
+        self.file('dream.png', png_bytes)
+        self.file('tiny.png', small_png_bytes)
+        self.file('deck.pdf', pdf_bytes)
+        errors = []
+        items = self.collect('附件：`dream.png`\n附件：`tiny.png`\n附件：`deck.pdf`', asset_directory=assets, delivery_errors=errors)
+        self.assertEqual(errors, [])
+        by_name = {item['name']: item for item in items}
+        dream = by_name['dream.png']
+        self.assertNotIn('data', dream)
+        self.assertEqual(dream['byte_count'], len(png_bytes))
+        self.assertEqual((assets / dream['asset_sha256']).read_bytes(), png_bytes)
+        self.assertIn('preview', dream)
+        self.assertLessEqual(len(base64.b64decode(dream['preview'], validate=True)), 64_000)
+        tiny = by_name['tiny.png']
+        self.assertNotIn('data', tiny)
+        self.assertEqual(base64.b64decode(tiny['preview'], validate=True), small_png_bytes)
+        deck = by_name['deck.pdf']
+        self.assertNotIn('data', deck)
+        self.assertEqual(deck['byte_count'], len(pdf_bytes))
+        self.assertEqual((assets / deck['asset_sha256']).read_bytes(), pdf_bytes)
+
+        # Linux CI parity: when `sips` is absent, Pillow fallback still generates a <=64 KB JPEG preview.
+        with patch.object(conversation_store, '_find_media_binary', return_value=None):
+            fallback_items = self.collect('附件：`dream.png`', asset_directory=assets)
+        self.assertNotIn('data', fallback_items[0])
+        self.assertIn('preview', fallback_items[0])
+        self.assertLessEqual(len(base64.b64decode(fallback_items[0]['preview'], validate=True)), 64_000)
+
+    def test_product_store_externalizes_historical_inline_binary_and_run_event_attachments(self):
+        from unittest.mock import patch
+        import conversation_store
+        db = self.root / 'conversation.sqlite'
+        assets = self.root / 'assets'
+        png_bytes = self._make_test_png(200_000)
+        png_b64 = base64.b64encode(png_bytes).decode('ascii')
+        html_body = '<!doctype html><html><body>legacy-run-event-html</body></html>'
+        legacy_store = ProductStore(db, {'assistant_id': 'bin-migration-test'})
+        try:
+            img_att = {
+                'id': 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',
+                'name': 'legacy-dream.png',
+                'kind': 'image',
+                'media_type': 'image/png',
+                'byte_count': len(png_bytes),
+                'data': png_b64,
+            }
+            html_att = {
+                'id': 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb',
+                'name': 'legacy.html',
+                'kind': 'document',
+                'media_type': 'text/html',
+                'byte_count': len(html_body.encode()),
+                'text': html_body,
+            }
+            msg1_id = legacy_store.append_assistant('legacy-img', '旧图', 1, run_id='run-img', attachments=[img_att])
+            msg1_row = legacy_store.db.execute('SELECT * FROM messages WHERE id=?', (msg1_id,)).fetchone()
+            legacy_store.events.publish('run.event', {'run_event': {
+                'event': 'message.committed', 'run_id': 'run-img', 'message': legacy_store._format_message(msg1_row),
+            }})
+            msg2_id = legacy_store.append_assistant('legacy-html', '旧页', 2, run_id='run-html', attachments=[html_att])
+            msg2_row = legacy_store.db.execute('SELECT * FROM messages WHERE id=?', (msg2_id,)).fetchone()
+            legacy_store.events.publish('run.event', {'run_event': {
+                'event': 'message.committed', 'run_id': 'run-html', 'message': legacy_store._format_message(msg2_row),
+            }})
+            # An orphan run.event whose message is NOT in `messages` must externalize rather than drop attachments.
+            legacy_store.events.publish('run.event', {'run_event': {
+                'event': 'message.committed', 'run_id': 'run-orphan',
+                'message': {'id': 'orphan-msg', 'seq': 99, 'role': 'assistant', 'content': '孤儿', 'attachments': [dict(img_att, id='dddddddd-dddd-dddd-dddd-dddddddddddd')]},
+            }})
+        finally:
+            legacy_store.db.close()
+
+        store = ProductStore(db, {'assistant_id': 'bin-migration-test'}, asset_directory=assets)
+        self.addCleanup(store.db.close)
+        migrated = store.externalize_inline_attachments()
+        self.assertEqual(migrated, 2)
+        # Watermark short-circuits repeated boots with zero table scans.
+        self.assertEqual(store.externalize_inline_attachments(), 0)
+
+        page = store.page(after=0, limit=10)
+        by_content = {m['content']: m['attachments'][0] for m in page['data']}
+        migrated_img = by_content['旧图']
+        self.assertNotIn('data', migrated_img)
+        self.assertEqual((assets / migrated_img['asset_sha256']).read_bytes(), png_bytes)
+        self.assertIn('preview', migrated_img)
+        self.assertLessEqual(len(base64.b64decode(migrated_img['preview'], validate=True)), 64_000)
+        migrated_html = by_content['旧页']
+        self.assertNotIn('text', migrated_html)
+        self.assertEqual((assets / migrated_html['asset_sha256']).read_bytes(), html_body.encode('utf-8'))
+
+        # Verify BOTH message.created AND run.event in conversation_events have zero inline data/text left,
+        # while the orphan run.event kept its externalized attachment metadata.
+        orphan_ev = None
+        for ev in store.events.after(0):
+            raw_ev = json.dumps(ev, ensure_ascii=False)
+            self.assertNotIn(png_b64[:64], raw_ev)
+            self.assertNotIn('legacy-run-event-html', raw_ev)
+            if ev.get('kind') == 'run.event' and (ev.get('run_event', {}).get('message') or {}).get('id') == 'orphan-msg':
+                orphan_ev = ev
+        self.assertIsNotNone(orphan_ev)
+        orphan_att = orphan_ev['run_event']['message']['attachments'][0]
+        self.assertNotIn('data', orphan_att)
+        self.assertEqual(orphan_att['asset_sha256'], migrated_img['asset_sha256'])
+
+        # Edge cases: invalid {data, text} combo, corrupt base64, and unavailable thumbnailer must never crash or corrupt.
+        bad_combo = {'id': 'e1', 'kind': 'document', 'media_type': 'application/pdf', 'data': png_b64, 'text': 'keep-both-guard'}
+        corrupt_b64 = {'id': 'e2', 'kind': 'image', 'media_type': 'image/png', 'data': '!!!not-base64!!!'}
+        rewritten_bad, changed_bad = conversation_store.externalize_attachments([bad_combo, corrupt_b64], assets)
+        self.assertFalse(changed_bad)
+        self.assertEqual(rewritten_bad, [bad_combo, corrupt_b64])
+        with patch.object(conversation_store, '_generate_image_preview_jpeg', return_value=None):
+            no_thumb, changed_no_thumb = conversation_store.externalize_attachments([dict(img_att)], assets)
+        self.assertTrue(changed_no_thumb)
+        self.assertNotIn('data', no_thumb[0])
+        self.assertNotIn('preview', no_thumb[0])
+        self.assertEqual(no_thumb[0]['asset_sha256'], migrated_img['asset_sha256'])
+
+        # New assistant writes with inline data also externalize automatically when asset_directory is set,
+        # and rows inserted directly after the watermark are picked up on the next migration pass.
+        store.append_assistant('new-inline-img', '新图', 3, run_id='run-new', attachments=[dict(img_att, id='cccccccc-cccc-cccc-cccc-cccccccccccc')])
+        new_msg = [m for m in store.page(after=0, limit=10)['data'] if m['content'] == '新图'][0]
+        self.assertNotIn('data', new_msg['attachments'][0])
+        self.assertEqual((assets / new_msg['attachments'][0]['asset_sha256']).read_bytes(), png_bytes)
+        with store.db:
+            store.db.execute(
+                "INSERT INTO messages(id,role,content,created_at,attachments_json) VALUES(?,?,?,?,?)",
+                ('post-wm-msg', 'assistant', '补录', 4, json.dumps([dict(img_att, id='eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee')])),
+            )
+        self.assertEqual(store.externalize_inline_attachments(), 1)
+        self.assertEqual(store.externalize_inline_attachments(), 0)
+
+    def test_all_text_and_story_deliverables_offload_to_asset_when_store_available(self):
+        assets = self.root / 'assets'
+        normal_html = ('<!doctype html><html><body>' + ('<div>bubble</div>' * 3000) + '</body></html>').encode('utf-8')
+        story_html = (
+            '<!doctype html><html><head><meta name="momo-presentation" content="story"></head>'
+            '<body>' + ('<section>slide</section>' * 2500) + '</body></html>'
+        ).encode('utf-8')
+        small_md = b'# Short note\nOffloaded too.\n'
+        self.assertGreater(len(normal_html), 32 * 1024)
+        self.assertGreater(len(story_html), 32 * 1024)
+        self.file('preview.html', normal_html)
+        self.file('story.html', story_html)
+        self.file('note.md', small_md)
+        errors = []
+        items = self.collect(
+            '附件：`preview.html`\n附件：`story.html`\n附件：`note.md`',
+            asset_directory=assets,
+            delivery_errors=errors,
+        )
+        self.assertEqual(errors, [])
+        by_name = {item['name']: item for item in items}
+        for name, expected in (('preview.html', normal_html), ('story.html', story_html), ('note.md', small_md)):
+            item = by_name[name]
+            self.assertNotIn('text', item)
+            self.assertEqual(item['byte_count'], len(expected))
+            self.assertEqual((assets / item['asset_sha256']).read_bytes(), expected)
+        self.assertNotIn('presentation', by_name['preview.html'])
+        self.assertEqual(by_name['story.html'].get('presentation'), 'story')
+        self.assertNotIn('presentation', by_name['note.md'])
+
+    def test_product_store_externalizes_existing_and_new_text_attachments(self):
+        db = self.root / 'conversation.sqlite'
+        assets = self.root / 'assets'
+        legacy_store = ProductStore(db, {'assistant_id': 'migration-test'})
+        try:
+            html_body = '<!doctype html><html><body>hello</body></html>'
+            story_body = '<!doctype html><html><head><meta name="momo-presentation" content="story" /></head><body>周记</body></html>'
+            md_body = '# 纪要\n短文本\n'
+            pdf_extracted = 'Extracted PDF text must stay inline.'
+            legacy_store.append_assistant(
+                'legacy-html', '旧 HTML', 1,
+                attachments=[
+                    {'id': '11111111-1111-1111-1111-111111111111', 'name': 'preview.html', 'kind': 'document',
+                     'media_type': 'text/html', 'byte_count': len(html_body.encode()), 'text': html_body},
+                    {'id': '22222222-2222-2222-2222-222222222222', 'name': 'MoMo-周记-2026-12-14.html', 'kind': 'document',
+                     'media_type': 'text/html', 'byte_count': len(story_body.encode()), 'text': story_body},
+                    {'id': '33333333-3333-3333-3333-333333333333', 'name': 'note.md', 'kind': 'document',
+                     'media_type': 'text/markdown', 'byte_count': len(md_body.encode()), 'text': md_body},
+                ],
+            )
+            legacy_store.accept(
+                '44444444-4444-4444-4444-444444444444', '看看 PDF', 'scope',
+                attachments=[
+                    {'id': '55555555-5555-5555-5555-555555555555', 'name': 'contract.pdf', 'kind': 'document',
+                     'media_type': 'application/pdf', 'byte_count': len(pdf_extracted.encode()), 'text': pdf_extracted},
+                ],
+            )
+        finally:
+            legacy_store.db.close()
+
+        store = ProductStore(db, {'assistant_id': 'migration-test'}, asset_directory=assets)
+        self.addCleanup(store.db.close)
+        migrated = store.externalize_inline_text_attachments()
+        self.assertEqual(migrated, 1)
+        self.assertEqual(store.externalize_inline_text_attachments(), 0)
+
+        # New writes with asset_directory also externalize messages while keeping user inputs intact.
+        new_md = '# New user markdown\n'
+        store.accept(
+            '66666666-6666-6666-6666-666666666666', '新 MD', 'scope',
+            attachments=[
+                {'id': '77777777-7777-7777-7777-777777777777', 'name': 'user.md', 'kind': 'document',
+                 'media_type': 'text/markdown', 'byte_count': len(new_md.encode()), 'text': new_md},
+            ],
+        )
+        input_row = store.db.execute(
+            "SELECT attachments_json FROM inputs WHERE operation_id=?",
+            ('66666666-6666-6666-6666-666666666666',),
+        ).fetchone()
+        self.assertEqual(json.loads(input_row['attachments_json'])[0]['text'], new_md)
+
+        page = store.page(after=0, limit=10)
+        by_content = {m['content']: m['attachments'] for m in page['data']}
+        legacy_atts = {a['name']: a for a in by_content['旧 HTML']}
+        for name, raw in (
+            ('preview.html', html_body.encode('utf-8')),
+            ('MoMo-周记-2026-12-14.html', story_body.encode('utf-8')),
+            ('note.md', md_body.encode('utf-8')),
+        ):
+            self.assertNotIn('text', legacy_atts[name])
+            self.assertEqual((assets / legacy_atts[name]['asset_sha256']).read_bytes(), raw)
+        self.assertEqual(legacy_atts['MoMo-周记-2026-12-14.html'].get('presentation'), 'story')
+        self.assertNotIn('presentation', legacy_atts['preview.html'])
+        # Extracted PDF text keeps inline payload because client decodes application/pdf as binary.
+        self.assertEqual(by_content['看看 PDF'][0]['text'], pdf_extracted)
+        self.assertNotIn('asset_sha256', by_content['看看 PDF'][0])
+        # New user markdown message is offloaded in messages table.
+        user_md_att = by_content['新 MD'][0]
+        self.assertNotIn('text', user_md_att)
+        self.assertEqual((assets / user_md_att['asset_sha256']).read_bytes(), new_md.encode('utf-8'))
 
     def test_history_pages_respect_wire_budget_in_both_directions(self):
         payload = b'a' * (4 * 1024 * 1024)
@@ -292,6 +556,35 @@ class DeliverableAttachmentTests(unittest.TestCase):
                 self.assertEqual(page['has_more'], index < 2)
                 cursor = page['next_cursor']
             self.assertEqual(seqs, [3, 2, 1] if backwards else [1, 2, 3])
+
+    def test_video_deliverable_extracts_bounded_poster_and_duration(self):
+        import shutil
+        import subprocess
+        ffmpeg = shutil.which('ffmpeg') or ('/opt/homebrew/bin/ffmpeg' if Path('/opt/homebrew/bin/ffmpeg').exists() else None)
+        if not ffmpeg:
+            self.skipTest('ffmpeg unavailable')
+        video_path = self.ticket / 'starry-night-cat.mp4'
+        proc = subprocess.run(
+            [
+                ffmpeg, '-y', '-v', 'error',
+                '-f', 'lavfi', '-i', 'color=c=#1b2a5b:s=320x200:d=2.0',
+                '-c:v', 'libx264', '-pix_fmt', 'yuv420p',
+                str(video_path),
+            ],
+            check=False,
+        )
+        if proc.returncode != 0 or not video_path.is_file():
+            self.skipTest('ffmpeg could not synthesize mp4')
+        [item] = self.collect('附件：`starry-night-cat.mp4`')
+        self.assertEqual(item['kind'], 'document')
+        self.assertEqual(item['media_type'], 'video/mp4')
+        self.assertIn('preview', item)
+        poster_bytes = base64.b64decode(item['preview'], validate=True)
+        self.assertGreater(len(poster_bytes), 200)
+        self.assertLessEqual(len(poster_bytes), 64_000)
+        self.assertIn('duration_seconds', item)
+        self.assertGreaterEqual(item['duration_seconds'], 1.5)
+        self.assertLessEqual(item['duration_seconds'], 2.5)
 
 
 if __name__ == '__main__':

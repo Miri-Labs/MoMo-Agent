@@ -5,10 +5,8 @@ import asyncio
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
-import logging
 import os
 from pathlib import Path
-import sqlite3
 import sys
 import tempfile
 import threading
@@ -253,6 +251,71 @@ class DiagnosticsBundleTests(unittest.TestCase):
                 self.assertEqual(summary["context_db"]["job_states"]["done"], 1)
                 self.assertEqual(summary["context_db"]["stale_unadmitted_jobs"], 0)
                 self.assertIn("发消息超时", summary["client_context"]["note"])
+
+    def test_network_timing_summary_exports_redacted_links_and_routes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data = _seed_fake_data_dir(Path(tmp))
+            ts_dir = data / "tailscale"
+            ts_dir.mkdir(parents=True, exist_ok=True)
+            (ts_dir / "network-timing.json").write_text(
+                json.dumps({
+                    "schema": 3,
+                    "requests": [],
+                    "link": [
+                        {
+                            "at": 1_700_000_001.0,
+                            "stage": "wakeToFirstHeader",
+                            "outcome": "ok",
+                            "details": {
+                                "category": "conversation-snapshot",
+                                "ms": "210",
+                                "secret_ip": "100.64.1.99",
+                            },
+                        },
+                        {
+                            "at": 1_700_000_002.0,
+                            "stage": "networkPath",
+                            "outcome": "satisfied",
+                            "details": {"primary": "wifi", "routeChanged": "1", "secret": "drop-me"},
+                        },
+                        {
+                            "at": 1_700_000_003.0,
+                            "stage": "wakeHedge",
+                            "outcome": "stalled-break-derp",
+                            "details": {"lane": "interactive"},
+                        },
+                        {
+                            "at": 1_700_000_004.0,
+                            "stage": "recovery",
+                            "outcome": "started",
+                            "details": {"trigger": "networkPath", "candidate": "LAN"},
+                        },
+                    ],
+                    "routes": [
+                        {
+                            "at": 1_700_000_005.0,
+                            "backend": "Running",
+                            "scope": "pairedPeer",
+                            "health": [],
+                            "peers": [{"route": "derp", "online": "yes", "mapped": "yes", "ip": "100.64.1.99"}],
+                        }
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            zip_bytes, meta = diagnostics_bundle.build_diagnostics_zip_bytes(data, repo_root=ROOT)
+            self.assertIn("logs/network-timing-summary.json", meta["included_files"])
+            with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
+                raw = zf.read("logs/network-timing-summary.json").decode("utf-8")
+                self.assertNotIn("100.64.1.99", raw)
+                self.assertNotIn("drop-me", raw)
+                parsed = json.loads(raw)
+                self.assertEqual(len(parsed["recent_links"]), 4)
+                self.assertEqual(parsed["recent_links"][0]["details"], {"category": "conversation-snapshot", "ms": "210"})
+                self.assertEqual(parsed["recent_links"][1]["details"], {"primary": "wifi", "routeChanged": "1"})
+                self.assertEqual(parsed["recent_links"][2]["details"], {"lane": "interactive"})
+                self.assertEqual(parsed["recent_links"][3]["details"], {"trigger": "networkPath", "candidate": "LAN"})
+                self.assertEqual(parsed["recent_routes"][0]["peers"], [{"route": "derp", "online": "yes", "mapped": "yes"}])
 
     def test_export_prunes_old_archives_and_uses_0600(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -514,6 +577,268 @@ class DiagnosticsBundleTests(unittest.TestCase):
             self.assertEqual(live["master_session"]["lastTurnEndReason"], "max-tokens")
             self.assertEqual(live["master_session"]["estimatedTokens"], 124_000)
             self.assertEqual(live["master_session"]["recent_events"][0]["outputTokens"], 1)
+
+    def test_llm_usage_ledger_aggregates_by_source_and_exports_privacy_safe_summary(self) -> None:
+        from types import SimpleNamespace
+        import llm_usage_ledger
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = _seed_fake_data_dir(Path(tmp))
+            now = time.time()
+            # Anthropic usage (input excludes cache reads/writes)
+            ant_bk = llm_usage_ledger.extract_usage_breakdown(
+                SimpleNamespace(usage=SimpleNamespace(
+                    input_tokens=200, output_tokens=80,
+                    cache_read_input_tokens=1800, cache_creation_input_tokens=0,
+                ))
+            )
+            self.assertEqual(ant_bk, {
+                "input_tokens": 200,
+                "output_tokens": 80,
+                "cache_read_tokens": 1800,
+                "cache_write_tokens": 0,
+                "total_tokens": 2080,
+            })
+            # OpenAI usage (prompt_tokens includes cached_tokens -> normalized to uncached input)
+            oai_bk = llm_usage_ledger.extract_usage_breakdown(
+                SimpleNamespace(usage=SimpleNamespace(
+                    prompt_tokens=1000, completion_tokens=50, total_tokens=1050,
+                    prompt_tokens_details=SimpleNamespace(cached_tokens=700),
+                ))
+            )
+            self.assertEqual(oai_bk["input_tokens"], 300)
+            self.assertEqual(oai_bk["cache_read_tokens"], 700)
+
+            # DeepSeek usage (`prompt_cache_hit_tokens` -> normalized to uncached input + cache_read)
+            ds_bk = llm_usage_ledger.extract_usage_breakdown(
+                SimpleNamespace(usage=SimpleNamespace(
+                    prompt_tokens=1000, completion_tokens=100, total_tokens=1100,
+                    prompt_cache_hit_tokens=800,
+                ))
+            )
+            self.assertEqual(ds_bk["input_tokens"], 200)
+            self.assertEqual(ds_bk["cache_read_tokens"], 800)
+
+            # Batch write reusing an existing SQLite connection works in one transaction.
+            bridge = superagent_gateway.BridgeStore(data / "superagent/bridge.sqlite")
+            try:
+                llm_usage_ledger.record_llm_usage_batch(
+                    data,
+                    [
+                        {
+                            "source": "master",
+                            "model": "MiniMax-M3.1-Flash",
+                            "wire_api": "anthropic-messages",
+                            "input_tokens": 2000,
+                            "output_tokens": 500,
+                            "cache_read_tokens": 18000,
+                            "cache_write_tokens": 0,
+                            "calls": 4,
+                        },
+                        {
+                            "source": "triage",
+                            "model": "MiniMax-M3.1-Flash",
+                            "wire_api": "anthropic-messages",
+                            "input_tokens": 5000,
+                            "output_tokens": 100,
+                            "calls": 5,
+                            "timeout": True,
+                            "error": True,
+                        },
+                    ],
+                    conn=bridge.db,
+                    now=now,
+                )
+            finally:
+                bridge.close()
+            summary = diagnostics_bundle.build_diagnostics_summary(data, repo_root=ROOT)
+            usage = summary.get("llm_usage_48h")
+            self.assertIsNotNone(usage)
+            self.assertEqual(usage["totals"]["calls"], 9)
+            self.assertEqual(usage["totals"]["timeouts"], 1)
+            self.assertEqual(usage["totals"]["errors"], 1)
+            self.assertEqual(usage["by_source"]["master"]["cache_hit_ratio"], 0.9)
+            self.assertEqual(usage["by_source"]["triage"]["calls"], 5)
+            self.assertEqual(usage["by_model_protocol"][0]["wire_api"], "anthropic-messages")
+
+    def test_diagnostics_active_jobs_ticket_privacy_and_fetch_summary(self) -> None:
+        import contextlib
+        import importlib.util
+        from unittest.mock import patch
+        import superagent_gateway
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = _seed_fake_data_dir(Path(tmp))
+            now = time.time()
+
+            # Add historical retrying/superseded/legacy_reviewed/needs_review + active running jobs.
+            from context_store import ContextStore
+
+            cstore = ContextStore(data / "context")
+            with cstore.db:
+                for jid, st in (
+                    ("j-run", "running"),
+                    ("j-wait", "waiting_provider"),
+                    ("j-ret1", "retrying"),
+                    ("j-ret2", "retrying"),
+                    ("j-sup", "superseded"),
+                    ("j-leg", "legacy_reviewed"),
+                    ("j-rev", "needs_review"),
+                ):
+                    cstore.db.execute(
+                        "INSERT INTO jobs(id, source_id, source_revision, state, first_attempt) VALUES(?,?,?,?,?)",
+                        (jid, "s1", "r1", st, now - 30),
+                    )
+            cstore.db.close()
+
+            # Add a failed chat_run with error=NULL (honest failure bubble path) and a failed api_run.
+            bridge = superagent_gateway.BridgeStore(data / "superagent/bridge.sqlite")
+            with bridge.db:
+                bridge.db.execute(
+                    """INSERT INTO chat_runs(
+                           run_id, session_id, work_id, title, status, trigger_id, ticket_id,
+                           intent, execution_generation, error, created_at, updated_at
+                       ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (
+                        "run-agy-stalled", "momo-main", "work-stalled", "PRIVATE_TITLE",
+                        "failed", None, "agy-chat-old-failed", "new", 1, None, now - 700, now - 10,
+                    ),
+                )
+                bridge.db.execute(
+                    "INSERT INTO api_runs(run_id, session_id, input_text, status, error_text, created_at, updated_at) VALUES(?,?,?,?,?,?,?)",
+                    ("run_sa_fail_1", "momo-summary-1", "PRIVATE_SUMMARY_PROMPT", "failed", "execution_failed", now - 20, now - 5),
+                )
+            bridge.close()
+
+            # Seed 25 newer tickets so the failed chat ticket sits outside the top-20 recent_tickets slice,
+            # plus completed/dropped/stopped/superseded tickets exercising the strict privacy allowlist.
+            tickets = [
+                {
+                    "id": f"tk-new-{i:02d}",
+                    "state": "ended",
+                    "ended": {
+                        "outcome": "completed" if i % 2 == 0 else "dropped",
+                        "reason": f"PRIVATE_TICKET_SUMMARY_{i:02d}_DO_NOT_LEAK",
+                    },
+                    "updatedAt": f"2026-12-24T09:{i:02d}:00Z",
+                }
+                for i in range(1, 22)
+            ]
+            tickets.extend([
+                {
+                    "id": "tk-stopped-freetext",
+                    "state": "ended",
+                    "ended": {"outcome": "stopped", "reason": "PRIVATE_ROUTER_STOP_REASON_DO_NOT_LEAK"},
+                    "updatedAt": "2026-12-24T09:22:00Z",
+                },
+                {
+                    "id": "tk-stopped-fixed",
+                    "state": "ended",
+                    "ended": {"outcome": "canceled", "reason": "已停止"},
+                    "updatedAt": "2026-12-24T09:23:00Z",
+                },
+                {
+                    "id": "tk-superseded-ok",
+                    "state": "ended",
+                    "ended": {"outcome": "superseded", "reason": "superseded by tk-999"},
+                    "updatedAt": "2026-12-24T09:24:00Z",
+                },
+                {
+                    "id": "tk-superseded-leak",
+                    "state": "ended",
+                    "ended": {"outcome": "superseded", "reason": "superseded by PRIVATE_USER_NOTE_DO_NOT_LEAK"},
+                    "updatedAt": "2026-12-24T09:25:00Z",
+                },
+                {
+                    "id": "tk-failed-deposit",
+                    "state": "ended",
+                    "ended": {"outcome": "failed", "reason": "静默沉淀写入失败（people/AliceSecret.md）：disk full"},
+                    "updatedAt": "2026-12-24T09:26:00Z",
+                },
+                {
+                    "id": "agy-chat-old-failed",
+                    "state": "ended",
+                    "ended": {
+                        "outcome": "failed",
+                        "reason": "ACP session/prompt stalled for /Users/secretuser/work Bearer sk-secret-ticket-1234567890",
+                    },
+                    "updatedAt": "2026-12-23T11:43:37Z",
+                },
+            ])
+
+            summary = diagnostics_bundle.build_diagnostics_summary(
+                data,
+                gateway_state={"engine": "agy", "tickets": tickets},
+                repo_root=ROOT,
+            )
+            serialized = json.dumps(summary, ensure_ascii=False)
+            for forbidden in (
+                "PRIVATE_TICKET_SUMMARY",
+                "PRIVATE_ROUTER_STOP_REASON_DO_NOT_LEAK",
+                "PRIVATE_USER_NOTE_DO_NOT_LEAK",
+                "AliceSecret.md",
+                "PRIVATE_SUMMARY_PROMPT",
+                "secretuser",
+                "sk-secret-ticket",
+            ):
+                self.assertNotIn(forbidden, serialized)
+
+            # Active jobs = pending(1 from seed) + running(1) + waiting_provider(1) = 3; excludes retrying/superseded/etc.
+            self.assertEqual(summary["context_db"]["active_jobs"], 3)
+            self.assertEqual(summary["context_db"]["job_states"]["retrying"], 2)
+
+            # Failed chat run with error=None receives redacted ticket_error even when ticket is outside top 20.
+            by_run = {r["run_id"]: r for r in summary["bridge"]["recent_chat_runs"]}
+            stalled = by_run["run-agy-stalled"]
+            self.assertIsNone(stalled["error"])
+            self.assertIn("ACP session/prompt stalled", stalled.get("ticket_error") or "")
+            self.assertIn("/Users/<user>/work", stalled.get("ticket_error") or "")
+
+            # Strict ended_reason privacy allowlist verified on recent_tickets.
+            tk_by_id = {tk["id"]: tk for tk in summary["live_orchestrator"]["recent_tickets"]}
+            self.assertIsNone(tk_by_id["tk-new-20"]["ended_reason"])
+            self.assertIsNone(tk_by_id["tk-new-21"]["ended_reason"])
+            self.assertIsNone(tk_by_id["tk-stopped-freetext"]["ended_reason"])
+            self.assertEqual(tk_by_id["tk-stopped-fixed"]["ended_reason"], "已停止")
+            self.assertEqual(tk_by_id["tk-superseded-ok"]["ended_reason"], "superseded")
+            self.assertEqual(tk_by_id["tk-superseded-leak"]["ended_reason"], "superseded")
+            self.assertIn("<notebook-path>", tk_by_id["tk-failed-deposit"]["ended_reason"] or "")
+
+            # Verify Scripts/fetch-diagnostics.py prints Jobs, ticket_error fallback, failed API Runs,
+            # legacy bundle fallback (no active_jobs), and sqlite_error handling.
+            spec = importlib.util.spec_from_file_location("fetch_diagnostics_cli", ROOT / "Scripts/fetch-diagnostics.py")
+            assert spec is not None and spec.loader is not None
+            fetch_mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(fetch_mod)
+
+            def _run_fetch(summary_doc: dict[str, object], subdir: str) -> str:
+                buf = io.BytesIO()
+                with zipfile.ZipFile(buf, "w") as zf:
+                    zf.writestr("summary.json", json.dumps(summary_doc, ensure_ascii=False))
+                out_buf = io.StringIO()
+                with (
+                    patch.object(fetch_mod, "api_request", return_value=(200, buf.getvalue(), {})),
+                    contextlib.redirect_stdout(out_buf),
+                ):
+                    rc = fetch_mod.cmd_fetch("https://diag.example", "secret", "MOMO-2345-6789", Path(tmp) / subdir)
+                self.assertEqual(rc, 0)
+                return out_buf.getvalue()
+
+            printed = _run_fetch(summary, "out-full")
+            self.assertIn("Jobs:     active=3 needs_review=1 done=1 retried_history=2 stale=0", printed)
+            self.assertIn("run-agy-stalled", printed)
+            self.assertIn("ACP session/prompt stalled", printed)
+            self.assertIn("API Runs: 1 recent (1 failed)", printed)
+            self.assertIn("run_sa_fail_1 err=execution_failed", printed)
+
+            # Legacy bundle without active_jobs computes active from job_states; sqlite_error prints error cleanly.
+            legacy_summary = json.loads(json.dumps(summary))
+            legacy_summary["context_db"].pop("active_jobs", None)
+            self.assertIn("Jobs:     active=3 ", _run_fetch(legacy_summary, "out-legacy"))
+
+            err_summary = json.loads(json.dumps(summary))
+            err_summary["context_db"] = {"present": True, "sqlite_error": "OperationalError"}
+            self.assertIn("Jobs:     sqlite_error=OperationalError", _run_fetch(err_summary, "out-err"))
 
 
 if __name__ == "__main__":

@@ -546,6 +546,50 @@ final class TimelineReadingIntegrationTests: XCTestCase {
         )
     }
 
+    func testTimelineDiskCachePersistsSummariesForZeroFrameColdStart() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("MoMoDiskSummaryColdStart-\(UUID())")
+        let lifetime = trackLifetime(at: root)
+        let archive = try ArchiveStore(rootURL: root, receiverDeviceID: UUID())
+        lifetime.archive = archive
+        let (document, _) = try await fixture(archive: archive, root: root, at: Date())
+        let foundWindow = try await archive.timelineWindow(containing: document.source(for: document.spans[0]))
+        let seededWindow = try XCTUnwrap(foundWindow)
+        let expectedSummary = "## 端侧总结缓存\n\n冷启动首帧直接读取本地缓存，不再闪烁原始转录。"
+        let fingerprint = TranscriptText.canonicalContentFingerprint(for: seededWindow.text)
+
+        let warm = TimelineModel(
+            archive: archive,
+            configurationFingerprint: nil,
+            cachedSummaries: { _ in [:] },
+            cachedSummariesByFingerprint: { fps in
+                fps.contains(fingerprint) ? [fingerprint: expectedSummary] : [:]
+            }
+        )
+        await warm.load(seededWindow.id.day)
+        let warmListed = try XCTUnwrap(warm.listWindows[seededWindow.id.day]?.first { $0.id == seededWindow.id })
+        XCTAssertEqual(warm.summary(for: warmListed), expectedSummary)
+
+        // Wait for the debounced 200ms timeline-cache-v1.json write.
+        let cacheURL = root.appendingPathComponent("Library/Caches/MoMoAgent/timeline-cache-v1.json")
+        let deadline = ContinuousClock.now + .seconds(3)
+        while !FileManager.default.fileExists(atPath: cacheURL.path) && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: cacheURL.path))
+
+        // Cold start while PhoneRecordingSummaries is still hydrating off MainActor (returns empty):
+        // TimelineModel must render the cached summary synchronously on frame 0 from timeline-cache-v1.json.
+        let cold = TimelineModel(
+            archive: archive,
+            configurationFingerprint: nil,
+            cachedSummaries: { _ in [:] },
+            cachedSummariesByFingerprint: { _ in [:] }
+        )
+        lifetime.timeline = cold
+        let coldListed = try XCTUnwrap(cold.listWindows[seededWindow.id.day]?.first { $0.id == seededWindow.id })
+        XCTAssertEqual(cold.summary(for: coldListed), expectedSummary)
+    }
+
     private enum ReadingFailure: Error { case unsettled(String) }
 
     private func trackLifetime(at root: URL) -> ReadingLifetime {

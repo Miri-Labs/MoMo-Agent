@@ -8,10 +8,10 @@ enum ModelQuotaDisplayMode: String {
     static let storageKey = "momo.modelQuota.displayMode"
 
     var showingRemaining: Bool { self == .remaining }
-    var toggleLabel: String { self == .remaining ? "剩余" : "已用" }
+    var toggleLabel: String { self == .remaining ? String(localized: "剩余") : String(localized: "已用") }
     var next: ModelQuotaDisplayMode { self == .used ? .remaining : .used }
     var toggleHelpText: String {
-        self == .used ? "切换为显示剩余百分比" : "切换为显示已用百分比"
+        self == .used ? String(localized: "切换为显示剩余百分比") : String(localized: "切换为显示已用百分比")
     }
 }
 
@@ -388,9 +388,9 @@ private struct ModelQuotaContentBody: View {
                         .fixedSize(horizontal: false, vertical: true)
                         .accessibilityIdentifier("model.quota.unsupported")
                 } else if snapshot.status == "error" && !snapshot.hasDisplayContent {
-                    errorRow(snapshot.error.isEmpty ? "暂时无法获取额度信息，请稍后重试。" : snapshot.error)
+                    errorRow(snapshot.error.isEmpty ? String(localized: "暂时无法获取额度信息，请稍后重试。") : snapshot.error)
                 } else if snapshot.status == "unavailable" && !snapshot.hasDisplayContent {
-                    Text(verbatim: snapshot.error.isEmpty ? "当前账号暂未返回可用额度信息。" : snapshot.error)
+                    Text(verbatim: snapshot.error.isEmpty ? String(localized: "当前账号暂未返回可用额度信息。") : snapshot.error)
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -564,7 +564,7 @@ private struct ModelQuotaBucketRow: View {
     }
 
     private var valueLabel: String {
-        displayMode.showingRemaining ? "剩余 \(displayedPercent)%" : "已用 \(displayedPercent)%"
+        displayMode.showingRemaining ? String(localized: "剩余 \(displayedPercent)%") : String(localized: "已用 \(displayedPercent)%")
     }
 
     var body: some View {

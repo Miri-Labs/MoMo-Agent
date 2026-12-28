@@ -529,7 +529,11 @@ struct DesktopOnboarding: View {
     var body: some View {
         Group {
             if model.setupStep == .welcome {
-                WelcomeExperienceView(finish: model.continueWelcome).frame(maxWidth: 560).frame(maxWidth: .infinity)
+                WelcomeExperienceView(
+                    finish: model.continueWelcome,
+                    secondaryTitle: model.isLivePreviewClient ? nil : "从旧 Mac 迁移",
+                    secondaryAction: model.isLivePreviewClient ? nil : { model.presentImportMigrationPicker(fromMainWindow: true) }
+                ).frame(maxWidth: 560).frame(maxWidth: .infinity)
             } else {
                 VStack(spacing: 0) {
                     windowHeader
@@ -597,6 +601,11 @@ struct DesktopOnboarding: View {
             } else {
                 Button(model.hasBundledRuntime ? (model.failure == nil ? "开始设置" : "重试") : (model.failure == nil ? "下载运行组件" : "重试下载")) { Task { await model.prepareAndContinue() } }
                     .buttonStyle(DesktopSetupButton()).disabled(model.busy != nil).accessibilityIdentifier("onboarding.downloadRuntime")
+                if !model.isLivePreviewClient {
+                    Button("从旧 Mac 导入迁移包") { model.presentImportMigrationPicker(fromMainWindow: true) }
+                        .buttonStyle(.plain).foregroundStyle(.secondary).disabled(model.busy != nil || model.isMigrating)
+                        .accessibilityIdentifier("onboarding.importMigration")
+                }
             }
             Button("返回") { model.advanceSetup(.welcome) }.buttonStyle(.plain).foregroundStyle(.secondary).disabled(model.busy != nil)
         case .model:
@@ -629,10 +638,10 @@ struct DesktopOnboarding: View {
         default: EmptyView()
         }
     }
-    private func title(_ title: String, detail: String) -> some View {
+    private func title(_ title: LocalizedStringKey, detail: LocalizedStringKey) -> some View {
         VStack(spacing: 12) {
-            Text(LocalizedStringKey(title)).phoneText(.heading).multilineTextAlignment(.center).accessibilityAddTraits(.isHeader)
-            Text(LocalizedStringKey(detail)).phoneText(.body).foregroundStyle(MoMoPalette.muted).multilineTextAlignment(.center)
+            Text(title).phoneText(.heading).multilineTextAlignment(.center).accessibilityAddTraits(.isHeader)
+            Text(detail).phoneText(.body).foregroundStyle(MoMoPalette.muted).multilineTextAlignment(.center)
         }
     }
 }

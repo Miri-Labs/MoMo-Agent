@@ -26,14 +26,7 @@ static int momo_copy_cfstring(CFStringRef str, char **out) {
     return 1;
 }
 
-// Selects the best proxy from a CFNetwork proxy array.
-// Return codes:
-//   0 = direct (kCFProxyTypeNone)
-//   1 = HTTP/HTTPS CONNECT proxy (*host, *port populated)
-//   2 = SOCKS proxy (*host, *port populated)
-//   3 = PAC URL (allow_pac != 0, *extra populated with PAC URL string)
-//   4 = PAC inline JavaScript (allow_pac != 0, *extra populated with JS string)
-//  -1 = failure / malformed entry
+// Return codes: 0=direct, 1=HTTP/HTTPS, 2=SOCKS, 3=PAC URL, 4=PAC inline JS, -1=failure
 static int momo_pick_proxy_from_array(CFArrayRef proxies, int allow_pac, char **host, int *port, char **extra) {
     if (!proxies) return -1;
     CFIndex count = CFArrayGetCount(proxies);
@@ -45,56 +38,33 @@ static int momo_pick_proxy_from_array(CFArrayRef proxies, int allow_pac, char **
         if (!proxy) continue;
         CFStringRef type = (CFStringRef)CFDictionaryGetValue(proxy, kCFProxyTypeKey);
         int kind = 0;
-        if (!type || CFEqual(type, kCFProxyTypeNone)) {
-            kind = 0;
-        } else if (CFEqual(type, kCFProxyTypeHTTP) || CFEqual(type, kCFProxyTypeHTTPS)) {
-            kind = 1;
-        } else if (CFEqual(type, kCFProxyTypeSOCKS)) {
-            kind = 2;
-        } else if (allow_pac && CFEqual(type, kCFProxyTypeAutoConfigurationURL)) {
-            kind = 3;
-        } else if (allow_pac && CFEqual(type, kCFProxyTypeAutoConfigurationJavaScript)) {
-            kind = 4;
-        } else {
-            continue;
-        }
-        if (i == 0 && kind == 0) {
-            return 0;
-        }
-        if (kind == 1) {
-            chosen = proxy;
-            chosenKind = 1;
-            break;
-        }
-        if (chosen == NULL || ((chosenKind == 3 || chosenKind == 4) && kind == 2)) {
-            chosen = proxy;
-            chosenKind = kind;
-        }
+        if (!type || CFEqual(type, kCFProxyTypeNone)) kind = 0;
+        else if (CFEqual(type, kCFProxyTypeHTTP) || CFEqual(type, kCFProxyTypeHTTPS)) kind = 1;
+        else if (CFEqual(type, kCFProxyTypeSOCKS)) kind = 2;
+        else if (allow_pac && CFEqual(type, kCFProxyTypeAutoConfigurationURL)) kind = 3;
+        else if (allow_pac && CFEqual(type, kCFProxyTypeAutoConfigurationJavaScript)) kind = 4;
+        else continue;
+        if (i == 0 && kind == 0) return 0;
+        if (kind == 1) { chosen = proxy; chosenKind = 1; break; }
+        if (chosen == NULL || ((chosenKind == 3 || chosenKind == 4) && kind == 2)) { chosen = proxy; chosenKind = kind; }
     }
     if (!chosen || chosenKind == 0) return 0;
     if (chosenKind == 1 || chosenKind == 2) {
         CFStringRef name = (CFStringRef)CFDictionaryGetValue(chosen, kCFProxyHostNameKey);
         CFNumberRef number = (CFNumberRef)CFDictionaryGetValue(chosen, kCFProxyPortNumberKey);
         if (!name || !number || !CFNumberGetValue(number, kCFNumberIntType, port)) return -1;
-        if (!momo_copy_cfstring(name, host)) return -1;
-        return chosenKind;
+        return momo_copy_cfstring(name, host) ? chosenKind : -1;
     }
     if (chosenKind == 3 && extra) {
         CFTypeRef val = CFDictionaryGetValue(chosen, kCFProxyAutoConfigurationURLKey);
         if (!val) return -1;
-        CFStringRef urlStr = NULL;
-        if (CFGetTypeID(val) == CFURLGetTypeID()) {
-            urlStr = CFURLGetString((CFURLRef)val);
-        } else if (CFGetTypeID(val) == CFStringGetTypeID()) {
-            urlStr = (CFStringRef)val;
-        }
-        if (!urlStr || !momo_copy_cfstring(urlStr, extra)) return -1;
-        return 3;
+        CFStringRef urlStr = CFGetTypeID(val) == CFURLGetTypeID() ? CFURLGetString((CFURLRef)val)
+                           : (CFGetTypeID(val) == CFStringGetTypeID() ? (CFStringRef)val : NULL);
+        return (urlStr && momo_copy_cfstring(urlStr, extra)) ? 3 : -1;
     }
     if (chosenKind == 4 && extra) {
         CFStringRef jsStr = (CFStringRef)CFDictionaryGetValue(chosen, kCFProxyAutoConfigurationJavaScriptKey);
-        if (!jsStr || !momo_copy_cfstring(jsStr, extra)) return -1;
-        return 4;
+        return (jsStr && momo_copy_cfstring(jsStr, extra)) ? 4 : -1;
     }
     return -1;
 }
@@ -103,13 +73,9 @@ static int momo_system_proxy(const char *target, char **host, int *port, char **
     CFURLRef url = CFURLCreateWithBytes(NULL, (const UInt8 *)target, (CFIndex)strlen(target), kCFStringEncodingUTF8, NULL);
     if (!url) return -1;
     CFDictionaryRef settings = CFNetworkCopySystemProxySettings();
-    if (!settings) {
-        CFRelease(url);
-        return 0;
-    }
+    if (!settings) { CFRelease(url); return 0; }
     CFArrayRef proxies = CFNetworkCopyProxiesForURL(url, settings);
-    CFRelease(settings);
-    CFRelease(url);
+    CFRelease(settings); CFRelease(url);
     if (!proxies) return -1;
     int result = momo_pick_proxy_from_array(proxies, 1, host, port, extra);
     CFRelease(proxies);
@@ -119,19 +85,13 @@ static int momo_system_proxy(const char *target, char **host, int *port, char **
 static int momo_eval_pac_script(const char *script, const char *target, char **host, int *port) {
     if (!script || !target) return -1;
     CFStringRef cfScript = CFStringCreateWithCString(NULL, script, kCFStringEncodingUTF8);
-    if (!cfScript) {
-        cfScript = CFStringCreateWithCString(NULL, script, kCFStringEncodingISOLatin1);
-    }
+    if (!cfScript) cfScript = CFStringCreateWithCString(NULL, script, kCFStringEncodingISOLatin1);
     if (!cfScript) return -1;
     CFURLRef cfURL = CFURLCreateWithBytes(NULL, (const UInt8 *)target, (CFIndex)strlen(target), kCFStringEncodingUTF8, NULL);
-    if (!cfURL) {
-        CFRelease(cfScript);
-        return -1;
-    }
+    if (!cfURL) { CFRelease(cfScript); return -1; }
     CFErrorRef cfErr = NULL;
     CFArrayRef proxies = CFNetworkCopyProxiesForAutoConfigurationScript(cfScript, cfURL, &cfErr);
-    CFRelease(cfScript);
-    CFRelease(cfURL);
+    CFRelease(cfScript); CFRelease(cfURL);
     if (cfErr) CFRelease(cfErr);
     if (!proxies) return -1;
     int result = momo_pick_proxy_from_array(proxies, 0, host, port, NULL);
@@ -165,16 +125,9 @@ import (
 )
 
 func init() {
-	// MoMo embeds tsnet purely in userspace (netstack) and creates zero system utun interfaces.
-	// Disable tailscale netns IP_BOUND_IF pinning so outbound controlplane/DERP/UDP sockets obey
-	// the macOS/iOS kernel routing table — seamlessly traversing Clash/Surge/Mihomo/Shadowrocket
-	// TUN + Fake-IP interfaces while LAN subnets continue routing directly over en0/en1.
 	netns.SetEnabled(false)
-	// Do not inherit a launcher's stale shell proxy into the native app node.
 	_ = os.Unsetenv("ALL_PROXY")
 	_ = os.Unsetenv("all_proxy")
-	// Register before the first tsnet server starts. This changes only the
-	// control/DERP HTTP transport, not the tailnet-only application transport.
 	if err := tshttpproxy.SetProxyFunc(func(target *url.URL) (*url.URL, error) {
 		appleProxy.RLock()
 		policy := appleProxy.policy
@@ -192,47 +145,76 @@ var appleProxy = struct {
 	policy appleProxyPolicy
 }{}
 
-type autoDirectEntry struct {
-	reachable bool
-	expires   time.Time
-	sysSig    string
+// Generic generation-fenced TTL cache with singleflight deduplication.
+type singleFlightCall[V any] struct {
+	done chan struct{}
+	val  V
 }
 
-type autoDirectInFlight struct {
-	done      chan struct{}
-	reachable bool
-}
-
-var autoDirectCache = struct {
-	sync.Mutex
-	gen      uint64
-	m        map[string]autoDirectEntry
-	inflight map[string]*autoDirectInFlight
-}{
-	m:        make(map[string]autoDirectEntry),
-	inflight: make(map[string]*autoDirectInFlight),
-}
-
-type pacScriptEntry struct {
-	script  string
-	err     error
+type ttlEntry[V any] struct {
+	val     V
 	expires time.Time
 }
 
-type pacScriptInFlight struct {
-	done   chan struct{}
-	script string
-	err    error
-}
-
-var pacScriptCache = struct {
+type ttlSingleFlight[V any] struct {
 	sync.Mutex
 	gen      uint64
-	m        map[string]pacScriptEntry
-	inflight map[string]*pacScriptInFlight
-}{
-	m:        make(map[string]pacScriptEntry),
-	inflight: make(map[string]*pacScriptInFlight),
+	m        map[string]ttlEntry[V]
+	inflight map[string]*singleFlightCall[V]
+}
+
+func newTTLSingleFlight[V any]() *ttlSingleFlight[V] {
+	return &ttlSingleFlight[V]{m: make(map[string]ttlEntry[V]), inflight: make(map[string]*singleFlightCall[V])}
+}
+
+func (c *ttlSingleFlight[V]) clear() {
+	c.Lock()
+	c.gen++
+	c.m = make(map[string]ttlEntry[V])
+	c.inflight = make(map[string]*singleFlightCall[V])
+	c.Unlock()
+}
+
+func (c *ttlSingleFlight[V]) do(key string, accept func(V) bool, fn func() (V, time.Duration)) V {
+	now := time.Now()
+	c.Lock()
+	startGen := c.gen
+	if entry, ok := c.m[key]; ok && now.Before(entry.expires) && (accept == nil || accept(entry.val)) {
+		c.Unlock()
+		return entry.val
+	}
+	if call, ok := c.inflight[key]; ok {
+		c.Unlock()
+		<-call.done
+		return call.val
+	}
+	call := &singleFlightCall[V]{done: make(chan struct{})}
+	c.inflight[key] = call
+	c.Unlock()
+
+	val, ttl := fn()
+
+	c.Lock()
+	if c.gen == startGen {
+		c.m[key] = ttlEntry[V]{val: val, expires: time.Now().Add(ttl)}
+	}
+	call.val = val
+	if c.inflight[key] == call {
+		delete(c.inflight, key)
+	}
+	close(call.done)
+	c.Unlock()
+	return val
+}
+
+type autoDirectEntry struct {
+	reachable bool
+	sysSig    string
+}
+
+type pacScriptResult struct {
+	script string
+	err    error
 }
 
 type pacEvalResult struct {
@@ -242,68 +224,46 @@ type pacEvalResult struct {
 	err  error
 }
 
-type pacEvalEntry struct {
-	result  pacEvalResult
-	expires time.Time
-}
-
-type pacEvalInFlight struct {
-	done   chan struct{}
-	result pacEvalResult
-}
-
-var pacEvalCache = struct {
-	sync.Mutex
-	gen      uint64
-	m        map[string]pacEvalEntry
-	inflight map[string]*pacEvalInFlight
-}{
-	m:        make(map[string]pacEvalEntry),
-	inflight: make(map[string]*pacEvalInFlight),
-}
+var (
+	autoDirectCache   = newTTLSingleFlight[autoDirectEntry]()
+	pacScriptCache    = newTTLSingleFlight[pacScriptResult]()
+	pacEvalCache      = newTTLSingleFlight[pacEvalResult]()
+	appleCFProxySem   = make(chan struct{}, 2)
+	directProbeDNSSem = make(chan struct{}, 4)
+	pacHTTPClient     = &http.Client{
+		Timeout: 1500 * time.Millisecond,
+		Transport: &http.Transport{
+			Proxy:               nil,
+			MaxIdleConns:        4,
+			IdleConnTimeout:     30 * time.Second,
+			TLSHandshakeTimeout: 1200 * time.Millisecond,
+		},
+	}
+)
 
 const maxPACScriptBytes = 1 << 20 // 1 MiB
 
-// Bound concurrent Apple CFNetwork cgo calls (system proxy + PAC JS evaluation) and
-// cgo getaddrinfo DNS lookups during parallel DERP netcheck probes so Go does not
-// spawn dozens of permanent OS threads (M's) on iOS.
-var (
-	appleCFProxySem   = make(chan struct{}, 2)
-	directProbeDNSSem = make(chan struct{}, 4)
-)
-
-var pacHTTPClient = &http.Client{
-	Timeout: 1500 * time.Millisecond,
-	Transport: &http.Transport{
-		Proxy:               nil, // Never recurse back into tshttpproxy while fetching PAC.
-		MaxIdleConns:        4,
-		IdleConnTimeout:     30 * time.Second,
-		TLSHandshakeTimeout: 1200 * time.Millisecond,
-	},
-}
-
 func clearAutoDirectCache() {
-	autoDirectCache.Lock()
-	autoDirectCache.gen++
-	autoDirectCache.m = make(map[string]autoDirectEntry)
-	autoDirectCache.Unlock()
-
-	pacScriptCache.Lock()
-	pacScriptCache.gen++
-	pacScriptCache.m = make(map[string]pacScriptEntry)
-	pacScriptCache.Unlock()
-
-	pacEvalCache.Lock()
-	pacEvalCache.gen++
-	pacEvalCache.m = make(map[string]pacEvalEntry)
-	pacEvalCache.Unlock()
-
+	autoDirectCache.clear()
+	pacScriptCache.clear()
+	pacEvalCache.clear()
 	pruneDeadSocksBridges()
 }
 
-// isFakeIP returns true for RFC 2544 Fake-IP TUN pools (198.18.0.0/15) and
-// RFC 6052 NAT64-wrapped Fake-IPs (64:ff9b::198.18.0.0/15) used by Clash/Mihomo/
-// Surge/Shadowrocket TUN adapters.
+func nat64EmbeddedIPv4(ip net.IP) (net.IP, bool) {
+	ip16 := ip.To16()
+	if ip16 == nil || ip.To4() != nil {
+		return nil, false
+	}
+	if ip16[0] == 0x00 && ip16[1] == 0x64 && ip16[2] == 0xff && ip16[3] == 0x9b &&
+		ip16[4] == 0 && ip16[5] == 0 && ip16[6] == 0 && ip16[7] == 0 &&
+		ip16[8] == 0 && ip16[9] == 0 && ip16[10] == 0 && ip16[11] == 0 {
+		return net.IPv4(ip16[12], ip16[13], ip16[14], ip16[15]), true
+	}
+	return nil, false
+}
+
+// isFakeIP returns true for RFC 2544 Fake-IP TUN pools (198.18.0.0/15) and NAT64-wrapped Fake-IPs.
 func isFakeIP(ip net.IP) bool {
 	if ip == nil {
 		return false
@@ -311,112 +271,47 @@ func isFakeIP(ip net.IP) bool {
 	if ip4 := ip.To4(); ip4 != nil {
 		return ip4[0] == 198 && (ip4[1] == 18 || ip4[1] == 19)
 	}
-	if ip16 := ip.To16(); ip16 != nil {
-		if ip16[0] == 0x00 && ip16[1] == 0x64 && ip16[2] == 0xff && ip16[3] == 0x9b &&
-			ip16[4] == 0 && ip16[5] == 0 && ip16[6] == 0 && ip16[7] == 0 &&
-			ip16[8] == 0 && ip16[9] == 0 && ip16[10] == 0 && ip16[11] == 0 {
-			embedded := net.IPv4(ip16[12], ip16[13], ip16[14], ip16[15])
-			return isFakeIP(embedded)
-		}
+	if embedded, ok := nat64EmbeddedIPv4(ip); ok {
+		return isFakeIP(embedded)
 	}
 	return false
 }
 
 // isDirectPublicIP returns true only for genuine globally routable unicast IPs.
-// Rejects Fake-IP TUN ranges (198.18.0.0/15, NAT64-wrapped Fake-IPs, RFC 5180 2001:2::/48),
-// CGNAT/Tailscale ranges (100.64.0.0/10), RFC1918 private networks, loopback, and link-local.
-// Note: pure TUN-only users (no system HTTP proxy) bypass direct probing altogether via
-// resolveAppleProxyWithSigProbe (returning nil, nil immediately so tsnet dials through TUN),
-// while dual Fake-IP TUN + System HTTP Proxy users must NOT bypass the HTTP proxy in `auto`
-// mode because tailscale's `derphttp.dialNode` dials hardcoded literal DERP IPs (missing
-// Fake-IP domain rules) whenever proxy is nil.
 func isDirectPublicIP(ip net.IP) bool {
 	if ip == nil || ip.IsUnspecified() || ip.IsLoopback() || ip.IsPrivate() ||
-		ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() {
-		return false
-	}
-	if isFakeIP(ip) {
+		ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || isFakeIP(ip) {
 		return false
 	}
 	if ip4 := ip.To4(); ip4 != nil {
-		// 100.64.0.0/10 (RFC 6598 CGNAT / Tailscale)
-		if ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 {
-			return false
-		}
-		return true
+		return !(ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127) // reject 100.64.0.0/10 CGNAT/Tailscale
 	}
-	if ip16 := ip.To16(); ip16 != nil {
-		// RFC 6052 Well-Known NAT64 prefix 64:ff9b::/96 -> validate embedded IPv4!
-		if ip16[0] == 0x00 && ip16[1] == 0x64 && ip16[2] == 0xff && ip16[3] == 0x9b &&
-			ip16[4] == 0 && ip16[5] == 0 && ip16[6] == 0 && ip16[7] == 0 &&
-			ip16[8] == 0 && ip16[9] == 0 && ip16[10] == 0 && ip16[11] == 0 {
-			embedded := net.IPv4(ip16[12], ip16[13], ip16[14], ip16[15])
-			return isDirectPublicIP(embedded)
-		}
-		// RFC 5180 IPv6 benchmark range 2001:2::/48
-		if ip16[0] == 0x20 && ip16[1] == 0x01 && ip16[2] == 0x00 && ip16[3] == 0x02 &&
-			ip16[4] == 0 && ip16[5] == 0 {
-			return false
-		}
+	if embedded, ok := nat64EmbeddedIPv4(ip); ok {
+		return isDirectPublicIP(embedded)
+	}
+	if ip16 := ip.To16(); ip16 != nil && ip16[0] == 0x20 && ip16[1] == 0x01 && ip16[2] == 0x00 && ip16[3] == 0x02 && ip16[4] == 0 && ip16[5] == 0 {
+		return false // RFC 5180 2001:2::/48
 	}
 	return true
 }
 
-func defaultProbeDirectHost(target *url.URL) bool {
-	return defaultProbeDirectHostWithSig(target, "")
-}
+func defaultProbeDirectHost(target *url.URL) bool { return defaultProbeDirectHostWithSig(target, "") }
 
 func defaultProbeDirectHostWithSig(target *url.URL, sysSig string) bool {
-	if target == nil {
+	if target == nil || target.Hostname() == "" {
 		return false
 	}
-	host := target.Hostname()
-	if host == "" {
-		return false
-	}
-	port := target.Port()
+	host, port := target.Hostname(), target.Port()
 	useTLS := target.Scheme == "https" || target.Scheme == "wss" || port == "443"
-	if port == "" {
-		// Port-80 targets (e.g. http://controlplane.tailscale.com/ts2021) are probed
-		// on port 443 with real TLS SNI so DPI that accepts TCP SYN on port 80 and resets
-		// on HTTP Host/Upgrade cannot spoof direct reachability.
-		port = "443"
-		useTLS = true
-	} else if port == "80" && (target.Scheme == "http" || target.Scheme == "ws") {
-		port = "443"
-		useTLS = true
+	if port == "" || (port == "80" && (target.Scheme == "http" || target.Scheme == "ws")) {
+		port, useTLS = "443", true
 	}
 	addr := net.JoinHostPort(host, port)
-
-	// Fast cache hit + generation-fenced singleflight deduplication so a cache clear during
-	// a VPN/proxy switch can never be poisoned by a stale pre-switch probe.
-	now := time.Now()
-	autoDirectCache.Lock()
-	startGen := autoDirectCache.gen
-	if entry, ok := autoDirectCache.m[addr]; ok && entry.sysSig == sysSig && now.Before(entry.expires) {
-		autoDirectCache.Unlock()
-		return entry.reachable
-	}
-	if call, ok := autoDirectCache.inflight[addr]; ok {
-		autoDirectCache.Unlock()
-		<-call.done
-		return call.reachable
-	}
-	call := &autoDirectInFlight{done: make(chan struct{})}
-	autoDirectCache.inflight[addr] = call
-	autoDirectCache.Unlock()
-
-	reachable, ttl := runDirectHostProbe(host, port, useTLS)
-
-	autoDirectCache.Lock()
-	if autoDirectCache.gen == startGen {
-		autoDirectCache.m[addr] = autoDirectEntry{reachable: reachable, expires: time.Now().Add(ttl), sysSig: sysSig}
-	}
-	call.reachable = reachable
-	delete(autoDirectCache.inflight, addr)
-	close(call.done)
-	autoDirectCache.Unlock()
-	return reachable
+	res := autoDirectCache.do(addr, func(e autoDirectEntry) bool { return e.sysSig == sysSig }, func() (autoDirectEntry, time.Duration) {
+		reachable, ttl := runDirectHostProbe(host, port, useTLS)
+		return autoDirectEntry{reachable: reachable, sysSig: sysSig}, ttl
+	})
+	return res.reachable
 }
 
 func lookupDirectProbeIPs(ctx context.Context, host string, lookup func(context.Context, string, string) ([]net.IP, error)) ([]net.IP, error) {
@@ -430,8 +325,6 @@ func lookupDirectProbeIPs(ctx context.Context, host string, lookup func(context.
 }
 
 func runDirectHostProbe(host, port string, useTLS bool) (bool, time.Duration) {
-	// Single shared tight deadline (900ms) covering BOTH DNS and TLS handshake so
-	// blocked endpoints never starve netcheck's post-STUN budget.
 	probeCtx, probeCancel := context.WithTimeout(context.Background(), 900*time.Millisecond)
 	defer probeCancel()
 
@@ -446,9 +339,6 @@ func runDirectHostProbe(host, port string, useTLS bool) (bool, time.Duration) {
 		if err != nil || len(ips) == 0 {
 			return false, 15 * time.Second
 		}
-		// Require genuine public IPs before bypassing a configured system proxy so Fake-IP TUN
-		// + System Proxy users continue sending domain-addressed CONNECT requests to Clash/Surge
-		// (avoiding derphttp's raw IPv4 fallback missing domain rules).
 		var v4s, v6s []net.IP
 		for _, ip := range ips {
 			if !isDirectPublicIP(ip) {
@@ -466,26 +356,16 @@ func runDirectHostProbe(host, port string, useTLS bool) (bool, time.Duration) {
 		}
 	}
 
-	// Use an unbound OS-routed dialer matching tsnet's own netns-disabled sockets.
 	dialer := &net.Dialer{Timeout: 900 * time.Millisecond}
 	dialOne := func(ctx context.Context, ip net.IP) bool {
 		dialAddr := net.JoinHostPort(ip.String(), port)
+		var conn net.Conn
+		var err error
 		if useTLS {
-			tlsDialer := &tls.Dialer{
-				NetDialer: dialer,
-				Config: &tls.Config{
-					ServerName: host,
-					MinVersion: tls.VersionTLS12,
-				},
-			}
-			conn, err := tlsDialer.DialContext(ctx, "tcp", dialAddr)
-			if err == nil {
-				_ = conn.Close()
-				return true
-			}
-			return false
+			conn, err = (&tls.Dialer{NetDialer: dialer, Config: &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}}).DialContext(ctx, "tcp", dialAddr)
+		} else {
+			conn, err = dialer.DialContext(ctx, "tcp", dialAddr)
 		}
-		conn, err := dialer.DialContext(ctx, "tcp", dialAddr)
 		if err == nil {
 			_ = conn.Close()
 			return true
@@ -499,16 +379,11 @@ func runDirectHostProbe(host, port string, useTLS bool) (bool, time.Duration) {
 		}
 		return false, 15 * time.Second
 	}
-
-	// Race up to 2 candidates in parallel so a blackholed IPv4 never starves IPv6 / secondary IP.
 	dialCtx, dialCancel := context.WithCancel(probeCtx)
 	defer dialCancel()
 	results := make(chan bool, len(candidates))
 	for _, ip := range candidates {
-		targetIP := ip
-		go func() {
-			results <- dialOne(dialCtx, targetIP)
-		}()
+		go func(targetIP net.IP) { results <- dialOne(dialCtx, targetIP) }(ip)
 	}
 	for range candidates {
 		if <-results {
@@ -521,7 +396,7 @@ func runDirectHostProbe(host, port string, useTLS bool) (bool, time.Duration) {
 
 func cacheAutoDirectResult(addr string, reachable bool, ttl time.Duration, sysSig string) {
 	autoDirectCache.Lock()
-	autoDirectCache.m[addr] = autoDirectEntry{reachable: reachable, expires: time.Now().Add(ttl), sysSig: sysSig}
+	autoDirectCache.m[addr] = ttlEntry[autoDirectEntry]{val: autoDirectEntry{reachable: reachable, sysSig: sysSig}, expires: time.Now().Add(ttl)}
 	autoDirectCache.Unlock()
 }
 
@@ -563,12 +438,7 @@ func resolveAppleProxy(target *url.URL, policy appleProxyPolicy, system func(*ur
 	return resolveAppleProxyWithSigProbe(target, policy, system, defaultProbeDirectHostWithSig)
 }
 
-func resolveAppleProxyWithProbe(
-	target *url.URL,
-	policy appleProxyPolicy,
-	system func(*url.URL) (*url.URL, error),
-	probeDirect func(*url.URL) bool,
-) (*url.URL, error) {
+func resolveAppleProxyWithProbe(target *url.URL, policy appleProxyPolicy, system func(*url.URL) (*url.URL, error), probeDirect func(*url.URL) bool) (*url.URL, error) {
 	var sigProbe func(*url.URL, string) bool
 	if probeDirect != nil {
 		sigProbe = func(u *url.URL, _ string) bool { return probeDirect(u) }
@@ -576,14 +446,7 @@ func resolveAppleProxyWithProbe(
 	return resolveAppleProxyWithSigProbe(target, policy, system, sigProbe)
 }
 
-func resolveAppleProxyWithSigProbe(
-	target *url.URL,
-	policy appleProxyPolicy,
-	system func(*url.URL) (*url.URL, error),
-	probeDirect func(*url.URL, string) bool,
-) (*url.URL, error) {
-	// Loopback always stays local. System destination bypass rules are applied
-	// by CFNetwork. Shell HTTP(S)_PROXY and NO_PROXY do not override GUI settings.
+func resolveAppleProxyWithSigProbe(target *url.URL, policy appleProxyPolicy, system func(*url.URL) (*url.URL, error), probeDirect func(*url.URL, string) bool) (*url.URL, error) {
 	bypass := httpproxy.Config{HTTPProxy: "http://proxy.invalid", HTTPSProxy: "http://proxy.invalid"}
 	if proxy, err := bypass.ProxyFunc()(target); proxy == nil || err != nil {
 		return nil, err
@@ -605,9 +468,6 @@ func resolveAppleProxyWithSigProbe(
 		if sysProxy == nil && sysErr == nil {
 			return nil, nil
 		}
-		// Prefer genuine public-IP direct routing whenever end-to-end TLS succeeds (avoids local
-		// HTTP proxy reloads dropping long-lived DERP sockets), falling back to the system proxy
-		// when blocked or when Fake-IP TUN + System Proxy are both active.
 		if probeDirect != nil && probeDirect(target, sig) {
 			return nil, nil
 		}
@@ -622,40 +482,14 @@ func fetchPACScriptCached(pacURL string) (string, error) {
 		return "", errors.New("invalid PAC URL")
 	}
 	key := parsed.String()
-	now := time.Now()
-
-	pacScriptCache.Lock()
-	startGen := pacScriptCache.gen
-	if entry, ok := pacScriptCache.m[key]; ok && now.Before(entry.expires) {
-		pacScriptCache.Unlock()
-		return entry.script, entry.err
-	}
-	if call, ok := pacScriptCache.inflight[key]; ok {
-		pacScriptCache.Unlock()
-		<-call.done
-		return call.script, call.err
-	}
-	call := &pacScriptInFlight{done: make(chan struct{})}
-	pacScriptCache.inflight[key] = call
-	pacScriptCache.Unlock()
-
-	script, fetchErr := fetchPACScriptHTTP(key)
-	ttl := 60 * time.Second
-	if fetchErr != nil {
-		ttl = 10 * time.Second
-	}
-
-	pacScriptCache.Lock()
-	if pacScriptCache.gen == startGen {
-		pacScriptCache.m[key] = pacScriptEntry{script: script, err: fetchErr, expires: time.Now().Add(ttl)}
-	}
-	call.script = script
-	call.err = fetchErr
-	delete(pacScriptCache.inflight, key)
-	close(call.done)
-	pacScriptCache.Unlock()
-
-	return script, fetchErr
+	res := pacScriptCache.do(key, nil, func() (pacScriptResult, time.Duration) {
+		script, fetchErr := fetchPACScriptHTTP(key)
+		if fetchErr != nil {
+			return pacScriptResult{err: fetchErr}, 10 * time.Second
+		}
+		return pacScriptResult{script: script}, 60 * time.Second
+	})
+	return res.script, res.err
 }
 
 func fetchPACScriptHTTP(pacURL string) (string, error) {
@@ -687,53 +521,23 @@ func evalPACScript(script string, target *url.URL) (*url.URL, error) {
 	}
 	sum := sha256.Sum256([]byte(script))
 	cacheKey := hex.EncodeToString(sum[:8]) + "|" + target.Scheme + "|" + target.Host
-	now := time.Now()
-
-	pacEvalCache.Lock()
-	startGen := pacEvalCache.gen
-	if entry, ok := pacEvalCache.m[cacheKey]; ok && now.Before(entry.expires) {
-		pacEvalCache.Unlock()
-		return resolvedProxyURLFromEval(entry.result)
-	}
-	if call, ok := pacEvalCache.inflight[cacheKey]; ok {
-		pacEvalCache.Unlock()
-		<-call.done
-		return resolvedProxyURLFromEval(call.result)
-	}
-	call := &pacEvalInFlight{done: make(chan struct{})}
-	pacEvalCache.inflight[cacheKey] = call
-	pacEvalCache.Unlock()
-
-	res := runPACEval(script, target)
-	ttl := 60 * time.Second
-	if res.err != nil {
-		ttl = 10 * time.Second
-	}
-
-	pacEvalCache.Lock()
-	if pacEvalCache.gen == startGen {
-		pacEvalCache.m[cacheKey] = pacEvalEntry{result: res, expires: time.Now().Add(ttl)}
-	}
-	call.result = res
-	delete(pacEvalCache.inflight, cacheKey)
-	close(call.done)
-	pacEvalCache.Unlock()
-
+	res := pacEvalCache.do(cacheKey, nil, func() (pacEvalResult, time.Duration) {
+		r := runPACEval(script, target)
+		if r.err != nil {
+			return r, 10 * time.Second
+		}
+		return r, 60 * time.Second
+	})
 	return resolvedProxyURLFromEval(res)
 }
 
 func runPACEval(script string, target *url.URL) pacEvalResult {
 	appleCFProxySem <- struct{}{}
 	defer func() { <-appleCFProxySem }()
-
-	// Sanitize any invalid non-UTF8 comments (e.g. GBK/Latin-1) and wrap FindProxyForURL safely
-	// inside try/catch (so ES6 `const FindProxyForURL = ...` scripts never throw TypeError) to
-	// normalize "SOCKS5 host:port" into Apple CFNetwork's expected "SOCKS host:port".
 	cleanScript := strings.ToValidUTF8(script, " ")
 	wrapped := cleanScript + "\n;(function(){try{if(typeof FindProxyForURL==='function'){var __momoOrig=FindProxyForURL;FindProxyForURL=function(u,h){var r=__momoOrig(u,h);return typeof r==='string'?r.replace(/\\bSOCKS5\\b/gi,'SOCKS'):r;};}}catch(e){}})();\n"
-	cScript := C.CString(wrapped)
+	cScript, cTarget := C.CString(wrapped), C.CString(target.String())
 	defer C.free(unsafe.Pointer(cScript))
-	cTarget := C.CString(target.String())
 	defer C.free(unsafe.Pointer(cTarget))
 
 	var host *C.char
@@ -775,12 +579,10 @@ func resolvedProxyURLFromEval(res pacEvalResult) (*url.URL, error) {
 func querySystemProxyRaw(targetURL string) (kind int, hostStr, extraStr string, port int) {
 	appleCFProxySem <- struct{}{}
 	defer func() { <-appleCFProxySem }()
-
 	raw := C.CString(targetURL)
 	defer C.free(unsafe.Pointer(raw))
-	var host *C.char
+	var host, extra *C.char
 	var cPort C.int
-	var extra *C.char
 	kind = int(C.momo_system_proxy(raw, &host, &cPort, &extra))
 	if host != nil {
 		hostStr = C.GoString(host)
@@ -790,13 +592,10 @@ func querySystemProxyRaw(targetURL string) (kind int, hostStr, extraStr string, 
 		extraStr = C.GoString(extra)
 		C.free(unsafe.Pointer(extra))
 	}
-	port = int(cPort)
-	return kind, hostStr, extraStr, port
+	return kind, hostStr, extraStr, int(cPort)
 }
 
 func systemProxy(target *url.URL) (*url.URL, error) {
-	// Release appleCFProxySem immediately after reading CFNetwork settings so PAC evaluation
-	// (which also acquires appleCFProxySem) never nests semaphore acquisitions.
 	kind, hostStr, extraStr, port := querySystemProxyRaw(target.String())
 	switch kind {
 	case 0, 1, 2:

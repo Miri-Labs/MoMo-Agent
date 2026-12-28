@@ -163,7 +163,7 @@ final class VoiceprintSamplePlaybackCoordinator {
                 builtPlayer.delegate = self.delegate
                 guard self.startPlayer(builtPlayer) else {
                     self.releaseOwnedResources(lease: acquiredLease, deactivateAudio: true)
-                    onFailure("无法播放音频。")
+                    onFailure(String(localized: "无法播放音频。"))
                     return
                 }
                 self.player = builtPlayer
@@ -740,7 +740,8 @@ struct SpeakerProfilesView: View {
         defer { rematching = false }
         do {
             let summary = try await client.rematchVoiceprints()
-            rematchMessage = String(format: "已匹配 %d 处（%.1f ms）", summary.updatedSpans, summary.elapsedMs)
+            let elapsedText = String(format: "%.1f", summary.elapsedMs)
+            rematchMessage = String(localized: "已匹配 \(summary.updatedSpans) 处（\(elapsedText) ms）")
             await uploader?.syncRemoteTranscriptsFromMac(force: true)
             await onSpeakersChanged?()
         } catch {
@@ -979,12 +980,12 @@ private struct MacVoiceprintPersonDetailSheet: View {
     }
 
     private func friendlySource(_ s: VoiceprintSample) -> String {
-        if s.sourceKind == "auto_claim" { return "自动认领" }
-        if s.sourceKind == "auto_adapt" { return "自动优化" }
-        if s.sourceKind == "transcript_bind" || s.sourceKind == "transcript_confirm" { return "录音" }
+        if s.sourceKind == "auto_claim" { return String(localized: "自动认领") }
+        if s.sourceKind == "auto_adapt" { return String(localized: "自动优化") }
+        if s.sourceKind == "transcript_bind" || s.sourceKind == "transcript_confirm" { return String(localized: "录音") }
         if s.sourceDevice.contains("iphone") { return "iPhone" }
         if s.sourceDevice.contains("mac") { return "Mac" }
-        return "导入"
+        return String(localized: "导入")
     }
 
     private func saveProfileInfoIfDirty() async {
@@ -1016,7 +1017,7 @@ private struct MacVoiceprintPersonDetailSheet: View {
         let accessed = url.startAccessingSecurityScopedResource()
         defer { if accessed { url.stopAccessingSecurityScopedResource() } }
         guard let rawData = try? Data(contentsOf: url), !rawData.isEmpty else {
-            error = "无法读取音频文件。"
+            error = String(localized: "无法读取音频文件。")
             return
         }
         // Keep voiceprint imports strictly below Relay's 512 KB request limit by transcoding
@@ -1050,7 +1051,7 @@ private struct MacVoiceprintPersonDetailSheet: View {
                 sourceDevice: device
             )
             profile = res.profile
-            statusBanner = res.rematch.updatedSpans > 0 ? "已记住 · 更新 \(res.rematch.updatedSpans) 处" : "已记住"
+            statusBanner = res.rematch.updatedSpans > 0 ? String(localized: "已记住 · 更新 \(res.rematch.updatedSpans) 处") : String(localized: "已记住")
             await onChanged()
         } catch {
             self.error = error.localizedDescription
@@ -1195,7 +1196,7 @@ private struct MacClaimGuestSheet: View {
                 rematchHistory: true
             )
             let total = res.updatedSpanCount + (res.rematch?.updatedSpans ?? 0)
-            let msg = total > 0 ? "已认领「\(res.targetName)」· 更新 \(total) 处" : "已认领「\(res.targetName)」"
+            let msg = total > 0 ? String(localized: "已认领「\(res.targetName)」· 更新 \(total) 处") : String(localized: "已认领「\(res.targetName)」")
             onClaimed(msg)
         } catch {
             self.error = error.localizedDescription
@@ -1216,7 +1217,7 @@ private struct MacClaimGuestSheet: View {
                 rematchHistory: true
             )
             let total = res.updatedSpanCount + (res.rematch?.updatedSpans ?? 0)
-            let msg = total > 0 ? "已合并到「\(res.targetName)」· 更新 \(total) 处" : "已合并到「\(res.targetName)」"
+            let msg = total > 0 ? String(localized: "已合并到「\(res.targetName)」· 更新 \(total) 处") : String(localized: "已合并到「\(res.targetName)」")
             onClaimed(msg)
         } catch {
             self.error = error.localizedDescription

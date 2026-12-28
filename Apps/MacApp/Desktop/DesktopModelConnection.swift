@@ -489,10 +489,10 @@ extension DesktopModel {
         return account
     }
 
-    private func macDiagnosticsPayload(note: String) -> DiagnosticsUploadPayload {
+    private func macDiagnosticsPayload(note: String) async -> DiagnosticsUploadPayload {
         let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
         let appBuild = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
-        let diag: [String: String] = [
+        var diag: [String: String] = [
             "macos_version": ProcessInfo.processInfo.operatingSystemVersionString,
             "agent_online": String(status?.agentOnline == true),
             "tunnel_mode": status?.tunnel.mode ?? "unknown",
@@ -500,6 +500,14 @@ extension DesktopModel {
             "tailnet_state": tailnet.state,
             "paired_devices": String(status?.devices.filter { $0.state == "approved" }.count ?? 0),
         ]
+        for (key, value) in await tailnet.diagnostics.compactSummary() {
+            diag[key] = value
+        }
+        if let store = taskStore {
+            for (key, value) in store.outboxDiagnosticsSummary() {
+                diag[key] = value
+            }
+        }
         return DiagnosticsUploadPayload(
             note: note,
             platform: "macOS",
@@ -512,7 +520,7 @@ extension DesktopModel {
     /// Uploads a redacted diagnostics `.zip` bundle via the live local gateway, falling back
     /// to invoking `momo_agent.py diagnostics --upload` directly when the daemon is offline.
     func uploadDiagnostics(note: String) async throws -> DiagnosticsUploadResult {
-        let payload = macDiagnosticsPayload(note: note)
+        let payload = await macDiagnosticsPayload(note: note)
         if let store = taskStore, status?.agentOnline == true || isAgentOnline {
             do {
                 return try await store.uploadDiagnostics(payload)
@@ -534,7 +542,7 @@ extension DesktopModel {
 
     /// Exports a redacted diagnostics `.zip` locally and reveals it in Finder.
     func exportDiagnostics(note: String) async throws -> DiagnosticsExportResult {
-        let payload = macDiagnosticsPayload(note: note)
+        let payload = await macDiagnosticsPayload(note: note)
         let result: DiagnosticsExportResult
         if let store = taskStore, status?.agentOnline == true || isAgentOnline {
             do {

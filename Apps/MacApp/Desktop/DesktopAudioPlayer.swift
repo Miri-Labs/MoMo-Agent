@@ -1071,7 +1071,7 @@ struct DesktopSpeakerLockSheet: View {
                 scope: applyToCluster ? "cluster" : "selection"
             )
             let updated = res.rematch?.updatedSpans ?? 0
-            let banner = updated > 0 ? "已设为「\(res.targetName)」· 同步更新 \(updated) 处" : "已设为「\(res.targetName)」"
+            let banner = updated > 0 ? String(localized: "已设为「\(res.targetName)」· 同步更新 \(updated) 处") : String(localized: "已设为「\(res.targetName)」")
             onCommitted(banner)
             if let onClose { onClose() } else { dismiss() }
         } catch {
@@ -1090,7 +1090,7 @@ struct DesktopSpeakerLockSheet: View {
                 spanIDs: [span.id],
                 clusterKey: span.clusterKey
             )
-            onCommitted("已取消「\(span.speaker ?? "")」标记")
+            onCommitted(String(localized: "已取消「\(span.speaker ?? "")」标记"))
             if let onClose { onClose() } else { dismiss() }
         } catch {
             self.error = error.localizedDescription

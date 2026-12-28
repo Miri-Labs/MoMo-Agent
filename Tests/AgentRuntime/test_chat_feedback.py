@@ -256,6 +256,7 @@ class GatewayChatFeedbackIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self) -> None:
         await self.client.close()
+        await asyncio.get_running_loop().shutdown_default_executor()
         self.gw.store.db.close()
         self.gw.bridge.db.close()
         self._tmp.cleanup()

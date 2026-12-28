@@ -63,9 +63,9 @@ final class MacSpeechHost {
 
     var alternateSourceActionTitle: String {
         switch alternateDownloadSource {
-        case .chinaMirror: return "切换国内镜像重试"
-        case .official: return "切换官方源重试"
-        case .automatic: return "自动选源重试"
+        case .chinaMirror: return String(localized: "切换国内镜像重试")
+        case .official: return String(localized: "切换官方源重试")
+        case .automatic: return String(localized: "自动选源重试")
         }
     }
 

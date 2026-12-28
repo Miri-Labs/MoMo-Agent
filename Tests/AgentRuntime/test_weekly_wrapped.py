@@ -280,14 +280,19 @@ class WeeklyWrappedTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(Path(res1["html_path"]).is_file())
                 self.assertIsNotNone(res1["message_id"])
 
-                # Verify conversation message has the text/html story attachment
+                # Verify conversation message has the offloaded text/html story attachment
                 row = gw.store.db.execute("SELECT * FROM messages WHERE id=?", (res1["message_id"],)).fetchone()
                 msg = ProductStore._format_message(row)
                 self.assertEqual(msg["role"], "assistant")
                 self.assertEqual(len(msg["attachments"]), 1)
                 att = msg["attachments"][0]
                 self.assertEqual(att["media_type"], "text/html")
-                self.assertIn('content="story"', att["text"])
+                self.assertEqual(att.get("presentation"), "story")
+                self.assertNotIn("text", att)
+                story_sha = att["asset_sha256"]
+                story_bytes = (gw.attachment_assets / story_sha).read_bytes()
+                self.assertIn('content="story"', story_bytes.decode("utf-8"))
+                self.assertEqual(att["byte_count"], len(story_bytes))
                 self.assertIn("MoMo-周记-", att["name"])
 
                 # Second non-forced run for same edition is strictly idempotent (no duplicate message)

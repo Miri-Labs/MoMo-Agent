@@ -1002,6 +1002,7 @@ def mark_feedback_distilled(
     status: str = "done",
     summary: dict[str, Any] | None = None,
     now_ts: float | None = None,
+    allow_zero_seq: bool = False,
 ) -> int:
     """Advance chat_feedback_events.distilled_at up to through_seq and record a distill run."""
     base = Path(data_dir)
@@ -1019,20 +1020,22 @@ def mark_feedback_distilled(
             target_seq = int(row[0] or 0) if row else 0
         else:
             target_seq = int(through_seq)
-        if target_seq <= 0:
+        if target_seq <= 0 and not allow_zero_seq:
             return 0
         with conn:
-            updated = conn.execute(
-                "UPDATE chat_feedback_events SET distilled_at=? WHERE distilled_at IS NULL AND seq <= ?",
-                (ts, target_seq),
-            ).rowcount
+            updated = 0
+            if target_seq > 0:
+                updated = conn.execute(
+                    "UPDATE chat_feedback_events SET distilled_at=? WHERE distilled_at IS NULL AND seq <= ?",
+                    (ts, target_seq),
+                ).rowcount
             rid = str(run_id or f"distill-{uuid.uuid4().hex[:12]}")
             conn.execute(
                 """INSERT OR REPLACE INTO feedback_distill_runs(id, through_seq, event_count, status, summary_json, created_at)
                    VALUES(?,?,?,?,?,?)""",
                 (
                     rid,
-                    target_seq,
+                    max(0, target_seq),
                     int(updated),
                     str(status or "done"),
                     json.dumps(summary or {}, ensure_ascii=False, separators=(",", ":")),
@@ -1124,6 +1127,25 @@ def list_learned_preferences(data_dir: str | Path, *, now_ts: float | None = Non
     }
 
 
+def _sync_active_rule_markdown_in_tx(
+    base: Path,
+    conn: sqlite3.Connection,
+    *,
+    rule_id: str,
+    target_file: str,
+    rule_text: str,
+    source_tag: str,
+    now_ts: float,
+    fallback_error: str,
+) -> None:
+    ok, demoted_ids, md_err = _upsert_rule_in_markdown_detailed(
+        base, target_file=target_file, rule_id=rule_id, rule_text=rule_text, source_tag=source_tag,
+    )
+    if not ok:
+        raise PreferencePersistenceError(md_err or fallback_error)
+    _archive_demoted_rules(conn, demoted_ids, now_ts=now_ts, commit=False)
+
+
 def decide_preference_proposal(
     data_dir: str | Path,
     proposal_id: str,
@@ -1151,17 +1173,13 @@ def decide_preference_proposal(
         conn = _open_conversation_db(base, readonly=False)
         assert conn is not None
         with closing(conn), _immediate_tx(conn) as commit:
-            prop = conn.execute(
-                "SELECT * FROM feedback_preference_proposals WHERE id=?",
-                (pid,),
-            ).fetchone()
+            prop = conn.execute("SELECT * FROM feedback_preference_proposals WHERE id=?", (pid,)).fetchone()
             if prop is None:
                 raise LookupError("Preference proposal not found")
             target_status = "approved" if act == "approve" else "rejected"
             if prop["status"] == target_status:
                 existing_rule = conn.execute(
-                    "SELECT * FROM feedback_learned_rules WHERE signature=?",
-                    (prop["signature"],),
+                    "SELECT * FROM feedback_learned_rules WHERE signature=?", (prop["signature"],),
                 ).fetchone()
                 return {
                     "ok": True,
@@ -1172,6 +1190,12 @@ def decide_preference_proposal(
             if prop["status"] != "pending":
                 raise ValueError(f"Proposal already {prop['status']}")
 
+            if conn.execute(
+                "UPDATE feedback_preference_proposals SET status=?, decided_at=? WHERE id=? AND status='pending'",
+                (target_status, ts, pid),
+            ).rowcount != 1:
+                raise ValueError("Proposal state changed concurrently")
+
             if act == "approve":
                 sig = prop["signature"]
                 prop_keys = set(prop.keys())
@@ -1181,20 +1205,10 @@ def decide_preference_proposal(
                 )
                 prop_topic = str((prop["bucket_topic"] if "bucket_topic" in prop_keys else "") or "")
                 prop_direction = str((prop["bucket_direction"] if "bucket_direction" in prop_keys else "") or "")
-                prop_ev_raw = (prop["evidence_seqs_json"] if "evidence_seqs_json" in prop_keys else "{}") or "{}"
-                prop_ev_map = _parse_evidence_map(prop_ev_raw)
+                prop_ev_map = _parse_evidence_map((prop["evidence_seqs_json"] if "evidence_seqs_json" in prop_keys else "{}") or "{}")
 
-                cur = conn.execute(
-                    "UPDATE feedback_preference_proposals SET status='approved', decided_at=? WHERE id=? AND status='pending'",
-                    (ts, pid),
-                )
-                if cur.rowcount != 1:
-                    raise ValueError("Proposal state changed concurrently")
                 conn.execute("DELETE FROM feedback_revoked_rules WHERE signature=?", (sig,))
-                existing = conn.execute(
-                    "SELECT * FROM feedback_learned_rules WHERE signature=?",
-                    (sig,),
-                ).fetchone()
+                existing = conn.execute("SELECT * FROM feedback_learned_rules WHERE signature=?", (sig,)).fetchone()
                 if existing is not None:
                     rid = str(existing["id"])
                     merged_map, new_hits, new_days, _ = _merge_evidence(
@@ -1203,8 +1217,7 @@ def decide_preference_proposal(
                         existing_hits=_safe_int(existing["hit_count"], 1, min_val=1),
                         existing_days=_safe_int(existing["distinct_days"], 1, min_val=1),
                     )
-                    existing_keys = set(existing.keys())
-                    existing_dir = str((existing["bucket_direction"] if "bucket_direction" in existing_keys else "") or "")
+                    existing_dir = str((existing["bucket_direction"] if "bucket_direction" in existing.keys() else "") or "")
                     conn.execute(
                         """UPDATE feedback_learned_rules
                            SET rule_text=?, target_file=?, category=?, status='active',
@@ -1214,20 +1227,10 @@ def decide_preference_proposal(
                                last_evidenced_at=?, updated_at=?
                            WHERE id=?""",
                         (
-                            prop["rule_text"],
-                            prop["target_file"],
-                            prop["category"],
-                            prop["source_tag"],
-                            prop["evidence_quote"],
-                            new_hits,
-                            new_days,
-                            prop_prio,
-                            _serialize_evidence_map(merged_map),
-                            prop_topic or str(existing["bucket_topic"] or ""),
-                            prop_direction or existing_dir,
-                            ts,
-                            ts,
-                            rid,
+                            prop["rule_text"], prop["target_file"], prop["category"],
+                            prop["source_tag"], prop["evidence_quote"], new_hits, new_days, prop_prio,
+                            _serialize_evidence_map(merged_map), prop_topic or str(existing["bucket_topic"] or ""),
+                            prop_direction or existing_dir, ts, ts, rid,
                         ),
                     )
                 else:
@@ -1242,67 +1245,28 @@ def decide_preference_proposal(
                                bucket_topic, bucket_direction, created_at, updated_at
                            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                         (
-                            rid,
-                            sig,
-                            prop["rule_text"],
-                            prop["target_file"],
-                            prop["category"],
-                            "active",
-                            prop["source_tag"],
-                            prop["evidence_quote"],
-                            init_hits,
-                            init_days,
-                            ts,
-                            0,
-                            prop_prio,
-                            _serialize_evidence_map(prop_ev_map),
-                            prop_topic,
-                            prop_direction,
-                            ts,
-                            ts,
+                            rid, sig, prop["rule_text"], prop["target_file"], prop["category"], "active",
+                            prop["source_tag"], prop["evidence_quote"], init_hits, init_days,
+                            ts, 0, prop_prio, _serialize_evidence_map(prop_ev_map),
+                            prop_topic, prop_direction, ts, ts,
                         ),
                     )
-                ok, demoted_ids, md_err = _upsert_rule_in_markdown_detailed(
-                    base,
-                    target_file=prop["target_file"],
-                    rule_id=rid,
-                    rule_text=prop["rule_text"],
-                    source_tag=prop["source_tag"],
+                _sync_active_rule_markdown_in_tx(
+                    base, conn, rule_id=rid, target_file=prop["target_file"], rule_text=prop["rule_text"],
+                    source_tag=prop["source_tag"], now_ts=ts, fallback_error=f"Failed to persist rule to {prop['target_file']}",
                 )
-                if not ok:
-                    raise PreferencePersistenceError(md_err or f"Failed to persist rule to {prop['target_file']}")
-                _archive_demoted_rules(conn, demoted_ids, now_ts=ts, commit=False)
                 commit()
                 updated_prop = conn.execute("SELECT * FROM feedback_preference_proposals WHERE id=?", (pid,)).fetchone()
                 updated_rule = conn.execute("SELECT * FROM feedback_learned_rules WHERE id=?", (rid,)).fetchone()
-                return {
-                    "ok": True,
-                    "changed": True,
-                    "proposal": _format_proposal_row(updated_prop),
-                    "item": _format_rule_row(updated_rule),
-                }
+                return {"ok": True, "changed": True, "proposal": _format_proposal_row(updated_prop), "item": _format_rule_row(updated_rule)}
 
-            cur = conn.execute(
-                "UPDATE feedback_preference_proposals SET status='rejected', decided_at=? WHERE id=? AND status='pending'",
-                (ts, pid),
-            )
-            if cur.rowcount != 1:
-                raise ValueError("Proposal state changed concurrently")
             _upsert_revoked_tombstone(
-                conn,
-                signature=prop["signature"],
-                rule_text=prop["rule_text"],
-                target_file=prop["target_file"],
-                revoked_at=ts,
+                conn, signature=prop["signature"], rule_text=prop["rule_text"],
+                target_file=prop["target_file"], revoked_at=ts,
             )
             commit()
             updated_prop = conn.execute("SELECT * FROM feedback_preference_proposals WHERE id=?", (pid,)).fetchone()
-            return {
-                "ok": True,
-                "changed": True,
-                "proposal": _format_proposal_row(updated_prop),
-                "item": None,
-            }
+            return {"ok": True, "changed": True, "proposal": _format_proposal_row(updated_prop), "item": None}
 
 
 def edit_learned_preference(
@@ -1332,11 +1296,7 @@ def edit_learned_preference(
             if row["status"] == "revoked":
                 raise ValueError("Cannot edit a revoked preference")
             new_sig = rule_signature(row["target_file"], clean_text)
-            conflict = conn.execute(
-                "SELECT id FROM feedback_learned_rules WHERE signature=? AND id != ?",
-                (new_sig, rid),
-            ).fetchone()
-            if conflict is not None:
+            if conn.execute("SELECT id FROM feedback_learned_rules WHERE signature=? AND id != ?", (new_sig, rid)).fetchone() is not None:
                 raise ValueError("An identical preference rule already exists")
             conn.execute(
                 """UPDATE feedback_learned_rules
@@ -1347,16 +1307,10 @@ def edit_learned_preference(
             )
             conn.execute("DELETE FROM feedback_revoked_rules WHERE signature=?", (new_sig,))
             if row["status"] == "active":
-                ok, demoted_ids, md_err = _upsert_rule_in_markdown_detailed(
-                    base,
-                    target_file=row["target_file"],
-                    rule_id=rid,
-                    rule_text=clean_text,
-                    source_tag="已编辑",
+                _sync_active_rule_markdown_in_tx(
+                    base, conn, rule_id=rid, target_file=row["target_file"], rule_text=clean_text,
+                    source_tag="已编辑", now_ts=ts, fallback_error=f"Failed to persist rule to {row['target_file']}",
                 )
-                if not ok:
-                    raise PreferencePersistenceError(md_err or f"Failed to persist rule to {row['target_file']}")
-                _archive_demoted_rules(conn, demoted_ids, now_ts=ts, commit=False)
             commit()
             updated = conn.execute("SELECT * FROM feedback_learned_rules WHERE id=?", (rid,)).fetchone()
             return {"ok": True, "changed": True, "item": _format_rule_row(updated)}
@@ -1387,25 +1341,14 @@ def revoke_learned_preference(
                 if row["status"] == "revoked":
                     return {"ok": True, "changed": False, "restored": False, "item": _format_rule_row(row)}
                 rm_ok, _removed, rm_err = _remove_rule_from_markdown(
-                    base,
-                    target_file=row["target_file"],
-                    rule_id=rid,
-                    rule_text=row["rule_text"],
+                    base, target_file=row["target_file"], rule_id=rid, rule_text=row["rule_text"],
                 )
                 if not rm_ok:
-                    raise PreferencePersistenceError(
-                        rm_err or f"Failed to remove rule from {row['target_file']}"
-                    )
-                conn.execute(
-                    "UPDATE feedback_learned_rules SET status='revoked', updated_at=? WHERE id=?",
-                    (ts, rid),
-                )
+                    raise PreferencePersistenceError(rm_err or f"Failed to remove rule from {row['target_file']}")
+                conn.execute("UPDATE feedback_learned_rules SET status='revoked', updated_at=? WHERE id=?", (ts, rid))
                 _upsert_revoked_tombstone(
-                    conn,
-                    signature=row["signature"],
-                    rule_text=row["rule_text"],
-                    target_file=row["target_file"],
-                    revoked_at=ts,
+                    conn, signature=row["signature"], rule_text=row["rule_text"],
+                    target_file=row["target_file"], revoked_at=ts,
                 )
                 commit()
                 updated = conn.execute("SELECT * FROM feedback_learned_rules WHERE id=?", (rid,)).fetchone()
@@ -1415,21 +1358,12 @@ def revoke_learned_preference(
             if row["status"] == target_status:
                 return {"ok": True, "changed": False, "restored": True, "item": _format_rule_row(row)}
             conn.execute("DELETE FROM feedback_revoked_rules WHERE signature=?", (row["signature"],))
-            conn.execute(
-                "UPDATE feedback_learned_rules SET status=?, updated_at=? WHERE id=?",
-                (target_status, ts, rid),
-            )
+            conn.execute("UPDATE feedback_learned_rules SET status=?, updated_at=? WHERE id=?", (target_status, ts, rid))
             if target_status == "active":
-                ok, demoted_ids, md_err = _upsert_rule_in_markdown_detailed(
-                    base,
-                    target_file=row["target_file"],
-                    rule_id=rid,
-                    rule_text=row["rule_text"],
-                    source_tag=row["source_tag"],
+                _sync_active_rule_markdown_in_tx(
+                    base, conn, rule_id=rid, target_file=row["target_file"], rule_text=row["rule_text"],
+                    source_tag=row["source_tag"], now_ts=ts, fallback_error=f"Failed to restore rule to {row['target_file']}",
                 )
-                if not ok:
-                    raise PreferencePersistenceError(md_err or f"Failed to restore rule to {row['target_file']}")
-                _archive_demoted_rules(conn, demoted_ids, now_ts=ts, commit=False)
             commit()
             updated = conn.execute("SELECT * FROM feedback_learned_rules WHERE id=?", (rid,)).fetchone()
             return {"ok": True, "changed": True, "restored": True, "item": _format_rule_row(updated)}

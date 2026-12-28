@@ -48,8 +48,15 @@ CHECKS = (
     "watch_bundle_identity", "phone_executable_checked", "watch_executable_checked", "binary_architectures_read",
     "test_fixtures_absent", "debug_entry_strings_absent", "mac_speech_models_absent",
     "gmail_user_oauth_mode", "gmail_shared_client_absent",
-    "background_processing_declared", "background_identifiers_declared", "phone_disk_display_reason",
-    "watch_disk_write_reason", "watch_elapsed_time_reason", "watch_audio_background_declared",
+    "phone_distribution_channel_valid", "phone_push_environment_valid",
+    "phone_export_compliance_declared", "watch_export_compliance_declared", "widget_export_compliance_declared",
+    "background_processing_declared", "background_identifiers_declared",
+    "phone_privacy_tracking_disabled", "phone_disk_display_reason", "phone_disk_write_reason",
+    "phone_user_defaults_reason", "phone_file_timestamp_reason", "phone_boot_time_reason",
+    "watch_privacy_tracking_disabled", "watch_disk_write_reason", "watch_elapsed_time_reason",
+    "watch_file_timestamp_reason", "watch_user_defaults_reason",
+    "widget_privacy_tracking_disabled", "widget_user_defaults_reason",
+    "watch_audio_background_declared",
     "watch_microphone_usage_declared", "watch_companion_declared",
     "version_configuration_valid", "phone_version_matches_configuration", "watch_version_matches_configuration",
     "widget_extension_embedded", "widget_bundle_identity", "widget_extension_declared",
@@ -142,8 +149,13 @@ def reasons(manifest, category):
 
 
 def audit(app, version_config=VERSION_CONFIG, variant="release"):
-    require(variant in {"release", "beta", "local-upgrade"}, "unknown_app_variant")
-    phone_id = "com.watchmylife.ios" if variant == "local-upgrade" else "com.momoagent.ios" + (".beta" if variant == "beta" else "")
+    require(variant in {"release", "beta", "local-upgrade", "appstore"}, "unknown_app_variant")
+    phone_id = {
+        "release": "com.momoagent.ios",
+        "beta": "com.momoagent.ios.beta",
+        "local-upgrade": "com.watchmylife.ios",
+        "appstore": "com.xiyee.momoagent.ios",
+    }[variant]
     result = dict(schemaVersion=2, scope="release_bundle_static_checks", app_path=str(app),
                   checkedAt=datetime.now(timezone.utc).isoformat(), checks=dict.fromkeys(CHECKS),
                   errors=[], binaries={}, bundles={},
@@ -200,8 +212,20 @@ def audit(app, version_config=VERSION_CONFIG, variant="release"):
                     main_paths[role] = bundle / name
                 else:
                     checks[role + "_executable_checked"] = False
+                checks[role + "_export_compliance_declared"] = info.get("ITSAppUsesNonExemptEncryption") is False
                 if role == "phone":
                     checks.update(gmail_oauth_checks(info))
+                    channel = info.get("MoMoDistributionChannel")
+                    allowed_channels = {
+                        "appstore": {"appstore"},
+                        "beta": {"testflight"},
+                        "release": {"auto", "testflight", "appstore"},
+                        "local-upgrade": {"auto", "testflight", "appstore"},
+                    }[variant]
+                    checks["phone_distribution_channel_valid"] = isinstance(channel, str) and channel in allowed_channels
+                    push_env = info.get("MoMoPushEnvironment")
+                    allowed_push_envs = {"production"} if variant == "appstore" else {"development", "production"}
+                    checks["phone_push_environment_valid"] = isinstance(push_env, str) and push_env in allowed_push_envs
                     modes = info.get("UIBackgroundModes")
                     checks["background_processing_declared"] = (
                         isinstance(modes, list) and all(isinstance(mode, str) for mode in modes)
@@ -214,7 +238,10 @@ def audit(app, version_config=VERSION_CONFIG, variant="release"):
                             phone_id + ".context.delivery",
                             phone_id + ".chat.refresh"})
                 elif role == "watch":
-                    checks["watch_audio_background_declared"] = info.get("UIBackgroundModes") == ["audio"]
+                    watch_modes = info.get("UIBackgroundModes")
+                    checks["watch_audio_background_declared"] = (
+                        isinstance(watch_modes, list) and all(isinstance(mode, str) for mode in watch_modes)
+                        and "audio" in watch_modes and set(watch_modes) <= {"audio", "location"})
                     description = info.get("NSMicrophoneUsageDescription")
                     checks["watch_microphone_usage_declared"] = isinstance(description, str) and bool(description.strip())
                     checks["watch_companion_declared"] = info.get("WKApplication") is True and info.get(
@@ -223,12 +250,31 @@ def audit(app, version_config=VERSION_CONFIG, variant="release"):
                     extension = info.get("NSExtension")
                     checks["widget_extension_declared"] = isinstance(extension, dict) and extension.get(
                         "NSExtensionPointIdentifier") == "com.apple.widgetkit-extension"
-            if role == "widget":
-                continue
             privacy = attempt(role + "_privacy", lambda: plist(bundle / "PrivacyInfo.xcprivacy"))
-            requirements = [("phone_disk_display_reason", "DiskSpace", "85F4.1")] if role == "phone" else [
-                ("watch_disk_write_reason", "DiskSpace", "E174.1"), ("watch_elapsed_time_reason", "SystemBootTime", "35F9.1")]
+            requirements = {
+                "phone": [
+                    ("phone_disk_display_reason", "DiskSpace", "85F4.1"),
+                    ("phone_disk_write_reason", "DiskSpace", "E174.1"),
+                    ("phone_user_defaults_reason", "UserDefaults", "CA92.1"),
+                    ("phone_file_timestamp_reason", "FileTimestamp", "C617.1"),
+                    ("phone_boot_time_reason", "SystemBootTime", "35F9.1"),
+                ],
+                "watch": [
+                    ("watch_disk_write_reason", "DiskSpace", "E174.1"),
+                    ("watch_elapsed_time_reason", "SystemBootTime", "35F9.1"),
+                    ("watch_file_timestamp_reason", "FileTimestamp", "C617.1"),
+                    ("watch_user_defaults_reason", "UserDefaults", "CA92.1"),
+                ],
+                "widget": [
+                    ("widget_user_defaults_reason", "UserDefaults", "CA92.1"),
+                ],
+            }[role]
             if privacy is not None:
+                checks[role + "_privacy_tracking_disabled"] = (
+                    privacy.get("NSPrivacyTracking") is False
+                    and privacy.get("NSPrivacyTrackingDomains") == []
+                    and isinstance(privacy.get("NSPrivacyCollectedDataTypes"), list)
+                )
                 for key, category, reason in requirements:
                     checks[key] = attempt(key, lambda: reason in reasons(privacy, "NSPrivacyAccessedAPICategory" + category))
 
@@ -265,7 +311,7 @@ def audit(app, version_config=VERSION_CONFIG, variant="release"):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--app", type=Path, required=True)
-    parser.add_argument("--variant", choices=("release", "beta", "local-upgrade"), default="release")
+    parser.add_argument("--variant", choices=("release", "beta", "local-upgrade", "appstore"), default="release")
     parser.add_argument("--output", type=Path, required=True, help="A new JSON report path outside the .app")
     args = parser.parse_args(argv)
     app, output = args.app.absolute(), args.output.absolute()

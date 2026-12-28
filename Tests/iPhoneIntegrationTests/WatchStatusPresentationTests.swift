@@ -1,8 +1,30 @@
 import Foundation
 import XCTest
+import MoMoAgentClient
 import MoMoArchive
 import MoMoContracts
 @testable import MoMoAgent
+
+@MainActor
+private final class WatchAnchorSpySourcesReader: PhoneSourcesReading {
+    var onChange: (() -> Void)?
+    var recordedAnchors: [(lat: Double, lon: Double, acc: Double, ts: TimeInterval)] = []
+    func authorization(_ kind: PhoneSourceKind) -> String { "enabled" }
+    func authorize(_ kind: PhoneSourceKind) async throws {}
+    func setVisitsEnabled(_ enabled: Bool) throws {}
+    func requestBackgroundVisits() {}
+    func read(_ kind: PhoneSourceKind, from: Date, to: Date) async throws -> [PhoneSourceSnapshot.Record] { [] }
+    func recordWatchLocationAnchor(latitude: Double, longitude: Double, accuracy: Double, sampledAt: TimeInterval) {
+        recordedAnchors.append((latitude, longitude, accuracy, sampledAt))
+    }
+}
+
+private actor WatchAnchorNoOpTransport: AgentTransport {
+    nonisolated let requiresExclusiveRouting = true
+    func open(_ request: URLRequest) async throws -> AgentByteStream? {
+        throw URLError(.notConnectedToInternet)
+    }
+}
 
 @MainActor
 final class WatchStatusPresentationTests: XCTestCase {
@@ -55,5 +77,61 @@ final class WatchStatusPresentationTests: XCTestCase {
         XCTAssertEqual(WatchStatusPresentation(observation: nil, now: now).title, "等待手表状态")
         XCTAssertEqual(WatchStatusPresentation(observation: nil, now: now).compactTitle, "等待手表状态")
         XCTAssertEqual(WatchStatusPresentation(observation: nil, now: now).indicator, .yellow)
+    }
+
+    func testWatchLocationAnchorOnlyIngestedWhenVisitsEnabledAndLibraryMatches() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+
+        let reader = WatchAnchorSpySourcesReader()
+        let connection = AgentConnection(
+            workspaceID: UUID(),
+            assistantID: UUID(),
+            instanceID: UUID(),
+            baseURL: URL(string: "http://127.0.0.1:8765")!,
+            dataURL: URL(string: "http://127.0.0.1:8765/context")!
+        )
+        let sync = try PhoneSourcesSync(
+            directory: root,
+            deviceID: UUID(),
+            connection: connection,
+            key: "fixture",
+            transport: WatchAnchorNoOpTransport(),
+            reader: reader
+        )
+
+        let expectedLibrary = UUID()
+        let session = UUID()
+        let matchingStatus = try WatchCaptureStatus(
+            receiverLibraryInstanceID: expectedLibrary,
+            sessionID: session, epochID: session,
+            activity: .recording, capturedDuration: 30, sealedDuration: 20,
+            pendingChunkCount: 0, pendingBytes: 0,
+            lastSampleFrame: 480_000, timebaseHz: 16_000, lastSampleAge: 0.2,
+            locationLatitude: 31.2304, locationLongitude: 121.4737,
+            locationAccuracy: 1500, locationSampledAt: 1_766_000_000
+        )
+        let matchingSnapshot = try StatusSnapshot(
+            sourceDeviceID: UUID(), sourceBuild: "test", sourceStoreInstanceID: UUID(),
+            revision: 1, sampledAt: Date(timeIntervalSince1970: 1_766_000_005),
+            payload: .watch(matchingStatus)
+        )
+        let matchingObs = WatchStatusObservation(snapshot: matchingSnapshot, observedAt: Date(), restored: false)
+
+        // Visits disabled by default: Watch coarse anchor must be ignored.
+        sync.ingestWatchLocationAnchor(from: matchingObs, expectedLibraryID: expectedLibrary)
+        XCTAssertTrue(reader.recordedAnchors.isEmpty)
+
+        // Enable visits: matching library anchor is recorded.
+        await sync.enable(.visits)
+        sync.ingestWatchLocationAnchor(from: matchingObs, expectedLibraryID: expectedLibrary)
+        XCTAssertEqual(reader.recordedAnchors.count, 1)
+        XCTAssertEqual(reader.recordedAnchors[0].lat, 31.2304, accuracy: 0.0001)
+        XCTAssertEqual(reader.recordedAnchors[0].lon, 121.4737, accuracy: 0.0001)
+
+        // Mismatched library ID must be ignored even when visits is enabled.
+        sync.ingestWatchLocationAnchor(from: matchingObs, expectedLibraryID: UUID())
+        XCTAssertEqual(reader.recordedAnchors.count, 1)
     }
 }

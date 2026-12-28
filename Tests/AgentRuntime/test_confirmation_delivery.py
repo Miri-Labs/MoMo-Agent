@@ -119,6 +119,37 @@ class ConfirmationDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.count("push_events"), 1)
         self.assertEqual(self.gateway.store.db.execute("SELECT sum(active) FROM push_events").fetchone()[0], 1)
 
+    async def test_emit_run_stream_omits_duplicate_attachments_in_durable_conversation_events(self):
+        att = {
+            "id": str(uuid.uuid4()),
+            "name": "dream.png",
+            "kind": "image",
+            "media_type": "image/png",
+            "byte_count": 1024,
+            "preview": "AAAA",
+            "asset_sha256": "a" * 64,
+        }
+        stream = asyncio.Queue()
+        self.gateway._run_streams[self.turn["run_id"]] = [stream]
+        cursor_before = self.gateway.store.events.cursor
+        msg_id = self.gateway.store.append_assistant(
+            "att-dedupe-test", "带图的回复", 1.0, run_id=self.turn["run_id"], attachments=[att]
+        )
+        msg_row = self.gateway.store.db.execute("SELECT * FROM messages WHERE id=?", (msg_id,)).fetchone()
+        self.gateway._emit_run_stream(self.turn["run_id"], self.gateway._committed_chat_event(msg_row))
+
+        # Per-run live POST stream keeps full attachments on message.committed.
+        live_event = stream.get_nowait()
+        self.assertEqual(live_event["event"], "message.committed")
+        self.assertEqual(live_event["message"]["attachments"][0]["asset_sha256"], "a" * 64)
+
+        # Durable conversation_events carries attachments once in message.created, NOT duplicated in run.event.
+        durable = self.gateway.store.events.after(cursor_before)
+        created_ev = next(e for e in durable if e["kind"] == "message.created")
+        run_ev = next(e for e in durable if e["kind"] == "run.event" and e["run_event"]["event"] == "message.committed")
+        self.assertEqual(created_ev["message"]["attachments"][0]["asset_sha256"], "a" * 64)
+        self.assertNotIn("attachments", run_ev["run_event"]["message"])
+
     async def test_fallback_does_not_consume_later_explanation_or_explicit_followup_answer(self):
         ticket = self.ticket("Approve read-only?")
         self.project(ticket)

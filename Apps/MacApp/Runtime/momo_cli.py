@@ -218,10 +218,8 @@ def _notify_resource_changed(data: Path, resource: str) -> None:
 
 
 def _cmd_recordings(data: Path, args: argparse.Namespace) -> dict:
-    store = _open_context(data)
-    try:
-        since = getattr(args, "since", None)
-        until = getattr(args, "until", None)
+    with contextlib.closing(_open_context(data)) as store:
+        since, until = getattr(args, "since", None), getattr(args, "until", None)
         if since or until:
             result = store.list_sources_in_window(since=since, until=until, limit=args.limit)
             result["current_local_time"] = _local_dt(time.time())
@@ -240,32 +238,19 @@ def _cmd_recordings(data: Path, args: argparse.Namespace) -> dict:
         items.sort(key=lambda x: float(x.get("ended_at") or x.get("recorded_at") or 0.0), reverse=True)
         result["current_local_time"] = _local_dt(time.time())
         return result
-    finally:
-        store.close()
 
 
 def _cmd_life_illustrations(data: Path, args: argparse.Namespace) -> dict:
     if getattr(args, "regenerate", None):
-        return _local_api_request(
-            data,
-            "/v1/life-illustrations/regenerate",
-            service="data",
-            body={"id": args.regenerate},
-            timeout=20.0,
-        )
+        return _local_api_request(data, "/v1/life-illustrations/regenerate", service="data", body={"id": args.regenerate}, timeout=20.0)
     from life_illustrations import LifeIllustrations
     from life_illustration_generator import create_illustration_generator
-    queue = LifeIllustrations(data)
-    try:
-        return dict(settings=queue.settings(create_illustration_generator(data).availability()),
-                    **queue.status(args.after, args.limit))
-    finally:
-        queue.close()
+    with contextlib.closing(LifeIllustrations(data)) as queue:
+        return dict(settings=queue.settings(create_illustration_generator(data).availability()), **queue.status(args.after, args.limit))
 
 
 def _cmd_recording(data: Path, args: argparse.Namespace) -> dict:
-    store = _open_context(data)
-    try:
+    with contextlib.closing(_open_context(data)) as store:
         result = store.read_source(args.source_id, args.revision or None, args.offset, args.limit, location_offset=args.location_offset)
         spans = result.get("spans") or []
         for span in spans:
@@ -286,8 +271,6 @@ def _cmd_recording(data: Path, args: argparse.Namespace) -> dict:
         )
         result["current_local_time"] = _local_dt(time.time())
         return result
-    finally:
-        store.close()
 
 
 def _cmd_recording_reference(data: Path, args: argparse.Namespace) -> dict:
@@ -333,105 +316,42 @@ def _cmd_search(data: Path, args: argparse.Namespace) -> dict:
 
 
 def _cmd_save_recording_result(data: Path, args: argparse.Namespace) -> dict:
-    store = _open_context(data)
-    try:
+    with contextlib.closing(_open_context(data)) as store:
         return store.write_result(args.source_id, args.revision, args.title, args.text)
-    finally:
-        store.close()
 
 
 def _cmd_phone_context(data: Path, args: argparse.Namespace) -> dict:
     from phone_sources import read_phone_sources
-    store = _open_context(data)
-    try:
+    with contextlib.closing(_open_context(data)) as store:
         return read_phone_sources(store, args.kind, "" if args.kind == "all" else args.after, args.limit)
-    finally:
-        store.close()
 
 
 def _cmd_health(data: Path, args: argparse.Namespace) -> dict:
     from health_store import read_health
-    store = _open_context(data)
-    try:
+    with contextlib.closing(_open_context(data)) as store:
         return read_health(store, args.after, args.limit, category=args.category)
-    finally:
-        store.close()
 
 
 def _context_server_request(data: Path, path: str, body: dict | None) -> dict | None:
     return _local_api_request(
-        data,
-        path,
-        service="data",
-        body=body,
-        timeout=30.0,
-        optional=True,
+        data, path, service="data", body=body, timeout=30.0, optional=True,
         timeout_message="连接器请求超时，请先检查当前状态，避免重复提交。",
     )
 
 
 def _cmd_connectors(data: Path, args: argparse.Namespace) -> dict:
     from connectors import (
-        connector_policy_stats,
-        connectors_status,
-        delete_connector_policy_rule,
-        disconnect_connector,
-        list_connector_activity_in_window,
-        list_connector_items,
-        load_connector_policy,
-        mute_connector_channel,
-        read_connector_item,
-        read_feishu_doc_live,
-        read_feishu_thread_live,
-        refresh_email_oauth,
-        search_feishu_live,
-        sync_connectors,
-        upsert_connector_policy_rule,
+        connector_policy_stats, connectors_status, delete_connector_policy_rule,
+        disconnect_connector, list_connector_activity_in_window, list_connector_items,
+        load_connector_policy, mute_connector_channel, read_connector_item,
+        read_feishu_doc_live, read_feishu_thread_live, refresh_email_oauth,
+        search_feishu_live, sync_connectors, upsert_connector_policy_rule,
     )
     action = str(getattr(args, "action", "") or "").strip()
-    if args.item_id or action == "item":
-        store = _open_context(data)
-        try:
-            item = read_connector_item(store, args.item_id)
-            if item is None:
-                raise ValueError(f"Connector item not found: {args.item_id}")
-            return item
-        finally:
-            store.close()
-    if args.items or action == "items":
-        store = _open_context(data)
-        try:
-            return {"items": list_connector_items(store, connector=args.connector, limit=args.limit)}
-        finally:
-            store.close()
-    if action == "activity":
-        store = _open_context(data)
-        try:
-            conn_filter = None if args.connector == "all" else args.connector
-            result = list_connector_activity_in_window(
-                store,
-                since=getattr(args, "since", None) or None,
-                until=getattr(args, "until", None) or None,
-                connector=conn_filter,
-                sender=getattr(args, "sender", None) or None,
-                limit=args.limit,
-            )
-            result["current_local_time"] = _local_dt(time.time())
-            return result
-        finally:
-            store.close()
     if action == "check-email-oauth":
-        live = _context_server_request(data, "/v1/connectors/email/oauth/check", {})
-        if live is not None:
-            return live
-        return refresh_email_oauth(data)
+        return _context_server_request(data, "/v1/connectors/email/oauth/check", {}) or refresh_email_oauth(data)
     if action == "start-feishu-oauth":
-        payload = {
-            "domain": args.domain or "feishu",
-            "app_id": args.app_id,
-        }
-        if args.app_secret:
-            payload["app_secret"] = args.app_secret
+        payload = {"domain": args.domain or "feishu", "app_id": args.app_id, **({"app_secret": args.app_secret} if args.app_secret else {})}
         live = _context_server_request(data, "/v1/connectors/feishu/oauth/start", payload)
         if live is None:
             raise ValueError("MoMo 本地上下文服务未运行，请确认 MoMo Agent 已启动后重试。")
@@ -440,92 +360,64 @@ def _cmd_connectors(data: Path, args: argparse.Namespace) -> dict:
             opened = subprocess.run(["open", str(live.pop("authorize_url"))], capture_output=True, timeout=10)
             live["opened_in_browser"] = opened.returncode == 0
         return live
-    if action == "sync":
-        live = _context_server_request(data, "/v1/connectors/sync", {"connector": args.connector})
-        if live is not None:
-            return live
-        store = _open_context(data)
-        try:
-            return sync_connectors(data, store, connector=args.connector)
-        finally:
-            store.close()
     if action == "live-doc":
         return read_feishu_doc_live(data, args.url or args.target)
     if action == "live-thread":
-        return read_feishu_thread_live(
-            data,
-            args.chat_id or args.target,
-            limit=args.limit,
-            include_bots=bool(getattr(args, "include_bots", False)),
-        )
+        return read_feishu_thread_live(data, args.chat_id or args.target, limit=args.limit, include_bots=bool(getattr(args, "include_bots", False)))
     if action == "live-search":
         return search_feishu_live(data, args.query or args.target, limit=args.limit)
-    if action in ("mute", "unmute"):
-        conn_target = args.connector if args.connector in ("feishu", "email") else "feishu"
-        store = _open_context(data)
-        try:
-            return mute_connector_channel(
-                data,
-                store,
-                conn_target,
-                args.target or args.chat_id,
-                mute=(action == "mute"),
-            )
-        finally:
-            store.close()
     if action == "policy-list":
         return load_connector_policy(data)
-    if action == "policy-stats":
-        store = _open_context(data)
-        try:
-            return connector_policy_stats(data, store, days=args.sync_days or 7, limit=args.limit)
-        finally:
-            store.close()
-    if action == "policy-upsert":
-        if not args.rule_json:
-            raise ValueError("Provide --rule-json with the policy rule JSON object")
-        rule = json.loads(args.rule_json)
-        store = _open_context(data)
-        try:
-            return upsert_connector_policy_rule(data, store, rule)
-        finally:
-            store.close()
-    if action == "policy-delete":
-        store = _open_context(data)
-        try:
-            return delete_connector_policy_rule(data, store, args.rule_id or args.target)
-        finally:
-            store.close()
-    if action == "disconnect":
-        target = args.connector
-        if target not in ("feishu", "email"):
-            raise ValueError("Specify --connector feishu or --connector email to disconnect")
-        live = _context_server_request(data, "/v1/connectors/disconnect", {"connector": target, "clear_data": False})
-        if live is not None:
+    if action == "sync":
+        if (live := _context_server_request(data, "/v1/connectors/sync", {"connector": args.connector})) is not None:
             return live
-        store = _open_context(data)
-        try:
-            return disconnect_connector(data, store, target)
-        finally:
-            store.close()
-    # Pending OAuth lives in the long-running context server, not this CLI process.
-    live = _context_server_request(data, "/v1/connectors", None)
-    if live is not None:
-        return live
-    store = _open_context(data)
-    try:
+    elif action == "disconnect":
+        if args.connector not in ("feishu", "email"):
+            raise ValueError("Specify --connector feishu or --connector email to disconnect")
+        if (live := _context_server_request(data, "/v1/connectors/disconnect", {"connector": args.connector, "clear_data": False})) is not None:
+            return live
+    elif not (args.item_id or args.items or action in ("item", "items", "activity", "mute", "unmute", "policy-stats", "policy-upsert", "policy-delete")):
+        # Pending OAuth lives in the long-running context server, not this CLI process.
+        if (live := _context_server_request(data, "/v1/connectors", None)) is not None:
+            return live
+
+    with contextlib.closing(_open_context(data)) as store:
+        if args.item_id or action == "item":
+            item = read_connector_item(store, args.item_id)
+            if item is None:
+                raise ValueError(f"Connector item not found: {args.item_id}")
+            return item
+        if args.items or action == "items":
+            return {"items": list_connector_items(store, connector=args.connector, limit=args.limit)}
+        if action == "activity":
+            result = list_connector_activity_in_window(
+                store, since=getattr(args, "since", None) or None, until=getattr(args, "until", None) or None,
+                connector=None if args.connector == "all" else args.connector, sender=getattr(args, "sender", None) or None, limit=args.limit,
+            )
+            result["current_local_time"] = _local_dt(time.time())
+            return result
+        if action == "sync":
+            return sync_connectors(data, store, connector=args.connector)
+        if action in ("mute", "unmute"):
+            conn_target = args.connector if args.connector in ("feishu", "email") else "feishu"
+            return mute_connector_channel(data, store, conn_target, args.target or args.chat_id, mute=(action == "mute"))
+        if action == "policy-stats":
+            return connector_policy_stats(data, store, days=args.sync_days or 7, limit=args.limit)
+        if action == "policy-upsert":
+            if not args.rule_json:
+                raise ValueError("Provide --rule-json with the policy rule JSON object")
+            return upsert_connector_policy_rule(data, store, json.loads(args.rule_json))
+        if action == "policy-delete":
+            return delete_connector_policy_rule(data, store, args.rule_id or args.target)
+        if action == "disconnect":
+            return disconnect_connector(data, store, args.connector)
         return connectors_status(data, store)
-    finally:
-        store.close()
 
 
 def _cmd_situation(data: Path, args: argparse.Namespace) -> dict:
     from situational_context import read_situational_context
-    store = _open_context(data)
-    try:
+    with contextlib.closing(_open_context(data)) as store:
         return read_situational_context(store, data_dir=data)
-    finally:
-        store.close()
 
 
 def _cmd_memories(data: Path, args: argparse.Namespace) -> dict:
@@ -699,98 +591,49 @@ def _cmd_today_todos(data: Path, args: argparse.Namespace) -> dict:
         if not title:
             raise ValueError("--title is required for action=add")
         res = store.create_today_todo(
-            day,
-            category=getattr(args, "category", None) or "work",
-            title=title,
-            detail=getattr(args, "detail", "") or "",
-            due=getattr(args, "due", "") or "",
-            source=getattr(args, "source", "") or "MoMo",
-            status=getattr(args, "status", None) or "confirmed",
+            day, category=getattr(args, "category", None) or "work", title=title,
+            detail=getattr(args, "detail", "") or "", due=getattr(args, "due", "") or "",
+            source=getattr(args, "source", "") or "MoMo", status=getattr(args, "status", None) or "confirmed",
         )
         if res.get("ok"):
             _notify_resource_changed(data, "today")
         return res
+    if act == "refresh":
+        payload: dict = {"wait": bool(getattr(args, "wait", False)), **({"day": day} if day else {})}
+        return _local_api_request(data, "/momo/v1/briefing/todos/refresh", service="gateway", body=payload, timeout=60.0)
+
+    todo_id = (getattr(args, "todo_id", None) or "").strip()
+    if act not in ("update", "complete", "confirm", "delegate", "dismiss", "renew"):
+        raise ValueError(f"Unknown today-todos action: {act}")
+    if not todo_id:
+        raise ValueError(f"--todo-id is required for action={act}")
+
+    target_day = day or interest_reading.logical_today_day(data)
     if act == "update":
-        todo_id = (getattr(args, "todo_id", None) or "").strip()
-        if not todo_id:
-            raise ValueError("--todo-id is required for action=update")
-        kwargs: dict = {}
-        if day is not None:
-            kwargs["day"] = day
+        kwargs: dict = {**({"day": day} if day is not None else {})}
         for field in ("title", "detail", "due", "category", "source", "status", "completion_hint"):
-            val = getattr(args, field, None)
-            if val is not None:
+            if (val := getattr(args, field, None)) is not None:
                 kwargs[field] = val
-        completed_raw = getattr(args, "completed", None)
-        if completed_raw is not None:
+        if (completed_raw := getattr(args, "completed", None)) is not None:
             kwargs["completed"] = _parse_bool_flag(completed_raw)
         updated = store.update_today_todo(todo_id, **kwargs)
-        if updated is None:
-            return {"ok": False, "error": "Todo not found"}
-        _notify_resource_changed(data, "today")
-        return {"ok": True, "item": updated}
-    if act == "complete":
-        todo_id = (getattr(args, "todo_id", None) or "").strip()
-        if not todo_id:
-            raise ValueError("--todo-id is required for action=complete")
-        target_day = day or interest_reading.logical_today_day(data)
-        updated = store.toggle_todo(target_day, todo_id, not bool(getattr(args, "reopen", False)))
-        if updated is None:
-            return {"ok": False, "error": "Todo not found"}
-        _notify_resource_changed(data, "today")
-        return {"ok": True, "item": store._annotate_todo_for_agent(updated)}
-    if act == "confirm":
-        todo_id = (getattr(args, "todo_id", None) or "").strip()
-        if not todo_id:
-            raise ValueError("--todo-id is required for action=confirm")
-        target_day = day or interest_reading.logical_today_day(data)
-        updated = store.confirm_todo(target_day, todo_id)
-        if updated is None:
-            return {"ok": False, "error": "Todo not found"}
-        _notify_resource_changed(data, "today")
-        return {"ok": True, "item": store._annotate_todo_for_agent(updated)}
-    if act == "delegate":
-        todo_id = (getattr(args, "todo_id", None) or "").strip()
-        if not todo_id:
-            raise ValueError("--todo-id is required for action=delegate")
-        target_day = day or interest_reading.logical_today_day(data)
-        updated = store.delegate_todo(target_day, todo_id)
-        if updated is None:
-            return {"ok": False, "error": "Todo not found"}
-        _notify_resource_changed(data, "today")
-        return {"ok": True, "item": store._annotate_todo_for_agent(updated)}
-    if act == "dismiss":
-        todo_id = (getattr(args, "todo_id", None) or "").strip()
-        if not todo_id:
-            raise ValueError("--todo-id is required for action=dismiss")
-        target_day = day or interest_reading.logical_today_day(data)
-        ok = store.dismiss_todo(target_day, todo_id)
-        if not ok:
+    elif act == "dismiss":
+        if not store.dismiss_todo(target_day, todo_id):
             return {"ok": False, "error": "Todo not found"}
         _notify_resource_changed(data, "today")
         return {"ok": True, "dismissed": True, "id": todo_id}
-    if act == "renew":
-        todo_id = (getattr(args, "todo_id", None) or "").strip()
-        if not todo_id:
-            raise ValueError("--todo-id is required for action=renew")
-        target_day = day or interest_reading.logical_today_day(data)
-        updated = store.renew_todo(target_day, todo_id)
-        if updated is None:
-            return {"ok": False, "error": "Todo not found"}
-        _notify_resource_changed(data, "today")
-        return {"ok": True, "item": store._annotate_todo_for_agent(updated)}
-    if act == "refresh":
-        payload: dict = {"wait": bool(getattr(args, "wait", False))}
-        if day:
-            payload["day"] = day
-        return _local_api_request(
-            data,
-            "/momo/v1/briefing/todos/refresh",
-            service="gateway",
-            body=payload,
-            timeout=60.0,
-        )
-    raise ValueError(f"Unknown today-todos action: {act}")
+    else:
+        ops = {
+            "complete": lambda: store.toggle_todo(target_day, todo_id, not bool(getattr(args, "reopen", False))),
+            "confirm": lambda: store.confirm_todo(target_day, todo_id),
+            "delegate": lambda: store.delegate_todo(target_day, todo_id),
+            "renew": lambda: store.renew_todo(target_day, todo_id),
+        }
+        updated = ops[act]()
+    if updated is None:
+        return {"ok": False, "error": "Todo not found"}
+    _notify_resource_changed(data, "today")
+    return {"ok": True, "item": updated if act == "update" else store._annotate_todo_for_agent(updated)}
 
 
 def _cmd_pim(data: Path, args: argparse.Namespace) -> dict:
@@ -814,75 +657,45 @@ def _cmd_conversation(data: Path, args: argparse.Namespace) -> dict:
     if not db_path.is_file():
         return {"current_local_time": _local_dt(time.time()), "messages": []}
     query = str(getattr(args, "query", None) or "").strip()
-    since = getattr(args, "since", None)
-    until = getattr(args, "until", None)
+    since, until = getattr(args, "since", None), getattr(args, "until", None)
     limit = max(1, min(int(args.limit), 50))
+    since_ts = until_ts = None
     if query or since or until:
         from context_store import parse_time_bound
         since_ts = parse_time_bound(since, is_end=False)
         until_ts = parse_time_bound(until, is_end=True)
-        if query:
-            from memory_search import MemorySearch
-            alt = getattr(args, "alternative_query", None) or []
-            result = MemorySearch(data).search(query, alt, kind="chat", limit=limit)
-            matches = [{**m, "content": m["text"]} for m in result["matches"]]
-            if since_ts is not None:
-                matches = [m for m in matches if float(m.get("created_at") or 0) >= since_ts]
-            if until_ts is not None:
-                matches = [m for m in matches if float(m.get("created_at") or 0) <= until_ts]
-            for m in matches:
-                if m.get("created_at"):
-                    m["created_at_local"] = _local_dt(m.get("created_at"))
-            return _redact_host_grant_tokens({
-                "current_local_time": _local_dt(time.time()),
-                "query": query,
-                "messages": matches,
-                "method": result["method"],
-                "has_more": result["has_more"],
-            })
-        clauses, params = [], []
-        if since_ts is not None:
-            clauses.append("created_at >= ?")
-            params.append(since_ts)
-        if until_ts is not None:
-            clauses.append("created_at <= ?")
-            params.append(until_ts)
-        where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
-        params.append(limit)
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    if query:
+        from memory_search import MemorySearch
+        result = MemorySearch(data).search(query, getattr(args, "alternative_query", None) or [], kind="chat", limit=limit)
+        matches = [
+            {**m, "content": m["text"], **({"created_at_local": _local_dt(m["created_at"])} if m.get("created_at") else {})}
+            for m in result["matches"]
+            if (since_ts is None or float(m.get("created_at") or 0) >= since_ts)
+            and (until_ts is None or float(m.get("created_at") or 0) <= until_ts)
+        ]
+        return _redact_host_grant_tokens({
+            "current_local_time": _local_dt(time.time()),
+            "query": query, "messages": matches, "method": result["method"], "has_more": result["has_more"],
+        })
+    clauses, params = [], []
+    if since_ts is not None:
+        clauses.append("created_at >= ?"); params.append(since_ts)
+    if until_ts is not None:
+        clauses.append("created_at <= ?"); params.append(until_ts)
+    where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+    params.append(limit)
+    with contextlib.closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)) as conn:
         conn.row_factory = sqlite3.Row
-        try:
-            rows = conn.execute(
-                f"SELECT seq, id, role, content, created_at, run_id FROM messages {where_sql} ORDER BY seq DESC LIMIT ?",
-                params,
-            ).fetchall()
-            messages = []
-            for row in reversed(rows):
-                item = dict(row)
-                if isinstance(item.get("content"), str):
-                    item["content"] = _redact_host_grant_tokens(item["content"])
-                item["created_at_local"] = _local_dt(item.get("created_at"))
-                messages.append(item)
-            return {"current_local_time": _local_dt(time.time()), "messages": messages}
-        finally:
-            conn.close()
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-    conn.row_factory = sqlite3.Row
-    try:
         rows = conn.execute(
-            "SELECT seq, id, role, content, created_at, run_id FROM messages ORDER BY seq DESC LIMIT ?",
-            (limit,),
+            f"SELECT seq, id, role, content, created_at, run_id FROM messages {where_sql} ORDER BY seq DESC LIMIT ?",
+            params,
         ).fetchall()
-        messages = []
-        for row in reversed(rows):
-            item = dict(row)
-            if isinstance(item.get("content"), str):
-                item["content"] = _redact_host_grant_tokens(item["content"])
-            item["created_at_local"] = _local_dt(item.get("created_at"))
-            messages.append(item)
-        return {"current_local_time": _local_dt(time.time()), "messages": messages}
-    finally:
-        conn.close()
+    messages = [
+        {**dict(row), "content": _redact_host_grant_tokens(row["content"]) if isinstance(row["content"], str) else row["content"],
+         "created_at_local": _local_dt(row["created_at"])}
+        for row in reversed(rows)
+    ]
+    return {"current_local_time": _local_dt(time.time()), "messages": messages}
 
 
 _WEB_SEARCH_ENV_KEYS = ("TAVILY_API_KEY", "TAVILY_BASE_URL", "BRAVE_SEARCH_API_KEY", "BRAVE_API_KEY")
@@ -975,7 +788,7 @@ def _cmd_briefing(data: Path, args: argparse.Namespace) -> dict:
             "/momo/v1/briefing/regenerate",
             service="gateway",
             body={},
-            timeout=110.0,
+            timeout=240.0,
         )
     if getattr(args, "editions", False):
         limit = max(1, min(int(getattr(args, "limit", 30) or 30), 90))
@@ -1045,8 +858,7 @@ def _cmd_pulse_config(data: Path, args: argparse.Namespace) -> dict:
 def _cmd_scheduled_tasks(data: Path, args: argparse.Namespace) -> dict:
     act = str(args.action or "").strip().lower()
     if act == "list":
-        res = _local_api_request(data, "/momo/v1/scheduled-tasks", service="gateway", method="GET", timeout=20.0) or {}
-        return {"ok": True, **res}
+        return {"ok": True, **(_local_api_request(data, "/momo/v1/scheduled-tasks", service="gateway", method="GET", timeout=20.0) or {})}
     if act == "create":
         body: dict = {
             "title": getattr(args, "title", "") or "",
@@ -1054,39 +866,24 @@ def _cmd_scheduled_tasks(data: Path, args: argparse.Namespace) -> dict:
             "schedule_kind": getattr(args, "schedule_kind", None) or "daily",
             "time": getattr(args, "time", None) or "22:00",
         }
-        if getattr(args, "weekdays", None) is not None:
-            body["weekdays"] = args.weekdays
-        if getattr(args, "once_date", None) is not None:
-            body["once_date"] = args.once_date
-        if getattr(args, "enabled", None) is not None:
-            body["enabled"] = _parse_bool_flag(args.enabled)
-        res = _local_api_request(data, "/momo/v1/scheduled-tasks", service="gateway", method="POST", body=body, timeout=20.0) or {}
-        return {"ok": True, **res}
-    task_id = str(getattr(args, "task_id", None) or "").strip()
-    if not task_id:
-        raise ValueError(f"--task-id is required for action={act}")
-    encoded_id = quote(task_id, safe="")
-    if act == "update":
-        body = {}
-        for attr in ("title", "prompt", "schedule_kind", "time", "weekdays", "once_date"):
-            val = getattr(args, attr, None)
-            if val is not None:
+        for attr in ("weekdays", "once_date"):
+            if (val := getattr(args, attr, None)) is not None:
                 body[attr] = val
         if getattr(args, "enabled", None) is not None:
             body["enabled"] = _parse_bool_flag(args.enabled)
-        res = _local_api_request(data, f"/momo/v1/scheduled-tasks/{encoded_id}/update", service="gateway", method="POST", body=body, timeout=20.0) or {}
-        return {"ok": True, **res}
-    if act == "toggle":
-        body = {}
-        if getattr(args, "enabled", None) is not None:
-            body["enabled"] = _parse_bool_flag(args.enabled)
-        res = _local_api_request(data, f"/momo/v1/scheduled-tasks/{encoded_id}/toggle", service="gateway", method="POST", body=body, timeout=20.0) or {}
-        return {"ok": True, **res}
-    if act == "delete":
-        return _local_api_request(data, f"/momo/v1/scheduled-tasks/{encoded_id}/delete", service="gateway", method="POST", body={}, timeout=20.0) or {}
-    if act == "run":
-        return _local_api_request(data, f"/momo/v1/scheduled-tasks/{encoded_id}/run", service="gateway", method="POST", body={}, timeout=20.0) or {}
-    raise ValueError(f"Unknown scheduled-tasks action: {act}")
+        return {"ok": True, **(_local_api_request(data, "/momo/v1/scheduled-tasks", service="gateway", method="POST", body=body, timeout=20.0) or {})}
+    if act not in ("update", "toggle", "delete", "run"):
+        raise ValueError(f"Unknown scheduled-tasks action: {act}")
+    task_id = str(getattr(args, "task_id", None) or "").strip()
+    if not task_id:
+        raise ValueError(f"--task-id is required for action={act}")
+    body = {}
+    if act == "update":
+        body = {k: v for k in ("title", "prompt", "schedule_kind", "time", "weekdays", "once_date") if (v := getattr(args, k, None)) is not None}
+    if act in ("update", "toggle") and getattr(args, "enabled", None) is not None:
+        body["enabled"] = _parse_bool_flag(args.enabled)
+    res = _local_api_request(data, f"/momo/v1/scheduled-tasks/{quote(task_id, safe='')}/{act}", service="gateway", method="POST", body=body, timeout=20.0) or {}
+    return {"ok": True, **res} if act in ("update", "toggle") else res
 
 
 def _cmd_weekly_wrapped(data: Path, args: argparse.Namespace) -> dict:
@@ -1126,6 +923,17 @@ def _cmd_weekly_wrapped(data: Path, args: argparse.Namespace) -> dict:
         "config": weekly_wrapped.read_weekly_config(data),
         "editions": weekly_wrapped.list_archived_editions(data),
     }
+
+
+def _cmd_horizon_review(data: Path, args: argparse.Namespace) -> dict:
+    import horizon_review
+
+    report = horizon_review.build_horizon_matrix_report(
+        data,
+        as_of=getattr(args, "as_of", None),
+        lookback_days=getattr(args, "lookback_days", None) or horizon_review.DEFAULT_LOOKBACK_DAYS,
+    )
+    return {"ok": True, **report}
 
 
 def _cmd_status(data: Path, args: argparse.Namespace) -> dict:
@@ -1322,61 +1130,36 @@ def _cmd_summaries(data: Path, args: argparse.Namespace) -> dict:
         state_filter = str(getattr(args, "state", "all") or "all").strip().lower()
         limit = max(1, min(int(getattr(args, "limit", 20) or 20), 100))
         include_full = bool(getattr(args, "full", False))
-        store = _open_context(data)
-        try:
-            if state_filter == "all":
-                rows = store.db.execute(
-                    """SELECT id, fingerprint, input, state, attempt, error, result, finished,
-                              first_attempt, window_end_at, auto_background
-                       FROM recording_summaries
-                       ORDER BY COALESCE(finished, window_end_at, first_attempt, 0) DESC
-                       LIMIT ?""",
-                    (limit,),
-                ).fetchall()
-            else:
-                rows = store.db.execute(
-                    """SELECT id, fingerprint, input, state, attempt, error, result, finished,
-                              first_attempt, window_end_at, auto_background
-                       FROM recording_summaries
-                       WHERE state=?
-                       ORDER BY COALESCE(finished, window_end_at, first_attempt, 0) DESC
-                       LIMIT ?""",
-                    (state_filter, limit),
-                ).fetchall()
-            items = []
-            for row in rows:
-                meta = {}
-                with contextlib.suppress(ValueError, TypeError):
-                    meta = json.loads(row["input"] or "{}")
-                text = row["result"] or ""
-                entry = {
-                    "id": row["id"],
-                    "state": row["state"],
-                    "source_id": meta.get("source_id"),
-                    "window_id": meta.get("window_id"),
-                    "revision": meta.get("revision"),
-                    "auto_background": bool(row["auto_background"]),
-                    "attempt": int(row["attempt"] or 0),
-                    "error": row["error"],
-                    "finished": row["finished"],
-                    "finished_local": _local_dt(row["finished"]),
-                    "window_end_at": row["window_end_at"],
-                    "window_end_local": _local_dt(row["window_end_at"]),
-                    "text_length": len(text),
-                }
-                if include_full:
-                    entry["text"] = text
-                elif text:
-                    entry["preview"] = text[:280] + ("..." if len(text) > 280 else "")
-                items.append(entry)
-            return {
-                "current_local_time": _local_dt(time.time()),
-                "state": state_filter,
-                "count": len(items),
-                "items": items,
+        where_sql = "" if state_filter == "all" else "WHERE state=?"
+        params = (limit,) if state_filter == "all" else (state_filter, limit)
+        with contextlib.closing(_open_context(data)) as store:
+            rows = store.db.execute(
+                f"""SELECT id, fingerprint, input, state, attempt, error, result, finished,
+                           first_attempt, window_end_at, auto_background
+                    FROM recording_summaries {where_sql}
+                    ORDER BY COALESCE(finished, window_end_at, first_attempt, 0) DESC LIMIT ?""",
+                params,
+            ).fetchall()
+        items = []
+        for row in rows:
+            meta = {}
+            with contextlib.suppress(ValueError, TypeError):
+                meta = json.loads(row["input"] or "{}")
+            text = row["result"] or ""
+            entry = {
+                "id": row["id"], "state": row["state"], "source_id": meta.get("source_id"),
+                "window_id": meta.get("window_id"), "revision": meta.get("revision"),
+                "auto_background": bool(row["auto_background"]), "attempt": int(row["attempt"] or 0),
+                "error": row["error"], "finished": row["finished"], "finished_local": _local_dt(row["finished"]),
+                "window_end_at": row["window_end_at"], "window_end_local": _local_dt(row["window_end_at"]),
+                "text_length": len(text),
             }
-        finally:
-            store.close()
+            if include_full:
+                entry["text"] = text
+            elif text:
+                entry["preview"] = text[:280] + ("..." if len(text) > 280 else "")
+            items.append(entry)
+        return {"current_local_time": _local_dt(time.time()), "state": state_filter, "count": len(items), "items": items}
 
     raise ValueError(f"Unknown summaries action: {act}")
 
@@ -1573,43 +1356,14 @@ def _cmd_diagnostics(data: Path, args: argparse.Namespace) -> dict:
     client_context = {"platform": "cli", **({"note": note} if note else {})}
 
     if act == "summary":
-        return diagnostics_bundle.build_diagnostics_summary(
-            data,
-            client_context=client_context,
-            repo_root=REPOSITORY,
-        )
-    if act == "export":
-        live = _local_api_request(
-            data,
-            "/momo/v1/diagnostics/export",
-            service="gateway",
-            body=client_context,
-            timeout=60.0,
-            optional=True,
-        )
+        return diagnostics_bundle.build_diagnostics_summary(data, client_context=client_context, repo_root=REPOSITORY)
+    if act in ("export", "upload"):
+        timeout = 60.0 if act == "export" else 90.0
+        live = _local_api_request(data, f"/momo/v1/diagnostics/{act}", service="gateway", body=client_context, timeout=timeout, optional=True)
         if live is not None:
             return live
-        return diagnostics_bundle.export_diagnostics_zip(
-            data,
-            client_context=client_context,
-            repo_root=REPOSITORY,
-        )
-    if act == "upload":
-        live = _local_api_request(
-            data,
-            "/momo/v1/diagnostics/upload",
-            service="gateway",
-            body=client_context,
-            timeout=90.0,
-            optional=True,
-        )
-        if live is not None:
-            return live
-        return diagnostics_bundle.upload_diagnostics_zip(
-            data,
-            client_context=client_context,
-            repo_root=REPOSITORY,
-        )
+        fn = diagnostics_bundle.export_diagnostics_zip if act == "export" else diagnostics_bundle.upload_diagnostics_zip
+        return fn(data, client_context=client_context, repo_root=REPOSITORY)
     raise ValueError(f"Unknown diagnostics action: {act}")
 
 
@@ -1914,6 +1668,11 @@ def _build_parser() -> argparse.ArgumentParser:
     weekly_cmd.add_argument("--hour", type=int, default=None, help="Auto-delivery local hour (0..23)")
     weekly_cmd.add_argument("--minute", type=int, default=None, help="Auto-delivery local minute (0..59)")
 
+    horizon_cmd = sub.add_parser("horizon-review", help="Build read-only zero-threshold weekly activity matrix & journal index for Horizon Review", allow_abbrev=False)
+    horizon_cmd.add_argument("--matrix", action="store_true", help="Output the factual cross-channel weekly activity matrix (default)")
+    horizon_cmd.add_argument("--as-of", default=None, help="Optional YYYY-MM-DD cutoff date (strictly <= as_of)")
+    horizon_cmd.add_argument("--lookback-days", type=int, default=45, help="Lookback window in days (7..180)")
+
     sched_cmd = sub.add_parser("scheduled-tasks", help="List, create, update, toggle, delete, or trigger user-defined scheduled MoMo tasks", allow_abbrev=False)
     sched_cmd.add_argument("action", choices=("list", "create", "update", "toggle", "delete", "run"))
     sched_cmd.add_argument("--task-id", default=None, help="Task ID for update/toggle/delete/run")
@@ -1978,6 +1737,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "proactive": _cmd_proactive,
         "pulse-config": _cmd_pulse_config,
         "weekly-wrapped": _cmd_weekly_wrapped,
+        "horizon-review": _cmd_horizon_review,
         "scheduled-tasks": _cmd_scheduled_tasks,
         "diagnostics": _cmd_diagnostics,
     }

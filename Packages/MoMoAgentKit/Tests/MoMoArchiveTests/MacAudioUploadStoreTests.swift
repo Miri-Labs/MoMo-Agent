@@ -646,4 +646,529 @@ struct MacAudioUploadStoreTests {
         try await store.markMacRestoredAudioUnavailable(sessionID: unavailableSessionID)
         #expect(try await store.macRestoredPlaceholderSessions(limit: 16).isEmpty)
     }
+
+    @Test func macAudioUploadAgeSummaryReportsRelativeAgesAndUnsettledCount() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let store = try fixture.store()
+        let now = Date(timeIntervalSince1970: 1_796_100_000)
+
+        let olderPendingID = UUID()
+        let olderEnv = try fixture.envelope(chunkID: olderPendingID, startFrame: 0, frameCount: 16_000, sequence: 0, sealedAt: now.addingTimeInterval(-3600))
+        _ = try await store.commitReceivedChunk(try fixture.deliver(olderEnv, to: store))
+
+        let newerPendingID = UUID()
+        let newerEnv = try fixture.envelope(chunkID: newerPendingID, startFrame: 16_000, frameCount: 16_000, sequence: 1, sealedAt: now.addingTimeInterval(-120))
+        _ = try await store.commitReceivedChunk(try fixture.deliver(newerEnv, to: store))
+
+        let unsettledID = UUID()
+        let unsettledEnv = try fixture.envelope(chunkID: unsettledID, startFrame: 32_000, frameCount: 16_000, sequence: 2, sealedAt: now.addingTimeInterval(-60))
+        _ = try await store.commitReceivedChunk(try fixture.deliver(unsettledEnv, to: store))
+
+        let settledID = UUID()
+        let settledEnv = try fixture.envelope(chunkID: settledID, startFrame: 48_000, frameCount: 16_000, sequence: 3, sealedAt: now.addingTimeInterval(-30))
+        _ = try await store.commitReceivedChunk(try fixture.deliver(settledEnv, to: store))
+
+        let sourceID = "\(store.libraryInstanceID.uuidString.lowercased())/\(fixture.sessionID.uuidString.lowercased())"
+        try await store.markMacAudioChunkUploaded(chunkID: unsettledID, remoteSHA256: unsettledEnv.manifest.audioSHA256, remoteSourceID: sourceID)
+        try await store.markMacAudioChunkUploaded(chunkID: settledID, remoteSHA256: settledEnv.manifest.audioSHA256, remoteSourceID: sourceID)
+        _ = try await store.markMacAudioChunksStatus([settledID: "done"])
+
+        let summary = try await store.macAudioUploadAgeSummary(now: now)
+        #expect(summary.oldestPendingAgeSec == 3600)
+        #expect(summary.newestPendingAgeSec == 120)
+        #expect(summary.unsettledCount == 1)
+
+        // Verify EXPLAIN QUERY PLAN for the age summary avoids full-table scans on chunks/mac_audio_uploads.
+        let plan = try await store.database.rows("""
+            EXPLAIN QUERY PLAN
+            WITH candidates(chunk_id) AS MATERIALIZED (
+                SELECT chunk_id FROM mac_audio_uploads
+                WHERE upload_state IN ('pending', 'failed')
+                UNION
+                SELECT chunk_id FROM transcription_jobs
+                WHERE state != 'complete'
+            )
+            SELECT MIN(c.sealed_at), MAX(c.sealed_at)
+            FROM candidates cand
+            CROSS JOIN chunks c ON c.id = cand.chunk_id
+            CROSS JOIN sessions s ON s.id = c.session_id
+            LEFT JOIN mac_audio_uploads u ON u.chunk_id = c.id
+            LEFT JOIN transcription_jobs j ON j.chunk_id = c.id
+            WHERE s.deleted = 0 AND c.retention = 'present'
+            """).compactMap { $0.string(3) }.joined(separator: "\n")
+        #expect(!plan.contains("SCAN chunks"), "Age summary query must never full-scan chunks: \(plan)")
+        #expect(!plan.contains("SCAN mac_audio_uploads\n"), "Age summary query must use partial index on mac_audio_uploads: \(plan)")
+
+        // Draining the remaining pending chunks clears oldest/newest ages while preserving unsettled count.
+        try await store.markMacAudioChunkUploaded(chunkID: olderPendingID, remoteSHA256: olderEnv.manifest.audioSHA256, remoteSourceID: sourceID)
+        try await store.markMacAudioChunkUploaded(chunkID: newerPendingID, remoteSHA256: newerEnv.manifest.audioSHA256, remoteSourceID: sourceID)
+        let drained = try await store.macAudioUploadAgeSummary(now: now)
+        #expect(drained.oldestPendingAgeSec == nil)
+        #expect(drained.newestPendingAgeSec == nil)
+        #expect(drained.unsettledCount == 3)
+    }
+
+    @Test func applyMacRemoteTranscriptDeltaIncrementalSearchCursorAndOldestFirstQueue() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let store = try fixture.store()
+        let base = Date(timeIntervalSince1970: 1_790_000_000)
+
+        // Stage 3 chunks at distinct sealedAt timestamps so oldestFirst vs newestFirst ordering is unambiguous.
+        let c0 = UUID(), c1 = UUID(), c2 = UUID()
+        let e0 = try fixture.envelope(chunkID: c0, startFrame: 0, frameCount: 32_000, sequence: 0, sealedAt: base.addingTimeInterval(2))
+        let e1 = try fixture.envelope(chunkID: c1, startFrame: 32_000, frameCount: 32_000, sequence: 1, sealedAt: base.addingTimeInterval(4))
+        let e2 = try fixture.envelope(chunkID: c2, startFrame: 64_000, frameCount: 32_000, sequence: 2, sealedAt: base.addingTimeInterval(6))
+        let anchor = e0.manifest.wallClockAnchor
+        for env in [e0, e1, e2] {
+            _ = try await store.commitReceivedChunk(try fixture.deliver(env, to: store))
+        }
+
+        // Verify newest-first (default) vs oldest-first queue selection.
+        let newestOrder = try await store.pendingMacAudioUploads(limit: 3, oldestFirst: false).map(\.chunkID)
+        let oldestOrder = try await store.pendingMacAudioUploads(limit: 3, oldestFirst: true).map(\.chunkID)
+        #expect(newestOrder == [c2, c1, c0])
+        #expect(oldestOrder == [c0, c1, c2])
+
+        let sourceID = "\(store.libraryInstanceID.uuidString.lowercased())/\(fixture.sessionID.uuidString.lowercased())"
+        try await store.markMacAudioChunkUploaded(chunkID: c0, remoteSHA256: e0.manifest.audioSHA256, remoteSourceID: sourceID)
+        try await store.markMacAudioChunkUploaded(chunkID: c1, remoteSHA256: e1.manifest.audioSHA256, remoteSourceID: sourceID)
+
+        // 1. Page 1 of version 2 (multi-page catch-up): applies span1, saves in-progress cursor (completedRevision: nil).
+        let sp1 = UUID(), sp2 = UUID(), sp3 = UUID(), sp0 = UUID()
+        try await store.applyMacRemoteTranscriptDelta(
+            sessionID: fixture.sessionID,
+            upsertedSpans: [
+                MacRemoteTranscriptSpanInput(id: sp1, text: "增量第一句苹果", recordedAt: anchor.addingTimeInterval(0.5), endAt: anchor.addingTimeInterval(1.2), speaker: "我", isOwner: true, timezoneOffset: 28_800),
+            ],
+            deletedSpanIDs: [],
+            resetExisting: false,
+            macGeneration: 0,
+            macVersion: 2
+        )
+        try await store.setMacSyncedSourceCursor(sourceID: sourceID, generation: 0, syncSeq: 1, completedRevision: nil)
+        let cursor1 = try await store.macSyncedSourceCursor(sourceID: sourceID)
+        #expect(cursor1?.generation == 0)
+        #expect(cursor1?.syncSeq == 1)
+        #expect(try await store.macSyncedSourceRevisions()[sourceID] == nil, "In-progress delta must not mark source revision complete")
+
+        // 2. Page 2 of same version 2: appends span2 without inflating version past 2.
+        try await store.applyMacRemoteTranscriptDelta(
+            sessionID: fixture.sessionID,
+            upsertedSpans: [
+                MacRemoteTranscriptSpanInput(id: sp2, text: "增量第二句香蕉", recordedAt: anchor.addingTimeInterval(2.5), endAt: anchor.addingTimeInterval(3.2), speaker: "张三", isOwner: false, timezoneOffset: 28_800),
+            ],
+            deletedSpanIDs: [],
+            resetExisting: false,
+            retainOnlySpanIDs: [sp1, sp2],
+            macGeneration: 0,
+            macVersion: 2
+        )
+        try await store.setMacSyncedSourceCursor(sourceID: sourceID, generation: 0, syncSeq: 2, completedRevision: "0:2:h2:0")
+        #expect(try await store.macSyncedSourceRevisions()[sourceID] == "0:2:h2:0")
+        let snapAfterPage2 = try await store.transcriptSnapshot(sessionID: fixture.sessionID)
+        #expect(snapAfterPage2.document.version == 2)
+        #expect(snapAfterPage2.document.spans.map(\.id) == [sp1, sp2])
+        #expect(try await store.searchTranscripts(query: "香蕉").map(\.source.spanID) == [sp2])
+
+        // 3. Incremental delta v3: out-of-order backfill sp0 + speaker/text update on sp2 + delete sp1.
+        try await store.applyMacRemoteTranscriptDelta(
+            sessionID: fixture.sessionID,
+            upsertedSpans: [
+                MacRemoteTranscriptSpanInput(id: sp0, text: "更早补传樱桃", recordedAt: anchor.addingTimeInterval(0.1), endAt: anchor.addingTimeInterval(0.4), speaker: "我", isOwner: true, timezoneOffset: 28_800),
+                MacRemoteTranscriptSpanInput(id: sp2, text: "增量第二句橘子", recordedAt: anchor.addingTimeInterval(2.5), endAt: anchor.addingTimeInterval(3.2), speaker: "李四", isOwner: false, timezoneOffset: 28_800),
+            ],
+            deletedSpanIDs: [sp1],
+            resetExisting: false,
+            macGeneration: 0,
+            macVersion: 3
+        )
+        let snapV3 = try await store.transcriptSnapshot(sessionID: fixture.sessionID)
+        #expect(snapV3.document.version == 3)
+        #expect(snapV3.document.spans.map(\.id) == [sp0, sp2])
+        #expect(snapV3.document.spans.last?.speaker == "李四")
+        #expect(try await store.searchTranscripts(query: "苹果").isEmpty, "Deleted span must be removed from transcript_search")
+        #expect(try await store.searchTranscripts(query: "香蕉").isEmpty, "Updated span text must replace old transcript_search text")
+        #expect(try await store.searchTranscripts(query: "橘子").map(\.source.spanID) == [sp2])
+        #expect(try await store.searchTranscripts(query: "樱桃").map(\.source.spanID) == [sp0])
+
+        // 4. Generation reset replaces all prior spans atomically.
+        try await store.applyMacRemoteTranscriptDelta(
+            sessionID: fixture.sessionID,
+            upsertedSpans: [
+                MacRemoteTranscriptSpanInput(id: sp3, text: "新世代西瓜", recordedAt: anchor.addingTimeInterval(1.0), endAt: anchor.addingTimeInterval(1.5), speaker: "我", isOwner: true, timezoneOffset: 28_800),
+            ],
+            deletedSpanIDs: [],
+            resetExisting: true,
+            macGeneration: 2,
+            macVersion: 1
+        )
+        let snapGen2 = try await store.transcriptSnapshot(sessionID: fixture.sessionID)
+        #expect(snapGen2.document.generation == 2)
+        #expect(snapGen2.document.spans.map(\.id) == [sp3])
+        #expect(try await store.searchTranscripts(query: "西瓜").map(\.source.spanID) == [sp3])
+        #expect(try await store.searchTranscripts(query: "橘子").isEmpty)
+    }
+
+    /// Regression tests for adversarial review P0/P1 findings:
+    /// - P0-1: Interrupted multi-page `afterSeq == 0` bootstrap prunes pre-existing zombie spans across restarts.
+    /// - P0-2: Same-version multi-page replacement & generation-reset version drop mark projection pending
+    ///         instead of stalling or setting `projection_blocked = 1`, and leave zero orphaned `transcript_blocks`.
+    /// - P1-1 / P1-4 / P1-6: Empty-delta version advance, cursor-preserving `clearMacSyncedSourceRevisions()`,
+    ///         in-place order preservation on clamped/tied timestamps, and index-backed chunk anchor query plan.
+    @Test func deltaBootstrapZombiePruningProjectionSafetyTiedOrderAndCursorPreservation() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let store = try fixture.store()
+        let base = Date(timeIntervalSince1970: 1_790_000_000)
+
+        let c0 = UUID(), c1 = UUID()
+        let e0 = try fixture.envelope(chunkID: c0, startFrame: 0, frameCount: 32_000, sequence: 0, sealedAt: base.addingTimeInterval(2))
+        let e1 = try fixture.envelope(chunkID: c1, startFrame: 32_000, frameCount: 32_000, sequence: 1, sealedAt: base.addingTimeInterval(4))
+        for env in [e0, e1] {
+            _ = try await store.commitReceivedChunk(try fixture.deliver(env, to: store))
+        }
+        let anchor = e0.manifest.wallClockAnchor
+        let sourceID = "\(store.libraryInstanceID.uuidString.lowercased())/\(fixture.sessionID.uuidString.lowercased())"
+
+        // Seed pre-upgrade local transcript containing a zombie span + 2 tied-timestamp spans, then project to disk.
+        let zombieID = UUID(), s1 = UUID(), s2 = UUID(), s3 = UUID()
+        try await store.cacheMacRemoteTranscript(
+            sessionID: fixture.sessionID,
+            spans: [
+                MacRemoteTranscriptSpanInput(id: zombieID, text: "已删除僵尸句", recordedAt: anchor.addingTimeInterval(0.3), endAt: anchor.addingTimeInterval(0.8), speaker: "我", isOwner: true, timezoneOffset: 28_800),
+                MacRemoteTranscriptSpanInput(id: s1, text: "同帧第一句", recordedAt: anchor.addingTimeInterval(10.0), endAt: anchor.addingTimeInterval(10.5), speaker: "我", isOwner: true, timezoneOffset: 28_800),
+                MacRemoteTranscriptSpanInput(id: s2, text: "同帧第二句", recordedAt: anchor.addingTimeInterval(10.0), endAt: anchor.addingTimeInterval(10.5), speaker: "张三", isOwner: false, timezoneOffset: 28_800),
+            ],
+            macGeneration: 0,
+            macVersion: 2
+        )
+        try await store.projectPendingDocuments(sessionID: fixture.sessionID)
+        _ = try await store.transcriptFileURL(sessionID: fixture.sessionID, markdown: true)
+
+        // P0-1 + P0-2: Interrupted multi-page afterSeq=0 bootstrap at SAME version (v2) onto existing projected transcript.
+        let applied1 = try await store.applyMacRemoteTranscriptDelta(
+            sessionID: fixture.sessionID,
+            upsertedSpans: [
+                MacRemoteTranscriptSpanInput(id: s1, text: "同帧第一句", recordedAt: anchor.addingTimeInterval(10.0), endAt: anchor.addingTimeInterval(10.5), speaker: "我", isOwner: true, timezoneOffset: 28_800),
+            ],
+            deletedSpanIDs: [],
+            resetExisting: false,
+            macGeneration: 0,
+            macVersion: 2,
+            deltaSource: (sourceID: sourceID, afterSeq: 0, nextSeq: 1, hasMore: true, completedRevision: nil)
+        )
+        #expect(applied1)
+        // Projecting between page 1 and page 2 must re-project cleanly without blocking!
+        try await store.projectPendingDocuments(sessionID: fixture.sessionID, includeUnchanged: false)
+        _ = try await store.transcriptFileURL(sessionID: fixture.sessionID, markdown: true)
+
+        // Simulate app restart before page 2 arrives: reopen ArchiveStore and complete bootstrap at afterSeq=1.
+        let reopened = try fixture.store()
+        let applied2 = try await reopened.applyMacRemoteTranscriptDelta(
+            sessionID: fixture.sessionID,
+            upsertedSpans: [
+                MacRemoteTranscriptSpanInput(id: s2, text: "同帧第二句", recordedAt: anchor.addingTimeInterval(10.0), endAt: anchor.addingTimeInterval(10.5), speaker: "张三", isOwner: false, timezoneOffset: 28_800),
+                MacRemoteTranscriptSpanInput(id: s3, text: "新增第三句", recordedAt: anchor.addingTimeInterval(2.5), endAt: anchor.addingTimeInterval(3.0), speaker: "我", isOwner: true, timezoneOffset: 28_800),
+            ],
+            deletedSpanIDs: [],
+            resetExisting: false,
+            macGeneration: 0,
+            macVersion: 2,
+            deltaSource: (sourceID: sourceID, afterSeq: 1, nextSeq: 3, hasMore: false, completedRevision: "0:2:done:0")
+        )
+        #expect(applied2)
+        let afterBootstrap = try await reopened.transcriptSnapshot(sessionID: fixture.sessionID)
+        #expect(!afterBootstrap.document.spans.map(\.id).contains(zombieID), "Pre-bootstrap zombie span must be pruned even across restart")
+        #expect(Set(afterBootstrap.document.spans.map(\.id)) == [s1, s2, s3])
+        #expect(try await reopened.searchTranscripts(query: "已删除僵尸句").isEmpty)
+        // Same-version page 2 marked projection pending -> transcriptFileURL throws projectionPending (NOT projectionConflict!),
+        // and projectPendingDocuments(includeUnchanged: false) cleanly refreshes disk files.
+        do {
+            _ = try await reopened.transcriptFileURL(sessionID: fixture.sessionID, markdown: true)
+            Issue.record("Expected projectionPending before re-projection")
+        } catch ArchiveError.projectionPending {}
+        try await reopened.projectPendingDocuments(sessionID: fixture.sessionID, includeUnchanged: false)
+        let mdURL = try await reopened.transcriptFileURL(sessionID: fixture.sessionID, markdown: true)
+        #expect(try String(contentsOf: mdURL, encoding: .utf8).contains("新增第三句"))
+
+        // P1-6: Speaker relabel on s1 (which shares clamped end frame with s2) must keep s1 BEFORE s2.
+        let beforeOrder = try await reopened.transcriptSnapshot(sessionID: fixture.sessionID).document.spans.map(\.id)
+        let s1Idx = try #require(beforeOrder.firstIndex(of: s1))
+        let s2Idx = try #require(beforeOrder.firstIndex(of: s2))
+        #expect(s1Idx < s2Idx)
+        try await reopened.applyMacRemoteTranscriptDelta(
+            sessionID: fixture.sessionID,
+            upsertedSpans: [
+                MacRemoteTranscriptSpanInput(id: s1, text: "同帧第一句", recordedAt: anchor.addingTimeInterval(10.0), endAt: anchor.addingTimeInterval(10.5), speaker: "李四", isOwner: false, timezoneOffset: 28_800),
+            ],
+            deletedSpanIDs: [],
+            resetExisting: false,
+            macGeneration: 0,
+            macVersion: 3,
+            deltaSource: (sourceID: sourceID, afterSeq: 3, nextSeq: 4, hasMore: false, completedRevision: "0:3:relabel:0")
+        )
+        let afterRelabel = try await reopened.transcriptSnapshot(sessionID: fixture.sessionID).document.spans
+        #expect(afterRelabel.map(\.id) == beforeOrder, "In-place speaker relabel on clamped timestamp must not scramble span order")
+
+        // P1-1: Empty delta version advance updates transcript_version to match Mac citations.
+        try await reopened.applyMacRemoteTranscriptDelta(
+            sessionID: fixture.sessionID,
+            upsertedSpans: [],
+            deletedSpanIDs: [],
+            resetExisting: false,
+            macGeneration: 0,
+            macVersion: 4,
+            deltaSource: (sourceID: sourceID, afterSeq: 4, nextSeq: 4, hasMore: false, completedRevision: "0:4:bump:0")
+        )
+        #expect(try await reopened.transcriptSnapshot(sessionID: fixture.sessionID).document.version == 4)
+
+        // P1-4: clearMacSyncedSourceRevisions() clears completed revisions while preserving delta cursor.
+        try await reopened.clearMacSyncedSourceRevisions()
+        #expect(try await reopened.macSyncedSourceRevisions().isEmpty)
+        let preservedCursor = try await reopened.macSyncedSourceCursor(sourceID: sourceID)
+        #expect(preservedCursor?.generation == 0)
+        #expect(preservedCursor?.syncSeq == 4)
+
+        // P0-2 (generation bump lowering version 4 -> 1) + zero orphaned transcript_blocks.
+        try await reopened.projectPendingDocuments(sessionID: fixture.sessionID, includeUnchanged: false)
+        let blocksBeforeGenBump = try await reopened.database.rows("SELECT COUNT(*) FROM transcript_blocks").first?.integer(0) ?? 0
+        let gen2Span = UUID()
+        try await reopened.applyMacRemoteTranscriptDelta(
+            sessionID: fixture.sessionID,
+            upsertedSpans: [
+                MacRemoteTranscriptSpanInput(id: gen2Span, text: "二代重转内容", recordedAt: anchor.addingTimeInterval(0.5), endAt: anchor.addingTimeInterval(1.0), speaker: "我", isOwner: true, timezoneOffset: 28_800),
+            ],
+            deletedSpanIDs: [],
+            resetExisting: true,
+            macGeneration: 1,
+            macVersion: 1,
+            deltaSource: (sourceID: sourceID, afterSeq: 4, nextSeq: 1, hasMore: false, completedRevision: "1:1:gen2:0")
+        )
+        let blocksAfterGenBump = try await reopened.database.rows("SELECT COUNT(*) FROM transcript_blocks").first?.integer(0) ?? 0
+        #expect(blocksAfterGenBump == blocksBeforeGenBump, "Generation bump must not leave orphaned transcript_blocks from deleted old generation")
+        try await reopened.projectPendingDocuments(sessionID: fixture.sessionID, includeUnchanged: false)
+        let gen2MD = try await reopened.transcriptFileURL(sessionID: fixture.sessionID, markdown: true)
+        #expect(try String(contentsOf: gen2MD, encoding: .utf8).contains("二代重转内容"))
+
+        // EXPLAIN QUERY PLAN for loadSessionChunkAnchors uses chunks_session with zero TEMP B-TREE.
+        let anchorPlan = try await reopened.database.rows(
+            "EXPLAIN QUERY PLAN SELECT id, epoch_id, wall_clock_anchor, start_frame, end_frame, timebase_hz FROM chunks WHERE session_id = ?",
+            [.text(fixture.sessionID.uuidString)]
+        ).compactMap { $0.string(3) }.joined(separator: "\n")
+        #expect(anchorPlan.contains("USING INDEX chunks_session"), "loadSessionChunkAnchors must use chunks_session index: \(anchorPlan)")
+        #expect(!anchorPlan.contains("TEMP B-TREE"), "loadSessionChunkAnchors must avoid SQL TEMP B-TREE: \(anchorPlan)")
+    }
+
+    @Test func speechPriorityStrictlyPrecedesLikelySilentAndSupportsSpeechOnlyFilter() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let store = try fixture.store()
+        let t0 = Date(timeIntervalSince1970: 1_798_000_000)
+
+        let speechOld = UUID()
+        let silentMid = UUID()
+        let speechNew = UUID()
+        let silentNewest = UUID()
+        let legacyUnknown = UUID()
+
+        let silentActivity = ChunkAudioActivity(peakFrameDbfs: -62.0, activeMs: 0, likelySilent: true)
+        let speechActivity = ChunkAudioActivity(peakFrameDbfs: -20.0, activeMs: 8_000, likelySilent: false)
+
+        let envelopes = [
+            try fixture.envelope(chunkID: speechOld, startFrame: 0, frameCount: 1600, sequence: 0, sealedAt: t0, audioActivity: speechActivity),
+            try fixture.envelope(chunkID: silentMid, startFrame: 1600, frameCount: 1600, sequence: 1, sealedAt: t0.addingTimeInterval(60), audioActivity: silentActivity),
+            try fixture.envelope(chunkID: legacyUnknown, startFrame: 3200, frameCount: 1600, sequence: 2, sealedAt: t0.addingTimeInterval(120), audioActivity: nil),
+            try fixture.envelope(chunkID: speechNew, startFrame: 4800, frameCount: 1600, sequence: 3, sealedAt: t0.addingTimeInterval(180), audioActivity: speechActivity),
+            try fixture.envelope(chunkID: silentNewest, startFrame: 6400, frameCount: 1600, sequence: 4, sealedAt: t0.addingTimeInterval(240), audioActivity: silentActivity),
+        ]
+        for env in envelopes {
+            _ = try await store.commitReceivedChunk(try fixture.deliver(env, to: store))
+        }
+
+        // Default (includeSilent: true): ALL speech + legacy-unknown chunks come strictly before likely-silent chunks.
+        let allNewest = try await store.pendingMacAudioUploads(limit: 16, now: t0.addingTimeInterval(300), oldestFirst: false, includeSilent: true)
+        #expect(allNewest.map(\.chunkID) == [speechNew, legacyUnknown, speechOld, silentNewest, silentMid])
+        #expect(allNewest.prefix(3).allSatisfy { !$0.isLikelySilent })
+        #expect(allNewest.suffix(2).allSatisfy { $0.isLikelySilent })
+
+        let allOldest = try await store.pendingMacAudioUploads(limit: 16, now: t0.addingTimeInterval(300), oldestFirst: true, includeSilent: true)
+        #expect(allOldest.map(\.chunkID) == [speechOld, legacyUnknown, speechNew, silentMid, silentNewest])
+
+        // Speech-only filter excludes likely-silent chunks cleanly while keeping legacy nil-activity chunks.
+        let speechOnly = try await store.pendingMacAudioUploads(limit: 16, now: t0.addingTimeInterval(300), oldestFirst: false, includeSilent: false)
+        #expect(speechOnly.map(\.chunkID) == [speechNew, legacyUnknown, speechOld])
+
+        // EXPLAIN QUERY PLAN matching exact production `pendingMacAudioUploads(includeSilent: false)` SQL.
+        let queryNow = t0.addingTimeInterval(300).timeIntervalSince1970
+        let plan = try await store.database.rows("""
+            EXPLAIN QUERY PLAN
+            WITH candidates(chunk_id) AS MATERIALIZED (
+                SELECT chunk_id FROM mac_audio_uploads
+                WHERE upload_state IN ('pending', 'failed')
+                  AND (next_retry_at IS NULL OR next_retry_at <= ?)
+                UNION
+                SELECT chunk_id FROM transcription_jobs
+                WHERE state != 'complete'
+            )
+            SELECT c.id, c.session_id, c.manifest, c.relative_path, COALESCE(u.retry_count, 0), c.speech_priority
+            FROM candidates cand
+            CROSS JOIN chunks c ON c.id = cand.chunk_id
+            CROSS JOIN sessions s ON s.id = c.session_id
+            LEFT JOIN mac_audio_uploads u ON u.chunk_id = c.id
+            LEFT JOIN transcription_jobs j ON j.chunk_id = c.id
+            WHERE s.deleted = 0
+              AND c.retention = 'present'
+              AND c.speech_priority = 0
+              AND (
+                u.upload_state IN ('pending', 'failed')
+                OR (u.upload_state IS NULL AND (j.state IS NULL OR j.state != 'complete'))
+              )
+              AND (u.next_retry_at IS NULL OR u.next_retry_at <= ?)
+            ORDER BY c.speech_priority ASC,
+                     CASE WHEN j.state IS NULL OR j.state != 'complete' THEN 0 ELSE 1 END ASC,
+                     c.sealed_at DESC,
+                     c.storage_sequence DESC
+            LIMIT 16
+            """, [.double(queryNow), .double(queryNow)]).compactMap { $0.string(3) }
+        #expect(!plan.contains(where: { $0 == "SCAN c" || $0.hasPrefix("SCAN chunks") }), "Speech-only upload query must stay index-driven: \(plan)")
+        #expect(plan.contains(where: { $0.contains("mac_audio_uploads_actionable") }), "Must use mac_audio_uploads_actionable: \(plan)")
+        #expect(plan.contains(where: { $0.contains("transcription_jobs_incomplete") }), "Must use transcription_jobs_incomplete: \(plan)")
+    }
+
+    @Test func restoredMacSessionMigratesUpgradesPlaceholdersSafelyAndRejectsForeignWatch() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let initialStore = try fixture.store()
+        let watchID = UUID(), foreignWatchID = UUID(), oldLibraryID = UUID(), sessionID = UUID(), realEpochID = UUID()
+        let chunk0ID = UUID(), chunk1ID = UUID(), chunk2ID = UUID(), span0ID = UUID(), span1ID = UUID()
+        let baseDate = Date(timeIntervalSince1970: 1_798_370_000), tz = 28_800
+        let remoteSourceID = "\(oldLibraryID.uuidString.lowercased())/\(sessionID.uuidString.lowercased())"
+
+        try await initialStore.restoreMacRemoteSession(
+            sessionID: sessionID,
+            remoteSourceID: remoteSourceID,
+            spans: [
+                MacRemoteTranscriptSpanInput(id: span0ID, text: "第一段坐标偏移转写。", recordedAt: baseDate.addingTimeInterval(0.02),
+                                             endAt: baseDate.addingTimeInterval(0.08), speaker: "我", isOwner: true, timezoneOffset: tz),
+                MacRemoteTranscriptSpanInput(id: span1ID, text: "第二段合成纪元转写。", recordedAt: baseDate.addingTimeInterval(10.02),
+                                             endAt: baseDate.addingTimeInterval(10.08), speaker: "我", isOwner: true, timezoneOffset: tz),
+            ],
+            remoteAudioChunks: [
+                MacRemoteAudioChunkInput(chunkID: chunk0ID, sequence: 0, recordedAt: baseDate, durationSeconds: 1.0,
+                                         codec: "pcm_s16le", byteCount: Int64(fixture.audio.count), existsOnMac: true),
+                MacRemoteAudioChunkInput(chunkID: chunk1ID, sequence: 1, recordedAt: baseDate.addingTimeInterval(10.0), durationSeconds: 1.0,
+                                         codec: "pcm_s16le", byteCount: Int64(fixture.audio.count), existsOnMac: true),
+            ],
+            macGeneration: 1,
+            macVersion: 2
+        )
+
+        // Simulate a true pre-migration restored DB (columns absent) + FK speaker_feedback_anchors + unplayable chunk1.
+        let oldSyntheticEpochID = try #require(
+            try await initialStore.database.rows("SELECT epoch_id FROM chunks WHERE id=?", [.text(chunk0ID.uuidString)]).first?.string(0)
+        )
+        try await initialStore.database.execute("ALTER TABLE chunks DROP COLUMN is_remote_placeholder")
+        try await initialStore.database.execute("ALTER TABLE sessions DROP COLUMN source_device_unbound")
+        try await initialStore.database.execute("UPDATE mac_audio_uploads SET remote_sha256=NULL WHERE chunk_id=?", [.text(chunk1ID.uuidString)])
+        let anchorID = UUID().uuidString
+        try await initialStore.database.execute("""
+            INSERT INTO speaker_feedback_anchors(id,session_id,epoch_id,start_frame,end_frame,confirmed_person,rejected_people_json,batch_key,batch_size,seeded_revision,reconciled)
+            VALUES(?,?,?,?,?,?,?,?,?,?,0)
+            """, [.text(anchorID), .text(sessionID.uuidString), .text(oldSyntheticEpochID), .integer(0), .integer(1600),
+                  .text("p1"), .text("[]"), .text("b1"), .integer(1), .null])
+
+        // Reopen ArchiveStore -> one-time migration must backfill explicit placeholder & unbound flags.
+        let store = try fixture.store()
+        let shiftedAnchor = baseDate.addingTimeInterval(-0.01)
+        func makeEnv(chunkID: UUID, source: UUID = watchID, epoch: UUID = realEpochID, start: Int64, seq: Int64, offset: TimeInterval) throws -> ManifestEnvelope {
+            try ManifestEnvelope(manifest: ChunkManifest(
+                sessionID: sessionID, epochID: epoch, chunkID: chunkID, sourceDeviceID: source, sourceBuild: "194",
+                sequence: seq, frames: FrameRange(start: start, count: 1600), timebaseHz: 16_000,
+                wallClockAnchor: shiftedAnchor, timezoneOffset: tz, codec: .pcmInt16, sampleRate: 16_000,
+                channels: 1, decodedFrameCount: 1600, byteCount: Int64(fixture.audio.count),
+                audioSHA256: ContentHash.sha256(fixture.audio), sealedAt: baseDate.addingTimeInterval(offset), sourceKind: .watch
+            ))
+        }
+        let env0 = try makeEnv(chunkID: chunk0ID, start: 160, seq: 0, offset: 0.1)
+        let env1 = try makeEnv(chunkID: chunk1ID, start: 160_160, seq: 1, offset: 10.1)
+        let env2 = try makeEnv(chunkID: chunk2ID, start: 161_760, seq: 2, offset: 11.1)
+
+        // 1. Reconcile + Watch status bind the unbound restored session cleanly without .conflict / sourceMismatch.
+        let recResp = try await store.receiveReconcileRequest(try ReconcileRequest(
+            sourceDeviceID: watchID, receiverDeviceID: fixture.deviceID, libraryInstanceID: store.libraryInstanceID,
+            items: [ReconcileChunkIdentity(envelope: env0), ReconcileChunkIdentity(envelope: env2)]
+        ))
+        #expect(recResp.results.allSatisfy { $0.state == .unknown })
+        let watchStatus = try StatusSnapshot(
+            sourceDeviceID: watchID, sourceBuild: "194", sourceStoreInstanceID: UUID(), revision: 1, sampledAt: baseDate.addingTimeInterval(5),
+            payload: .watch(WatchCaptureStatus(receiverLibraryInstanceID: store.libraryInstanceID, sessionID: sessionID, epochID: realEpochID,
+                                               activity: .recording, capturedDuration: 5, sealedDuration: 0.2, pendingChunkCount: 2, pendingBytes: 6400,
+                                               lastSampleFrame: 163_360, timebaseHz: 16_000, lastSampleAge: 0.1))
+        )
+        #expect(try await store.receiveWatchStatusReport(watchStatus, restored: false).observation?.snapshot == watchStatus)
+
+        // Warm chunkOrderCache before upgrading chunk0.
+        _ = try await store.applyMacRemoteTranscriptDelta(sessionID: sessionID, upsertedSpans: [], deletedSpanIDs: [], resetExisting: false, macGeneration: 1, macVersion: 3)
+
+        // 2. Upgrade chunk0 via direct chunk -> shifted wall-clock span remapped (320 -> 480), old epoch min_chunk_rowid updated to chunk1, zero double-count.
+        let r0 = try await store.receiveDirectChunk(envelope: env0, audioData: fixture.audio, receiverDeviceID: fixture.deviceID, libraryInstanceID: store.libraryInstanceID)
+        #expect(r0.matches(env0))
+        let chunk1RowID = try #require(try await store.database.rows("SELECT rowid FROM chunks WHERE id=?", [.text(chunk1ID.uuidString)]).first?.integer(0))
+        #expect(try await store.database.rows("SELECT min_chunk_rowid FROM epochs WHERE id=?", [.text(oldSyntheticEpochID)]).first?.integer(0) == chunk1RowID)
+        let docAfter0 = try await store.readTranscript(sessionID: sessionID)
+        let remapped0 = try #require(docAfter0.spans.first(where: { $0.id == span0ID }))
+        #expect(remapped0.frames.start == 480 && remapped0.frames.count == 1280)
+        #expect(!(try await store.searchTranscripts(query: "坐标偏移").isEmpty))
+        let day = TimelineDay(baseDate.addingTimeInterval(Double(tz)), calendar: TimelineDay.calendar)
+        let midTimeline = try await store.timelineDay(day)
+        #expect(Set(midTimeline.flatMap(\.sources).map(\.epochID)) == Set([realEpochID, try #require(UUID(uuidString: oldSyntheticEpochID))]))
+        let midText = midTimeline.flatMap(\.paragraphs).map(\.text).joined(separator: "\n")
+        #expect(midText.components(separatedBy: "第一段坐标偏移转写").count == 2 && midText.contains("第二段合成纪元转写"))
+
+        // 2b. Partial-upgrade file projection & recovery must NOT throw ArchiveError.invalidQuery on remaining placeholder chunk1,
+        //     and already-upgraded real chunk0 must reject conflicting re-uploads cleanly.
+        try await store.projectPendingDocuments(sessionID: sessionID)
+        let mdURL = try await store.transcriptFileURL(sessionID: sessionID, markdown: true)
+        try FileManager.default.removeItem(at: mdURL)
+        let midIssue = try #require(try await store.inspectRecordingFiles(sessionID: sessionID).issue)
+        _ = try await store.resolveRecordingFiles(midIssue, choosing: .restoreDatabase)
+        #expect(FileManager.default.fileExists(atPath: mdURL.path))
+        let conflictingEnv0 = try makeEnv(chunkID: chunk0ID, start: 320, seq: 0, offset: 0.2)
+        await #expect(throws: ArchiveError.conflictingChunk(chunk0ID)) {
+            _ = try await store.commitReceivedChunk(try fixture.deliver(conflictingEnv0, to: store))
+        }
+
+        // 3. Upgrade last placeholder chunk1 via commitReceivedChunk + new chunk2 via AudioBlock + epoch end:
+        //    zero FK error on speaker_feedback_anchors, empty old epoch inert, chunk1+chunk2 queued for Mac (chunk0 stays uploaded).
+        guard case .accepted(let r1) = try await store.commitReceivedChunk(try fixture.deliver(env1, to: store)) else {
+            Issue.record("Expected placeholder chunk1 upgrade to succeed"); return
+        }
+        #expect(r1.matches(env1))
+        let blockReply = try await store.receiveAudioBlock(try AudioBlock(receiverDeviceID: fixture.deviceID, libraryInstanceID: store.libraryInstanceID, envelope: env2, offset: 0, payload: fixture.audio))
+        #expect(blockReply.receipt?.matches(env2) == true)
+        try await store.receiveEpochEnd(CaptureEpochEnded(sessionID: sessionID, epochID: realEpochID, sourceDeviceID: watchID, endFrame: 163_360, reason: .stopped))
+
+        #expect(try await store.database.rows("SELECT COUNT(*) FROM speaker_feedback_anchors WHERE id=?", [.text(anchorID)]).first?.integer(0) == 1)
+        let inertEpoch = try await store.database.rows("SELECT min_chunk_rowid, wall_clock_anchor FROM epochs WHERE id=?", [.text(oldSyntheticEpochID)]).first
+        #expect(inertEpoch?.integer(0) == nil && inertEpoch?.double(1) == nil)
+        #expect(Set(try await store.pendingMacAudioUploads(limit: 16).map(\.chunkID)) == [chunk1ID, chunk2ID])
+        #expect(Set(try await store.timelineDay(day).flatMap(\.sources).map(\.epochID)) == [realEpochID])
+
+        // 4. Negative security control: foreign Watch B is strictly rejected on chunk, status, and reconcile.
+        let foreignEnv = try makeEnv(chunkID: UUID(), source: foreignWatchID, epoch: UUID(), start: 0, seq: 3, offset: 12.0)
+        await #expect(throws: ArchiveError.self) { _ = try await store.commitReceivedChunk(try fixture.deliver(foreignEnv, to: store)) }
+        let foreignStatus = try StatusSnapshot(
+            sourceDeviceID: foreignWatchID, sourceBuild: "194", sourceStoreInstanceID: UUID(), revision: 1, sampledAt: baseDate.addingTimeInterval(12),
+            payload: .watch(WatchCaptureStatus(receiverLibraryInstanceID: store.libraryInstanceID, sessionID: sessionID, epochID: nil,
+                                               activity: .idle, capturedDuration: 0, sealedDuration: 0, pendingChunkCount: 0, pendingBytes: 0))
+        )
+        await #expect(throws: ArchiveStatusError.sourceMismatch) { _ = try await store.receiveWatchStatusReport(foreignStatus, restored: false) }
+        let foreignRec = try await store.receiveReconcileRequest(try ReconcileRequest(
+            sourceDeviceID: foreignWatchID, receiverDeviceID: fixture.deviceID, libraryInstanceID: store.libraryInstanceID,
+            items: [ReconcileChunkIdentity(envelope: foreignEnv)]
+        ))
+        #expect(foreignRec.results.first?.state == .conflict)
+    }
 }

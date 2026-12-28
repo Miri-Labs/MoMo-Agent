@@ -426,6 +426,39 @@ final class LifeIllustrationTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(store.settings.pendingCount, 5)
     }
 
+    @MainActor func testChronologicalOrderingPreservesAscendingWindowStartAndTieBreaksByID() async throws {
+        let directory = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let route = IllustrationTransport()
+        let scopedDir = directory.appendingPathComponent(LifeIllustrationCache.digest(Data("test-workspace".utf8)))
+        let cache = LifeIllustrationCache(directory: scopedDir)
+        let origHash = LifeIllustrationCache.digest(route.original)
+        let thumbHash = LifeIllustrationCache.digest(route.thumbnail)
+        _ = try await cache.saveAsset(route.original, sha256: origHash)
+        _ = try await cache.saveAsset(route.thumbnail, sha256: thumbHash)
+
+        let evening = LifeIllustration(id: "ill-c-evening", windowStart: 1762344000, windowEnd: 1762347600,
+            logicalDay: "2026-11-05", timezone: "Asia/Shanghai", place: nil, assetSha256: origHash,
+            thumbnailSha256: thumbHash, width: 1024, height: 1024, sourceIds: ["s3"], createdAt: 300, updatedAt: 300)
+        let morningB = LifeIllustration(id: "ill-b-morning", windowStart: 1762308000, windowEnd: 1762311600,
+            logicalDay: "2026-11-05", timezone: "Asia/Shanghai", place: nil, assetSha256: origHash,
+            thumbnailSha256: thumbHash, width: 1024, height: 1024, sourceIds: ["s2"], createdAt: 200, updatedAt: 200)
+        let morningA = LifeIllustration(id: "ill-a-morning", windowStart: 1762308000, windowEnd: 1762311600,
+            logicalDay: "2026-11-05", timezone: "Asia/Shanghai", place: nil, assetSha256: origHash,
+            thumbnailSha256: thumbHash, width: 1024, height: 1024, sourceIds: ["s1"], createdAt: 100, updatedAt: 100)
+        let noon = LifeIllustration(id: "ill-m-noon", windowStart: 1762322400, windowEnd: 1762326000,
+            logicalDay: "2026-11-05", timezone: "Asia/Shanghai", place: nil, assetSha256: origHash,
+            thumbnailSha256: thumbHash, width: 1024, height: 1024, sourceIds: ["s4"], createdAt: 250, updatedAt: 250)
+
+        _ = try await cache.apply([.illustration(evening), .illustration(morningB), .illustration(noon), .illustration(morningA)])
+        let store = try makeStore(directory, route: route)
+        await store.waitForCacheHydration()
+        let expected = ["ill-a-morning", "ill-b-morning", "ill-m-noon", "ill-c-evening"]
+        XCTAssertEqual(store.items.map(\.id), expected)
+        XCTAssertEqual(store.readyItems.map(\.id), expected)
+        XCTAssertEqual(store.readyItems(forDay: morningA.primaryDay).map(\.id), expected)
+    }
+
     private func temporaryDirectory() -> URL {
         FileManager.default.temporaryDirectory.appendingPathComponent("life-illustration-test-\(UUID())")
     }

@@ -567,6 +567,25 @@ class ReadingTodoFeedbackSource:
 
     name = "reading_todo"
 
+    @staticmethod
+    def _last_distilled_at(data_dir: Path, *, now_ts: float) -> float:
+        conv_conn = _open_conversation_db(data_dir, readonly=True)
+        if conv_conn is None:
+            return 0.0
+        try:
+            with closing(conv_conn):
+                if not _table_exists(conv_conn, "feedback_distill_runs"):
+                    return 0.0
+                row = conv_conn.execute(
+                    "SELECT COALESCE(MAX(created_at), 0.0) FROM feedback_distill_runs "
+                    "WHERE status IN ('done', 'no_change', 'poisoned')"
+                ).fetchone()
+                return float(row[0] or 0.0) if row else 0.0
+        except sqlite3.Error as exc:
+            # Fail closed on transient SQLite lock so watermark never resets to 0.0.
+            log.warning("ReadingTodoFeedbackSource watermark read failed: %s", type(exc).__name__)
+            return float(now_ts)
+
     def collect(
         self,
         data_dir: Path,
@@ -574,9 +593,11 @@ class ReadingTodoFeedbackSource:
         since_ts: float,
         now_ts: float,
     ) -> list[FeedbackSignal]:
-        db_path = Path(data_dir) / "runtime" / "interest_reading.sqlite"
+        base = Path(data_dir)
+        db_path = base / "runtime" / "interest_reading.sqlite"
         if not db_path.is_file():
             return []
+        last_distilled_at = self._last_distilled_at(base, now_ts=now_ts)
         signals: list[FeedbackSignal] = []
         try:
             with closing(sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True, timeout=5.0)) as conn:
@@ -613,36 +634,36 @@ class ReadingTodoFeedbackSource:
                             )
                         )
                 if _table_exists(conn, "todo_feedback") and _table_exists(conn, "today_todos"):
-                    rows = conn.execute(
-                        """WITH effective AS (
-                               SELECT f.id, f.item_id, f.category, f.title, f.source, f.action, f.created_at,
-                                      ROW_NUMBER() OVER (
-                                          PARTITION BY f.item_id ORDER BY f.created_at DESC, f.id DESC
-                                      ) AS item_rank
-                               FROM todo_feedback f
-                               JOIN today_todos t ON t.id = f.item_id
-                               WHERE f.created_at >= ? AND f.created_at <= ?
-                                 AND ((t.completed = 1 AND t.dismissed = 0 AND f.action = 'completed')
-                                   OR (t.dismissed = 1 AND t.completed = 0 AND f.action = 'dismissed')
-                                   OR (t.completed = 0 AND t.dismissed = 0
-                                       AND f.action IN ('confirmed', 'delegated', 'manual_added', 'renewed')))
-                           )
-                           SELECT item_id, category, title, source, action, created_at
-                           FROM effective
-                           WHERE item_rank = 1
-                           ORDER BY created_at DESC
-                           LIMIT 60""",
-                        (float(since_ts), float(now_ts) + 60.0),
-                    ).fetchall()
+                    from todo_learning import (
+                        derive_todo_feedback_topic,
+                        describe_provenance_slice,
+                        normalize_source_meta,
+                        query_effective_todo_feedback,
+                    )
+
+                    rows = query_effective_todo_feedback(
+                        conn,
+                        since_ts=float(since_ts),
+                        now_ts=float(now_ts) + 60.0,
+                        limit=120,
+                    )
                     for row in rows:
                         action = str(row["action"] or "").strip().lower()
                         if action not in ("confirmed", "delegated", "completed", "dismissed", "manual_added", "renewed"):
                             continue
                         created = float(row["created_at"] or 0.0)
                         cat = str(row["category"] or "work").strip().lower()
+                        meta = normalize_source_meta(row["source_meta"])
+                        # Dismissing the user's own manually-added todo is never negative AI-extraction feedback.
+                        if action == "dismissed" and (row.get("origin") == "manual" or meta.get("source_kind") == "manual"):
+                            continue
+                        slice_key, slice_label = describe_provenance_slice(meta, source=str(row["source"] or ""))
+                        has_structured_slice = bool(
+                            slice_key and not slice_key.startswith("legacy:") and slice_key != "manual"
+                        )
                         if action == "dismissed":
                             disp = "negative"
-                            topic = f"todo:{cat}"
+                            topic = derive_todo_feedback_topic(cat, meta) if has_structured_slice else f"todo:{cat}"
                             weight = 0.9
                         elif action == "completed":
                             # PR #339: completion serves deduplication and must not over-weight category preference.
@@ -651,8 +672,13 @@ class ReadingTodoFeedbackSource:
                             weight = 0.2
                         else:
                             disp = "positive"
-                            topic = f"todo:{cat}"
+                            topic = derive_todo_feedback_topic(cat, meta) if has_structured_slice else f"todo:{cat}"
                             weight = 0.8 if action == "delegated" else 0.5
+                        detail_text = " ".join(str(row["detail"] or "").split()).strip()[:80]
+                        ctx_parts = [f"今日待办({cat}/{action}" + (f" · {slice_label}" if slice_label else "") + ")"]
+                        if meta.get("channel"):
+                            ctx_parts.append(str(meta["channel"])[:40])
+                        ctx_body = str(row["title"] or "")[:90] + (f" — {detail_text}" if detail_text else "")
                         signals.append(
                             FeedbackSignal(
                                 source=self.name,
@@ -661,12 +687,15 @@ class ReadingTodoFeedbackSource:
                                 topic=topic,
                                 summary=str(row["title"] or "")[:120],
                                 reason="",
-                                context_excerpt=f"今日待办({cat}/{action}): {str(row['title'] or '')[:120]}",
+                                context_excerpt=f"{' | '.join(ctx_parts)}: {ctx_body}"[:180],
                                 created_at=created,
                                 day_key=_local_day_key(created),
                                 weight=weight,
                                 origin_kind="today_todo",
                                 priority_tier=SIGNAL_PRIORITY["implicit_engagement"],
+                                undistilled=bool(
+                                    action == "dismissed" and has_structured_slice and created > last_distilled_at
+                                ),
                             )
                         )
         except Exception as exc:
@@ -921,6 +950,17 @@ def _signal_evidence_id(sig: FeedbackSignal) -> str:
     return f"{sig.source}:h_{hashlib.sha256(raw.encode('utf-8')).hexdigest()[:16]}"
 
 
+def is_structured_todo_decline_bucket(bucket: AggregatedBucket) -> bool:
+    """Return True strictly for qualified cross-day repeated dismissals of a structured Today Todo slice.
+
+    Explicitly excludes `reading:*` cards, user-added `:manual` todos, and unstructured coarse `todo:<cat>`.
+    """
+    if bucket.source != "reading_todo" or bucket.direction != "negative" or not bucket.promotion_eligible:
+        return False
+    parts = str(bucket.topic or "").split(":")
+    return len(parts) >= 3 and parts[0] == "todo" and parts[-1] != "manual"
+
+
 def _bucket_source_priority(bucket: AggregatedBucket) -> int:
     if bucket.category == "decision" and bucket.disposition == "decline" and bucket.has_explicit_reason:
         return RULE_PRIORITY["explicit_reason"]
@@ -928,6 +968,8 @@ def _bucket_source_priority(bucket: AggregatedBucket) -> int:
         return RULE_PRIORITY["repeated_decision"]
     if bucket.category == "thumb":
         return RULE_PRIORITY["repeated_reaction"]
+    if is_structured_todo_decline_bucket(bucket):
+        return RULE_PRIORITY["repeated_decision"]
     return RULE_PRIORITY["implicit"]
 
 
@@ -1044,6 +1086,10 @@ class FeedbackAggregator:
                     auxiliary_signals.append(bucket)
                 elif distinct_days >= 2 and hit_count >= 3:
                     bucket.promotion_eligible = True
+                    if is_structured_todo_decline_bucket(bucket):
+                        bucket.gentle_throttle = True
+                        if bucket.undistilled_hits > 0:
+                            undistilled_effective += bucket.undistilled_hits
                     auxiliary_signals.append(bucket)
                 else:
                     bucket.observing_only = True
@@ -1087,7 +1133,14 @@ class FeedbackAggregator:
         observing_items.sort(key=sort_key)
         instance_declines.sort(key=sort_key)
         repeated_decline_topics.sort(key=sort_key)
-        auxiliary_signals.sort(key=sort_key)
+        auxiliary_signals.sort(
+            key=lambda b: (
+                0 if (b.promotion_eligible and b.direction == "negative") else 1,
+                -b.priority_tier,
+                -b.decayed_score,
+                -b.latest_ts,
+            )
+        )
 
         return AggregationReport(
             now_ts=now_ts,

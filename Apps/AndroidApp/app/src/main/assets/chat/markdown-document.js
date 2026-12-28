@@ -26,6 +26,20 @@
       }
     },
     extensions: [{
+      name: 'wikiLink',
+      level: 'inline',
+      start: source => source.indexOf('[['),
+      tokenizer(source) {
+        const match = /^\[\[([^\[\]|#\r\n]+)(?:#[^\[\]|\r\n]+)?(?:\|([^\[\]\r\n]+))?\]\]/.exec(source);
+        const target = match?.[1].trim();
+        if (!target) return;
+        const label = match[2]?.trim() || target.split('/').pop().replace(/\.md$/i, '');
+        return { type: 'wikiLink', raw: match[0], target, label };
+      },
+      renderer(token) {
+        return `<a href="momoagent://memory/${encodeURIComponent(token.target)}">${escape(token.label)}</a>`;
+      }
+    }, {
       name: 'mathBlock',
       level: 'block',
       start: source => source.indexOf('$$'),
@@ -56,7 +70,7 @@
       USE_PROFILES: { html: true, mathMl: true },
       FORBID_TAGS: ['iframe', 'form', 'input', 'object', 'embed', 'video', 'audio', 'style', 'script'],
       FORBID_ATTR: ['id', 'name'],
-      ALLOWED_URI_REGEXP: /^(?:https?:\/\/|mailto:|momoagent:\/\/source\/|data:image\/(?:png|jpeg|gif|webp);base64,)/i
+      ALLOWED_URI_REGEXP: /^(?:https?:\/\/|mailto:|momoagent:\/\/(?:source|memory)\/|data:image\/(?:png|jpeg|gif|webp);base64,)/i
     });
 
     template.content.querySelectorAll('table').forEach(table => {

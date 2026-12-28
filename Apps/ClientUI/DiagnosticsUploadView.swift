@@ -56,7 +56,7 @@ struct DiagnosticsUploadSection: View {
                             if exporting {
                                 ProgressView().controlSize(.small)
                             }
-                            Text(exporting ? "导出中…" : "导出本地 ZIP")
+                            Text(exporting ? String(localized: "导出中…") : String(localized: "导出本地 ZIP"))
                         }
                     }
                     .buttonStyle(.bordered)
@@ -115,7 +115,7 @@ struct DiagnosticsUploadSection: View {
                 if !uploading {
                     Image(systemName: "icloud.and.arrow.up")
                 }
-                Text(uploading ? "正在打包上传…" : "一键上传诊断日志")
+                Text(uploading ? String(localized: "正在打包上传…") : String(localized: "一键上传诊断日志"))
             }
         }
         .buttonStyle(ClientPrimaryButton(isLoading: uploading, fillsWidth: onExport == nil))
@@ -131,7 +131,7 @@ struct DiagnosticsUploadSection: View {
                 } else {
                     Image(systemName: "icloud.and.arrow.up")
                 }
-                Text(uploading ? "正在打包上传…" : "一键上传诊断日志")
+                Text(uploading ? String(localized: "正在打包上传…") : String(localized: "一键上传诊断日志"))
             }
         }
         .buttonStyle(.borderedProminent)
@@ -156,7 +156,7 @@ struct DiagnosticsUploadSection: View {
                 Button {
                     copyBundleID(result.bundleID)
                 } label: {
-                    Label(copied ? "已复制" : "复制诊断码", systemImage: copied ? "checkmark" : "doc.on.doc")
+                    Label(copied ? String(localized: "已复制") : String(localized: "复制诊断码"), systemImage: copied ? "checkmark" : "doc.on.doc")
                 }
                 .buttonStyle(.bordered)
                 .accessibilityIdentifier("diagnostics.copyID")

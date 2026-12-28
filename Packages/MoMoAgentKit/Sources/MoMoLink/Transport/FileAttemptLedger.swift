@@ -238,6 +238,18 @@ public struct FileAttemptLedger: Codable, Sendable, Equatable {
         }
     }
 
+    /// Read-only check for UI honesty: reports when outstanding non-cancelling background
+    /// file attempts have had no byte progress across the queue for at least `threshold`.
+    public func hasStalledOutstanding(olderThan threshold: TimeInterval, now: Date = Date()) -> Bool {
+        guard threshold > 0 else { return false }
+        let active = attempts.values.filter { $0.outstanding && $0.cancellationRequestedAt == nil }
+        guard !active.isEmpty else { return false }
+        if hasRecentProgress(within: threshold, now: now) {
+            return false
+        }
+        return active.contains { now.timeIntervalSince($0.lastProgressAt) >= threshold }
+    }
+
     private static func requiredStallLease(for attempt: FileTransferAttempt,
                                            baseLease: TimeInterval,
                                            interactiveZeroProgressLease: TimeInterval?,

@@ -433,7 +433,7 @@ class AgyAuthProvider:
         }
 
     def probe(self, model: str, credentials: dict[str, Any]) -> None:
-        from .acp_client import AgyAcpClient, DenyAllPolicy
+        from .acp_client import AcpTimeoutError, AgyAcpClient, DenyAllPolicy, open_acp_session_with_retry
 
         cli = str(credentials.get("binary") or self.binary() or "").strip()
         if not cli:
@@ -453,27 +453,42 @@ class AgyAuthProvider:
         stop_ev = threading.Event()
         with tempfile.TemporaryDirectory(prefix="momo-agy-probe-") as tmp:
             work_dir = Path(tmp)
-            client = (
-                self._client_factory(binary=cli, cwd=work_dir)
-                if self._client_factory is not None
-                else AgyAcpClient(binary=cli, cwd=work_dir, dangerously_skip_permissions=False)
-            )
+            active_client: list[AgyAcpClient | None] = [None]
+
+            def _make_probe_client() -> AgyAcpClient:
+                c = (
+                    self._client_factory(binary=cli, cwd=work_dir)
+                    if self._client_factory is not None
+                    else AgyAcpClient(binary=cli, cwd=work_dir, dangerously_skip_permissions=False)
+                )
+                active_client[0] = c
+                return c
+
             previous = signal.getsignal(signal.SIGTERM) if threading.current_thread() is threading.main_thread() else None
 
             def _cancel(signum: int, frame: Any) -> None:
                 stop_ev.set()
-                client.close()
+                cur = active_client[0]
+                if cur is not None:
+                    with contextlib.suppress(Exception):
+                        cur.close()
                 raise SystemExit(130)
 
             if previous is not None:
                 signal.signal(signal.SIGTERM, _cancel)
+            client: AgyAcpClient | None = None
             try:
-                client.start(init_timeout=_remaining_or_timeout(12.0))
-                sid = client.new_session(
+                _remaining_or_timeout(12.0)
+                client, sid = open_acp_session_with_retry(
+                    _make_probe_client,
                     cwd=work_dir,
                     model=model,
                     system_prompt_append="Connection test only. Reply OK without calling any tools.",
-                    timeout=_remaining_or_timeout(12.0),
+                    init_timeout=12.0,
+                    session_timeout=12.0,
+                    retries=1,
+                    stop=stop_ev,
+                    deadline=work_deadline,
                 )
                 try:
                     turn = client.prompt(
@@ -495,6 +510,8 @@ class AgyAuthProvider:
                     clear_availability_cache()
             except ModelSetupError:
                 raise
+            except AcpTimeoutError as exc:
+                raise ModelSetupError("Antigravity 连接验证超时，请检查网络或代理后重试。") from exc
             except Exception as exc:
                 notice = classify_provider_issue(exc, provider="agy")
                 if notice is not None:
@@ -503,4 +520,7 @@ class AgyAuthProvider:
             finally:
                 if previous is not None:
                     signal.signal(signal.SIGTERM, previous)
-                client.close()
+                to_close = client if client is not None else active_client[0]
+                if to_close is not None:
+                    with contextlib.suppress(Exception):
+                        to_close.close()
