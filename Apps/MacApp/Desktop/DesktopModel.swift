@@ -208,6 +208,8 @@ final class DesktopModel {
                     case .memories:
                         self.learnedPreferencesRefreshToken &+= 1
                         await self.loadContext(silent: true)
+                    case .transcripts, .voiceprints:
+                        await self.loadContext(silent: true)
                     case .chatFeedback:
                         // Reaction/choice sync is handled incrementally inside RemoteTaskStore.
                         break
@@ -2037,7 +2039,8 @@ final class DesktopModel {
         targetName: String? = nil,
         isOwner: Bool = false,
         enrollVoiceprint: Bool = true,
-        rematchHistory: Bool = true
+        rematchHistory: Bool = true,
+        asyncRematch: Bool = true
     ) async throws -> VoiceprintGuestClaimResponse {
         let res = try await requireDataClient().claimUnclaimedGuest(
             clusters: clusters,
@@ -2045,9 +2048,10 @@ final class DesktopModel {
             targetName: targetName,
             isOwner: isOwner,
             enrollVoiceprint: enrollVoiceprint,
-            rematchHistory: rematchHistory
+            rematchHistory: rematchHistory,
+            asyncRematch: asyncRematch && rematchHistory
         )
-        await loadContext(silent: true)
+        Task { [weak self] in await self?.loadContext(silent: true) }
         return res
     }
 
@@ -2093,6 +2097,7 @@ final class DesktopModel {
         isOwner: Bool,
         enrollVoiceprint: Bool,
         rematchHistory: Bool,
+        asyncRematch: Bool = true,
         scope: String
     ) async throws -> VoiceprintBindResponse {
         let res = try await requireDataClient().bindTranscriptSpeaker(
@@ -2104,9 +2109,10 @@ final class DesktopModel {
             isOwner: isOwner,
             enrollVoiceprint: enrollVoiceprint,
             rematchHistory: rematchHistory,
+            asyncRematch: asyncRematch && rematchHistory,
             scope: scope
         )
-        await loadContext(silent: true)
+        Task { [weak self] in await self?.loadContext(silent: true) }
         return res
     }
 
@@ -2124,7 +2130,7 @@ final class DesktopModel {
             spanIDs: spanIDs,
             clusterKey: clusterKey
         )
-        await loadContext(silent: true)
+        Task { [weak self] in await self?.loadContext(silent: true) }
         return res
     }
 

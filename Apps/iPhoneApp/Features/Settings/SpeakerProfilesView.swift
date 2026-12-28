@@ -1193,10 +1193,18 @@ private struct MacClaimGuestSheet: View {
                 targetName: trimmed.isEmpty && isOwner ? "我" : trimmed,
                 isOwner: isOwner,
                 enrollVoiceprint: true,
-                rematchHistory: true
+                rematchHistory: true,
+                asyncRematch: true
             )
             let total = res.updatedSpanCount + (res.rematch?.updatedSpans ?? 0)
-            let msg = total > 0 ? String(localized: "已认领「\(res.targetName)」· 更新 \(total) 处") : String(localized: "已认领「\(res.targetName)」")
+            let msg: String
+            if res.rematchScheduled == true {
+                msg = String(localized: "已认领「\(res.targetName)」· 正在后台匹配历史录音")
+            } else if total > 0 {
+                msg = String(localized: "已认领「\(res.targetName)」· 更新 \(total) 处")
+            } else {
+                msg = String(localized: "已认领「\(res.targetName)」")
+            }
             onClaimed(msg)
         } catch {
             self.error = error.localizedDescription
@@ -1214,10 +1222,18 @@ private struct MacClaimGuestSheet: View {
                 targetName: profile.name,
                 isOwner: profile.isOwner,
                 enrollVoiceprint: true,
-                rematchHistory: true
+                rematchHistory: true,
+                asyncRematch: true
             )
             let total = res.updatedSpanCount + (res.rematch?.updatedSpans ?? 0)
-            let msg = total > 0 ? String(localized: "已合并到「\(res.targetName)」· 更新 \(total) 处") : String(localized: "已合并到「\(res.targetName)」")
+            let msg: String
+            if res.rematchScheduled == true {
+                msg = String(localized: "已合并到「\(res.targetName)」· 正在后台匹配历史录音")
+            } else if total > 0 {
+                msg = String(localized: "已合并到「\(res.targetName)」· 更新 \(total) 处")
+            } else {
+                msg = String(localized: "已合并到「\(res.targetName)」")
+            }
             onClaimed(msg)
         } catch {
             self.error = error.localizedDescription

@@ -16,10 +16,13 @@ import math
 import socket
 import sys
 import tempfile
+import threading
 import time
 import unittest
+from unittest import mock
 import urllib.request
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -2139,6 +2142,271 @@ class VoiceprintStoreEnhancementTests(unittest.TestCase):
             clean_seconds=3.0, snr_db=13.0,
         )
         self.assertEqual(self.vp.rematch_history(source_ids=[src_chain])["updated_clusters"], 0)
+
+    def test_refresh_mac_source_speakers_splits_transactions_per_source_and_allows_concurrent_writes(self) -> None:
+        """Multi-recording speaker refresh must commit one short write transaction per source
+        so concurrent live writers (ASR/summaries) can interleave without `database is locked`,
+        while still honoring an already-open outer transaction."""
+        now = time.time()
+        sources = [f"{uuid.uuid4()}/{uuid.uuid4()}" for _ in range(4)]
+        span_by_source: dict[str, str] = {}
+        for idx, sid in enumerate(sources):
+            _, sids, _ = _seed_mac_source_with_cluster(
+                self.store, self.vp, self.pipeline,
+                source_id=sid, window_id=f"sp{idx}", cluster_key=f"sp{idx}:S01", raw_tag="S01",
+                speaker_label="说话人 1", embedding=_basis(80 + idx), recorded_at=now - 300 + idx * 10,
+                span_texts=[f"第 {idx} 段录音测试文本。"],
+            )
+            span_by_source[sid] = sids[0]
+            # Seed a cached snapshot per source to verify immediate per-source purge after commit.
+            row = self.store.source(sid)
+            self.store._cache_source_snapshot(row)
+            with self.store.write():
+                self.store.db.execute(
+                    """INSERT INTO span_speaker_overrides(source_id, span_id, speaker, is_owner, reason, updated_at)
+                       VALUES(?,?,?,?,?,?) ON CONFLICT(source_id, span_id) DO UPDATE SET
+                       speaker=excluded.speaker, updated_at=excluded.updated_at""",
+                    (sid, sids[0], "尚童", 0, "User voiceprint binding", now),
+                )
+
+        # Wrap store.write() to count transactions and deterministically run a concurrent writer
+        # on an independent SQLite connection between commits (proves lock is released per source).
+        peer_store = ContextStore(self.store.directory)
+        self.addCleanup(peer_store.close)
+        orig_write = self.store.write
+        commit_count = 0
+        interleaved_writes = 0
+
+        @contextmanager
+        def _counting_write():
+            nonlocal commit_count, interleaved_writes
+            with orig_write():
+                yield
+            commit_count += 1
+            # Right after each per-source commit, lock MUST be released so a second connection
+            # can immediately acquire BEGIN IMMEDIATE and commit without waiting or failing.
+            with peer_store.write():
+                peer_store.db.execute(
+                    "INSERT INTO speech_settings(key, value, updated_at) VALUES(?, ?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                    ("concurrent_probe_seq", json.dumps(commit_count), time.time()),
+                )
+            interleaved_writes += 1
+
+        self.store.write = _counting_write  # type: ignore[method-assign]
+        try:
+            updated = self.store.refresh_mac_source_speakers(sources)
+        finally:
+            self.store.write = orig_write  # type: ignore[method-assign]
+
+        self.assertEqual(updated, 4)
+        self.assertEqual(commit_count, 4, "Must open one independent write transaction per recording")
+        self.assertEqual(interleaved_writes, 4, "Concurrent writer must succeed between per-source commits")
+
+        for sid in sources:
+            row = self.store.source(sid)
+            payload = json.loads(row["payload"])
+            self.assertEqual(payload["spans"][0]["speaker"], "尚童")
+            self.assertEqual(int(row["version"]), 2)
+            # Snapshot cache must have been purged for every refreshed recording.
+            self.assertIsNone(
+                self.store._lookup_source_snapshot(sid, f"1:1:{payload['text_sha256']}:0", expected_generation=1)
+            )
+            # Pending ingestion job must match bumped revision and supersede old unadmitted job.
+            pending_revs = [
+                r["source_revision"]
+                for r in self.store.db.execute(
+                    "SELECT source_revision FROM jobs WHERE source_id=? AND state='pending'", (sid,)
+                ).fetchall()
+            ]
+            self.assertEqual(pending_revs, [row["revision"]])
+
+        # Nested outer transaction path must NOT attempt nested BEGIN IMMEDIATE and still commits atomically.
+        nested_sid = sources[0]
+        with self.store.write():
+            self.store.db.execute(
+                "UPDATE span_speaker_overrides SET speaker='林总', updated_at=? WHERE source_id=? AND span_id=?",
+                (now + 1, nested_sid, span_by_source[nested_sid]),
+            )
+            nested_updated = self.store.refresh_mac_source_speakers([nested_sid])
+        self.assertEqual(nested_updated, 1)
+        nested_payload = json.loads(self.store.source(nested_sid)["payload"])
+        self.assertEqual(nested_payload["spans"][0]["speaker"], "林总")
+
+    def test_rematch_history_commits_per_source_and_async_rematch_guest_claim_and_bind_contract(self) -> None:
+        """rematch_history must commit cluster writes and source materialization per recording,
+        and both bind_transcript_speaker and claim_unclaimed_guest must honor async_rematch=True."""
+        now = time.time()
+        v_target = _basis(90)
+        # Seed 3 historical recordings with matching unlocked clusters (two for guest claim, one for later rematch)
+        s_claim1 = f"{uuid.uuid4()}/{uuid.uuid4()}"
+        s_claim2 = f"{uuid.uuid4()}/{uuid.uuid4()}"
+        s_hist1 = f"{uuid.uuid4()}/{uuid.uuid4()}"
+        s_hist2 = f"{uuid.uuid4()}/{uuid.uuid4()}"
+        for sid, wid, dt_off in (
+            (s_claim1, "cl1", -100000),
+            (s_claim2, "cl2", -50000),
+            (s_hist1, "h1", -20000),
+            (s_hist2, "h2", -10000),
+        ):
+            _seed_mac_source_with_cluster(
+                self.store, self.vp, self.pipeline,
+                source_id=sid, window_id=wid, cluster_key=f"{wid}:S01", raw_tag="S01",
+                speaker_label="说话人 1", embedding=v_target, recorded_at=now + dt_off,
+                clean_seconds=4.0, snr_db=18.0,
+            )
+
+        # 1. claim_unclaimed_guest with async_rematch=True updates claimed clusters immediately
+        #    and defers historical rematch (`rematch=None`, `rematch_scheduled=True`).
+        claim_res = self.vp.claim_unclaimed_guest(
+            clusters=[
+                {"source_id": s_claim1, "cluster_key": "cl1:S01"},
+                {"source_id": s_claim2, "cluster_key": "cl2:S01"},
+            ],
+            target_name="尚童",
+            enroll_voiceprint=True,
+            rematch_history=True,
+            async_rematch=True,
+        )
+        self.assertTrue(claim_res["success"])
+        self.assertTrue(claim_res["rematch_scheduled"])
+        self.assertIsNone(claim_res["rematch"])
+        self.assertEqual(sorted(claim_res["touched_sources"]), sorted([s_claim1, s_claim2]))
+        # Claimed sources updated immediately; unrelated historical sources NOT synchronously rewritten yet.
+        self.assertEqual(json.loads(self.store.source(s_claim1)["payload"])["spans"][0]["speaker"], "尚童")
+        self.assertEqual(json.loads(self.store.source(s_hist1)["payload"])["spans"][0]["speaker"], "说话人 1")
+        self.assertEqual(json.loads(self.store.source(s_hist2)["payload"])["spans"][0]["speaker"], "说话人 1")
+
+        # 2. Async rematch sweep commits cluster writes AND source refreshes per source (2 sources => 4 short txns).
+        orig_write = self.store.write
+        txn_count = 0
+
+        @contextmanager
+        def _count_write():
+            nonlocal txn_count
+            with orig_write():
+                yield
+            txn_count += 1
+
+        self.store.write = _count_write  # type: ignore[method-assign]
+        try:
+            rematch_res = self.vp.rematch_history(profile_ids=[claim_res["profile_id"]])
+        finally:
+            self.store.write = orig_write  # type: ignore[method-assign]
+
+        self.assertEqual(sorted(rematch_res["touched_sources"]), sorted([s_hist1, s_hist2]))
+        self.assertEqual(txn_count, 4, "2 matched recordings must use 2 cluster txns + 2 source refresh txns")
+        self.assertEqual(json.loads(self.store.source(s_hist1)["payload"])["spans"][0]["speaker"], "尚童")
+        self.assertEqual(json.loads(self.store.source(s_hist2)["payload"])["spans"][0]["speaker"], "尚童")
+
+        # 2b. rematch_history must also honor an already-open outer transaction without nested BEGIN error.
+        s_nested = f"{uuid.uuid4()}/{uuid.uuid4()}"
+        _seed_mac_source_with_cluster(
+            self.store, self.vp, self.pipeline,
+            source_id=s_nested, window_id="hn1", cluster_key="hn1:S01", raw_tag="S01",
+            speaker_label="说话人 1", embedding=v_target, recorded_at=now - 5000,
+            clean_seconds=4.0, snr_db=18.0,
+        )
+        with self.store.write():
+            nested_rematch = self.vp.rematch_history(profile_ids=[claim_res["profile_id"]], source_ids=[s_nested])
+        self.assertEqual(nested_rematch["touched_sources"], [s_nested])
+        self.assertEqual(json.loads(self.store.source(s_nested)["payload"])["spans"][0]["speaker"], "尚童")
+
+        # 3. bind_transcript_speaker with enroll_voiceprint=False never schedules background rematch.
+        s_bind = f"{uuid.uuid4()}/{uuid.uuid4()}"
+        _, bind_sids, _ = _seed_mac_source_with_cluster(
+            self.store, self.vp, self.pipeline,
+            source_id=s_bind, window_id="b1", cluster_key="b1:S01", raw_tag="S01",
+            speaker_label="说话人 1", embedding=_basis(95), recorded_at=now - 500,
+        )
+        no_enroll_res = self.vp.bind_transcript_speaker(
+            source_id=s_bind,
+            span_ids=bind_sids,
+            target_name="临时访客",
+            enroll_voiceprint=False,
+            rematch_history=True,
+            async_rematch=True,
+        )
+        self.assertFalse(no_enroll_res["rematch_scheduled"])
+        self.assertIsNone(no_enroll_res["rematch"])
+
+    def test_schedule_voiceprint_rematch_coalesces_concurrent_requests_and_recovers_after_error(self) -> None:
+        """ContextService.schedule_voiceprint_rematch must coalesce rapid bursts into one worker,
+        drain newly arrived profiles (including full-rematch escalation), notify domain changes,
+        recover after transient exceptions, and ignore triggers once stopped."""
+        svc = object.__new__(ContextService)
+        svc.directory = self.store.directory
+        svc.data = self.data_dir
+        svc.stopped = threading.Event()
+        svc._voiceprint_rematch_lock = threading.Lock()
+        svc._voiceprint_rematch_pending = set()
+        svc._voiceprint_rematch_all = False
+        svc._voiceprint_rematch_running = False
+
+        notified: list[str] = []
+        svc.notify_domain_changed = notified.append  # type: ignore[method-assign]
+
+        def _wait_idle() -> None:
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                with svc._voiceprint_rematch_lock:
+                    if not svc._voiceprint_rematch_running:
+                        return
+                time.sleep(0.01)
+            self.fail("schedule_voiceprint_rematch worker did not become idle in time")
+
+        first_started = threading.Event()
+        release_first = threading.Event()
+        calls: list[list[str] | None] = []
+        fail_once = {"flag": True}
+        all_done = threading.Event()
+
+        def _fake_rematch(self_vp, *, profile_ids=None, **kwargs):
+            calls.append(profile_ids)
+            if len(calls) == 1:
+                first_started.set()
+                release_first.wait(timeout=5.0)
+                if fail_once["flag"]:
+                    fail_once["flag"] = False
+                    raise RuntimeError("transient sqlite busy")
+            elif len(calls) == 2:
+                all_done.set()
+            return {"touched_sources": [], "updated_clusters": 0, "updated_spans": 0}
+
+        with mock.patch.object(VoiceprintStore, "rematch_history", _fake_rematch):
+            svc.schedule_voiceprint_rematch(profile_id="p1")
+            self.assertTrue(first_started.wait(timeout=5.0))
+            # While p1 is running, enqueue p2 and p3 — must coalesce into a single follow-up pass.
+            svc.schedule_voiceprint_rematch(profile_id="p2")
+            svc.schedule_voiceprint_rematch(profile_id="p3")
+            release_first.set()
+            self.assertTrue(all_done.wait(timeout=5.0))
+            _wait_idle()
+            self.assertEqual(calls, [["p1"], ["p2", "p3"]])
+            self.assertEqual(notified, ["voiceprints", "transcripts"])
+
+            # Verify full-rematch escalation (profile_id=None) works cleanly after prior error recovery.
+            third_done = threading.Event()
+
+            def _fake_rematch_third(self_vp, *, profile_ids=None, **kwargs):
+                calls.append(profile_ids)
+                third_done.set()
+                return {"touched_sources": [], "updated_clusters": 0, "updated_spans": 0}
+
+            with mock.patch.object(VoiceprintStore, "rematch_history", _fake_rematch_third):
+                svc.schedule_voiceprint_rematch(profile_id="p4")
+                svc.schedule_voiceprint_rematch(profile_id=None)
+                self.assertTrue(third_done.wait(timeout=5.0))
+            _wait_idle()
+            self.assertIn(None, calls[2:])
+
+            # Once stopped, scheduling must be a clean no-op without spawning a thread.
+            count_before_stop = len(calls)
+            svc.stopped.set()
+            svc.schedule_voiceprint_rematch(profile_id="p5")
+            with svc._voiceprint_rematch_lock:
+                self.assertFalse(svc._voiceprint_rematch_running)
+            self.assertEqual(len(calls), count_before_stop)
 
 
 if __name__ == "__main__":

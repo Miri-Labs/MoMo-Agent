@@ -2985,6 +2985,73 @@ class SuperAgentGateway:
         self.assertEqual(unittest_catch_help.returncode, 0, unittest_catch_help.stderr)
         self.assertIn("unittest", unittest_catch_help.stdout.lower())
 
+    def test_voiceprint_async_rematch_and_per_source_txn_checker_is_falsifiable(self) -> None:
+        ctx_store = (INV.ROOT / "Apps/MacApp/Context/context_store.py").read_text(encoding="utf-8")
+        vp_store = (INV.ROOT / "Apps/MacApp/Context/voiceprint_store.py").read_text(encoding="utf-8")
+        ctx_server = (INV.ROOT / "Apps/MacApp/Context/context_server.py").read_text(encoding="utf-8")
+        desktop_model = (INV.ROOT / "Apps/MacApp/Desktop/DesktopModel.swift").read_text(encoding="utf-8")
+        desktop_audio = (INV.ROOT / "Apps/MacApp/Desktop/DesktopAudioPlayer.swift").read_text(encoding="utf-8")
+        desktop_vp = (INV.ROOT / "Apps/MacApp/Desktop/DesktopVoiceprints.swift").read_text(encoding="utf-8")
+        iphone_menu = (INV.ROOT / "Apps/iPhoneApp/Features/RecordingDetail/SpeakerFeedbackMenu.swift").read_text(encoding="utf-8")
+        iphone_vp = (INV.ROOT / "Apps/iPhoneApp/Features/Settings/SpeakerProfilesView.swift").read_text(encoding="utf-8")
+
+        def _run(**overrides):
+            args = dict(
+                context_store_py=ctx_store,
+                voiceprint_store_py=vp_store,
+                context_server_py=ctx_server,
+                desktop_model_swift=desktop_model,
+                desktop_audio_player_swift=desktop_audio,
+                desktop_voiceprints_swift=desktop_vp,
+                iphone_speaker_menu_swift=iphone_menu,
+                iphone_speaker_profiles_swift=iphone_vp,
+            )
+            args.update(overrides)
+            return INV._find_voiceprint_async_rematch_and_per_source_txn_violations(**args)
+
+        # Baseline repo must pass cleanly.
+        self.assertEqual(_run(), [])
+
+        # Mutation 1: monolithic outer write transaction wrapping `for source_id` (even nested in try) must fail.
+        bad_store = """
+class ContextStore:
+    def refresh_mac_source_speakers(self, source_ids):
+        with self.write():
+            try:
+                for source_id in sorted(set(source_ids)):
+                    pass
+            finally:
+                pass
+        return 0
+"""
+        v1 = _run(context_store_py=bad_store)
+        self.assertTrue(any("refresh_mac_source_speakers" in v for v in v1), v1)
+
+        # Mutation 2: monolithic outer write transaction in VoiceprintStore.rematch_history must fail.
+        bad_vp = """
+class VoiceprintStore:
+    def rematch_history(self):
+        with self.store.write():
+            for src_id in ordered_sources:
+                pass
+"""
+        v2 = _run(voiceprint_store_py=bad_vp)
+        self.assertTrue(any("rematch_history" in v for v in v2), v2)
+
+        # Mutation 3: dropping `asyncRematch:` or passing `asyncRematch: false` must fail.
+        v3 = _run(desktop_audio_player_swift=desktop_audio.replace("asyncRematch: enrollVoiceprint,", ""))
+        self.assertTrue(any("DesktopAudioPlayer.swift" in v and "asyncRematch" in v for v in v3), v3)
+        v3b = _run(desktop_audio_player_swift=desktop_audio.replace("asyncRematch: enrollVoiceprint,", "asyncRematch: false,"))
+        self.assertTrue(any("DesktopAudioPlayer.swift" in v and "asyncRematch" in v for v in v3b), v3b)
+
+        # Mutation 4: re-introducing blocking `await self.loadContext(silent: true)` in DesktopModel must fail.
+        bad_model = desktop_model.replace(
+            "Task { [weak self] in await self?.loadContext(silent: true) }",
+            "await self.loadContext(silent: true)",
+        )
+        v4 = _run(desktop_model_swift=bad_model)
+        self.assertTrue(any("DesktopModel.swift" in v and "loadContext" in v for v in v4), v4)
+
 
 if __name__ == "__main__":
     unittest.main()

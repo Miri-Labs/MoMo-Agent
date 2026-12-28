@@ -1988,6 +1988,7 @@ struct DesktopSourceReader: View {
     @State private var audioLookup = AudioLookup.loading
     @State private var audioRetry = 0
     @State private var loadedDocument: String?
+    @State private var loadedDocumentID: String?
     @State private var overrideSource: (parentRevision: String, source: ContextSource)?
     @State private var speakerBanner: String?
     @State private var speakerBannerTask: Task<Void, Never>?
@@ -2234,7 +2235,7 @@ struct DesktopSourceReader: View {
                             model: model,
                             sourceID: source.id,
                             span: target,
-                            onCommitted: { banner in
+                            onCommitted: { banner, mutation in
                                 if let banner {
                                     speakerBanner = banner
                                     speakerBannerTask?.cancel()
@@ -2244,7 +2245,22 @@ struct DesktopSourceReader: View {
                                         speakerBanner = nil
                                     }
                                 }
-                                Task { await more(replacing: true, refreshRevisionFirst: true) }
+                                spans = spans.map { sp in
+                                    switch mutation {
+                                    case let .bound(spanID, clusterKey, previousSpeaker, targetName, isOwner, profileID, applyToCluster):
+                                        let trimmedPrev = previousSpeaker?.trimmingCharacters(in: .whitespacesAndNewlines)
+                                        let matches = sp.id == spanID || (
+                                            applyToCluster && (
+                                                (clusterKey != nil && sp.clusterKey == clusterKey)
+                                                || (trimmedPrev?.isEmpty == false && sp.speaker?.trimmingCharacters(in: .whitespacesAndNewlines) == trimmedPrev)
+                                            )
+                                        )
+                                        return matches ? sp.replacingSpeaker(targetName, isOwner: isOwner, voiceProfileId: profileID) : sp
+                                    case let .rejected(spanID, clusterKey):
+                                        let matches = sp.id == spanID || (clusterKey != nil && sp.clusterKey == clusterKey)
+                                        return matches ? sp.replacingSpeaker(nil, isOwner: false, voiceProfileId: nil) : sp
+                                    }
+                                }
                             },
                             onClose: closePopover
                         )
@@ -2339,9 +2355,14 @@ struct DesktopSourceReader: View {
         }
         .task(id: "\(documentID)|\(source.revision)|\(audioRetry)") {
             let document = "\(documentID)|\(effectiveSource.revision)"
-            audioLookup = .loading
+            let switchingDocument = loadedDocumentID != documentID
+            if switchingDocument || audioLookup != .available {
+                audioLookup = .loading
+            }
             if loadedDocument != document {
-                audioPlayer.load(sourceID: effectiveSource.id, chunks: [])
+                if switchingDocument {
+                    audioPlayer.load(sourceID: effectiveSource.id, chunks: [])
+                }
                 await more(replacing: true)
                 guard !Task.isCancelled else { return }
             }
@@ -2425,6 +2446,7 @@ struct DesktopSourceReader: View {
             guard readRequest == request else { return }
             overrideSource = result.source.revision == source.revision ? nil : (source.revision, result.source)
             loadedDocument = "\(documentID)|\(result.source.revision)"
+            loadedDocumentID = documentID
             await applyRefreshedSources?()
         } catch is CancellationError {} catch {
             if readRequest == request { self.error = error.localizedDescription }

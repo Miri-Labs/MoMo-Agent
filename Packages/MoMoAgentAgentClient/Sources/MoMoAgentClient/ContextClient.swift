@@ -116,6 +116,37 @@ public struct RecordingSearchMatch: Decodable, Identifiable, Sendable {
 public struct SourceTextSpan: Codable, Sendable, Identifiable, Equatable {
     public let timezoneOffset: Int?, endAt: Double?, id: String, recordedAt: Double?, text, citationUrl, speaker: String?
     public let isOwner: Bool?, clusterKey, voiceProfileId: String?
+
+    public func replacingSpeaker(_ speaker: String?, isOwner: Bool?, voiceProfileId: String?) -> SourceTextSpan {
+        let updatedText: String? = text.map { rawText in
+            var body = rawText
+            if let prev = self.speaker?.trimmingCharacters(in: .whitespacesAndNewlines), !prev.isEmpty {
+                let prefixWithSpace = "[\(prev)] "
+                let prefixExact = "[\(prev)]"
+                if body.hasPrefix(prefixWithSpace) {
+                    body = String(body.dropFirst(prefixWithSpace.count))
+                } else if body.hasPrefix(prefixExact) {
+                    body = String(body.dropFirst(prefixExact.count)).trimmingCharacters(in: .whitespaces)
+                }
+            }
+            if let next = speaker?.trimmingCharacters(in: .whitespacesAndNewlines), !next.isEmpty {
+                return body.isEmpty ? "[\(next)]" : "[\(next)] \(body)"
+            }
+            return body
+        }
+        return SourceTextSpan(
+            timezoneOffset: timezoneOffset,
+            endAt: endAt,
+            id: id,
+            recordedAt: recordedAt,
+            text: updatedText,
+            citationUrl: citationUrl,
+            speaker: speaker,
+            isOwner: isOwner,
+            clusterKey: clusterKey,
+            voiceProfileId: voiceProfileId
+        )
+    }
 }
 public struct SourceTextPage: Decodable, Sendable {
     public let sourceRevision, text: String, offset, end, totalCharacters: Int, nextOffset: Int?
