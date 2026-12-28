@@ -23,6 +23,7 @@ final class DesktopNotchPanel: NSPanel {
         becomesKeyOnlyIfNeeded = true
         allowsToolTipsWhenApplicationIsInactive = true
         hidesOnDeactivate = false
+        canHide = false
         isOpaque = false
         backgroundColor = .clear
         hasShadow = false

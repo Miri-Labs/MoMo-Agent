@@ -99,6 +99,7 @@ final class DesktopNotchCompanion: NSObject {
     private func pin() {
         presentation.pinned = true
         dismissTask?.cancel()
+        panel?.orderFrontRegardless()
         panel?.makeKey()
     }
 
@@ -191,8 +192,8 @@ struct DesktopNotchView: View {
 
     var body: some View {
         DesktopNotchSurface(expanded: presentation.expanded) {
+            topControl
             if presentation.expanded {
-                topControl.frame(width: layout.expandedWidth)
                 DesktopCompanionCard(
                     model: model,
                     undo: undo,
@@ -203,8 +204,6 @@ struct DesktopNotchView: View {
                 )
                 .frame(width: layout.expandedWidth)
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { heightChanged($0) }
-            } else {
-                topControl
             }
         }
         .onHover(perform: hover)
@@ -234,7 +233,9 @@ struct DesktopNotchView: View {
                 Color.clear.frame(width: layout.notch.width)
                 DesktopNotchQuotaRing(ring: companion.quotaRing, online: companion.online)
                     .frame(width: 44)
-            }.frame(height: layout.topPadding).contentShape(Rectangle())
+            }
+            .frame(width: presentation.expanded ? layout.expandedWidth : nil, height: layout.topPadding)
+            .contentShape(Rectangle())
         }.buttonStyle(.plain)
             .accessibilityLabel(presentation.expanded ? (presentation.pinned ? "收起 MoMo" : "固定 MoMo") : "MoMo，\(companion.subtitle)")
             .accessibilityIdentifier("companion.notch")

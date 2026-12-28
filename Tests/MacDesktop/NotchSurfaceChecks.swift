@@ -7,6 +7,29 @@ private struct HeaderProbe: NSViewRepresentable {
     func updateNSView(_ nsView: NSView, context: Context) {}
 }
 
+@MainActor @Observable
+private final class ClickRaceState {
+    var expanded = false
+}
+
+private struct ClickRaceSurface: View {
+    let state: ClickRaceState
+    let onToggle: () -> Void
+    var body: some View {
+        DesktopNotchSurface(expanded: state.expanded) {
+            Button(action: onToggle) {
+                Color.clear
+                    .frame(width: state.expanded ? 360 : 274, height: 32)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            if state.expanded {
+                Color.black.frame(width: 360, height: 150)
+            }
+        }
+    }
+}
+
 @main
 enum NotchSurfaceChecks {
     @MainActor static func main() {
@@ -44,7 +67,9 @@ enum NotchSurfaceChecks {
             panel.level == DesktopNotchPanel.notchLevel && panel.level.rawValue > NSWindow.Level.statusBar.rawValue,
             "Notch panel level must be statusBar+1 (\(DesktopNotchPanel.notchLevel.rawValue)), got \(panel.level.rawValue)"
         )
-        precondition(panel.isFloatingPanel && panel.styleMask.contains(.nonactivatingPanel) && !panel.hidesOnDeactivate)
+        precondition(
+            panel.isFloatingPanel && panel.styleMask.contains(.nonactivatingPanel) && !panel.hidesOnDeactivate && !panel.canHide
+        )
         if let screen = NSScreen.screens.first {
             let topRect = CGRect(x: screen.frame.midX - 137, y: screen.frame.maxY - 32, width: 274, height: 32)
             precondition(
@@ -54,13 +79,8 @@ enum NotchSurfaceChecks {
         }
 
         var toggled = 0
-        let host = NSHostingView(
-            rootView: DesktopNotchSurface(expanded: false) {
-                Button(action: { toggled += 1 }) {
-                    Color.clear.frame(width: 274, height: 32).contentShape(Rectangle())
-                }.buttonStyle(.plain)
-            }
-        )
+        let raceState = ClickRaceState()
+        let host = NSHostingView(rootView: ClickRaceSurface(state: raceState) { toggled += 1 })
         host.sizingOptions = []
         panel.contentView = host
         panel.orderFrontRegardless()
@@ -68,17 +88,34 @@ enum NotchSurfaceChecks {
         precondition(panel.level == DesktopNotchPanel.notchLevel, "Level changed after orderFrontRegardless")
 
         let now = ProcessInfo.processInfo.systemUptime
-        let mouseEvent: (NSEvent.EventType, TimeInterval, Int, Float) -> NSEvent = { type, dt, num, pressure in
+        let mouseEvent: (NSEvent.EventType, NSPoint, TimeInterval, Int, Float) -> NSEvent = { type, loc, dt, num, pressure in
             NSEvent.mouseEvent(
-                with: type, location: NSPoint(x: 20, y: 16), modifierFlags: [],
+                with: type, location: loc, modifierFlags: [],
                 timestamp: now + dt, windowNumber: panel.windowNumber, context: nil,
                 eventNumber: num, clickCount: 1, pressure: pressure
             )!
         }
-        panel.sendEvent(mouseEvent(.leftMouseDown, 0, 1, 1))
-        panel.sendEvent(mouseEvent(.leftMouseUp, 0.02, 2, 0))
+        panel.sendEvent(mouseEvent(.leftMouseDown, NSPoint(x: 20, y: 16), 0, 1, 1))
+        panel.sendEvent(mouseEvent(.leftMouseUp, NSPoint(x: 20, y: 16), 0.02, 2, 0))
         RunLoop.main.run(until: Date().addingTimeInterval(0.02))
         precondition(toggled == 1, "Expected click on compact notch panel to invoke toggle once, got \(toggled)")
+
+        // Simulate hover expanding the panel between mouseDown and mouseUp;
+        // keeping topControl outside `if expanded` preserves the button identity so the click still pins.
+        panel.sendEvent(mouseEvent(.leftMouseDown, NSPoint(x: 20, y: 16), 0.05, 3, 1))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        raceState.expanded = true
+        panel.setFrame(CGRect(x: -5043, y: -5150, width: 360, height: 182), display: true)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        panel.sendEvent(mouseEvent(.leftMouseUp, NSPoint(x: 63, y: 166), 0.12, 4, 0))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        precondition(toggled == 2, "Expected click straddling hover-expand to still invoke toggle, got \(toggled)")
+
+        // Clicking the expanded header's outer margin (outside the compact wing width) should also toggle.
+        panel.sendEvent(mouseEvent(.leftMouseDown, NSPoint(x: 10, y: 166), 0.16, 5, 1))
+        panel.sendEvent(mouseEvent(.leftMouseUp, NSPoint(x: 10, y: 166), 0.18, 6, 0))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        precondition(toggled == 3, "Expected click on expanded header margin to invoke toggle, got \(toggled)")
 
         panel.makeKey()
         panel.setFrame(CGRect(x: -5000, y: -5200, width: 360, height: 232), display: true)
