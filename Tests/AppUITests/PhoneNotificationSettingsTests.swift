@@ -11,9 +11,9 @@ final class PhoneNotificationSettingsTests: XCTestCase {
         defer { app.terminate() }
 
         let skip = app.buttons["welcome.skip"]
-        if skip.waitForExistence(timeout: 5) { skip.tap() }
+        if skip.waitForExistence(timeout: 15) { skip.tap() }
         let start = app.buttons["welcome.start"]
-        XCTAssertTrue(start.waitForExistence(timeout: 30))
+        XCTAssertTrue(start.waitForExistence(timeout: 15))
         start.tap()
         let pairLater = app.buttons["稍后配对"]
         XCTAssertTrue(pairLater.waitForExistence(timeout: 10))

@@ -533,7 +533,7 @@ struct DesktopOnboarding: View {
                     finish: model.continueWelcome,
                     secondaryTitle: model.isLivePreviewClient ? nil : "从旧 Mac 迁移",
                     secondaryAction: model.isLivePreviewClient ? nil : { model.presentImportMigrationPicker(fromMainWindow: true) }
-                ).frame(maxWidth: 560).frame(maxWidth: .infinity)
+                ).frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 VStack(spacing: 0) {
                     windowHeader
