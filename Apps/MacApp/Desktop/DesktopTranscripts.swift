@@ -327,10 +327,12 @@ struct DesktopSources: View {
                 )
                 .id(selectedDayKey)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .sandInsetStage(cornerRadius: 16, fill: MoMoPalette.pane)
             } else {
                 HStack(spacing: 0) {
                     timeline(activeWindowID: activeWindowID)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .sandInsetStage(cornerRadius: 16, fill: MoMoPalette.pane)
 
                     DesktopRightInspectorContainer(isOpen: $detailOpen, width: $inspectorWidth) {
                         if let activeWindow = activeDetailWindow {
@@ -386,7 +388,6 @@ struct DesktopSources: View {
                 }
             }
         }
-        .background(MoMoPalette.pane)
         .task(id: "\(selectedDayKey)|\(dayIllustrations.map(\.id).joined(separator: ","))") {
             guard selectedIllustrationID == nil,
                   dayIllustrations.contains(where: { $0.coordinate != nil }) else { return }

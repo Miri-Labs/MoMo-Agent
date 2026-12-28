@@ -1164,6 +1164,9 @@ test('positionReactionPopover flips up and clamps within [visTop, visBottom] for
         frame: null,
         cachedScrollHeight: 0,
         bottomInsetPx: 0,
+        lastViewportWidth: 760,
+        pendingWidthRestore: false,
+        viewportAnchor: null,
         restoring: null,
         entryGuard: null,
         pendingPrependAnchor: null,
@@ -1173,13 +1176,14 @@ test('positionReactionPopover flips up and clamps within [visTop, visBottom] for
         wheelScrolling: false,
         pin: { pinned: false, top: 0 },
         openReactionPopover: popover,
-        window: { scrollY: 0 },
+        window: { scrollY: 0, innerWidth: 760 },
         performance: { now: () => 0 },
         document: { documentElement: { scrollHeight: 1200, style: { setProperty() {} } } },
         requestAnimationFrame: cb => { rafQueue.push(cb); return rafQueue.length; },
         internalScrollTo: () => {},
         maximumScrollTop: () => 600,
         restoreReadingPosition: () => {},
+        restoreViewportAnchor: () => false,
         entryGuardTargetTop: () => null,
         cancelScrollIntent: () => {},
         updateJump: () => {},
@@ -1215,6 +1219,200 @@ test('positionReactionPopover flips up and clamps within [visTop, visBottom] for
         assert.equal(w, popover.wrap);
       }
     }
+  }
+});
+
+test('handleViewportResize synchronously preserves scrolled-up anchor and pinned bottom across iOS/Mac and Android chat.js', () => {
+  const iosPath = path.join(web, 'chat.js');
+  const androidPath = path.join(__dirname, '../../Apps/AndroidApp/app/src/main/assets/chat/chat.js');
+  assert.equal(fs.readFileSync(iosPath, 'utf8'), fs.readFileSync(androidPath, 'utf8'),
+    'iOS/Mac and Android chat.js must stay byte-identical');
+  const files = [iosPath, androidPath];
+  for (const filePath of files) {
+    const src = fs.readFileSync(filePath, 'utf8');
+    // Verify scroll and ResizeObserver guard width transitions so resize-induced clamping cannot unpin or corrupt anchor.
+    assert.ok(src.includes('Math.abs(window.innerWidth - lastViewportWidth) > 0.5'),
+      `${filePath}: must guard scroll/ResizeObserver on viewport width changes`);
+    assert.ok(src.includes('if (pendingWidthRestore) return;'),
+      `${filePath}: scroll handler must ignore async resize-induced scroll events while pendingWidthRestore is armed`);
+
+    let curWidth = 760;
+    let curHeight = 680;
+    let curScrollY = 18000;
+    let curScrollHeight = 26000;
+    const headerPx = 12;
+    const rafQueue = [];
+
+    // Virtual turn layout: docTop & height updated on width change to simulate Markdown line re-wrap.
+    const turns = [
+      { id: 't0', docTop: 0, height: 17980, isConnected: true },
+      { id: 't1', docTop: 17980, height: 220, isConnected: true },
+      { id: 't2', docTop: 18200, height: 1000, isConnected: true },
+      { id: 't3', docTop: 19200, height: 6800, isConnected: true }
+    ];
+    for (const turn of turns) {
+      turn.getBoundingClientRect = () => ({
+        top: turn.docTop - curScrollY,
+        bottom: turn.docTop + turn.height - curScrollY,
+        height: turn.height
+      });
+    }
+
+    const scrollCalls = [];
+    const pin = { pinned: false, top: curScrollY };
+    const harness = vm.createContext({
+      root: { children: turns },
+      frame: null,
+      cachedScrollHeight: curScrollHeight,
+      lastViewportWidth: curWidth,
+      viewportAnchor: null,
+      pendingWidthRestore: false,
+      pendingPrependAnchor: null,
+      restoring: null,
+      entryGuard: null,
+      jumpMotion: null,
+      reduced: false,
+      userScrolling: false,
+      wheelScrolling: false,
+      pin,
+      openReactionPopover: null,
+      get scrollY() { return curScrollY; },
+      window: {
+        get innerWidth() { return curWidth; },
+        get innerHeight() { return curHeight; },
+        get scrollY() { return curScrollY; }
+      },
+      document: { documentElement: { get scrollHeight() { return curScrollHeight; } } },
+      headerInset: () => headerPx,
+      currentScrollHeight: () => curScrollHeight,
+      maximumScrollTop: () => Math.max(0, curScrollHeight - curHeight),
+      internalScrollTo: top => { curScrollY = top; scrollCalls.push(top); },
+      requestAnimationFrame: cb => { rafQueue.push(cb); return rafQueue.length; },
+      restoreReadingPosition: () => {},
+      entryGuardTargetTop: () => null,
+      saveReadingPosition: () => {},
+      post: () => {},
+      updateJump: () => {},
+      scheduleReadingPosition: () => {},
+      syncBubbleRegions: () => {},
+      positionReactionPopover: () => {}
+    });
+
+    const api = vm.runInContext(
+      [
+        extractFunction(src, 'firstVisibleTurnIndex'),
+        extractFunction(src, 'captureViewportAnchor'),
+        extractFunction(src, 'restoreViewportAnchor'),
+        extractFunction(src, 'follow'),
+        extractFunction(src, 'handleViewportResize'),
+        '({ captureViewportAnchor, restoreViewportAnchor, follow, handleViewportResize })'
+      ].join('\n'),
+      harness,
+      { filename: path.basename(filePath) }
+    );
+
+    // 1. Scrolled up, t1 starts inside viewport at offset = +28px (t0 ends above headerPx, t1 docTop=18040, scrollY=18000, header=12 -> top=40, offset=28).
+    turns[0].height = 18010;
+    turns[1].docTop = 18040;
+    curScrollY = 18000;
+    pin.pinned = false;
+    pin.top = curScrollY;
+    api.captureViewportAnchor();
+
+    // Simulate task panel opening: width shrinks 760 -> 610, causing messages above t1 to grow +3200px!
+    curWidth = 610;
+    turns[0].height = 21210;
+    turns[1].docTop = 21240;
+    curScrollHeight = 29200;
+    scrollCalls.length = 0;
+    api.handleViewportResize();
+    // Must restore synchronously BEFORE any rAF runs!
+    assert.equal(scrollCalls.length, 1, `${filePath}: must synchronously scroll on width change before paint`);
+    assert.equal(curScrollY, 21200, `${filePath}: anchor turn t1 must stay at exact +28px offset (scrollY=21200)`);
+    assert.equal(turns[1].getBoundingClientRect().top, headerPx + 28);
+    assert.equal(harness.pendingWidthRestore, true, `${filePath}: pendingWidthRestore stays armed until rAF settles`);
+    // Drain rAF — no secondary jump, clears pendingWidthRestore.
+    while (rafQueue.length) rafQueue.shift()(16);
+    assert.equal(curScrollY, 21200);
+    assert.equal(harness.pendingWidthRestore, false);
+
+    // 2. Scrolled halfway through tall turn t2 (docTop=21460, height=1000, scrollY=21972 -> top=-512 -> ratio=(12 - -512)/1000 = 0.524).
+    turns[2].docTop = 21460;
+    turns[2].height = 1000;
+    curScrollY = 21972;
+    pin.top = curScrollY;
+    api.captureViewportAnchor();
+    // Width shrinks further 610 -> 500: t2 shifts down +500px and grows to 1200px tall.
+    curWidth = 500;
+    turns[2].docTop = 21960;
+    turns[2].height = 1200;
+    curScrollHeight = 29900;
+    scrollCalls.length = 0;
+    api.handleViewportResize();
+    const expectedScrollY = 21960 + 0.524 * 1200 - headerPx;
+    assert.ok(Math.abs(curScrollY - expectedScrollY) < 1,
+      `${filePath}: tall turn proportional reading ratio must be preserved (got=${curScrollY}, expected=${expectedScrollY})`);
+    while (rafQueue.length) rafQueue.shift()(32);
+
+    // 3. Coalesced rAF: follow() already owns frame before width change, and a second layout shift lands before rAF runs.
+    turns[0].height = 18010;
+    turns[1].docTop = 18040;
+    curScrollY = 18000;
+    pin.pinned = false;
+    pin.top = curScrollY;
+    api.captureViewportAnchor();
+    api.follow(); // schedules frame via follow()
+    curWidth = 640;
+    turns[0].height = 19010;
+    turns[1].docTop = 19040;
+    curScrollHeight = 27000;
+    scrollCalls.length = 0;
+    api.handleViewportResize();
+    assert.equal(curScrollY, 19000, `${filePath}: sync restore runs even when follow() owns frame`);
+    // Late font/media reflow shifts t1 another +120px before rAF executes.
+    turns[0].height = 19130;
+    turns[1].docTop = 19160;
+    curScrollHeight = 27120;
+    while (rafQueue.length) rafQueue.shift()(40);
+    assert.equal(curScrollY, 19120, `${filePath}: coalesced follow() rAF must consume pendingWidthRestore and re-anchor`);
+    assert.equal(harness.pendingWidthRestore, false);
+
+    // 4. Hidden/zero-width WebView must not clobber lastViewportWidth or scroll.
+    const savedWidth = harness.lastViewportWidth;
+    curWidth = 0;
+    scrollCalls.length = 0;
+    api.handleViewportResize();
+    assert.equal(scrollCalls.length, 0, `${filePath}: zero-width resize must be ignored`);
+    assert.equal(harness.lastViewportWidth, savedWidth, `${filePath}: zero-width resize must not clobber lastViewportWidth`);
+    curWidth = savedWidth;
+
+    // 5. Rubber-band overscroll must not overwrite a valid viewportAnchor.
+    const savedAnchor = harness.viewportAnchor;
+    curScrollY = -30;
+    api.captureViewportAnchor();
+    assert.equal(harness.viewportAnchor, savedAnchor, `${filePath}: negative overscroll must not overwrite viewportAnchor`);
+    curScrollY = 19120;
+
+    // 6. Pinned at bottom: width change synchronously snaps to new maximumScrollTop BEFORE rAF.
+    pin.pinned = true;
+    curScrollY = 29220;
+    curWidth = 760;
+    curScrollHeight = 25000;
+    scrollCalls.length = 0;
+    api.handleViewportResize();
+    assert.equal(scrollCalls.length, 1, `${filePath}: pinned bottom must snap synchronously before paint`);
+    assert.equal(curScrollY, 25000 - curHeight);
+    while (rafQueue.length) rafQueue.shift()(48);
+
+    // 7. Positive control: height-only resize (width unchanged) when unpinned must NOT hijack scrollY.
+    pin.pinned = false;
+    curScrollY = 12000;
+    curHeight = 600;
+    scrollCalls.length = 0;
+    api.handleViewportResize();
+    assert.equal(scrollCalls.length, 0, `${filePath}: height-only resize while unpinned must not force scroll`);
+    while (rafQueue.length) rafQueue.shift()(64);
+    assert.equal(scrollCalls.length, 0);
   }
 });
 console.log(`${passed} renderer core tests passed`);
