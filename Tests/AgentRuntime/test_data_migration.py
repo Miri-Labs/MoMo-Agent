@@ -117,12 +117,18 @@ def _make_sample_agent_dir(base: Path, *, config_as_yaml: bool = False) -> Path:
     dev_con.commit()
     dev_con.close()
 
-    # User files in workspace/ (including .lock, .log, .tmp, -journal, fake sqlite header — must ALL survive!).
+    # Non-SQLite .db file outside USER_CONTENT_ROOTS (e.g., skill data fixture) must export cleanly as raw file.
+    (hermes / "skills/demo").mkdir(parents=True, exist_ok=True)
+    (hermes / "skills/demo/data.db").write_text("non-sqlite skill db\n", encoding="utf-8")
+
+    # User files in workspace/ (including .lock, .log, .tmp, -journal, plain-text .db + sidecar, truncated sqlite).
     (data / "workspace/note.txt").write_text("hello", encoding="utf-8")
     (data / "workspace/uv.lock").write_text("version = 1\n", encoding="utf-8")
     (data / "workspace/build.log").write_text("ok\n", encoding="utf-8")
     (data / "workspace/notes.tmp").write_text("draft\n", encoding="utf-8")
     (data / "workspace/travel-journal").write_text("day 1\n", encoding="utf-8")
+    (data / "workspace/not-sqlite.db").write_text("plain text fixture\n", encoding="utf-8")
+    (data / "workspace/not-sqlite.db-wal").write_text("keep non-sqlite sibling\n", encoding="utf-8")
     (data / "workspace/corrupt_fixture.sqlite").write_bytes(b"SQLite format 3\x00not-a-valid-db")
 
     # Internal relative symlink (kept), lexically escaping symlink (excluded), and external symlink (excluded).
@@ -154,7 +160,7 @@ class DataMigrationTests(unittest.TestCase):
             dst_parent.mkdir()
             src = _make_sample_agent_dir(src_parent)
 
-            # Create a live WAL SQLite DB with uncommitted WAL frames held open during export.
+            # Create live WAL SQLite DBs (runtime + workspace) with active WAL held open during export.
             ctx_db = src / "context/context.sqlite"
             live_con = sqlite3.connect(str(ctx_db))
             live_con.execute("PRAGMA journal_mode=WAL")
@@ -163,6 +169,18 @@ class DataMigrationTests(unittest.TestCase):
             live_con.execute("INSERT INTO notes VALUES(1, 'committed-wal-row')")
             live_con.commit()
             self.assertTrue((src / "context/context.sqlite-wal").stat().st_size > 0)
+
+            ws_db = src / "workspace/project.sqlite"
+            ws_con = sqlite3.connect(str(ws_db))
+            ws_con.execute("PRAGMA journal_mode=WAL")
+            ws_con.execute("PRAGMA wal_autocheckpoint=0")
+            ws_con.execute("CREATE TABLE items(name TEXT)")
+            ws_con.execute("INSERT INTO items VALUES('ws-live-wal-item')")
+            ws_con.commit()
+            self.assertTrue((src / "workspace/project.sqlite-wal").stat().st_size > 0)
+            # Record pre-export sidecar state so export_backup is proven not to pollute cleanly-closed WAL DBs.
+            dev_wal_before = (src / "access/devices.sqlite3-wal").exists()
+            dev_shm_before = (src / "access/devices.sqlite3-shm").exists()
 
             try:
                 est = data_migration.estimate_export(src)
@@ -182,7 +200,14 @@ class DataMigrationTests(unittest.TestCase):
                     progress=events.append,
                 )
             finally:
+                ws_con.close()
                 live_con.close()
+
+            # Source cleanly-closed WAL DB must not gain stray sidecars during export.
+            self.assertEqual((src / "access/devices.sqlite3-wal").exists(), dev_wal_before)
+            self.assertEqual((src / "access/devices.sqlite3-shm").exists(), dev_shm_before)
+            # Source non-sqlite sibling must remain completely untouched on disk.
+            self.assertEqual((src / "workspace/not-sqlite.db-wal").read_text(encoding="utf-8"), "keep non-sqlite sibling\n")
 
             self.assertEqual(export_res["status"], "exported")
             self.assertGreaterEqual(export_res["sqlite_count"], 2)
@@ -210,12 +235,21 @@ class DataMigrationTests(unittest.TestCase):
             self.assertEqual((dst / "context/audio/clip1.m4a").read_bytes(), b"FAKEAUDIO" * 128)
             self.assertEqual((dst / "models/speech-coreml-v1/weights.bin").read_bytes(), b"MODELDATA" * 64)
 
-            # User files inside workspace/ and hermes/memories/ (.lock, .log, .tmp, -journal, fake sqlite) must ALL survive.
+            # Non-SQLite .db outside USER_CONTENT_ROOTS and user files inside workspace/ & hermes/memories/ must ALL survive.
+            self.assertEqual((dst / "hermes/skills/demo/data.db").read_text(encoding="utf-8"), "non-sqlite skill db\n")
             self.assertEqual((dst / "workspace/uv.lock").read_text(encoding="utf-8"), "version = 1\n")
             self.assertEqual((dst / "workspace/build.log").read_text(encoding="utf-8"), "ok\n")
             self.assertEqual((dst / "workspace/notes.tmp").read_text(encoding="utf-8"), "draft\n")
             self.assertEqual((dst / "workspace/travel-journal").read_text(encoding="utf-8"), "day 1\n")
+            self.assertEqual((dst / "workspace/not-sqlite.db").read_text(encoding="utf-8"), "plain text fixture\n")
+            self.assertEqual((dst / "workspace/not-sqlite.db-wal").read_text(encoding="utf-8"), "keep non-sqlite sibling\n")
             self.assertEqual((dst / "workspace/corrupt_fixture.sqlite").read_bytes(), b"SQLite format 3\x00not-a-valid-db")
+            self.assertFalse((dst / "workspace/project.sqlite-wal").exists())
+            ws_restored = sqlite3.connect(f"{(dst / 'workspace/project.sqlite').resolve().as_uri()}?mode=ro&immutable=1", uri=True)
+            try:
+                self.assertEqual(ws_restored.execute("SELECT name FROM items").fetchall(), [("ws-live-wal-item",)])
+            finally:
+                ws_restored.close()
             self.assertEqual((dst / "hermes/memories/daily.log").read_text(encoding="utf-8"), "user memory note\n")
             self.assertTrue((dst / "memories").is_symlink())
             self.assertEqual(os.readlink(dst / "memories"), "hermes/memories")
@@ -319,6 +353,38 @@ class DataMigrationTests(unittest.TestCase):
             archive2 = root / "reading-precedence.momobackup"
             data_migration.export_backup(src, archive2, include_audio=False, include_models=False)
             self.assertEqual(data_migration.inspect_backup(archive2)["day_start_hour"], 14)
+
+    def test_case_mismatched_workspace_wal_sidecar_is_sorted_and_skipped_via_inode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = _make_sample_agent_dir(root / "src")
+            ws_dir = src / "workspace"
+            lower_db = ws_dir / "bar.sqlite"
+            con = sqlite3.connect(str(lower_db))
+            con.executescript("PRAGMA journal_mode=WAL; CREATE TABLE t(v TEXT); INSERT INTO t VALUES('v1');")
+            con.close()
+            # Re-open using uppercase casing on case-insensitive APFS to produce Bar.sqlite-wal.
+            upper_db = ws_dir / "Bar.sqlite"
+            live = sqlite3.connect(str(upper_db))
+            live.execute("PRAGMA wal_autocheckpoint=0")
+            live.execute("INSERT INTO t VALUES('v2-upper-wal')")
+            live.commit()
+            try:
+                archive = root / "case.momobackup"
+                data_migration.export_backup(src, archive, include_audio=False, include_models=False)
+            finally:
+                live.close()
+
+            dst = root / "dst/Agent"
+            data_migration.import_backup(dst, archive)
+            self.assertFalse((dst / "workspace/Bar.sqlite-wal").exists())
+            self.assertFalse((dst / "workspace/bar.sqlite-wal").exists())
+            chk = sqlite3.connect(f"{(dst / 'workspace/bar.sqlite').resolve().as_uri()}?mode=ro&immutable=1", uri=True)
+            try:
+                rows = chk.execute("SELECT v FROM t ORDER BY v").fetchall()
+            finally:
+                chk.close()
+            self.assertEqual(rows, [("v1",), ("v2-upper-wal",)])
 
     def test_yaml_multi_section_summary_unquoted_relocation_readonly_and_no_double_prefix(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

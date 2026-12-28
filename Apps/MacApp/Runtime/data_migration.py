@@ -31,7 +31,6 @@ ARCHIVE_FORMAT = "momo-agent-migration"
 MANIFEST_MEMBER = "manifest.json"
 CHECKSUMS_MEMBER = "checksums.json"
 DATA_PREFIX = "data/"
-SQLITE_MAGIC = b"SQLite format 3\x00"
 STREAM_CHUNK_BYTES = 256 * 1024
 MAX_MANIFEST_BYTES = 2 * 1024 * 1024
 MAX_CHECKSUMS_BYTES = 64 * 1024 * 1024
@@ -122,34 +121,24 @@ def _is_excluded_dir(rel_posix: str, *, include_audio: bool, include_models: boo
     return False
 
 
-def _is_sqlite_file(path: Path) -> bool:
-    try:
-        with path.open("rb") as fh:
-            return fh.read(len(SQLITE_MAGIC)) == SQLITE_MAGIC
-    except OSError:
-        return False
-
-
-def _is_sqlite_sidecar(path: Path) -> bool:
-    name = path.name
+def _sqlite_sidecar_base(rel_posix: str) -> str | None:
+    low = rel_posix.lower()
     for sfx in SQLITE_SIDECAR_SUFFIXES:
-        if name.endswith(sfx) and len(name) > len(sfx):
-            base_name = name[:-len(sfx)]
-            if base_name.lower().endswith(SQLITE_CANDIDATE_SUFFIXES):
-                base = path.with_name(base_name)
-                if base.is_file() and _is_sqlite_file(base):
-                    return True
-    return False
+        if low.endswith(sfx):
+            base = rel_posix[:-len(sfx)]
+            if base.lower().endswith(SQLITE_CANDIDATE_SUFFIXES):
+                return base
+    return None
 
 
-def _is_excluded_file(rel_posix: str, abs_path: Path) -> bool:
+def _is_excluded_file(rel_posix: str) -> bool:
     name = rel_posix.rsplit("/", 1)[-1]
     if name in EXCLUDED_BASENAMES or rel_posix in EXCLUDED_REL_FILES:
         return True
-    if _is_sqlite_sidecar(abs_path):
-        return True
     if _is_user_content_path(rel_posix):
         return False
+    if _sqlite_sidecar_base(rel_posix) is not None:
+        return True
     if any(name.endswith(sfx) for sfx in RUNTIME_EXCLUDED_SUFFIXES):
         return True
     if ".log." in name:
@@ -300,11 +289,12 @@ def _collect_entries(
                 kept_dirs.append(dname)
         dirnames[:] = kept_dirs
 
-        for fname in sorted(filenames):
+        # Visit base database files before any -wal/-shm/-journal sidecars regardless of filename casing.
+        for fname in sorted(filenames, key=lambda n: (_sqlite_sidecar_base(n) is not None, n)):
             rel = f"{rel_dir}/{fname}" if rel_dir else fname
-            fpath = current / fname
-            if _is_excluded_file(rel, fpath):
+            if _is_excluded_file(rel):
                 continue
+            fpath = current / fname
             try:
                 st = os.lstat(fpath)
             except OSError:
@@ -318,14 +308,15 @@ def _collect_entries(
                 continue
             est_size = st.st_size
             kind = "file"
-            if est_size >= len(SQLITE_MAGIC) and fname.lower().endswith(SQLITE_CANDIDATE_SUFFIXES) and _is_sqlite_file(fpath):
+            if est_size > 0 and fname.lower().endswith(SQLITE_CANDIDATE_SUFFIXES):
                 kind = "sqlite"
-                wal = Path(str(fpath) + "-wal")
-                try:
-                    if wal.is_file():
-                        est_size += wal.stat().st_size
-                except OSError:
-                    pass
+                if not _is_user_content_path(rel):
+                    try:
+                        wal_st = os.lstat(str(fpath) + "-wal")
+                        if stat.S_ISREG(wal_st.st_mode):
+                            est_size += wal_st.st_size
+                    except OSError:
+                        pass
             entries.append((rel, fpath, kind, est_size))
     return entries
 
@@ -358,17 +349,26 @@ def estimate_export(data_dir: Path) -> dict[str, Any]:
 def _snapshot_sqlite(source_path: Path, dest_path: Path, rel_posix: str) -> bool:
     """Create a standalone SQLite snapshot merging WAL.
 
-    Returns True on SQLite backup success; returns False if a user-content file under
-    workspace/ merely resembles a SQLite header so caller can stream it as a raw file.
+    Returns True on SQLite backup success; returns False when the file is not a valid
+    SQLite database (or is a corrupt user fixture under workspace/memories) so caller
+    streams it untouched as a regular file.
     """
     if dest_path.exists():
         dest_path.unlink()
     fd = os.open(dest_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     os.close(fd)
+    uri = source_path.resolve().as_uri()
+    chk: sqlite3.Connection | None = None
     src: sqlite3.Connection | None = None
     dst: sqlite3.Connection | None = None
     try:
-        src = sqlite3.connect(str(source_path), timeout=30.0)
+        # Validate read-only/immutable first so sqlite3 never touches non-SQLite files or siblings.
+        chk = sqlite3.connect(f"{uri}?mode=ro&immutable=1", uri=True)
+        chk.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+        chk.close()
+        chk = None
+        # Open rw (without CREATE) so cleanly closed WAL DBs leave no stray -wal/-shm and hot journals recover.
+        src = sqlite3.connect(f"{uri}?mode=rw", uri=True, timeout=30.0)
         dst = sqlite3.connect(str(dest_path))
         src.backup(dst, pages=256, sleep=0.01)
         return True
@@ -376,10 +376,14 @@ def _snapshot_sqlite(source_path: Path, dest_path: Path, rel_posix: str) -> bool
         if dest_path.exists():
             dest_path.unlink()
         msg = str(exc).lower()
-        if _is_user_content_path(rel_posix) and isinstance(exc, sqlite3.DatabaseError) and "locked" not in msg:
+        if isinstance(exc, sqlite3.DatabaseError) and (
+            "not a database" in msg or (_is_user_content_path(rel_posix) and "locked" not in msg)
+        ):
             return False
         raise MigrationError(f"无法快照数据库 {rel_posix}：{exc}") from exc
     finally:
+        if chk is not None:
+            chk.close()
         if dst is not None:
             dst.close()
         if src is not None:
@@ -510,6 +514,8 @@ def export_backup(
     sqlite_count = 0
     last_emit = 0.0
     checksums: dict[str, dict[str, Any]] = {}
+    snapshotted_dbs: set[str] = set()
+    snapshotted_inodes: set[tuple[int, int]] = set()
 
     def _report(*, force: bool = False) -> None:
         nonlocal last_emit
@@ -539,7 +545,22 @@ def export_backup(
             with tarfile.open(fileobj=raw_out, mode="w|", format=tarfile.PAX_FORMAT) as tar:
                 _add_json_member(tar, MANIFEST_MEMBER, manifest)
 
-                for rel, src_path, kind, _ in entries:
+                for rel, src_path, kind, est_size in entries:
+                    if kind == "file":
+                        sidecar_base = _sqlite_sidecar_base(rel)
+                        if sidecar_base is not None:
+                            is_snapshotted = sidecar_base in snapshotted_dbs
+                            if not is_snapshotted:
+                                base_name = sidecar_base.rsplit("/", 1)[-1]
+                                try:
+                                    base_st = os.lstat(src_path.with_name(base_name))
+                                    is_snapshotted = (base_st.st_dev, base_st.st_ino) in snapshotted_inodes
+                                except OSError:
+                                    pass
+                            if is_snapshotted:
+                                total_files = max(completed_files, total_files - 1)
+                                total_bytes = max(completed_bytes, total_bytes - est_size)
+                                continue
                     member_name = DATA_PREFIX + rel
                     if kind == "symlink":
                         try:
@@ -569,9 +590,12 @@ def export_backup(
                             if rel in CRITICAL_REL_FILES:
                                 raise MigrationError(f"关键文件缺失，无法导出：{rel}")
                             total_files = max(completed_files, total_files - 1)
+                            total_bytes = max(completed_bytes, total_bytes - est_size)
                             continue
                         if _snapshot_sqlite(src_path, snap_file, rel):
                             sqlite_count += 1
+                            snapshotted_dbs.add(rel)
+                            snapshotted_inodes.add((st_orig.st_dev, st_orig.st_ino))
                             source_to_stream = snap_file
                             mode = stat.S_IMODE(st_orig.st_mode)
                             mtime = int(st_orig.st_mtime)
@@ -588,10 +612,12 @@ def export_backup(
                             if rel in CRITICAL_REL_FILES:
                                 raise MigrationError(f"关键文件缺失，无法导出：{rel}")
                             total_files = max(completed_files, total_files - 1)
+                            total_bytes = max(completed_bytes, total_bytes - est_size)
                             continue
                         try:
                             fst = os.fstat(fd)
                             file_size = fst.st_size
+                            total_bytes = max(completed_bytes + file_size, total_bytes + file_size - est_size)
                             file_mode = mode if mode is not None else stat.S_IMODE(fst.st_mode)
                             file_mtime = mtime if mtime is not None else int(fst.st_mtime)
                             info = tarfile.TarInfo(name=member_name)
