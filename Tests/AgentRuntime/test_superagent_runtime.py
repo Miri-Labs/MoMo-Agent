@@ -5991,6 +5991,29 @@ class ActionDisclosurePromptContractTests(unittest.TestCase):
         self.assertIn("行动知会硬规则（通用，不限工具类型）", replies_ov)
         self.assertIn("绝对静默结案，不调用 `orchestrator_reply`", replies_ov)
 
+    def test_prompt_config_enforces_two_channel_concise_chat_and_md_attachment_contract(self) -> None:
+        from superagent_runtime import MOMO_PROMPT_CONFIG
+        from backends.agy.segmented_reply import SEGMENTED_REPLY_PROMPT_HINT
+
+        comm = MOMO_PROMPT_CONFIG["communication"]
+        delivery = MOMO_PROMPT_CONFIG["delivery"]
+        worker_ov = MOMO_PROMPT_CONFIG["overrides"]["runtime/worker"]["text"]
+
+        # Contradictory clauses that caused wall-of-text replies are removed.
+        self.assertNotIn("拒绝无意义 Markdown 附件", delivery)
+        self.assertNotIn("长方案/正式报告/代码说明除外", comm)
+        self.assertNotIn("长方案、正式报告或代码说明仍保持工整清晰", SEGMENTED_REPLY_PROMPT_HINT)
+
+        # Unified two-channel split: short IM decision bubble + .md attachment for dense/batch details.
+        self.assertIn("聊天与附件的分流契约", comm)
+        self.assertIn("≥3 项批量操作明细", comm)
+        self.assertIn("<examples>", delivery)
+        self.assertIn("简单问答 · 无附件", delivery)
+        self.assertIn("1–2 项已办操作 · 无附件", delivery)
+        self.assertIn("复杂排障或批量明细 · 短摘要 + md 附件", delivery)
+        self.assertIn("默认 `.md` 附件", worker_ov)
+        self.assertIn("写入 `.md` 附件中保持工整排版", SEGMENTED_REPLY_PROMPT_HINT)
+
 
 class BenchmarkContributeSkillContractTests(unittest.TestCase):
     def test_prompt_config_registers_benchmark_contribute_skill_with_privacy_gate_and_confirmation(self) -> None:
