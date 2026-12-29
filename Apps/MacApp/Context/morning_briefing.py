@@ -163,10 +163,28 @@ def _local_tz(name: str | None) -> _dt.tzinfo:
 
 
 def compute_health_rhythm_digest(store: ContextStore, now: float) -> dict | None:
-    """Summarize sleep stages, 7-day HRV/RHR baselines vs latest, workouts, and activity rings."""
-    rows = store.db.execute("SELECT payload FROM health_snapshots ORDER BY device_id LIMIT 4").fetchall()
-    if not rows:
+    """Summarize sleep stages, 7-day HRV/RHR baselines vs latest, workouts, and activity rings from StreamStore."""
+    from stream_store import CLOUD_EGRESS_ALLOWED
+
+    ss = store.stream_store()
+    meta_map = ss.load_meta_dict("snapshot_meta:health")
+    enabled_devices = {
+        dev_id: doc
+        for dev_id, doc in meta_map.items()
+        if doc.get("state") == "enabled"
+    }
+    if not enabled_devices:
         return None
+
+    h_win = ss.query_window(
+        float(now) - 10 * 86400,
+        float(now) + 86400,
+        modalities=["health"],
+        egress_allowed=CLOUD_EGRESS_ALLOWED,
+        limit=200,
+        order="desc",
+    )
+    h_events = [e for e in h_win["events"] if e.device_id in enabled_devices]
 
     sleep_items: list[dict] = []
     workout_items: list[dict] = []
@@ -176,69 +194,65 @@ def compute_health_rhythm_digest(store: ContextStore, now: float) -> dict | None
     latest_vitals: dict[str, dict] = {}
     daily_steps: list[dict] = []
 
-    for row in rows:
-        try:
-            doc = json.loads(row["payload"])
-        except Exception:
-            continue
-        if doc.get("state") != "enabled":
-            continue
-        tz = _local_tz(doc.get("timezone"))
-
-        for s in sorted(doc.get("sleep_sessions") or [], key=lambda x: float(x["end"]), reverse=True):
-            end_ts = float(s["end"])
-            if end_ts <= now + 60 and (now - end_ts) <= 72 * 3600 and len(sleep_items) < 3:
-                sleep_items.append({
-                    "start_local": _dt.datetime.fromtimestamp(float(s["start"]), tz).strftime("%Y-%m-%d %H:%M"),
-                    "end_local": _dt.datetime.fromtimestamp(end_ts, tz).strftime("%Y-%m-%d %H:%M"),
-                    "hours_ago": round(max(0.0, now - end_ts) / 3600.0, 1),
-                    "asleep_hours": round(float(s["asleep_seconds"]) / 3600.0, 2),
-                    "in_bed_hours": round(float(s["in_bed_seconds"]) / 3600.0, 2),
-                    "deep_hours": round(float(s["deep_seconds"]) / 3600.0, 2),
-                    "core_hours": round(float(s["core_seconds"]) / 3600.0, 2),
-                    "rem_hours": round(float(s["rem_seconds"]) / 3600.0, 2),
-                    "awake_hours": round(float(s["awake_seconds"]) / 3600.0, 2),
-                    "source_name": s["source_name"],
-                })
-
-        for w in sorted(doc.get("workouts") or [], key=lambda x: float(x["end"]), reverse=True):
-            end_ts = float(w["end"])
-            if end_ts <= now + 60 and (now - end_ts) <= 72 * 3600 and len(workout_items) < 6:
-                workout_items.append({
-                    "activity_type": w["activity_type"],
-                    "start_local": _dt.datetime.fromtimestamp(float(w["start"]), tz).strftime("%Y-%m-%d %H:%M"),
-                    "duration_minutes": round(float(w["duration_seconds"]) / 60.0, 1),
-                    "active_energy_kcal": round(float(w["active_energy_kcal"]), 1) if w.get("active_energy_kcal") is not None else None,
-                    "distance_meters": round(float(w["distance_meters"]), 1) if w.get("distance_meters") is not None else None,
-                })
-
-        for ring in sorted(doc.get("activity_summaries") or [], key=lambda x: str(x["date"]), reverse=True)[:3]:
-            ring_items.append({
-                "date": ring["date"],
-                "move_kcal": f"{int(round(ring['active_energy_kcal']))}/{int(round(ring['active_energy_goal_kcal']))}",
-                "exercise_min": f"{int(round(ring['exercise_minutes']))}/{int(round(ring['exercise_goal_minutes']))}",
-                "stand_hours": f"{int(round(ring['stand_hours']))}/{int(round(ring['stand_goal_hours']))}",
+    for ev in sorted(h_events, key=lambda e: e.end_at, reverse=True):
+        f = ev.facets
+        subkind = str(f.get("subkind") or "")
+        tz = _local_tz(str(f.get("timezone") or enabled_devices[ev.device_id].get("timezone") or ""))
+        if subkind == "sleep" and ev.end_at <= now + 60 and (now - ev.end_at) <= 72 * 3600 and len(sleep_items) < 3:
+            sleep_items.append({
+                "start_local": _dt.datetime.fromtimestamp(ev.start_at, tz).strftime("%Y-%m-%d %H:%M"),
+                "end_local": _dt.datetime.fromtimestamp(ev.end_at, tz).strftime("%Y-%m-%d %H:%M"),
+                "hours_ago": round(max(0.0, now - ev.end_at) / 3600.0, 1),
+                "asleep_hours": float(f.get("asleep_hours") or 0.0),
+                "in_bed_hours": float(f.get("in_bed_hours") or 0.0),
+                "deep_hours": float(f.get("deep_hours") or 0.0),
+                "core_hours": float(f.get("core_hours") or 0.0),
+                "rem_hours": float(f.get("rem_hours") or 0.0),
+                "awake_hours": float(f.get("awake_hours") or 0.0),
+                "source_name": str(f.get("source_name") or ""),
             })
+        elif subkind == "workout" and ev.end_at <= now + 60 and (now - ev.end_at) <= 72 * 3600 and len(workout_items) < 6:
+            workout_items.append({
+                "activity_type": str(f.get("activity_type") or ""),
+                "start_local": _dt.datetime.fromtimestamp(ev.start_at, tz).strftime("%Y-%m-%d %H:%M"),
+                "duration_minutes": float(f.get("duration_minutes") or 0.0),
+                "active_energy_kcal": round(float(f["active_energy_kcal"]), 1) if f.get("active_energy_kcal") is not None else None,
+                "distance_meters": round(float(f["distance_meters"]), 1) if f.get("distance_meters") is not None else None,
+            })
+        elif subkind == "daily_summary":
+            day_str = str(f.get("date") or "")
+            ring = f.get("activity_summary")
+            if isinstance(ring, dict) and len(ring_items) < 3:
+                ring_items.append({
+                    "date": ring["date"],
+                    "move_kcal": f"{int(round(ring['active_energy_kcal']))}/{int(round(ring['active_energy_goal_kcal']))}",
+                    "exercise_min": f"{int(round(ring['exercise_minutes']))}/{int(round(ring['exercise_goal_minutes']))}",
+                    "stand_hours": f"{int(round(ring['stand_hours']))}/{int(round(ring['stand_goal_hours']))}",
+                })
+            if isinstance(f.get("steps"), dict) and day_str:
+                daily_steps.append({"date": day_str, "steps": int(round(float(f["steps"]["value"])))})
+            if isinstance(f.get("hrv_sdnn"), dict):
+                hrv_samples.append((float(f["hrv_sdnn"]["end"]), float(f["hrv_sdnn"]["value"]), ""))
+            if isinstance(f.get("resting_heart_rate"), dict):
+                rhr_samples.append((float(f["resting_heart_rate"]["end"]), float(f["resting_heart_rate"]["value"]), ""))
 
-        for obs in sorted(doc.get("observations") or [], key=lambda x: (float(x["end"]), float(x["start"]))):
-            metric = obs.get("metric")
-            val = float(obs["value"])
+    for doc in enabled_devices.values():
+        tz = _local_tz(doc.get("timezone"))
+        for metric, obs in (doc.get("latest_vitals") or {}).items():
+            if not isinstance(obs, dict) or metric in ("steps", "active_energy", "distance_walking_running", "flights_climbed"):
+                continue
             end_ts = float(obs["end"])
-            start_ts = float(obs["start"])
-            if metric == "hrv_sdnn":
-                hrv_samples.append((end_ts, val, str(obs.get("source_bundle") or "")))
-            elif metric == "resting_heart_rate":
-                rhr_samples.append((end_ts, val, str(obs.get("source_bundle") or "")))
-            elif metric == "steps":
-                day_label = _dt.datetime.fromtimestamp(start_ts, tz).strftime("%Y-%m-%d")
-                daily_steps.append({"date": day_label, "steps": int(round(val))})
-            if metric not in ("steps", "active_energy", "distance_walking_running", "flights_climbed"):
-                if (now - end_ts) <= 72 * 3600:
-                    latest_vitals[metric] = {
-                        "value": round(val, 2),
-                        "unit": obs["unit"],
-                        "at_local": _dt.datetime.fromtimestamp(end_ts, tz).strftime("%m-%d %H:%M"),
-                    }
+            val = float(obs["value"])
+            if metric == "hrv_sdnn" and not hrv_samples:
+                hrv_samples.append((end_ts, val, ""))
+            elif metric == "resting_heart_rate" and not rhr_samples:
+                rhr_samples.append((end_ts, val, ""))
+            if (now - end_ts) <= 72 * 3600:
+                latest_vitals[metric] = {
+                    "value": round(val, 2),
+                    "unit": obs["unit"],
+                    "at_local": _dt.datetime.fromtimestamp(end_ts, tz).strftime("%m-%d %H:%M"),
+                }
 
     baselines: dict[str, dict] = {}
     if hrv_samples:
@@ -382,16 +396,10 @@ def should_regenerate_morning_briefing(
     # regenerate at morning delivery time when physiological/recording/schedule evidence exists.
     if mtime_dt < today_gate and now_dt >= today_gate:
         try:
-            with closing(ContextStore(Path(data) / "context")) as store:
-                has_rich = store.db.execute(
-                    """SELECT 1 FROM health_snapshots WHERE json_extract(payload, '$.state')='enabled'
-                       UNION ALL
-                       SELECT 1 FROM sources WHERE deleted=0
-                       UNION ALL
-                       SELECT 1 FROM phone_source_snapshots WHERE json_extract(payload, '$.state') IN ('enabled', 'foreground_only')
-                       LIMIT 1"""
-                ).fetchone()
-                return has_rich is not None
+            from stream_store import CLOUD_EGRESS_ALLOWED, StreamStore
+            with StreamStore(Path(data)) as ss:
+                counts = ss.count_by_modality(egress_allowed=CLOUD_EGRESS_ALLOWED)
+                return bool(counts)
         except Exception:
             return False
     return False

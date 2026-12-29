@@ -165,7 +165,7 @@ def prompt(batch):
             + "\n【录音批次补充】\n"
             "- 写入前先 `notebook(action='list')` / `read` 核对已有笔记。同场多人的未确认发言记为“会上讨论/某参会者”，不硬套给在场具名人；若后文互动或新声纹暴露前序归属有误，直接重写订正并删去旧误判，不留撤回流水账。\n"
             "- 善用 `acoustic_tags` 跳过纯外放音乐或短视频噪音；不为单次零散小词新建碎片 `topics/*.md`。\n"
-            "- `source_revision` 与 `remaining_parts` 仅用于分页补读（`read_recording`），禁止写入任何笔记正文。\n"
+            "- `source_revision` 与 `remaining_parts` 仅用于分页补读（`read_stream_event`），禁止写入任何笔记正文。\n"
             + RECEIPT + "\n"
             + "source_id=" + batch["source_id"] + " source_revision=" + batch["source_revision"]
             + "\nTRANSCRIPT_BATCH_JSON=" + canonical(batch))

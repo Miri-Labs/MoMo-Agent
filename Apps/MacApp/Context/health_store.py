@@ -253,6 +253,9 @@ def sync_health(store, payload):
                             'UPDATE timeline_day_contexts SET payload=?, updated_at=? WHERE day_key=?',
                             (scrubbed, doc['updated_at'], row['day_key']),
                         )
+    if hasattr(store, 'stream_store'):
+        from streams.health import publish_health_snapshot
+        publish_health_snapshot(store.stream_store(), normalized)
     return dict(device_id=device, revision=revision)
 
 

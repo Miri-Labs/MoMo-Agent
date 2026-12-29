@@ -1,7 +1,7 @@
 """Pure derived Threads & People Memory Graph + Active-Focus context engine.
 
 Strictly read-only over Markdown memory notebooks (`memories/**/*.md`) and existing
-behavioral evidence in `context.sqlite` (`voice_profiles`, `sources`, `connector_items`).
+behavioral evidence in `context.sqlite` (`voice_profiles`, `sources`) and `streams.sqlite` (`im`, `calendar`, `reminder`).
 Never writes inferred facts into SQLite — materializes rebuildable derived snapshots under
 `runtime/memory-graph-cache.json` keyed by content-addressed watermarks. Zero LLM tokens used.
 """
@@ -717,88 +717,66 @@ def _extract_live_signals(
         "chats": [],
     }
 
-    # 2. Upcoming 48h Calendar Events & Open Reminders (context.sqlite -> phone_source_snapshots)
-    # Wire contract matches `phone_sources.py` FIELDS (`id, title, source_name, start, end, all_day`)
-    # and `situational_context.py` (reminder due timestamp lives in `start`).
-    if con is not None and "phone_source_snapshots" in tables:
+    # 2. Upcoming 48h Calendar Events & Open Reminders (from StreamStore)
+    streams_db = data_dir / "context" / "streams.sqlite"
+    if streams_db.is_file():
         try:
-            rows = con.execute(
-                """
-                SELECT kind, payload
-                FROM phone_source_snapshots
-                WHERE kind IN ('calendar', 'reminders')
-                ORDER BY synced_at DESC
-                """
-            ).fetchall()
-            cal_seen = False
-            rem_seen = False
+            from stream_store import CLOUD_EGRESS_ALLOWED, StreamStore
             horizon_48h = now_ts + 48 * 3600.0
             horizon_rem = now_ts + 72 * 3600.0
-            for row in rows:
-                kind = str(row["kind"] or "")
-                try:
-                    doc = json.loads(row["payload"] or "{}")
-                except (json.JSONDecodeError, TypeError, ValueError) as exc:
-                    log.warning("memory_graph: malformed phone_source_snapshots(%s): %s", kind, exc)
+            with StreamStore(data_dir) as ss:
+                cal_win = ss.query_window(
+                    now_ts - 3600.0,
+                    horizon_48h,
+                    modalities=["calendar"],
+                    egress_allowed=CLOUD_EGRESS_ALLOWED,
+                    limit=60,
+                    order="asc",
+                )
+                rem_win = ss.query_window(
+                    0.0,
+                    now_ts + 365 * 86400.0,
+                    modalities=["reminder"],
+                    egress_allowed=CLOUD_EGRESS_ALLOWED,
+                    limit=60,
+                    order="asc",
+                )
+            cal_matches: list[tuple[float, dict[str, Any]]] = []
+            for ev in cal_win["events"]:
+                title = str(ev.title or "").strip()
+                if not title:
                     continue
-                if doc.get("state") != "enabled":
-                    continue
-                tz_name = str(doc.get("timezone") or "").strip()
+                f = ev.facets
                 tz: dt.tzinfo | None = None
+                tz_name = str(f.get("timezone") or "").strip()
                 if tz_name:
                     try:
                         tz = ZoneInfo(tz_name)
                     except ZoneInfoNotFoundError:
                         tz = None
-                records = doc.get("records") or []
-                if kind == "calendar" and not cal_seen:
-                    cal_seen = True
-                    cal_matches: list[tuple[float, dict[str, Any]]] = []
-                    for ev in records:
-                        try:
-                            s_ts = float(ev["start"])
-                            e_ts = float(ev.get("end", s_ts))
-                        except (KeyError, TypeError, ValueError):
-                            continue
-                        if e_ts >= now_ts - 3600.0 and s_ts <= horizon_48h:
-                            title = str(ev.get("title") or "").strip()
-                            if title:
-                                dt_start = dt.datetime.fromtimestamp(s_ts, tz=tz)
-                                start_lbl = (
-                                    dt_start.strftime("%m/%d 全天")
-                                    if ev.get("all_day")
-                                    else dt_start.strftime("%m/%d %H:%M")
-                                )
-                                cal_matches.append((
-                                    s_ts,
-                                    {
-                                        "title": title,
-                                        "text": title,
-                                        "start_label": start_lbl,
-                                    },
-                                ))
-                    cal_matches.sort(key=lambda x: x[0])
-                    out["events"] = [item for _, item in cal_matches[:20]]
-                elif kind == "reminders" and not rem_seen:
-                    rem_seen = True
-                    rem_candidates: list[tuple[int, float, str, dict[str, Any]]] = []
-                    for rem in records:
-                        raw_start = rem.get("start")
-                        due_ts: float | None = None
-                        if isinstance(raw_start, (int, float)):
-                            due_ts = float(raw_start)
-                            if due_ts > horizon_rem:
-                                continue
-                        title = str(rem.get("title") or "").strip()
-                        if not title:
-                            continue
-                        bucket = 0 if due_ts is not None else 1
-                        sort_ts = due_ts if due_ts is not None else float("inf")
-                        rem_candidates.append((bucket, sort_ts, str(rem.get("id") or ""), {"title": title, "text": title}))
-                    rem_candidates.sort(key=lambda x: (x[0], x[1], x[2]))
-                    out["reminders"] = [item for _, _, _, item in rem_candidates[:25]]
+                dt_start = dt.datetime.fromtimestamp(ev.start_at, tz=tz)
+                start_lbl = dt_start.strftime("%m/%d 全天") if f.get("all_day") else dt_start.strftime("%m/%d %H:%M")
+                cal_matches.append((ev.start_at, {"title": title, "text": title, "start_label": start_lbl}))
+            cal_matches.sort(key=lambda x: x[0])
+            out["events"] = [item for _, item in cal_matches[:20]]
+
+            rem_candidates: list[tuple[int, float, str, dict[str, Any]]] = []
+            for ev in rem_win["events"]:
+                f = ev.facets
+                has_due = bool(f.get("has_due"))
+                due_ts = ev.start_at if has_due else None
+                if due_ts is not None and due_ts > horizon_rem:
+                    continue
+                title = str(ev.title or "").strip()
+                if not title:
+                    continue
+                bucket = 0 if due_ts is not None else 1
+                sort_ts = due_ts if due_ts is not None else float("inf")
+                rem_candidates.append((bucket, sort_ts, ev.id, {"title": title, "text": title}))
+            rem_candidates.sort(key=lambda x: (x[0], x[1], x[2]))
+            out["reminders"] = [item for _, _, _, item in rem_candidates[:25]]
         except (sqlite3.Error, ValueError, TypeError) as exc:
-            log.warning("memory_graph: failed reading phone_source_snapshots: %s", exc)
+            log.warning("memory_graph: failed reading calendar/reminder streams: %s", exc)
 
     # 3. Recent 24h User Chat Messages (runtime/conversation.sqlite)
     # Bounded PK reverse scan (`ORDER BY seq DESC LIMIT 200`) avoids full-table scans on large conversation histories.
@@ -873,15 +851,13 @@ def _extract_behavioral_signals(
                     "memory_file": row["memory_file"],
                 })
 
-    if "connector_items" in tables:
-        for row in con.execute(
-            "SELECT DISTINCT sender FROM connector_items WHERE sender LIKE '我（%' OR sender LIKE '我(%' LIMIT 8"
-        ):
-            s = str(row["sender"] or "").strip()
-            out["owner_keys"].add(s.lower())
-            m = re.search(r"[（(]([^）)]+)[）)]", s)
-            if m:
-                out["owner_keys"].add(m.group(1).strip().lower())
+    streams_db = data_dir / "context" / "streams.sqlite"
+    if streams_db.is_file():
+        from stream_store import StreamStore
+        from streams.connectors import extract_stream_owner_keys
+
+        with StreamStore(data_dir / "context") as sstore:
+            out["owner_keys"].update(extract_stream_owner_keys(sstore))
 
     def is_owner_or_generic(name: str) -> bool:
         c = str(name or "").strip()
@@ -986,47 +962,38 @@ def _extract_behavioral_signals(
             pruned = {k: v for k, v in rec_cache.items() if k in live_source_ids}
             _atomic_write_json(rec_cache_path, {"version": 1, "sources": pruned})
 
-    # 2. Feishu DMs & focused groups (<=15 participants) via SQL json_extract
-    if "connector_items" in tables:
+    # 2. Feishu DMs & focused groups (<=15 participants) via unified StreamStore
+    if streams_db.is_file():
+        from stream_store import StreamStore
+        from streams.connectors import iter_connector_stream_messages
+
         threads: dict[str, dict[str, Any]] = {}
-        for row in con.execute(
-            """
-            SELECT thread_id, title, sender, channel, occurred_at,
-                   json_extract(metadata, '$.policy_action') AS policy_action,
-                   json_extract(metadata, '$.sender_id') AS sender_id,
-                   json_extract(metadata, '$.msg_type') AS msg_type,
-                   json_extract(metadata, '$.is_self') AS is_self,
-                   json_extract(metadata, '$.chat_type') AS chat_type
-            FROM connector_items
-            WHERE connector='feishu'
-              AND item_type IN ('feishu_message', 'message')
-              AND occurred_at >= ? AND occurred_at <= ?
-            ORDER BY occurred_at DESC
-            LIMIT 8000
-            """,
-            (cutoff_30, now_ts + 300.0),
-        ):
-            if str(row["policy_action"] or "").lower() in ("drop", "archive_only"):
-                continue
-            sid = str(row["sender_id"] or row["sender"] or "").strip().lower()
-            if sid.startswith("cli_") or str(row["msg_type"] or "").lower() in ("interactive", "system"):
-                continue
-            tid = str(row["thread_id"] or "")
+        with StreamStore(data_dir / "context") as sstore:
+            im_msgs = iter_connector_stream_messages(
+                sstore,
+                since=cutoff_30,
+                until=now_ts + 300.0,
+                modalities=("im",),
+                connectors=("feishu",),
+                limit=4000,
+            )
+        for msg in im_msgs:
+            tid = str(msg["thread_id"] or "")
             if not tid:
                 continue
-            ts = float(row["occurred_at"])
+            ts = float(msg["occurred_at"])
             day_s = time.strftime("%Y-%m-%d", time.localtime(ts))
-            sender = str(row["sender"] or "").strip()
+            sender = str(msg["sender"] or "").strip()
             is_self = (
-                bool(row["is_self"])
+                bool(msg["is_self"])
                 or (not sender)
                 or (sender.lower() in out["owner_keys"])
                 or sender.startswith(("我（", "我("))
             )
             tb = threads.setdefault(tid, {
-                "channel": str(row["channel"] or ""),
-                "title": str(row["title"] or ""),
-                "chat_type": str(row["chat_type"] or "").lower(),
+                "channel": str(msg["channel"] or ""),
+                "title": str(msg["title"] or ""),
+                "chat_type": str(msg["chat_type"] or "").lower(),
                 "my_7d": 0, "my_30d": 0,
                 "others": {},
                 "days_7d": set(), "days_30d": set(),

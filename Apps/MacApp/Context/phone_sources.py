@@ -103,6 +103,9 @@ def sync_phone_source(store, payload):
                 previous = _review_content(json.loads(saved['payload'])) if saved else None
                 if previous != _review_content(value):
                     store.advance()
+    if hasattr(store, 'stream_store'):
+        from streams.phone import publish_phone_snapshot
+        publish_phone_snapshot(store.stream_store(), value)
     return dict(device_id=device, kind=kind, revision=revision)
 
 

@@ -3805,27 +3805,23 @@ def latest_context_activity_ts(
     base = Path(data_dir)
     latest = 0.0
 
-    # 1. ContextStore recordings & connector items
-    ctx_db = base / "context/context.sqlite"
-    if ctx_db.is_file():
-        with contextlib.suppress(Exception):
-            with closing(sqlite3.connect(str(ctx_db), timeout=3.0)) as conn:
-                tables = {
-                    str(r[0])
-                    for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
-                }
-                if "sources" in tables:
-                    row = conn.execute(
-                        "SELECT MAX(updated) FROM sources WHERE deleted=0 AND length(trim(text)) >= 40"
-                    ).fetchone()
-                    if row and row[0]:
-                        latest = max(latest, float(row[0]))
-                if "connector_items" in tables:
-                    row = conn.execute(
-                        "SELECT MAX(CASE WHEN updated_at > occurred_at THEN updated_at ELSE occurred_at END) FROM connector_items"
-                    ).fetchone()
-                    if row and row[0]:
-                        latest = max(latest, float(row[0]))
+    # 1. Unified StreamStore activity (recordings, screen, Feishu, email, docs)
+    with contextlib.suppress(Exception):
+        from stream_store import CLOUD_EGRESS_ALLOWED, StreamStore
+        streams_path = base / "context" / "streams.sqlite"
+        if streams_path.is_file():
+            with StreamStore(base) as ss:
+                win = ss.query_window(
+                    0.0,
+                    time.time() + 300.0,
+                    modalities=["audio", "screen", "im", "email", "doc"],
+                    egress_allowed=CLOUD_EGRESS_ALLOWED,
+                    limit=40,
+                    order="desc",
+                )
+                for ev in win["events"]:
+                    if len(ev.text.strip()) >= 40:
+                        latest = max(latest, ev.updated_at, ev.end_at)
 
     # 2. Vault journal & project notes (never BRIEFING.md itself!)
     vault_dirs = [base / "memories"]

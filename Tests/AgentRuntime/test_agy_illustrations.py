@@ -199,17 +199,17 @@ def handle_prompt(rid, params):
         # Confirm non-allowlisted tools are denied by McpOnlyPolicy!
         shell_ok = request_permission(sid, {"name": "run_command", "kind": "execute", "args": {"CommandLine": "cat /etc/passwd"}})
         write_ok = request_permission(sid, {"name": "call_mcp_tool", "kind": "execute", "rawInput": {"ServerName": "momo", "ToolName": "momo_write_notebook", "Arguments": {}}})
-        search_ok = request_permission(sid, {"name": "call_mcp_tool", "kind": "execute", "rawInput": {"ServerName": "momo", "ToolName": "momo_search_memory", "Arguments": {"query": "皮皮"}}})
+        search_ok = request_permission(sid, {"name": "call_mcp_tool", "kind": "execute", "rawInput": {"ServerName": "momo", "ToolName": "momo_search_streams", "Arguments": {"query": "皮皮"}}})
         species = "未知"
         if search_ok:
-            sres = mcp_call(sess, "momo_search_memory", {"query": "皮皮"})
+            sres = mcp_call(sess, "momo_search_streams", {"query": "皮皮"})
             s_payload = json.loads(sres["result"]["content"][0]["text"])
             hits = s_payload.get("matches") or s_payload.get("hits") or s_payload.get("results") or []
             if hits:
                 hit = hits[0]
-                read_ok = request_permission(sid, {"name": "call_mcp_tool", "kind": "execute", "rawInput": {"ServerName": "momo", "ToolName": "momo_read_memory_evidence", "Arguments": {"id": hit["id"], "revision": hit["revision"]}}})
+                read_ok = request_permission(sid, {"name": "call_mcp_tool", "kind": "execute", "rawInput": {"ServerName": "momo", "ToolName": "momo_read_stream_event", "Arguments": {"id": hit["id"], "revision": hit["revision"]}}})
                 if read_ok:
-                    rres = mcp_call(sess, "momo_read_memory_evidence", {"id": hit["id"], "revision": hit["revision"]})
+                    rres = mcp_call(sess, "momo_read_stream_event", {"id": hit["id"], "revision": hit["revision"]})
                     r_text = rres["result"]["content"][0]["text"]
                     if "英短蓝猫" in r_text:
                         species = "英短蓝猫"
@@ -222,7 +222,7 @@ def handle_prompt(rid, params):
     elif "SCENE_BUDGET_CAP" in text:
         errors = 0
         for idx in range(5):
-            r = mcp_call(sess, "momo_search_memory", {"query": f"query-{idx}"})
+            r = mcp_call(sess, "momo_search_streams", {"query": f"query-{idx}"})
             payload = json.loads(r["result"]["content"][0]["text"])
             if payload.get("error"):
                 errors += 1
@@ -231,7 +231,7 @@ def handle_prompt(rid, params):
         reply = "SKIP"
     elif "SCENE_NO_TOOLS_CASE" in text:
         shell_ok = request_permission(sid, {"name": "run_command", "kind": "execute", "args": {"CommandLine": "ls"}})
-        mcp_ok = request_permission(sid, {"name": "call_mcp_tool", "kind": "execute", "rawInput": {"ServerName": "momo", "ToolName": "momo_search_memory", "Arguments": {"query": "x"}}})
+        mcp_ok = request_permission(sid, {"name": "call_mcp_tool", "kind": "execute", "rawInput": {"ServerName": "momo", "ToolName": "momo_search_streams", "Arguments": {"query": "x"}}})
         reply = f"SUMMARY: 禁用工具模式测试（shell={shell_ok},mcp={mcp_ok}）。\nBRIEF: 室内书桌旁，MoMo 整理笔记与陶瓷茶杯，严格不调用任何工具。"
     elif "SCENE_CONCURRENCY_SLOW" in text:
         time.sleep(0.35)

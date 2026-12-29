@@ -348,7 +348,7 @@ class AgyGateway(SuperAgentGateway):
             top_notes = sorted(vault_entries[:40], key=lambda e: str(e.get("path") or ""))
             index_lines = [f"- `{e['path']}` — {str(e.get('title') or '').strip() or e['path']}" for e in top_notes]
             index_section = (
-                "## Markdown 记忆库活跃索引（最近更新最多 40 条，完整内容通过 `momo_search_memory` / `momo_read_notebook` 读取）\n"
+                "## Markdown 记忆库活跃索引（最近更新最多 40 条，完整内容通过 `momo_search_streams` / `momo_read_notebook` 读取）\n"
                 + "\n".join(index_lines)
             )
             index_fp = f"index:{len(top_notes)}:" + ";".join(f"{e['path']}:{e.get('updated_at', 0)}" for e in top_notes)

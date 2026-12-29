@@ -84,11 +84,11 @@ class HolisticLifeContextTests(unittest.TestCase):
         self.assertIn("[[people/", memory_review.POLICY)
         self.assertIn("direct_dms", memory_review.DREAM_INSTRUCTION)
         self.assertIn("co_occurring_peers", memory_review.DREAM_INSTRUCTION)
-        self.assertIn("search_memory", memory_review.DREAM_INSTRUCTION)
+        self.assertIn("search_streams", memory_review.DREAM_INSTRUCTION)
         self.assertIn("家庭与同住成员", memory_review.DREAM_INSTRUCTION)
         self.assertIn("subagent", memory_review.DREAM_INSTRUCTION)
         self.assertIn("list_people_roster", memory_review.DREAM_INSTRUCTION)
-        self.assertIn("list_connector_activity", memory_review.DREAM_INSTRUCTION)
+        self.assertIn("query_streams", memory_review.DREAM_INSTRUCTION)
 
     def test_directory_agnostic_recall_surfaces_custom_vault_folders_and_excludes_window_and_assistant_echo(self) -> None:
         mem = MoMoMemory(self.data)
@@ -265,7 +265,7 @@ class HolisticLifeContextTests(unittest.TestCase):
             "base_url": "http://127.0.0.1:9",
             "env": {"MOMO_LLM_API_KEY": "test-token"},
         }
-        # Verify agentic tool call (`search_memory`) + final brief extraction
+        # Verify agentic tool call (`search_streams`) + final brief extraction
         responses = [
             SimpleNamespace(
                 choices=[
@@ -276,7 +276,7 @@ class HolisticLifeContextTests(unittest.TestCase):
                                 SimpleNamespace(
                                     id="call_search_1",
                                     function=SimpleNamespace(
-                                        name="search_memory",
+                                        name="search_streams",
                                         arguments=json.dumps({"query": "皮皮 品种 猫"}, ensure_ascii=False),
                                     ),
                                 )
@@ -335,7 +335,7 @@ class HolisticLifeContextTests(unittest.TestCase):
 
         self.assertIn("猫咪“皮皮”", out)
         self.assertEqual(len(captured_prompts), 2)
-        # First prompt already injected `life_context` with USER.md & household/pipi.md, and second turn carried `search_memory` result
+        # First prompt already injected `life_context` with USER.md & household/pipi.md, and second turn carried `search_streams` result
         self.assertIn("life_context", captured_prompts[0])
         self.assertIn("household/pipi.md", captured_prompts[0])
         self.assertIn("竖尖猫耳", captured_prompts[1])

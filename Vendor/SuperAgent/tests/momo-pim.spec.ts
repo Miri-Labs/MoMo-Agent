@@ -27,9 +27,9 @@ afterEach(async () => {
   await rm(directory, { recursive: true, force: true })
 })
 
-it('registers all Today Todo, Reminders/Calendar/Notes, Recording & Dream Notebook tools only in a loopback MoMo host', () => {
+it('registers all Today Todo, Reminders/Calendar/Notes, Unified Stream & Dream Notebook tools only in a loopback MoMo host', () => {
   const names = momoPimTools(host, ticket.id).map(t => t.name)
-  expect(names).toHaveLength(43)
+  expect(names).toHaveLength(39)
   expect(names).toContain('list_today_todos')
   expect(names).toContain('create_today_todo')
   expect(names).toContain('update_today_todo')
@@ -37,12 +37,15 @@ it('registers all Today Todo, Reminders/Calendar/Notes, Recording & Dream Notebo
   expect(names).toContain('dismiss_today_todo')
   expect(names).toContain('renew_today_todo')
   expect(names).toContain('refresh_today_todos')
-  expect(names).toContain('list_connector_activity')
+  expect(names).toContain('query_streams')
+  expect(names).toContain('search_streams')
+  expect(names).toContain('read_stream_event')
   expect(names).toContain('list_people_roster')
-  expect(names).toContain('phone_context')
   expect(names).toContain('session_search')
-  expect(names).toContain('search_memory')
-  expect(names).toContain('read_memory_evidence')
+  expect(names).not.toContain('list_recordings')
+  expect(names).not.toContain('read_recording')
+  expect(names).not.toContain('phone_context')
+  expect(names).not.toContain('list_connector_activity')
   expect(names).toContain('create_reminder')
   expect(names).toContain('complete_reminder')
   expect(names).toContain('create_calendar_event')
@@ -53,9 +56,6 @@ it('registers all Today Todo, Reminders/Calendar/Notes, Recording & Dream Notebo
   expect(names).toContain('move_memory_notebook')
   expect(names).toContain('remove_memory_notebook')
   expect(names).toContain('update_core_memory')
-  expect(names).toContain('list_recordings')
-  expect(names).toContain('search_recordings')
-  expect(names).toContain('read_recording')
   expect(names).toContain('relabel_recording_speakers')
   expect(names).toContain('exclude_recording_speaker')
   vi.stubEnv('MOMO_COMPUTER_BRIDGE', '')
@@ -103,27 +103,38 @@ it('aborts cleanly and refuses stopped tickets before calling the bridge', async
   expect(fetch).not.toHaveBeenCalled()
 })
 
-it('bounds recall queries and forwards evidence revisions unchanged', async () => {
+it('bounds stream search queries and forwards stream event revisions and keyframe flags unchanged', async () => {
   const fetch = vi.fn().mockResolvedValue({ ok: true, json: async () => ({ ok: true, matches: [] }) })
   vi.stubGlobal('fetch', fetch)
   const tools = momoPimTools(host, ticket.id)
-  const search = tools.find(t => t.name === 'search_memory')!
-  for (const name of ['search_memory', 'search_recordings']) {
-    const schema = tools.find(t => t.name === name)!.schema
-    expect(schema.safeParse({ query: 'release', limit: 50 }).success).toBe(true)
-    expect(schema.safeParse({ query: 'release', limit: 51 }).success).toBe(false)
-  }
+  const search = tools.find(t => t.name === 'search_streams')!
+  expect(search.schema.safeParse({ query: 'release', limit: 50 }).success).toBe(true)
+  expect(search.schema.safeParse({ query: 'release', limit: 51 }).success).toBe(false)
   expect(search.schema.safeParse({ query: 'release', alternative_queries: ['a', 'b', 'c', 'd'] }).success).toBe(false)
-  const args = search.schema.parse({ query: '发布扛不住', alternative_queries: ['连接池 高并发'], kind: 'recording' })
+  const args = search.schema.parse({ query: '发布扛不住', alternative_queries: ['连接池 高并发'], modalities: ['audio', 'screen'] })
   await search.execute(args, new AbortController().signal)
-  expect(JSON.parse(fetch.mock.calls[0]![1].body).args).toEqual({ query: '发布扛不住', alternative_queries: ['连接池 高并发'], kind: 'recording', limit: 10 })
-  const read = tools.find(t => t.name === 'read_memory_evidence')!
-  expect(read.schema.safeParse({ id: 'chat:7' }).success).toBe(false)
-  await read.execute(read.schema.parse({ id: 'chat:7', revision: 'content-hash', offset: 1200 }), new AbortController().signal)
-  expect(JSON.parse(fetch.mock.calls[1]![1].body).args).toEqual({ id: 'chat:7', revision: 'content-hash', offset: 1200, limit: 12000 })
+  expect(JSON.parse(fetch.mock.calls[0]![1].body).args).toEqual({
+    query: '发布扛不住',
+    alternative_queries: ['连接池 高并发'],
+    modalities: ['audio', 'screen'],
+    limit: 12,
+  })
+  const read = tools.find(t => t.name === 'read_stream_event')!
+  expect(read.schema.safeParse({}).success).toBe(false)
+  await read.execute(
+    read.schema.parse({ id: 'screen:mac:1', revision: '2', offset: 1200, include_keyframes: true }),
+    new AbortController().signal,
+  )
+  expect(JSON.parse(fetch.mock.calls[1]![1].body).args).toEqual({
+    id: 'screen:mac:1',
+    revision: '2',
+    offset: 1200,
+    limit: 12000,
+    include_keyframes: true,
+  })
 })
 
-it('requires speaker evidence without a model-controlled consent flag and pages visits', async () => {
+it('requires speaker evidence without a model-controlled consent flag and pages stream windows', async () => {
   const fetch = vi.fn().mockResolvedValue({ ok: true, json: async () => ({ ok: true, state: 'pending', changed: false }) })
   vi.stubGlobal('fetch', fetch)
   const tools = momoPimTools(host, ticket.id)
@@ -135,9 +146,9 @@ it('requires speaker evidence without a model-controlled consent flag and pages 
   expect(JSON.parse(fetch.mock.calls[0]![1].body).args).toMatchObject({ importance: 'incidental', benefit: '' })
   expect(relabel.schema.safeParse({ ...args, importance: 'everyone' }).success).toBe(false)
   expect(relabel.schema.safeParse({ ...args, supporting_source_ids: Array(11).fill('source') }).success).toBe(false)
-  const read = tools.find(t => t.name === 'read_recording')!
-  await read.execute(read.schema.parse({ source_id: 'recording', offset: 1200, location_offset: 30 }), new AbortController().signal)
-  expect(JSON.parse(fetch.mock.calls[1]![1].body).args).toMatchObject({ offset: 1200, location_offset: 30 })
+  const query = tools.find(t => t.name === 'query_streams')!
+  await query.execute(query.schema.parse({ modalities: ['location', 'screen'], limit: 25, cursor: 'c1' }), new AbortController().signal)
+  expect(JSON.parse(fetch.mock.calls[1]![1].body).args).toMatchObject({ modalities: ['location', 'screen'], limit: 25, cursor: 'c1' })
 })
 
 it('scopes isolated memory sessions to read/write memory tools and subagents to read-only exploration', async () => {
@@ -147,13 +158,16 @@ it('scopes isolated memory sessions to read/write memory tools and subagents to 
   const subNames = momoMemorySessionTools('momo-review-1', true).map(t => t.name)
   expect(coordNames).toContain('write_memory_notebook')
   expect(coordNames).toContain('update_core_memory')
-  expect(coordNames).toContain('list_connector_activity')
+  expect(coordNames).toContain('query_streams')
+  expect(coordNames).toContain('search_streams')
+  expect(coordNames).toContain('read_stream_event')
   expect(coordNames).toContain('read_daily_evidence')
   expect(coordNames).not.toContain('create_reminder')
   expect(coordNames).not.toContain('create_calendar_event')
   expect(coordNames).not.toContain('create_today_todo')
-  expect(subNames).toContain('list_recordings')
-  expect(subNames).toContain('list_connector_activity')
+  expect(subNames).toContain('query_streams')
+  expect(subNames).toContain('search_streams')
+  expect(subNames).toContain('read_stream_event')
   expect(subNames).toContain('list_people_roster')
   expect(subNames).not.toContain('write_memory_notebook')
   expect(subNames).not.toContain('update_core_memory')

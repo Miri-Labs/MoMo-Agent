@@ -46,6 +46,16 @@ from connectors import (
 )
 from situational_context import read_situational_context
 import life_pulse
+from stream_migration import migrate_legacy_stores_to_streams
+from stream_store import ALL_EGRESS_POLICIES
+from stream_tools import query_streams as query_stream_events
+from streams.screen import (
+    ScreenStreamIngestor,
+    load_screen_config,
+    prune_screen_keyframes,
+    save_screen_config,
+)
+from episode_builder import build_episodes
 
 
 class ContextService:
@@ -55,6 +65,7 @@ class ContextService:
         self.connection = connection
         self.key = (self.data / "api-key").read_text().strip()
         self.memory = MoMoMemory(self.data)
+        self.screen_ingestor = ScreenStreamIngestor(self.data)
         self.stopped = threading.Event()
         self._connector_sync_lock = threading.Lock()
         self._pending_connectors: set[str] = set()
@@ -581,8 +592,84 @@ class ContextService:
                             target = str(body.get("connector") or "").strip()
                             clear_data = bool(body.get("clear_data", False))
                             result = disconnect_connector(service.data, store, target, clear_data=clear_data)
+                        elif url.path == "/v1/streams/screen/observations":
+                            if not isinstance(body, dict):
+                                raise ValueError("Observation payload must be a JSON object")
+                            result = service.screen_ingestor.ingest_observation(store.stream_store(), body)
+                        elif url.path == "/v1/streams/screen/config":
+                            if not isinstance(body, dict):
+                                raise ValueError("Config payload must be a JSON object")
+                            result = save_screen_config(service.data, body)
+                        elif url.path == "/v1/streams/screen/flush":
+                            if not isinstance(body, dict):
+                                raise ValueError("Flush payload must be a JSON object")
+                            force_flush = bool(body.get("force", True))
+                            result = {"flushed": service.screen_ingestor.flush_idle(store.stream_store(), force=force_flush)}
+                        elif url.path == "/v1/streams/screen/prune":
+                            if not isinstance(body, dict):
+                                raise ValueError("Prune payload must be a JSON object")
+                            ret_h = body.get("retention_hours")
+                            max_mb = body.get("max_mb")
+                            if ret_h is not None and (isinstance(ret_h, bool) or not isinstance(ret_h, (int, float)) or int(ret_h) < 0):
+                                raise ValueError("retention_hours must be a non-negative integer")
+                            if max_mb is not None and (isinstance(max_mb, bool) or not isinstance(max_mb, (int, float)) or int(max_mb) < 0):
+                                raise ValueError("max_mb must be a non-negative integer")
+                            result = prune_screen_keyframes(
+                                service.data,
+                                retention_hours=int(ret_h) if ret_h is not None else None,
+                                max_mb=int(max_mb) if max_mb is not None else None,
+                            )
                         else:
                             self.respond(404, {"error": {"code": "not_found", "message": "Unknown MoMo route"}}); return
+                    elif self.command == "PUT" and url.path == "/v1/streams/screen/config":
+                        size = int(self.headers.get("Content-Length", "0"))
+                        if not 0 < size <= 262_144:
+                            self.respond(413, {"error": {"code": "body_too_large", "message": "Config exceeds 256 KB"}})
+                            return
+                        body = json.loads(self.rfile.read(size))
+                        if not isinstance(body, dict):
+                            raise ValueError("Config payload must be a JSON object")
+                        result = save_screen_config(service.data, body)
+                    elif url.path == "/v1/streams/screen/config":
+                        result = load_screen_config(service.data)
+                    elif url.path == "/v1/streams/query":
+                        mods_raw = [
+                            part.strip()
+                            for param in (query.get("modality") or []) + (query.get("modalities") or [])
+                            for part in param.split(",")
+                            if part.strip()
+                        ]
+                        result = query_stream_events(
+                            service.data,
+                            start=query.get("start", [None])[0],
+                            end=query.get("end", [None])[0],
+                            modalities=mods_raw or None,
+                            limit=min(int(query.get("limit", ["40"])[0]), 100),
+                            cursor=query.get("cursor", [None])[0],
+                            egress_allowed=ALL_EGRESS_POLICIES,
+                        )
+                    elif url.path == "/v1/streams/episodes":
+                        now_ts = time.time()
+                        raw_s = query.get("start", [None])[0]
+                        raw_e = query.get("end", [None])[0]
+                        from context_store import parse_time_bound
+                        s_ts = parse_time_bound(raw_s, is_end=False) if raw_s else (now_ts - 86400.0)
+                        e_ts = parse_time_bound(raw_e, is_end=True) if raw_e else now_ts
+                        if s_ts is None or e_ts is None or e_ts < s_ts:
+                            raise ValueError("Invalid episode start/end bounds")
+                        mods_raw = [
+                            part.strip()
+                            for param in (query.get("modality") or []) + (query.get("modalities") or [])
+                            for part in param.split(",")
+                            if part.strip()
+                        ]
+                        result = build_episodes(
+                            service.data,
+                            start_at=s_ts,
+                            end_at=e_ts,
+                            modalities=mods_raw or None,
+                            egress_allowed=ALL_EGRESS_POLICIES,
+                        )
                     elif url.path == "/v1/connectors":
                         result = connectors_status(service.data, store)
                     elif url.path == "/v1/connectors/items":
@@ -732,6 +819,7 @@ class ContextService:
 
             do_GET = handle_request
             do_POST = handle_request
+            do_PUT = handle_request
             do_PATCH = handle_request
             do_DELETE = handle_request
 
@@ -753,10 +841,11 @@ class ContextService:
             store = ContextStore(self.directory)
             try:
                 AudioPipeline(store, data_dir=self.data).recover_interrupted()
+                migrate_legacy_stores_to_streams(self.data, context_store=store, stream_store=store.stream_store())
             finally:
                 store.close()
         except Exception as exc:
-            logging.warning("MoMo Mac audio startup recovery skipped: %s", exc)
+            logging.warning("MoMo Mac startup recovery/migration skipped: %s", exc)
         for thread in self.threads:
             thread.start()
 
@@ -1052,6 +1141,18 @@ class ContextService:
             store = ContextStore(self.directory)
             try:
                 now = time.time()
+                if time.monotonic() >= getattr(self, "next_screen_flush", 0):
+                    self.next_screen_flush = time.monotonic() + 60
+                    try:
+                        self.screen_ingestor.flush_idle(store.stream_store(), now=now)
+                    except Exception:
+                        pass
+                if time.monotonic() >= getattr(self, "next_screen_prune", 0):
+                    self.next_screen_prune = time.monotonic() + 600
+                    try:
+                        prune_screen_keyframes(self.data, now=now)
+                    except Exception:
+                        pass
                 if time.monotonic() >= getattr(self, "next_pulse_dispatch", 0):
                     self.next_pulse_dispatch = time.monotonic() + 30
                     self.maybe_emit_life_pulse(store, now=now)

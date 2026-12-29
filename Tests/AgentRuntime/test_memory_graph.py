@@ -105,42 +105,46 @@ def _seed_context_sqlite(data_dir: Path, now_ts: float) -> None:
     )
 
     # Feishu 1v1 DM with 林青 + focused group with 林青, 陆沉, 周明.
+    from stream_store import StreamStore
+    from streams.connectors import publish_connector_records
+
+    conn_records: list[dict] = []
     for i in range(12):
         ts_val = now_ts - 3600 * (i + 1)
-        con.execute(
-            "INSERT INTO connector_items VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-            (
-                f"dm-{i}",
-                "feishu",
-                "feishu_message",
-                "dm-alice",
-                "飞书私聊 · 林青",
-                "林青" if i % 2 == 0 else "我（测试）",
-                "飞书私聊 · 林青",
-                "推进星图评测",
-                ts_val,
-                ts_val,
-                json.dumps({"chat_type": "p2p", "is_self": i % 2 == 1}),
-            ),
+        conn_records.append(
+            {
+                "id": f"dm-{i}",
+                "connector": "feishu",
+                "item_type": "feishu_message",
+                "thread_id": "dm-alice",
+                "title": "飞书私聊 · 林青",
+                "sender": "林青" if i % 2 == 0 else "我（测试）",
+                "channel": "飞书私聊 · 林青",
+                "content": "推进星图评测",
+                "occurred_at": ts_val,
+                "updated_at": ts_val,
+                "metadata": json.dumps({"chat_type": "p2p", "is_self": i % 2 == 1}),
+            }
         )
     for i, sender in enumerate(["林青", "林青", "陆沉", "陆沉", "周明", "周明"]):
         ts_val = now_ts - 5000 - i * 100
-        con.execute(
-            "INSERT INTO connector_items VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-            (
-                f"grp-{i}",
-                "feishu",
-                "feishu_message",
-                "grp-core",
-                "飞书群聊 · 产研核心",
-                sender,
-                "飞书群聊 · 产研核心",
-                "对齐版本",
-                ts_val,
-                ts_val,
-                json.dumps({"chat_type": "group", "is_self": False}),
-            ),
+        conn_records.append(
+            {
+                "id": f"grp-{i}",
+                "connector": "feishu",
+                "item_type": "feishu_message",
+                "thread_id": "grp-core",
+                "title": "飞书群聊 · 产研核心",
+                "sender": sender,
+                "channel": "飞书群聊 · 产研核心",
+                "content": "对齐版本",
+                "occurred_at": ts_val,
+                "updated_at": ts_val,
+                "metadata": json.dumps({"chat_type": "group", "is_self": False}),
+            }
         )
+    with closing(StreamStore(db_path.parent)) as sstore:
+        publish_connector_records(sstore, conn_records)
     con.commit()
     con.close()
 
@@ -885,26 +889,29 @@ class MemoryGraphTests(unittest.TestCase):
         hier = edge_pairs[tuple(sorted(("travel/kyoto-autumn.md", "travel/kyoto-autumn/dining.md")))]
         self.assertEqual(hier["rel"], "细分脉络")
 
-        # Irrelevant SQLite churn (Feishu message mentioning unknown person) must NOT change content watermark!
-        db_path = self.data / "context" / "context.sqlite"
-        with closing(sqlite3.connect(db_path)) as con:
-            con.execute(
-                "INSERT INTO connector_items VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                (
-                    "dm-noise-1",
-                    "feishu",
-                    "feishu_message",
-                    "dm-stranger",
-                    "飞书私聊 · 陌生快递员",
-                    "陌生快递员",
-                    "飞书私聊 · 陌生快递员",
-                    "您的快递已放门口",
-                    self.now_ts - 60,
-                    self.now_ts - 60,
-                    json.dumps({"chat_type": "p2p", "is_self": False}),
-                ),
+        # Irrelevant stream churn (Feishu message mentioning unknown person) must NOT change content watermark!
+        from stream_store import StreamStore
+        from streams.connectors import publish_connector_records
+
+        with closing(StreamStore(self.data / "context")) as sstore:
+            publish_connector_records(
+                sstore,
+                [
+                    {
+                        "id": "dm-noise-1",
+                        "connector": "feishu",
+                        "item_type": "feishu_message",
+                        "thread_id": "dm-stranger",
+                        "title": "飞书私聊 · 陌生快递员",
+                        "sender": "陌生快递员",
+                        "channel": "飞书私聊 · 陌生快递员",
+                        "content": "您的快递已放门口",
+                        "occurred_at": self.now_ts - 60,
+                        "updated_at": self.now_ts - 60,
+                        "metadata": json.dumps({"chat_type": "p2p", "is_self": False}),
+                    }
+                ],
             )
-            con.commit()
 
         snap2, changed2 = memory_graph.refresh_memory_graph(self.data, now=self.now_ts)
         self.assertFalse(changed2)

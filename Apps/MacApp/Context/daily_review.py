@@ -52,53 +52,56 @@ def _build_recording_window_pointer(store, source_job, source_batches):
         "speakers": sorted(speakers.values(), key=lambda s: (0 if s["role"] != "unattributed" else 1, -s["spans"]))[:14],
         "guidance": (
             f"Large recording ({len(source_batches)} raw pages, {len(all_parts)} spans) in this window. "
-            "Use `read_recording(source_id, source_revision, offset, limit)`, `search_recordings`, or spawn a read-only `subagent` to inspect substantive segments."
+            "Use `query_streams(modalities=['audio'])`, `search_streams(modalities=['audio'])`, "
+            "`read_stream_event(id)`, or spawn a read-only `subagent` to inspect substantive segments."
         ),
     }
 
 
 def _health_and_activity_summary(store, now):
     from morning_briefing import compute_health_rhythm_digest
+    from stream_store import CLOUD_EGRESS_ALLOWED
+
     rhythm = compute_health_rhythm_digest(store, now)
-    rows = store.db.execute("SELECT payload FROM health_snapshots ORDER BY device_id LIMIT 4").fetchall()
+    ss = store.stream_store()
+    h_win = ss.query_window(
+        float(now) - 48 * 3600,
+        float(now) + 60,
+        modalities=["health"],
+        egress_allowed=CLOUD_EGRESS_ALLOWED,
+        limit=120,
+        order="desc",
+    )
     sleep_items = []
     workout_items = []
-    for row in rows:
-        try:
-            doc = json.loads(row["payload"])
-        except Exception:
-            continue
-        if doc.get("state") != "enabled":
-            continue
+    for ev in h_win["events"]:
+        f = ev.facets
+        subkind = str(f.get("subkind") or "")
         tz = _dt.timezone.utc
         try:
-            tz = ZoneInfo(doc.get("timezone") or "UTC")
+            tz = ZoneInfo(str(f.get("timezone") or "UTC"))
         except ZoneInfoNotFoundError:
             pass
-        for s in sorted(doc.get("sleep_sessions") or [], key=lambda x: float(x["end"]), reverse=True):
-            end_ts = float(s["end"])
-            if end_ts <= now + 60 and (now - end_ts) <= 48 * 3600 and len(sleep_items) < 4:
-                sleep_items.append({
-                    "start_local": _dt.datetime.fromtimestamp(float(s["start"]), tz).isoformat(timespec="minutes"),
-                    "end_local": _dt.datetime.fromtimestamp(end_ts, tz).isoformat(timespec="minutes"),
-                    "asleep_hours": round(float(s["asleep_seconds"]) / 3600.0, 2),
-                    "deep_hours": round(float(s["deep_seconds"]) / 3600.0, 2),
-                    "core_hours": round(float(s["core_seconds"]) / 3600.0, 2),
-                    "rem_hours": round(float(s["rem_seconds"]) / 3600.0, 2),
-                    "source_name": s["source_name"],
-                })
-        for w in sorted(doc.get("workouts") or [], key=lambda x: float(x["end"]), reverse=True):
-            end_ts = float(w["end"])
-            if end_ts <= now + 60 and (now - end_ts) <= 48 * 3600 and len(workout_items) < 10:
-                workout_items.append({
-                    "activity_type": w["activity_type"],
-                    "start_local": _dt.datetime.fromtimestamp(float(w["start"]), tz).isoformat(timespec="minutes"),
-                    "end_local": _dt.datetime.fromtimestamp(end_ts, tz).isoformat(timespec="minutes"),
-                    "duration_minutes": round(float(w["duration_seconds"]) / 60.0, 1),
-                    "active_energy_kcal": w.get("active_energy_kcal"),
-                    "distance_meters": w.get("distance_meters"),
-                    "source_name": w["source_name"],
-                })
+        if subkind == "sleep" and ev.end_at <= now + 60 and (now - ev.end_at) <= 48 * 3600 and len(sleep_items) < 4:
+            sleep_items.append({
+                "start_local": _dt.datetime.fromtimestamp(ev.start_at, tz).isoformat(timespec="minutes"),
+                "end_local": _dt.datetime.fromtimestamp(ev.end_at, tz).isoformat(timespec="minutes"),
+                "asleep_hours": float(f.get("asleep_hours") or 0.0),
+                "deep_hours": float(f.get("deep_hours") or 0.0),
+                "core_hours": float(f.get("core_hours") or 0.0),
+                "rem_hours": float(f.get("rem_hours") or 0.0),
+                "source_name": str(f.get("source_name") or ""),
+            })
+        elif subkind == "workout" and ev.end_at <= now + 60 and (now - ev.end_at) <= 48 * 3600 and len(workout_items) < 10:
+            workout_items.append({
+                "activity_type": str(f.get("activity_type") or ""),
+                "start_local": _dt.datetime.fromtimestamp(ev.start_at, tz).isoformat(timespec="minutes"),
+                "end_local": _dt.datetime.fromtimestamp(ev.end_at, tz).isoformat(timespec="minutes"),
+                "duration_minutes": float(f.get("duration_minutes") or 0.0),
+                "active_energy_kcal": f.get("active_energy_kcal"),
+                "distance_meters": f.get("distance_meters"),
+                "source_name": str(f.get("source_name") or ""),
+            })
     if not sleep_items and not workout_items:
         return None
     out = {
@@ -204,27 +207,19 @@ def _location_timeline_summary(
     Uses pure geometric proximity + time-gap run-length compression with zero semantic labels
     (never infers home/office/weekday/commute in Python; pattern synthesis belongs to Dream).
     """
-    rows = store.db.execute(
-        "SELECT payload FROM phone_source_snapshots WHERE kind='visits' ORDER BY device_id"
-    ).fetchall()
-    active_docs = []
-    for row in rows:
-        try:
-            doc = json.loads(row["payload"])
-        except Exception:
-            continue
-        if (
-            isinstance(doc, dict)
-            and doc.get("state") in ("enabled", "foreground_only")
-            and isinstance(doc.get("records"), list)
-            and doc["records"]
-        ):
-            active_docs.append(doc)
+    from stream_store import CLOUD_EGRESS_ALLOWED
+
+    ss = store.stream_store()
+    meta_map = ss.load_meta_dict("snapshot_meta:phone:visits")
+    active_docs = [
+        d for d in meta_map.values()
+        if d.get("state") in ("enabled", "foreground_only")
+    ]
     if not active_docs:
         return None
 
-    # Prefer the freshest active device snapshot to avoid double-counting duplicate devices.
     doc = max(active_docs, key=lambda d: float(d.get("observed_at") or 0.0))
+    target_device = str(doc.get("device_id") or "")
     tz_name = str(doc.get("timezone") or "").strip()
     tz: _dt.tzinfo = _dt.datetime.fromtimestamp(now).astimezone().tzinfo or _dt.timezone.utc
     if tz_name:
@@ -237,35 +232,33 @@ def _location_timeline_summary(
 
     cutoff = float(now) - max(1, int(max_days)) * 86400.0
     upper = float(now) + 300.0
+    win = ss.query_window(
+        cutoff,
+        upper,
+        modalities=["location"],
+        egress_allowed=CLOUD_EGRESS_ALLOWED,
+        limit=500,
+        order="asc",
+    )
     recs = []
-    for raw in doc.get("records") or []:
-        if not isinstance(raw, dict):
+    for ev in win["events"]:
+        if target_device and ev.device_id != target_device:
             continue
-        t_start = raw.get("start")
-        t_end = raw.get("end")
-        if t_start is None and t_end is None:
-            continue
+        f = ev.facets
         try:
-            # An incomplete visit only supports its observed endpoint, never an unbounded duration.
-            start_ts = float(t_start if t_start is not None else t_end)
-            end_ts = float(t_end if t_end is not None else t_start)
-            lat = float(raw["latitude"])
-            lon = float(raw["longitude"])
+            lat = float(f["latitude"])
+            lon = float(f["longitude"])
         except (KeyError, TypeError, ValueError):
             continue
-        if not all(math.isfinite(v) for v in (start_ts, end_ts, lat, lon)):
+        if not all(math.isfinite(v) for v in (ev.start_at, ev.end_at, lat, lon)):
             continue
-        if end_ts < start_ts:
-            end_ts = start_ts
-        if end_ts < cutoff or start_ts > upper:
-            continue
-        title = str(raw.get("title") or "").strip()[:48]
+        title = ev.title if (ev.title and ev.title != "到访地点") else ""
         recs.append({
-            "start": start_ts,
-            "end": end_ts,
+            "start": ev.start_at,
+            "end": ev.end_at,
             "lat": lat,
             "lon": lon,
-            "title": title,
+            "title": title[:48],
         })
     if not recs:
         return None
@@ -340,6 +333,60 @@ def _location_timeline_summary(
             "sparse gaps reflect CoreLocation significant-change sampling and missing departures are not proof of continued stay). "
             "Combine with recordings, sleep, and activity timestamps across multiple days to spot recurring spatio-temporal patterns "
             "without generalizing from a single day."
+        ),
+    }
+
+
+def _screen_activity_summary(store, window_start: float, window_end: float, now: float):
+    """Build bounded Mac screen activity summary or generic stream_window_pointer for Dream."""
+    from stream_store import CLOUD_EGRESS_ALLOWED
+
+    ss = store.stream_store()
+    win = ss.query_window(
+        window_start,
+        window_end,
+        modalities=["screen"],
+        egress_allowed=CLOUD_EGRESS_ALLOWED,
+        limit=120,
+        order="asc",
+    )
+    events = win["events"]
+    if not events:
+        return None
+    tz = _dt.datetime.fromtimestamp(now).astimezone().tzinfo or _dt.timezone.utc
+    total_chars = sum(len(ev.text) for ev in events)
+    items = []
+    for ev in events[:40]:
+        f = ev.facets
+        items.append({
+            "id": ev.id,
+            "window_local": f"{_dt.datetime.fromtimestamp(ev.start_at, tz).strftime('%m-%d %H:%M')}–{_dt.datetime.fromtimestamp(ev.end_at, tz).strftime('%H:%M')}",
+            "app_name": str(f.get("app_name") or f.get("app_bundle") or "Mac"),
+            "window_title": str(f.get("window_title") or f.get("domain") or "")[:80],
+            "chars": len(ev.text),
+            "preview": ev.text[:220] if total_chars <= 24_000 else "",
+        })
+    if total_chars > 24_000:
+        return {
+            "mode": "stream_window_pointer",
+            "modality": "screen",
+            "event_count": len(events),
+            "total_chars": total_chars,
+            "event_ids": [ev.id for ev in events[:60]],
+            "items": items,
+            "guidance": (
+                "Large screen activity window. Use `read_stream_event(id)` or `search_streams(modalities=['screen'])` "
+                "to inspect substantive work segments and verify completed open loops in MIND.md."
+            ),
+        }
+    return {
+        "mode": "screen_activity_summary",
+        "event_count": len(events),
+        "total_chars": total_chars,
+        "items": items,
+        "guidance": (
+            "Observed Mac screen activity (trust_level=observed_ambient). Use to enrich daily journal/projects "
+            "and close resolved open loops in MIND.md; never promote single browsing observations to USER.md."
         ),
     }
 
@@ -420,10 +467,13 @@ def enqueue(store, data, now, manual=False):
             if last.get("signature") == stamp:
                 return None, False
             if not last and cursor == [0, 0]:
-                has_source = store.db.execute("""SELECT 1 FROM sources WHERE deleted=0
-                    UNION ALL SELECT 1 FROM phone_source_snapshots WHERE json_array_length(payload,'$.records')>0
-                    LIMIT 1""").fetchone()
-                if not has_source:
+                from stream_store import CLOUD_EGRESS_ALLOWED
+                counts = store.stream_store().count_by_modality(egress_allowed=CLOUD_EGRESS_ALLOWED)
+                has_reviewable_source = any(
+                    counts.get(mod, 0) > 0
+                    for mod in ("audio", "screen", "im", "email", "doc", "location", "calendar", "reminder")
+                )
+                if not has_reviewable_source:
                     return None, False
 
         last_dream_at = float(last.get("at") or 0.0)
@@ -442,9 +492,10 @@ def enqueue(store, data, now, manual=False):
         health_summary = _health_and_activity_summary(store, now)
         acoustic_summary = _acoustic_timeline_summary(store, now)
         location_summary = _location_timeline_summary(store, now)
+        screen_summary = _screen_activity_summary(store, window_start, float(now), now)
 
         def append(job_id, batch):
-            nonlocal page, health_summary, acoustic_summary, location_summary
+            nonlocal page, health_summary, acoustic_summary, location_summary, screen_summary
             page += 1
             if health_summary is not None:
                 batch = {**batch, "health_and_activity_summary": health_summary}
@@ -455,6 +506,9 @@ def enqueue(store, data, now, manual=False):
             if location_summary is not None:
                 batch = {**batch, "location_timeline_summary": location_summary}
                 location_summary = None
+            if screen_summary is not None:
+                batch = {**batch, "screen_activity_summary": screen_summary}
+                screen_summary = None
             store.db.execute("INSERT INTO daily_review_pages(review_id,page,job_id,evidence) VALUES(?,?,?,?)",
                              (job["id"], page, job_id, canonical(batch)))
 
@@ -490,7 +544,7 @@ def enqueue(store, data, now, manual=False):
                     store.db.execute("UPDATE jobs SET input=? WHERE id=?", (canonical(batch), job_id))
                     ingestion.finish_in_transaction(store, source_job, None)
                 job_id = ingestion.next_page_job_id(job_id)
-        if page == 0 and (health_summary is not None or acoustic_summary is not None or location_summary is not None):
+        if page == 0 and (health_summary is not None or acoustic_summary is not None or location_summary is not None or screen_summary is not None):
             append(None, {})
         return job, True
 

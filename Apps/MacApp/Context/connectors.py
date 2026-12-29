@@ -269,6 +269,39 @@ def _upsert_connector_item(
                 meta_json,
             ),
         )
+    if hasattr(store, "stream_store"):
+        from streams.connectors import IM_BUCKET_SECONDS, publish_connector_records
+        if connector == "feishu" and item_type in ("feishu_message", "message", "im", "chat") and thread_id:
+            bucket = int(float(occurred_at) // IM_BUCKET_SECONDS)
+            b_start = bucket * IM_BUCKET_SECONDS
+            b_end = b_start + IM_BUCKET_SECONDS
+            bucket_rows = [
+                dict(r)
+                for r in store.db.execute(
+                    "SELECT id, connector, item_type, thread_id, title, sender, channel, content, occurred_at, updated_at, metadata "
+                    "FROM connector_items WHERE connector='feishu' AND thread_id=? AND occurred_at>=? AND occurred_at<? "
+                    "ORDER BY occurred_at ASC",
+                    (thread_id, b_start, b_end),
+                ).fetchall()
+            ]
+            publish_connector_records(store.stream_store(), bucket_rows)
+        else:
+            publish_connector_records(
+                store.stream_store(),
+                [{
+                    "id": item_id,
+                    "connector": connector,
+                    "item_type": item_type,
+                    "thread_id": thread_id,
+                    "title": title,
+                    "sender": sender,
+                    "channel": channel,
+                    "content": content,
+                    "occurred_at": float(occurred_at),
+                    "updated_at": now,
+                    "metadata": meta_json,
+                }],
+            )
     return True
 
 
@@ -1176,6 +1209,21 @@ def _is_feishu_bot_message(msg: dict[str, Any]) -> bool:
     return False
 
 
+def _reconcile_connector_stream(store, connector: str) -> None:
+    if not hasattr(store, "stream_store"):
+        return
+    from streams.connectors import reconcile_connector_streams
+    rows = [
+        dict(r)
+        for r in store.db.execute(
+            "SELECT id, connector, item_type, thread_id, title, sender, channel, content, occurred_at, updated_at, metadata "
+            "FROM connector_items WHERE connector=? ORDER BY occurred_at ASC",
+            (connector,),
+        ).fetchall()
+    ]
+    reconcile_connector_streams(store.stream_store(), connector, rows)
+
+
 def _purge_feishu_bot_items(store) -> int:
     """Remove previously cached Feishu bot/app/interactive alert messages."""
     ensure_connector_tables(store.db)
@@ -1197,6 +1245,7 @@ def _purge_feishu_bot_items(store) -> int:
         return 0
     with store.write():
         store.db.executemany("DELETE FROM connector_items WHERE id=?", [(i,) for i in to_delete])
+    _reconcile_connector_stream(store, "feishu")
     return len(to_delete)
 
 
@@ -1286,6 +1335,7 @@ def _backfill_feishu_self_attribution(
             "UPDATE connector_items SET sender=?, channel=?, content=?, metadata=? WHERE id=?",
             updates,
         )
+    _reconcile_connector_stream(store, "feishu")
     return len(updates)
 
 
@@ -1696,6 +1746,9 @@ def disconnect_connector(data_dir: Path, store, connector: str, *, clear_data: b
         with store.write():
             cur = store.db.execute("DELETE FROM connector_items WHERE connector=?", (connector,))
             removed = cur.rowcount
+        if hasattr(store, "stream_store"):
+            from streams.connectors import clear_connector_events
+            clear_connector_events(store.stream_store(), connector)
     return {"connector": connector, "disconnected": True, "removed_items": removed}
 
 
@@ -2339,6 +2392,8 @@ def mute_connector_channel(
                 (connector, key.lower(), key.lower(), f"%{key.lower()}%"),
             )
             removed = cur.rowcount
+        if removed:
+            _reconcile_connector_stream(store, connector)
     return {
         "connector": connector,
         "target": key,
@@ -2578,6 +2633,8 @@ def _apply_policy_retroactively(store, policy: dict[str, Any]) -> int:
                 store.db.executemany("DELETE FROM connector_items WHERE id=?", [(i,) for i in to_delete])
             if to_update:
                 store.db.executemany("UPDATE connector_items SET metadata=? WHERE id=?", to_update)
+        for conn_kind in CONNECTOR_KINDS:
+            _reconcile_connector_stream(store, conn_kind)
     return len(to_delete) + len(to_update)
 
 

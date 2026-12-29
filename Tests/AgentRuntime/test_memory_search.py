@@ -1,6 +1,7 @@
 """Retrieval quality, source freshness and production tool integration."""
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import json
 import os
 from pathlib import Path
@@ -210,7 +211,7 @@ class MemorySearchTests(unittest.TestCase):
         source_id, _, _ = self.recording('[我] 连接池扩容。')
         hit = self.search.search('连接池')['matches'][0]
         legacy_signature = digest(canonical([hit['source_revision'], [], [], []]))
-        with sqlite3.connect(self.search.path) as db:
+        with closing(sqlite3.connect(self.search.path)) as db, db:
             db.execute('UPDATE groups SET signature=? WHERE id=?', (legacy_signature, 'recording:' + source_id))
             db.execute('UPDATE documents SET metadata=?,revision=? WHERE id=?',
                        (canonical({'speaker': None, 'is_owner': None}), 'legacy-evidence', hit['id']))
@@ -271,12 +272,12 @@ class MemorySearchTests(unittest.TestCase):
     def test_parallel_searches_and_incremental_refresh(self):
         self.note('projects/one.md', '# 并发测试\n并发查询保留同一份原始资料。')
         self.search.search('并发')
-        with sqlite3.connect(self.search.path) as db:
+        with closing(sqlite3.connect(self.search.path)) as db:
             before = db.execute('SELECT rowid,* FROM passages').fetchall()
         with ThreadPoolExecutor(max_workers=6) as pool:
             hits = list(pool.map(lambda _: MemorySearch(self.data).search('并发')['matches'][0], range(12)))
         self.assertEqual(1, len({h['revision'] for h in hits}))
-        with sqlite3.connect(self.search.path) as db:
+        with closing(sqlite3.connect(self.search.path)) as db:
             self.assertEqual(before, db.execute('SELECT rowid,* FROM passages').fetchall())
 
     def test_search_during_notebook_moves_preserves_one_current_source(self):
@@ -317,30 +318,36 @@ class MemorySearchTests(unittest.TestCase):
         from superagent_gateway import SuperAgentGateway
         gateway = SuperAgentGateway.__new__(SuperAgentGateway)
         gateway.data, gateway.dsh_ready, gateway.bridge_secret = self.data, False, 'test-secret'
-        self.note('projects/release.md', '# 发布\n连接池扩容已完成。')
+        self.note('projects/release.md', '# 发布\n' + ('连接池扩容已完成。' * 12))
         _, specs, tool = gateway._build_memory_review_session('momo-review-search')
-        self.assertIn('search_memory', {s['name'] for s in specs})
-        expected = json.loads(tool('search_memory', {'query': '连接池'}))
-        self.assertIn('error', json.loads(tool('search_memory', {'query': '连接池', 'arbitrary': True})))
-        self.assertIn('error', json.loads(tool('read_memory_evidence', {'id': 'note:projects/release.md'})))
+        self.assertIn('search_streams', {s['name'] for s in specs})
+        expected = json.loads(tool('search_streams', {'query': '连接池'}))
+        self.assertIn('error', json.loads(tool('search_streams', {'query': '连接池', 'arbitrary': True})))
+        self.assertIn('error', json.loads(tool('read_stream_event', {})))
 
         class Request:
             headers = {'X-MoMo-Bridge': 'test-secret'}
             async def read(self):
-                return json.dumps({'op': 'search_memory', 'args': {'query': '连接池'}}).encode()
+                return json.dumps({'op': 'search_streams', 'args': {'query': '连接池'}}).encode()
 
         response = asyncio.run(gateway.handle_internal_pim(Request()))
         self.assertEqual(200, response.status)
         self.assertEqual(expected, {k: v for k, v in json.loads(response.text).items() if k != 'ok'})
         result = subprocess.run([sys.executable, str(ROOT / 'Apps/MacApp/Runtime/momo_cli.py'),
-                                 '--data-dir', str(self.data), 'search-memory', '连接池'],
+                                 '--data-dir', str(self.data), 'streams', 'search', '连接池'],
                                 text=True, capture_output=True, check=True, env={**os.environ, 'PYTHONDONTWRITEBYTECODE': '1'})
         self.assertEqual(expected, json.loads(result.stdout))
         hit = expected['matches'][0]
-        evidence = json.loads(tool('read_memory_evidence', {'id': hit['id'], 'revision': hit['revision']}))
+        cli_read = subprocess.run([sys.executable, str(ROOT / 'Apps/MacApp/Runtime/momo_cli.py'),
+                                   '--data-dir', str(self.data), 'streams', 'read', hit['id']],
+                                  text=True, capture_output=True, check=True, env={**os.environ, 'PYTHONDONTWRITEBYTECODE': '1'})
+        cli_read_doc = json.loads(cli_read.stdout)
+        self.assertFalse(cli_read_doc['truncated'])
+        self.assertGreater(len(cli_read_doc['text']), 80)
+        evidence = json.loads(tool('read_stream_event', {'id': hit['id'], 'revision': hit['revision']}))
         self.assertIn('扩容已完成', evidence['text'])
         self.note('projects/release.md', '# 发布\n扩容已回滚。')
-        self.assertIn('error', json.loads(tool('read_memory_evidence', {'id': hit['id'], 'revision': hit['revision']})))
+        self.assertIn('error', json.loads(tool('read_stream_event', {'id': hit['id'], 'revision': hit['revision']})))
 
     def test_active_recording_growth_preserves_existing_fts_passages_and_supports_search_batch(self):
         source_id, span1_id, source = self.recording('[我] 第一分钟讨论网关限流。')
@@ -357,7 +364,7 @@ class MemorySearchTests(unittest.TestCase):
         }
         self.context.sync_source(source_v2)
         self.assertEqual(1, len(self.search.search('网关限流')['matches']))
-        with sqlite3.connect(self.search.path) as db:
+        with closing(sqlite3.connect(self.search.path)) as db:
             before_passages = dict(db.execute('SELECT document_id, id FROM passages').fetchall())
             self.assertEqual('wal', db.execute('PRAGMA journal_mode').fetchone()[0].lower())
         span3_id = str(uuid.uuid4())
@@ -380,7 +387,7 @@ class MemorySearchTests(unittest.TestCase):
         self.assertEqual(2, len(all_res['matches']))
         self.assertEqual(['note:projects/net.md'], [m['id'] for m in note_res['matches']])
         # Existing unchanged spans keep their exact passages.rowid (zero FTS5 churn) while updating source_revision.
-        with sqlite3.connect(self.search.path) as db:
+        with closing(sqlite3.connect(self.search.path)) as db:
             after_passages = dict(db.execute('SELECT document_id, id FROM passages').fetchall())
         for doc_id, rowid in before_passages.items():
             self.assertEqual(rowid, after_passages[doc_id])

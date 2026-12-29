@@ -3052,6 +3052,73 @@ class VoiceprintStore:
         v4 = _run(desktop_model_swift=bad_model)
         self.assertTrue(any("DesktopModel.swift" in v and "loadContext" in v for v in v4), v4)
 
+    def test_unified_media_stream_invariants_checker_is_falsifiable(self) -> None:
+        stream_py_sources = {
+            py_file.relative_to(INV.ROOT).as_posix(): py_file.read_text(encoding="utf-8")
+            for folder in ("Apps/MacApp/Context", "Apps/MacApp/Runtime")
+            for py_file in sorted((INV.ROOT / folder).rglob("*.py"))
+            if "__pycache__" not in py_file.parts
+        }
+        stream_store_py = (INV.ROOT / "Apps/MacApp/Context/stream_store.py").read_text(encoding="utf-8")
+        screen_stream_py = (INV.ROOT / "Apps/MacApp/Context/streams/screen.py").read_text(encoding="utf-8")
+        stream_tools_py = (INV.ROOT / "Apps/MacApp/Context/stream_tools.py").read_text(encoding="utf-8")
+        context_mcp_py = (INV.ROOT / "Apps/MacApp/Context/context_mcp.py").read_text(encoding="utf-8")
+        agy_mcp_bridge_py = (INV.ROOT / "Apps/MacApp/Runtime/backends/agy/mcp_bridge.py").read_text(encoding="utf-8")
+        agy_policies_py = (INV.ROOT / "Apps/MacApp/Runtime/backends/agy/policies.py").read_text(encoding="utf-8")
+        desktop_screen_observer_swift = (INV.ROOT / "Apps/MacApp/Desktop/DesktopScreenObserver.swift").read_text(encoding="utf-8")
+
+        def _run(**overrides):
+            args = dict(
+                python_sources=stream_py_sources,
+                stream_store_py=stream_store_py,
+                screen_stream_py=screen_stream_py,
+                stream_tools_py=stream_tools_py,
+                context_mcp_py=context_mcp_py,
+                agy_mcp_bridge_py=agy_mcp_bridge_py,
+                agy_policies_py=agy_policies_py,
+                desktop_screen_observer_swift=desktop_screen_observer_swift,
+            )
+            args.update(overrides)
+            return INV._find_unified_media_stream_invariants_violations(**args)
+
+        # Baseline repo must pass cleanly.
+        self.assertEqual(_run(), [])
+
+        # Mutation 1: downstream consumer querying legacy `connector_items` must fail.
+        bad_sources = dict(stream_py_sources)
+        bad_sources["Apps/MacApp/Context/daily_review.py"] = 'def f(db):\n    return db.execute("SELECT * FROM connector_items").fetchall()\n'
+        v1 = _run(python_sources=bad_sources)
+        self.assertTrue(any("connector_items" in v and "daily_review.py" in v for v in v1), v1)
+
+        # Mutation 2: adding a default value to StreamStore.query_window(egress_allowed=...) must fail.
+        bad_ss = stream_store_py.replace(
+            "egress_allowed: Sequence[EgressPolicy],",
+            "egress_allowed: Sequence[EgressPolicy] = ('cloud_ok',),",
+            1,
+        )
+        v2 = _run(stream_store_py=bad_ss)
+        self.assertTrue(any("NO default value" in v for v in v2), v2)
+
+        # Mutation 3: adding 'realtime' to SCREEN_ROUTING_FLAGS must fail.
+        bad_screen = screen_stream_py.replace(
+            'SCREEN_ROUTING_FLAGS = frozenset({"search", "situational", "dream", "pulse"})',
+            'SCREEN_ROUTING_FLAGS = frozenset({"search", "realtime"})',
+        )
+        v3 = _run(screen_stream_py=bad_screen)
+        self.assertTrue(any("realtime" in v for v in v3), v3)
+
+        # Mutation 4: coupling DesktopScreenObserver.swift to DesktopLease must fail.
+        v4 = _run(desktop_screen_observer_swift=desktop_screen_observer_swift + "\nlet _ = DesktopLease.self\n")
+        self.assertTrue(any("DesktopLease" in v for v in v4), v4)
+
+        # Mutation 5: re-introducing retired `read_health` MCP tool must fail.
+        v5 = _run(context_mcp_py=context_mcp_py + "\n@mcp.tool()\ndef read_health():\n    return {}\n")
+        self.assertTrue(any("read_health" in v for v in v5), v5)
+
+        # Mutation 6: changing default egress_allowed in stream_tools.py to ALL_EGRESS_POLICIES must fail.
+        v6 = _run(stream_tools_py=stream_tools_py.replace("egress_allowed: Sequence[EgressPolicy] = CLOUD_EGRESS_ALLOWED", "egress_allowed: Sequence[EgressPolicy] = ALL_EGRESS_POLICIES", 1))
+        self.assertTrue(any("CLOUD_EGRESS_ALLOWED" in v for v in v6), v6)
+
 
 if __name__ == "__main__":
     unittest.main()

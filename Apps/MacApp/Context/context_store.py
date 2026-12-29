@@ -271,8 +271,22 @@ class ContextStore:
                         _INITIALIZED_DBS.clear()
                     _INITIALIZED_DBS.add(initialized_id)
         self._db_id = _db_identity(db_path)
+        self._stream_store = None
+
+    def stream_store(self):
+        if self._stream_store is None:
+            from stream_store import StreamStore
+            self._stream_store = StreamStore(self.directory)
+        return self._stream_store
+
+    def _publish_audio_stream(self, source_id: str) -> None:
+        from streams.audio import publish_audio_source
+        publish_audio_source(self, self.stream_store(), source_id)
 
     def close(self):
+        if self._stream_store is not None:
+            self._stream_store.close()
+            self._stream_store = None
         self.db.close()
 
     @contextmanager
@@ -481,6 +495,7 @@ class ContextStore:
                                 raw_spans=payload["spans"],
                             )
                         self.advance()
+                    self._publish_audio_stream(source_id)
                     return {"source_id": source_id, "source_revision": revision, "revision": self.revision}
                 if previous["deleted"] or (generation, version) <= (previous["generation"], previous["version"]):
                     raise Conflict("Source revision is stale or deleted")
@@ -512,6 +527,7 @@ class ContextStore:
                 self._purge_source_snapshots(source_id)
             elif previous:
                 self._cache_source_snapshot(previous)
+        self._publish_audio_stream(source_id)
         return {"source_id": source_id, "source_revision": revision, "revision": current}
 
     def _snapshot_cache_dir(self) -> str:
@@ -1315,6 +1331,9 @@ class ContextStore:
             # snapshots inside the write lock so mid-pagination readers get a clean 409.
             for source_id in normalized_ids:
                 self._purge_source_snapshots(source_id)
+        if updated_count:
+            for source_id in normalized_ids:
+                self._publish_audio_stream(source_id)
         return updated_count
 
     @staticmethod
@@ -1621,6 +1640,12 @@ class ContextStore:
             if inserted:
                 self.advance()
                 self._purge_source_snapshots(source_id)
+        if inserted:
+            if source_id:
+                self._publish_audio_stream(source_id)
+            else:
+                for row in self.db.execute("SELECT id FROM sources WHERE deleted=0").fetchall():
+                    self._publish_audio_stream(str(row["id"]))
         return {"success": True, "exclusion_id": ident, "speaker": speaker, "recorded_from": since, "span_count": len(ids)}
 
     def pending_speaker_exclusions(self):
@@ -1717,6 +1742,8 @@ class ContextStore:
                     )
                 self.advance()
                 self._purge_source_snapshots(source_id)
+        if updated:
+            self._publish_audio_stream(source_id)
         return {
             "success": True,
             "relabel_id": relabel_id,
@@ -1844,6 +1871,10 @@ class ContextStore:
                 raise Conflict("Memory changed; refresh before forgetting")
             revision = self.advance()
             # Keep only the hash tombstone to stop future consolidation resurrecting the fact.
+            excluded_source_ids = [
+                str(r["source_id"])
+                for r in self.db.execute("SELECT DISTINCT source_id FROM evidence WHERE fact_id=?", (identity,)).fetchall()
+            ]
             self.db.execute("UPDATE facts SET text='',forgotten=1,revision=? WHERE id=?", (revision, identity))
             self.db.execute("INSERT OR IGNORE INTO memory_exclusions SELECT source_id FROM evidence WHERE fact_id=?", (identity,))
             self.db.execute("DELETE FROM analyses WHERE source_id IN (SELECT source_id FROM evidence WHERE fact_id=?)", (identity,))
@@ -1851,7 +1882,10 @@ class ContextStore:
             self.db.execute("DELETE FROM evidence WHERE fact_id=?", (identity,))
             result = {"id": identity, "revision": revision, "status": "forgotten"}
             self.db.execute("INSERT INTO mutations VALUES(?,?,?)", (operation_id, fingerprint, canonical(result)))
-            return result
+        from streams.audio import tombstone_audio_source
+        for sid in excluded_source_ids:
+            tombstone_audio_source(self.stream_store(), sid, reason="user_forget")
+        return result
 
     def write_result(self, source_id, source_revision, title, text):
         if not isinstance(title, str) or not 1 <= len(title) <= 200 or not isinstance(text, str) or not 1 <= len(text) <= 100_000:

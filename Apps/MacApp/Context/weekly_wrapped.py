@@ -461,37 +461,38 @@ def extract_weekly_facts(
                             st["est_minutes"] += dur / 60.0
                             st["days"].add(local_t.strftime("%Y-%m-%d"))
 
-            # 3. HealthKit snapshots
-            if _table_exists(db, "health_snapshots"):
-                hrv_vals: list[float] = []
-                rhr_vals: list[float] = []
-                seen_step_days: dict[str, int] = {}
-                for row in db.execute("SELECT payload FROM health_snapshots").fetchall():
-                    try:
-                        doc = json.loads(row["payload"])
-                    except Exception:
-                        continue
-                    if doc.get("state") != "enabled":
-                        continue
-                    for obs in doc.get("observations") or []:
-                        m = obs.get("metric")
-                        st_ts = float(obs.get("start") or 0)
-                        if not (start_ts <= st_ts <= end_ts):
-                            continue
-                        if m == "steps":
-                            d_s = dt.datetime.fromtimestamp(st_ts, tz).strftime("%Y-%m-%d")
-                            seen_step_days[d_s] = max(seen_step_days.get(d_s, 0), int(round(float(obs["value"]))))
-                        elif m == "hrv_sdnn":
-                            hrv_vals.append(float(obs["value"]))
-                        elif m == "resting_heart_rate":
-                            rhr_vals.append(float(obs["value"]))
-                if seen_step_days:
-                    health["steps_by_day"] = [{"date": k, "steps": v} for k, v in sorted(seen_step_days.items())]
-                    health["total_steps"] = sum(seen_step_days.values())
-                if hrv_vals:
-                    health["hrv_avg_ms"] = round(sum(hrv_vals) / len(hrv_vals), 1)
-                if rhr_vals:
-                    health["rhr_avg_bpm"] = round(sum(rhr_vals) / len(rhr_vals), 1)
+            # 3. Health summaries from StreamStore
+            from stream_store import CLOUD_EGRESS_ALLOWED, StreamStore
+            with StreamStore(data) as ss:
+                h_win = ss.query_window(
+                    start_ts,
+                    end_ts,
+                    modalities=["health"],
+                    egress_allowed=CLOUD_EGRESS_ALLOWED,
+                    limit=200,
+                    order="asc",
+                )
+            hrv_vals: list[float] = []
+            rhr_vals: list[float] = []
+            seen_step_days: dict[str, int] = {}
+            for ev in h_win["events"]:
+                f = ev.facets
+                if f.get("subkind") != "daily_summary":
+                    continue
+                d_s = str(f.get("date") or "")
+                if d_s and isinstance(f.get("steps"), dict):
+                    seen_step_days[d_s] = max(seen_step_days.get(d_s, 0), int(round(float(f["steps"]["value"]))))
+                if isinstance(f.get("hrv_sdnn"), dict):
+                    hrv_vals.append(float(f["hrv_sdnn"]["value"]))
+                if isinstance(f.get("resting_heart_rate"), dict):
+                    rhr_vals.append(float(f["resting_heart_rate"]["value"]))
+            if seen_step_days:
+                health["steps_by_day"] = [{"date": k, "steps": v} for k, v in sorted(seen_step_days.items())]
+                health["total_steps"] = sum(seen_step_days.values())
+            if hrv_vals:
+                health["hrv_avg_ms"] = round(sum(hrv_vals) / len(hrv_vals), 1)
+            if rhr_vals:
+                health["rhr_avg_bpm"] = round(sum(rhr_vals) / len(rhr_vals), 1)
 
     acoustic_agg = aggregate_acoustic_tags(acoustic_docs) if acoustic_docs else {}
 

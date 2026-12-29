@@ -38,17 +38,13 @@ class PermissionPolicy(Protocol):
 # Dream review progress and is strictly confined to active `momo-review-*` sessions).
 MOMO_MCP_READONLY_TOOLS: frozenset[str] = frozenset({
     "momo_situation",
-    "momo_list_recordings",
-    "momo_read_recording",
-    "momo_search_recordings",
-    "momo_search_memory",
-    "momo_read_memory_evidence",
+    "momo_query_streams",
+    "momo_search_streams",
+    "momo_read_stream_event",
     "momo_list_notebooks",
     "momo_read_notebook",
-    "momo_list_connector_activity",
     "momo_list_people_roster",
     "momo_session_search",
-    "momo_phone_context",
     "momo_recording_reference",
     "momo_list_today_todos",
     "momo_list_scheduled_tasks",
@@ -57,17 +53,13 @@ MOMO_MCP_READONLY_TOOLS: frozenset[str] = frozenset({
 
 DREAM_MCP_READ_TOOLS: frozenset[str] = frozenset({
     "momo_read_daily_evidence",
+    "momo_query_streams",
+    "momo_search_streams",
+    "momo_read_stream_event",
     "momo_list_notebooks",
     "momo_read_notebook",
-    "momo_list_recordings",
-    "momo_read_recording",
-    "momo_search_recordings",
-    "momo_list_connector_activity",
     "momo_list_people_roster",
     "momo_session_search",
-    "momo_phone_context",
-    "momo_search_memory",
-    "momo_read_memory_evidence",
 })
 
 MOMO_MCP_NETWORK_READ_TOOLS: frozenset[str] = frozenset({

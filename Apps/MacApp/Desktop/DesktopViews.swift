@@ -3169,6 +3169,118 @@ struct DesktopSettings: View {
                 }
             }
         }
+
+        if !model.isLivePreviewClient {
+            Section("屏幕活动流") {
+                if let error = model.screenObserver.lastError {
+                    Text(error).font(.caption).foregroundStyle(MoMoPalette.failure)
+                }
+                Toggle(isOn: Binding(
+                    get: { model.screenObserver.config.enabled },
+                    set: { enabled in
+                        var next = model.screenObserver.config
+                        next.enabled = enabled
+                        if enabled && next.mode == .off {
+                            next.mode = .full
+                        }
+                        Task { await model.screenObserver.updateConfig(next) }
+                    }
+                )) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("记录 Mac 屏幕活动").font(.system(size: 14))
+                        Text("按窗口切换和低频心跳在本地提取文字摘要，供回顾与检索，不触发实时打断。")
+                            .font(.system(size: 12)).foregroundStyle(.secondary)
+                    }
+                }
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .accessibilityIdentifier("settings.screenStream.enabled")
+
+                if model.screenObserver.config.enabled {
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("采集模式").font(.system(size: 14))
+                            Text("完整模式在本地执行 Apple Vision OCR；仅元数据模式不截图，只记录前台应用与窗口标题。")
+                                .font(.system(size: 12)).foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 16)
+                        Picker("采集模式", selection: Binding(
+                            get: { model.screenObserver.config.mode == .metadataOnly ? .metadataOnly : .full },
+                            set: { mode in
+                                var next = model.screenObserver.config
+                                next.mode = mode
+                                Task { await model.screenObserver.updateConfig(next) }
+                            }
+                        )) {
+                            Text("完整模式（本地 OCR）").tag(ScreenCaptureMode.full)
+                            Text("仅窗口元数据").tag(ScreenCaptureMode.metadataOnly)
+                        }
+                        .labelsHidden()
+                        .fixedSize()
+                        .accessibilityIdentifier("settings.screenStream.mode")
+                    }
+
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("关键帧保留").font(.system(size: 14))
+                            Text("默认在本地滚动保留 24 小时压缩关键帧（上限 200 MB），仅当你明确要求查看画面时读取。")
+                                .font(.system(size: 12)).foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 16)
+                        Picker("关键帧保留", selection: Binding(
+                            get: { model.screenObserver.config.keyframeRetentionHours > 0 ? 24 : 0 },
+                            set: { hours in
+                                var next = model.screenObserver.config
+                                next.keyframeRetentionHours = hours
+                                Task { await model.screenObserver.updateConfig(next) }
+                            }
+                        )) {
+                            Text("滚动保留 24 小时").tag(24)
+                            Text("提取文字后即焚").tag(0)
+                        }
+                        .labelsHidden()
+                        .fixedSize()
+                        .accessibilityIdentifier("settings.screenStream.keyframeRetention")
+                    }
+
+                    Toggle(isOn: Binding(
+                        get: { model.screenObserver.config.defaultEgressPolicy == .redactedCloudOK },
+                        set: { allowCloud in
+                            var next = model.screenObserver.config
+                            next.defaultEgressPolicy = allowCloud ? .redactedCloudOK : .localOnly
+                            Task { await model.screenObserver.updateConfig(next) }
+                        }
+                    )) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("允许云端模型读取脱敏文本").font(.system(size: 14))
+                            Text("密码管理器、无痕窗口与安全输入框始终硬阻断；敏感密钥与卡号写入前在本地自动脱敏，微信默认仅留本地。")
+                                .font(.system(size: 12)).foregroundStyle(.secondary)
+                        }
+                    }
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .accessibilityIdentifier("settings.screenStream.cloudEgress")
+
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(model.screenObserver.hasScreenRecordingPermission
+                                 ? String(localized: "屏幕录制权限已就绪（macOS 15+ 可能会按月提示复审）")
+                                 : String(localized: "尚未授予屏幕录制权限，当前自动降级为仅记录窗口元数据"))
+                                .font(.system(size: 12))
+                                .foregroundStyle(model.screenObserver.hasScreenRecordingPermission ? .secondary : MoMoPalette.failure)
+                        }
+                        Spacer(minLength: 12)
+                        if model.screenObserver.config.keyframeRetentionHours > 0 {
+                            Button("清空关键帧") {
+                                Task { await model.screenObserver.clearKeyframesNow() }
+                            }
+                            .buttonStyle(.bordered)
+                            .accessibilityIdentifier("settings.screenStream.clearKeyframes")
+                        }
+                    }
+                }
+            }
+        }
     }
 
     @ViewBuilder private var advancedPreferences: some View {

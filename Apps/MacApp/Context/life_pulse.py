@@ -620,14 +620,13 @@ def ensure_proactive_preferences(data_dir) -> Path:
 
 def has_situational_evidence(store) -> bool:
     row = store.db.execute(
-        """SELECT 1 FROM device_telemetry_snapshots WHERE json_extract(payload, '$.state')='enabled'
-           UNION ALL
-           SELECT 1 FROM health_snapshots WHERE json_extract(payload, '$.state')='enabled'
-           UNION ALL
-           SELECT 1 FROM phone_source_snapshots WHERE json_extract(payload, '$.state') IN ('enabled', 'foreground_only')
-           LIMIT 1"""
+        "SELECT 1 FROM device_telemetry_snapshots WHERE json_extract(payload, '$.state')='enabled' LIMIT 1"
     ).fetchone()
-    return row is not None
+    if row is not None:
+        return True
+    from stream_store import CLOUD_EGRESS_ALLOWED
+    counts = store.stream_store().count_by_modality(egress_allowed=CLOUD_EGRESS_ALLOWED)
+    return any(counts.get(m, 0) > 0 for m in ("health", "location", "calendar", "reminder", "motion", "screen", "audio", "im", "email"))
 
 
 def _load_pulse_state(store) -> dict:
@@ -1123,6 +1122,42 @@ def _summarize_recent_chat(
     return lines[-5:], user_seeds[-3:]
 
 
+def _summarize_recent_screen(
+    store,
+    *,
+    now_ts: float,
+    tz: _dt.tzinfo,
+    since_ts: float = 0.0,
+    max_chars: int = 1200,
+) -> list[str]:
+    if store is None or not hasattr(store, "stream_store"):
+        return []
+    from stream_store import CLOUD_EGRESS_ALLOWED
+    win_start = since_ts if (since_ts > 0 and (now_ts - since_ts) <= 6 * 3600) else (now_ts - PULSE_INTERVAL_SECONDS)
+    page = store.stream_store().query_window(
+        win_start,
+        now_ts + 5.0,
+        modalities=["screen"],
+        egress_allowed=CLOUD_EGRESS_ALLOWED,
+        limit=24,
+        order="asc",
+    )
+    out: list[str] = []
+    used = 0
+    for ev in page["events"]:
+        f = ev.facets
+        app_name = str(f.get("app_name") or f.get("app_bundle") or "Mac")
+        win_title = str(f.get("window_title") or f.get("domain") or "").strip()[:48]
+        s_hm = _dt.datetime.fromtimestamp(ev.start_at, tz).strftime("%H:%M")
+        e_hm = _dt.datetime.fromtimestamp(ev.end_at, tz).strftime("%H:%M")
+        line = f"- {s_hm}–{e_hm} {app_name}" + (f" ({win_title})" if win_title else "") + f" | id=`{ev.id}`"
+        if used + len(line) + 1 > max_chars:
+            break
+        out.append(line)
+        used += len(line) + 1
+    return out
+
+
 def format_pulse_brief(
     situation: dict,
     deltas: list[str],
@@ -1153,6 +1188,7 @@ def format_pulse_brief(
 
     try:
         rec_digest = _summarize_recent_recordings(store, now_ts=now_ts, tz=tz, since_ts=since_ts)
+        screen_lines = _summarize_recent_screen(store, now_ts=now_ts, tz=tz, since_ts=since_ts)
     finally:
         if opened_store is not None:
             opened_store.close()
@@ -1374,6 +1410,11 @@ def format_pulse_brief(
         lines.append("")
         lines.extend(fb_lines)
 
+    if screen_lines:
+        lines.append("")
+        lines.append("[近期 Mac 屏幕活动轨迹（只读，可用 query_streams / read_stream_event 精读）]")
+        lines.extend(screen_lines)
+
     if data_dir is not None:
         from life_context import contextual_memory_recall, core_memory_snapshot
 
@@ -1390,7 +1431,7 @@ def format_pulse_brief(
         conn_items = situation.get("recent_connectors") or []
         if conn_items:
             lines.append("")
-            lines.append("[近期外部连接器动态（飞书与邮件 · 只读，可用 connectors / search_memory 精读）]")
+            lines.append("[近期外部连接器动态（飞书与邮件 · 只读，可用 query_streams / search_streams / read_stream_event 精读）]")
             for ci in conn_items[:10]:
                 ci_title = str(ci.get("title") or "").strip()
                 if ci_title:

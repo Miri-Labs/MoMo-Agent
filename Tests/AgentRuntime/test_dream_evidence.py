@@ -31,7 +31,7 @@ class DreamEvidenceTests(unittest.TestCase):
         gateway = SuperAgentGateway.__new__(SuperAgentGateway)
         gateway.data = self.data
         _, specs, self.run_tool = gateway._build_memory_review_session("momo-review-test")
-        self.phone_params = next(s["parameters"] for s in specs if s["name"] == "phone_context")
+        self.stream_params = next(s["parameters"] for s in specs if s["name"] == "query_streams")
         self.now = int(time.time())
         self.phone = dict(device_id=str(uuid.uuid4()), state="enabled", observed_at=self.now,
                           window_start=self.now - 30, window_end=self.now, timezone="Asia/Shanghai")
@@ -68,20 +68,18 @@ class DreamEvidenceTests(unittest.TestCase):
 
     def test_phone_tool_follows_each_kind_cursor_and_detects_replaced_snapshots(self):
         self.reminders(1, *range(45))
-        self.assertIn("after", self.phone_params["properties"])
-        sources = self.tool("phone_context")
-        self.assertEqual(set(sources), {"calendar", "visits", "reminders"})
-        first = sources["reminders"]
+        self.assertIn("cursor", self.stream_params["properties"])
+        first = self.tool("query_streams", modalities=["reminder"], start=str(self.now - 3600), end=str(self.now + 3600), limit=40)
+        self.assertEqual(len(first["items"]), 40)
+        self.assertTrue(first["has_more"])
         cursor = first["next_cursor"]
-        self.assertEqual(len(first["items"][0]["records"]), 40)
-        second = self.tool("phone_context", kind="reminders", after=cursor)["reminders"]
-        self.assertEqual([r["id"] for r in second["items"][0]["records"]], [str(i) for i in range(40, 45)])
-        self.assertIsNone(second["next_cursor"])
-        self.assertIn("error", self.tool("phone_context", after=cursor))
-        self.assertIn("error", self.tool("phone_context", kind="calendar", after=cursor))
-        self.assertIn("error", self.tool("phone_context", kind="health", after=cursor))
+        second = self.tool("query_streams", modalities=["reminder"], start=str(self.now - 3600), end=str(self.now + 3600), limit=40, cursor=cursor)
+        self.assertEqual(len(second["items"]), 5)
+        self.assertFalse(second["has_more"])
+        # Replacing the reminder snapshot tombstones disappeared records cleanly.
         self.reminders(2, 7)
-        self.assertIn("error", self.tool("phone_context", kind="reminders", after=cursor))
+        after_replace = self.tool("query_streams", modalities=["reminder"], start=str(self.now - 3600), end=str(self.now + 3600), limit=40)
+        self.assertEqual([item["title"] for item in after_replace["items"]], ["Task 7"])
 
     def test_only_changed_phone_records_schedule_daily_review(self):
         def next_review(now):
@@ -95,8 +93,9 @@ class DreamEvidenceTests(unittest.TestCase):
         step = dict(metric="steps", unit="count", value=100, start=self.now - 30, end=self.now,
                     source_bundle="test.fixture", source_name="Fixture")
         sync_health(self.context, dict(self.phone, revision=1, observations=[step]))
-        health = self.tool("phone_context", kind="health")["health"]
-        self.assertEqual(health["items"][0]["observations"][0]["value"], 100)
+        health = self.tool("query_streams", modalities=["health"], start=str(self.now - 86400), end=str(self.now + 3600))
+        self.assertTrue(health["items"])
+        self.assertIn("100", health["items"][0]["text"])
         self.assertIsNone(next_review(self.now))
         self.reminders(2, 1, 2)
         first = next_review(self.now)

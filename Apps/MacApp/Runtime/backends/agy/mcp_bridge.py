@@ -49,48 +49,51 @@ def _spec(
 MOMO_MCP_TOOL_SPECS: list[dict[str, Any]] = [
     _spec(
         "momo_situation",
-        "Read a live overview of the user's current local time, recent recordings, memory summary, connectors, and today todos.",
-        {"hours": _p("number", description="Lookback hours for recent recordings (default 24).")},
+        "Read a live overview of the user's current local time, recent screen activity, devices, recordings, memory summary, connectors, and today todos.",
+        {"hours": _p("number", description="Lookback hours for recent context (default 24).")},
     ),
     _spec(
-        "momo_list_recordings",
-        "List synchronized phone/watch audio transcript recordings newest-first.",
-        {"since": _p("string"), "until": _p("string"), "after": _p("string"), "limit": _p("integer", default=20)},
-    ),
-    _spec(
-        "momo_read_recording",
-        "Read full transcript spans of a recording by source_id (character-based offset & limit pagination, default 12000 chars, max 24000).",
+        "momo_query_streams",
+        "Browse unified media streams (audio, screen, im, email, doc, location, calendar, reminder, motion, health, chat) in a [start, end] time window (defaults to last 24h).",
         {
-            "source_id": _p("string"),
-            "source_revision": _p("string"),
-            "offset": _p("integer", default=0, description="Character offset into the recording transcript."),
-            "limit": _p("integer", default=12000, description="Max characters to return (1..24000, default 12000)."),
-            "location_offset": _p("integer", default=0),
+            "start": _p("string", description="Optional start time (ISO-8601, YYYY-MM-DD, or Unix epoch; defaults to 24h ago)."),
+            "end": _p("string", description="Optional end time (ISO-8601, YYYY-MM-DD, or Unix epoch; defaults to now)."),
+            "modalities": _p(
+                "array",
+                items=_p("string", enum=["audio", "screen", "im", "email", "doc", "location", "calendar", "reminder", "motion", "health", "chat"]),
+                description="Optional modality filter; omit for all permitted streams.",
+            ),
+            "limit": _p("integer", default=40, description="Max events per page (1..100, default 40)."),
+            "cursor": _p("string", description="Pagination cursor returned as next_cursor."),
         },
-        ("source_id",),
     ),
     _spec(
-        "momo_search_recordings",
-        "Full-text search across synchronized recording transcripts.",
-        {"query": _p("string"), "alternative_queries": _p("array", items=_p("string")), "limit": _p("integer", default=15)},
+        "momo_search_streams",
+        "Full-text BM25+RRF search across Markdown memory notes and all permitted media streams (audio, screen, im, email, doc, calendar, reminder, chat).",
+        {
+            "query": _p("string"),
+            "alternative_queries": _p("array", items=_p("string")),
+            "modalities": _p(
+                "array",
+                items=_p("string", enum=["note", "audio", "screen", "im", "email", "doc", "location", "calendar", "reminder", "motion", "health", "chat"]),
+            ),
+            "start": _p("string", description="Optional lower time bound."),
+            "end": _p("string", description="Optional upper time bound."),
+            "limit": _p("integer", default=12),
+        },
         ("query",),
     ),
     _spec(
-        "momo_search_memory",
-        "Search across personal memories, recordings, notebooks, and connector history.",
-        {"query": _p("string"), "alternative_queries": _p("array", items=_p("string")), "kind": _p("string"), "limit": _p("integer", default=15)},
-        ("query",),
-    ),
-    _spec(
-        "momo_read_memory_evidence",
-        "Read full evidence text by evidence id and revision returned from momo_search_memory or momo_list_connector_activity (character-based pagination, default 12000 chars).",
+        "momo_read_stream_event",
+        "Read complete text of a media stream event or Markdown memory note in pages (default 12000 chars, max 24000). Set include_keyframes=true for screen events only when asked about visual details.",
         {
             "id": _p("string"),
-            "revision": _p("string", description="Required evidence revision returned by momo_search_memory."),
-            "offset": _p("integer", default=0, description="Character offset into the evidence text."),
+            "revision": _p("string", description="Optional revision returned by momo_query_streams or momo_search_streams."),
+            "offset": _p("integer", default=0, description="Character offset into event text."),
             "limit": _p("integer", default=12000, description="Max characters to return (1..24000, default 12000)."),
+            "include_keyframes": _p("boolean", default=False, description="Attach up to 3 recent local screen keyframes for visual inspection."),
         },
-        ("id", "revision"),
+        ("id",),
     ),
     _spec(
         "momo_list_notebooks",
@@ -101,11 +104,6 @@ MOMO_MCP_TOOL_SPECS: list[dict[str, Any]] = [
         "momo_read_notebook",
         "Read a personal memory Markdown notebook by relative path or category/slug.",
         {"path": _p("string"), "category": _p("string"), "slug": _p("string")},
-    ),
-    _spec(
-        "momo_list_connector_activity",
-        "Browse synchronized Feishu messages/docs and Emails grouped by thread.",
-        {"since": _p("string"), "until": _p("string"), "connector": _p("string", enum=["all", "feishu", "email"]), "sender": _p("string"), "limit": _p("integer", default=25)},
     ),
     _spec(
         "momo_list_people_roster",
@@ -122,14 +120,6 @@ MOMO_MCP_TOOL_SPECS: list[dict[str, Any]] = [
         "Fetch the next Dream daily evidence page while next_page is not null. Pass completed_page to persist progress.",
         {"review_id": _p("string"), "page": _p("integer"), "completed_page": _p("integer", minimum=1)},
         ("review_id", "page"),
-    ),
-    _spec(
-        "momo_phone_context",
-        "Read synced iPhone context. Pass kind='all' for visits/calendar/reminders, or explicitly kind='health' or kind='motion' for HealthKit/motion data.",
-        {
-            "kind": _p("string", enum=["all", "visits", "calendar", "reminders", "motion", "health"], default="all"),
-            "after": _p("string", description="Optional pagination cursor for a single specific kind."),
-        },
     ),
     _spec(
         "momo_recording_reference",
@@ -302,18 +292,14 @@ CHAT_ROUTER_MCP_TOOL_SPECS: list[dict[str, Any]] = [
 ]
 
 _MEMORY_OP_MAP: dict[str, str] = {
-    "momo_list_recordings": "list_recordings",
-    "momo_read_recording": "read_recording",
-    "momo_search_recordings": "search_recordings",
-    "momo_search_memory": "search_memory",
-    "momo_read_memory_evidence": "read_memory_evidence",
+    "momo_query_streams": "query_streams",
+    "momo_search_streams": "search_streams",
+    "momo_read_stream_event": "read_stream_event",
     "momo_list_notebooks": "list_memory_notebooks",
     "momo_read_notebook": "read_memory_notebook",
-    "momo_list_connector_activity": "list_connector_activity",
     "momo_list_people_roster": "list_people_roster",
     "momo_session_search": "session_search",
     "momo_read_daily_evidence": "read_daily_evidence",
-    "momo_phone_context": "phone_context",
     "momo_update_core_memory": "update_core_memory",
     "momo_write_notebook": "write_memory_notebook",
     "momo_move_notebook": "move_memory_notebook",
@@ -343,20 +329,6 @@ def execute_memory_mcp_op(
     elif name == "momo_read_daily_evidence":
         if not str(args.get("review_id") or "").strip():
             raise ValueError("review_id is required")
-    elif name == "momo_phone_context":
-        # Support singular `kind` natively and gracefully normalize legacy `kinds` arrays if supplied.
-        raw_kinds = args.pop("kinds", None)
-        if not args.get("kind") and isinstance(raw_kinds, list):
-            clean = [str(k).strip().lower() for k in raw_kinds if str(k).strip()]
-            if len(clean) == 1:
-                args["kind"] = clean[0]
-            elif len(clean) > 1:
-                merged: dict[str, Any] = {}
-                for k in clean:
-                    sub = op_runner("phone_context", {"kind": k})
-                    if isinstance(sub, dict):
-                        merged.update(sub)
-                return merged
     return op_runner(host_op, args)
 
 

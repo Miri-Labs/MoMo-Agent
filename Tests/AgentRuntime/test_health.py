@@ -191,12 +191,16 @@ class HealthMCPTests(unittest.IsolatedAsyncioTestCase):
                     async with ClientSession(read, write) as client:
                         await client.initialize()
                         tools = await client.list_tools()
-                        self.assertEqual(memory_only == '0', 'read_health' in {t.name for t in tools.tools})
+                        tool_names = {t.name for t in tools.tools}
+                        self.assertNotIn('read_health', tool_names)
+                        self.assertIn('query_streams', tool_names)
+                        self.assertEqual(memory_only == '0', 'save_recording_result' in tool_names)
+                        self.assertEqual(memory_only == '1', 'read_daily_evidence' in tool_names)
                         if memory_only == '0':
-                            result = await client.call_tool('read_health', arguments={})
+                            result = await client.call_tool('query_streams', arguments={'modalities': ['health'], 'start': '0', 'end': '200000'})
+                            self.assertFalse(result.is_error)
                             data = json.loads(result.content[0].text)
-                            self.assertEqual('enabled', data['items'][0]['state'])
-                            self.assertEqual([], data['items'][0]['observations'])
+                            self.assertEqual([], data['items'])
 
 
 if __name__ == '__main__': unittest.main()

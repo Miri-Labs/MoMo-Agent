@@ -127,6 +127,7 @@ final class DesktopModel {
     var desktopHost: DesktopControlHost?
     var desktopFailure: String?
     let speechHost = MacSpeechHost()
+    let screenObserver = DesktopScreenObserver()
     let updater = DesktopUpdater()
     @ObservationIgnored var onBeforeQuitForUpdate: (() -> Void)?
     var endpoint = ""
@@ -2199,6 +2200,9 @@ final class DesktopModel {
         if !isLivePreviewClient && !speechHost.isRunning && port + 4 <= Int(UInt16.max) {
             speechHost.start(port: UInt16(port + 4), apiKey: key, dataDirectory: dataDirectory)
         }
+        if !isLivePreviewClient && !screenObserver.isRunning && port + 1 <= Int(UInt16.max) {
+            screenObserver.start(contextPort: UInt16(port + 1), apiKey: key, dataDirectory: dataDirectory)
+        }
         guard desktopHost == nil else { return }
         do { desktopHost = try DesktopControlHost(data: dataDirectory, key: key, tailnet: tailnet, controlPort: port + 3); desktopFailure = nil }
         catch { desktopFailure = error.localizedDescription }
@@ -2227,6 +2231,7 @@ final class DesktopModel {
                 group.addTask { await relayRef.stopAll() }
             }
         }
+        screenObserver.stop()
         speechHost.stop()
         desktopHost?.stop(); desktopHost = nil
         cancelActiveMigration()

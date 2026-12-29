@@ -100,6 +100,14 @@ STANDALONE_CHECKS: tuple[DesktopCheck, ...] = (
         ),
         frameworks=("AppKit", "SwiftUI"),
     ),
+    DesktopCheck(
+        name="DesktopScreenObserverChecks",
+        sources=(
+            "Apps/MacApp/Desktop/DesktopScreenSettings.swift",
+            "Tests/MacDesktop/DesktopScreenObserverChecks.swift",
+        ),
+        frameworks=("CoreGraphics",),
+    ),
 )
 
 
