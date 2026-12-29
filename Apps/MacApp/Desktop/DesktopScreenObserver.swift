@@ -9,9 +9,7 @@ import ScreenCaptureKit
 import UniformTypeIdentifiers
 import Vision
 
-/// Passive Mac screen activity observer that captures event-driven observations and posts them
-/// into the unified local media stream (`/v1/streams/screen/observations`).
-///
+/// Passive Mac screen activity observer posting debounced observations to `/v1/streams/screen/observations`.
 /// Completely decoupled from interactive remote-control capture and lease ownership.
 @MainActor @Observable
 final class DesktopScreenObserver {
@@ -24,17 +22,14 @@ final class DesktopScreenObserver {
     var hasScreenRecordingPermission: Bool { CGPreflightScreenCaptureAccess() }
 
     @ObservationIgnored private var contextPort: UInt16?
-    @ObservationIgnored private var apiKey: String = ""
+    @ObservationIgnored private var apiKey = ""
     @ObservationIgnored private var dataDirectory: URL?
     @ObservationIgnored private var isScreenLocked = false
-
-    @ObservationIgnored private var workspaceObservers: [NSObjectProtocol] = []
-    @ObservationIgnored private var distributedObservers: [NSObjectProtocol] = []
+    @ObservationIgnored private var observers: [(NotificationCenter, NSObjectProtocol)] = []
     @ObservationIgnored private var tickTask: Task<Void, Never>?
     @ObservationIgnored private var debounceTask: Task<Void, Never>?
     @ObservationIgnored private var captureInFlight = false
-
-    @ObservationIgnored private var lastObservedKey: String = ""
+    @ObservationIgnored private var lastObservedKey = ""
     @ObservationIgnored private var lastPostAt: Date = .distantPast
     @ObservationIgnored private var lastDHash: UInt64?
 
@@ -49,10 +44,8 @@ final class DesktopScreenObserver {
         self.contextPort = contextPort
         self.apiKey = apiKey
         self.dataDirectory = dataDirectory
-        loadLocalConfigIfPresent()
         installObserversIfNeeded()
         isRunning = true
-
         Task { [weak self] in
             await self?.refreshConfig()
             self?.ensureLoopState()
@@ -61,170 +54,105 @@ final class DesktopScreenObserver {
 
     func stop() {
         isRunning = false
-        debounceTask?.cancel()
-        debounceTask = nil
-        tickTask?.cancel()
-        tickTask = nil
-        removeObservers()
+        debounceTask?.cancel(); debounceTask = nil
+        tickTask?.cancel(); tickTask = nil
+        for (center, token) in observers { center.removeObserver(token) }
+        observers.removeAll()
     }
 
     func refreshConfig() async {
-        loadLocalConfigIfPresent()
-        guard let url = endpointURL(path: "/v1/streams/screen/config"), !apiKey.isEmpty else { return }
-        var req = URLRequest(url: url)
-        req.httpMethod = "GET"
-        req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
-        do {
-            let (data, resp) = try await session.data(for: req)
-            guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else { return }
-            let decoded = try JSONDecoder().decode(DesktopScreenConfig.self, from: data)
-            config = decoded.clamped()
-            lastError = nil
-            ensureLoopState()
-        } catch {
-            // Keep local config if context_server is still warming up.
-        }
+        guard case .success(let data) = await sendRequest(method: "GET", path: "/v1/streams/screen/config", body: nil),
+              let decoded = try? JSONDecoder().decode(DesktopScreenConfig.self, from: data) else { return }
+        config = decoded.clamped()
+        lastError = nil
+        ensureLoopState()
     }
 
     func updateConfig(_ next: DesktopScreenConfig) async {
         let clamped = next.clamped()
         let wasEnabled = config.enabled
-        do {
-            if let url = endpointURL(path: "/v1/streams/screen/config"), !apiKey.isEmpty {
-                var req = URLRequest(url: url)
-                req.httpMethod = "POST"
-                req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
-                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                req.httpBody = try JSONEncoder().encode(clamped)
-                let (data, resp) = try await session.data(for: req)
-                guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-                    let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
-                    lastError = Self.extractErrorMessage(from: data, fallback: "HTTP \(status)")
-                    return
-                }
-                let decoded = try JSONDecoder().decode(DesktopScreenConfig.self, from: data)
-                config = decoded.clamped()
-                lastError = nil
-            } else {
-                try persistLocalConfig(clamped)
-                config = clamped
-                lastError = nil
+        guard let body = try? JSONEncoder().encode(clamped) else { return }
+        switch await sendRequest(method: "POST", path: "/v1/streams/screen/config", body: body) {
+        case .success(let data):
+            guard let decoded = try? JSONDecoder().decode(DesktopScreenConfig.self, from: data) else {
+                lastError = "Invalid screen config response"
+                return
             }
-            if wasEnabled && !config.enabled {
-                await flushNow()
-            }
+            config = decoded.clamped()
+            lastError = nil
+            if wasEnabled && !config.enabled { await flushNow() }
             ensureLoopState()
-        } catch {
-            lastError = error.localizedDescription
+        case .failure(_, let message):
+            lastError = message
         }
     }
 
     func flushNow() async {
-        _ = await postSimpleJSON(path: "/v1/streams/screen/flush", body: ["force": true], recordError: false)
+        let body = try? JSONSerialization.data(withJSONObject: ["force": true])
+        _ = await sendRequest(method: "POST", path: "/v1/streams/screen/flush", body: body)
     }
 
     func clearKeyframesNow() async {
-        _ = await postSimpleJSON(path: "/v1/streams/screen/prune", body: ["retention_hours": 0, "max_mb": 0], recordError: true)
+        let body = try? JSONSerialization.data(withJSONObject: ["retention_hours": 0, "max_mb": 0])
+        switch await sendRequest(method: "POST", path: "/v1/streams/screen/prune", body: body) {
+        case .success: lastError = nil
+        case .failure(_, let message): lastError = message
+        }
     }
 
     // MARK: - Loop & Notifications
 
     private func ensureLoopState() {
         guard isRunning, config.effectiveMode != .off else {
-            debounceTask?.cancel()
-            debounceTask = nil
-            tickTask?.cancel()
-            tickTask = nil
+            debounceTask?.cancel(); debounceTask = nil
+            tickTask?.cancel(); tickTask = nil
             return
         }
-        if tickTask == nil {
-            tickTask = Task { [weak self] in
-                while !Task.isCancelled {
-                    await self?.evaluateTick(reason: "tick")
-                    do {
-                        try await Task.sleep(for: .milliseconds(2500))
-                    } catch {
-                        break
-                    }
-                }
+        guard tickTask == nil else { return }
+        tickTask = Task { [weak self] in
+            while !Task.isCancelled {
+                await self?.evaluateTick(reason: "tick")
+                do { try await Task.sleep(for: .milliseconds(2500)) } catch { break }
             }
         }
     }
 
     private func installObserversIfNeeded() {
-        guard workspaceObservers.isEmpty else { return }
-        let wsCenter = NSWorkspace.shared.notificationCenter
-        workspaceObservers.append(
-            wsCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] _ in
+        guard observers.isEmpty else { return }
+        let ws = NSWorkspace.shared.notificationCenter
+        let dist = DistributedNotificationCenter.default()
+        let bindings: [(NotificationCenter, Notification.Name, @MainActor (DesktopScreenObserver) -> Void)] = [
+            (ws, NSWorkspace.didActivateApplicationNotification, { $0.scheduleDebouncedCapture() }),
+            (ws, NSWorkspace.screensDidSleepNotification, { obs in obs.isScreenLocked = true; Task { await obs.flushNow() } }),
+            (ws, NSWorkspace.screensDidWakeNotification, { $0.isScreenLocked = false }),
+            (dist, Notification.Name("com.apple.screenIsLocked"), { obs in obs.isScreenLocked = true; Task { await obs.flushNow() } }),
+            (dist, Notification.Name("com.apple.screenIsUnlocked"), { $0.isScreenLocked = false }),
+        ]
+        for (center, name, handler) in bindings {
+            let token = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    self?.scheduleDebouncedCapture()
+                    guard let self else { return }
+                    handler(self)
                 }
             }
-        )
-        workspaceObservers.append(
-            wsCenter.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    self?.isScreenLocked = true
-                    await self?.flushNow()
-                }
-            }
-        )
-        workspaceObservers.append(
-            wsCenter.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    self?.isScreenLocked = false
-                }
-            }
-        )
-
-        let distCenter = DistributedNotificationCenter.default()
-        distributedObservers.append(
-            distCenter.addObserver(forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: .main) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    self?.isScreenLocked = true
-                    await self?.flushNow()
-                }
-            }
-        )
-        distributedObservers.append(
-            distCenter.addObserver(forName: Notification.Name("com.apple.screenIsUnlocked"), object: nil, queue: .main) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    self?.isScreenLocked = false
-                }
-            }
-        )
-    }
-
-    private func removeObservers() {
-        let wsCenter = NSWorkspace.shared.notificationCenter
-        for token in workspaceObservers { wsCenter.removeObserver(token) }
-        workspaceObservers.removeAll()
-        let distCenter = DistributedNotificationCenter.default()
-        for token in distributedObservers { distCenter.removeObserver(token) }
-        distributedObservers.removeAll()
+            observers.append((center, token))
+        }
     }
 
     private func scheduleDebouncedCapture() {
         guard isRunning, config.effectiveMode != .off else { return }
-        let locked = isScreenLocked
-        let currentConfig = config
+        let locked = isScreenLocked, currentConfig = config
         debounceTask?.cancel()
         debounceTask = Task { [weak self] in
-            let power = await Task.detached(priority: .utility) {
-                Self.readPowerSnapshot(isScreenLocked: locked)
-            }.value
+            let power = await Task.detached(priority: .utility) { Self.readPowerSnapshot(isScreenLocked: locked) }.value
             let decision = ScreenThrottlePolicy.evaluate(config: currentConfig, power: power)
             guard decision.shouldCapture else { return }
-            do {
-                try await Task.sleep(for: .seconds(decision.debounceSeconds))
-            } catch {
-                return
-            }
+            do { try await Task.sleep(for: .seconds(decision.debounceSeconds)) } catch { return }
             await self?.evaluateTick(reason: "app_switch")
         }
     }
 
-    // MARK: - Capture & Processing
+    // MARK: - Capture & HTTP Transport
 
     private func evaluateTick(reason: String) async {
         guard isRunning, !captureInFlight else { return }
@@ -232,9 +160,7 @@ final class DesktopScreenObserver {
         defer { captureInFlight = false }
 
         let locked = isScreenLocked
-        let power = await Task.detached(priority: .utility) {
-            Self.readPowerSnapshot(isScreenLocked: locked)
-        }.value
+        let power = await Task.detached(priority: .utility) { Self.readPowerSnapshot(isScreenLocked: locked) }.value
         let throttle = ScreenThrottlePolicy.evaluate(config: config, power: power)
         guard throttle.shouldCapture else {
             lastBlockedReason = throttle.skipReason
@@ -245,18 +171,12 @@ final class DesktopScreenObserver {
         let bundleID = frontApp.bundleIdentifier ?? ""
         let appName = frontApp.localizedName ?? bundleID
         let pid = frontApp.processIdentifier
-        let axInfo = await Task.detached(priority: .utility) {
-            Self.readFocusedWindowMetadata(pid: pid)
-        }.value
+        let axInfo = await Task.detached(priority: .utility) { Self.readFocusedWindowMetadata(pid: pid) }.value
 
-        let secureInput = IsSecureEventInputEnabled()
-        let fw = ScreenPrivacyFirewall.evaluate(
-            bundleID: bundleID,
-            windowTitle: axInfo.title,
-            secureInputActive: secureInput,
-            userExcludedBundles: config.excludedApps
-        )
-        if case .block(let blockReason) = fw {
+        if case .block(let blockReason) = ScreenPrivacyFirewall.evaluate(
+            bundleID: bundleID, windowTitle: axInfo.title,
+            secureInputActive: IsSecureEventInputEnabled(), userExcludedBundles: config.excludedApps
+        ) {
             lastBlockedReason = blockReason
             return
         }
@@ -265,28 +185,23 @@ final class DesktopScreenObserver {
         let now = Date()
         let elapsed = now.timeIntervalSince(lastPostAt)
         let contextChanged = observedKey != lastObservedKey
-
-        if !contextChanged && elapsed < throttle.heartbeatSeconds {
-            return
-        }
-        if reason != "app_switch" && elapsed < throttle.minCooldownSeconds {
+        if (!contextChanged && elapsed < throttle.heartbeatSeconds)
+            || (reason != "app_switch" && elapsed < throttle.minCooldownSeconds) {
             return
         }
 
-        let canCapturePixels = throttle.effectiveMode == .full && hasScreenRecordingPermission
-        var ocrText = ""
-        var dhashHex = ""
-        var keyframeRelPath = ""
-        var effectiveCaptureMode = canCapturePixels ? "full" : "metadata_only"
+        var ocrText = "", dhashHex = "", keyframeRelPath = ""
+        var nextDHash: UInt64?
+        var effectiveCaptureMode = (throttle.effectiveMode == .full && hasScreenRecordingPermission) ? "full" : "metadata_only"
 
-        if canCapturePixels {
+        if effectiveCaptureMode == "full" {
             if let image = await Self.captureMainDisplayScreenshot(maxEdge: 1440) {
                 if let hash = PerceptualDHash.hash(cgImage: image) {
                     if !contextChanged, let prevHash = lastDHash, PerceptualDHash.isDuplicate(hash, prevHash) {
                         lastPostAt = now
                         return
                     }
-                    lastDHash = hash
+                    nextDHash = hash
                     dhashHex = PerceptualDHash.hexString(hash)
                 }
                 ocrText = await Self.recognizeText(in: image)
@@ -301,287 +216,152 @@ final class DesktopScreenObserver {
         let payload: [String: Any] = [
             "captured_at": now.timeIntervalSince1970,
             "timezone_offset": TimeZone.current.secondsFromGMT(for: now),
-            "app_bundle": bundleID,
-            "app_name": appName,
-            "window_title": axInfo.title,
-            "url": axInfo.url,
-            "ocr_text": ocrText,
-            "dhash": dhashHex,
-            "keyframe_ref": keyframeRelPath,
-            "capture_mode": effectiveCaptureMode,
-            "secure_input": false,
-            "is_private_window": false,
-            "trigger": reason,
+            "app_bundle": bundleID, "app_name": appName, "window_title": axInfo.title, "url": axInfo.url,
+            "ocr_text": ocrText, "dhash": dhashHex, "keyframe_ref": keyframeRelPath,
+            "capture_mode": effectiveCaptureMode, "secure_input": false, "is_private_window": false, "trigger": reason,
         ]
+        guard let body = try? JSONSerialization.data(withJSONObject: payload) else { return }
 
-        if await postObservationWithRetry(payload: payload) {
+        var delivered = false
+        for attempt in 0..<3 {
+            switch await sendRequest(method: "POST", path: "/v1/streams/screen/observations", body: body) {
+            case .success:
+                delivered = true
+            case .failure(let status, let message):
+                lastError = message
+                if let status, (400..<500).contains(status) { break }
+                if attempt < 2 { try? await Task.sleep(for: .milliseconds(400 * (attempt + 1))) }
+                continue
+            }
+            break
+        }
+
+        if delivered {
             lastObservedKey = observedKey
+            if let nextDHash { lastDHash = nextDHash }
             lastPostAt = now
             lastCapturedAt = now
             lastBlockedReason = nil
             lastError = nil
         } else if !keyframeRelPath.isEmpty, let root = dataDirectory {
-            let orphan = root.appendingPathComponent("screen_frames").appendingPathComponent(keyframeRelPath)
-            try? FileManager.default.removeItem(at: orphan)
+            try? FileManager.default.removeItem(at: root.appendingPathComponent("screen_frames").appendingPathComponent(keyframeRelPath))
         }
     }
 
-    private func postObservationWithRetry(payload: [String: Any]) async -> Bool {
-        guard let url = endpointURL(path: "/v1/streams/screen/observations"), !apiKey.isEmpty else { return false }
-        guard let body = try? JSONSerialization.data(withJSONObject: payload, options: []) else { return false }
-        for attempt in 0..<3 {
-            var req = URLRequest(url: url)
-            req.httpMethod = "POST"
-            req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.httpBody = body
-            do {
-                let (_, resp) = try await session.data(for: req)
-                if let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) {
-                    return true
-                }
-                if let http = resp as? HTTPURLResponse, (400..<500).contains(http.statusCode) {
-                    lastError = "HTTP \(http.statusCode)"
-                    return false
-                }
-            } catch {
-                lastError = error.localizedDescription
-            }
-            if attempt < 2 {
-                try? await Task.sleep(for: .milliseconds(400 * (attempt + 1)))
-            }
-        }
-        return false
-    }
+    private enum RequestOutcome { case success(Data), failure(status: Int?, message: String) }
 
-    private func postSimpleJSON(path: String, body: [String: Any], recordError: Bool) async -> Bool {
-        guard let url = endpointURL(path: path), !apiKey.isEmpty else {
-            if recordError {
-                lastError = "Context service is not ready"
-            }
-            return false
-        }
-        guard let data = try? JSONSerialization.data(withJSONObject: body, options: []) else {
-            if recordError {
-                lastError = "Failed to encode request"
-            }
-            return false
+    private func sendRequest(method: String, path: String, body: Data?) async -> RequestOutcome {
+        guard let port = contextPort, !apiKey.isEmpty, let url = URL(string: "http://127.0.0.1:\(port)\(path)") else {
+            return .failure(status: nil, message: "Context service is not ready")
         }
         var req = URLRequest(url: url)
-        req.httpMethod = "POST"
+        req.httpMethod = method
         req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = data
+        if let body {
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = body
+        }
         do {
-            let (respData, resp) = try await session.data(for: req)
-            guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-                if recordError {
-                    let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
-                    lastError = Self.extractErrorMessage(from: respData, fallback: "HTTP \(status)")
-                }
-                return false
+            let (data, resp) = try await session.data(for: req)
+            guard let http = resp as? HTTPURLResponse else { return .failure(status: nil, message: "Invalid HTTP response") }
+            if (200..<300).contains(http.statusCode) { return .success(data) }
+            if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let err = obj["error"] as? [String: Any],
+               let msg = err["message"] as? String, !msg.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return .failure(status: http.statusCode, message: msg)
             }
-            if recordError {
-                lastError = nil
-            }
-            return true
+            return .failure(status: http.statusCode, message: "HTTP \(http.statusCode)")
         } catch {
-            if recordError {
-                lastError = error.localizedDescription
-            }
-            return false
+            return .failure(status: nil, message: error.localizedDescription)
         }
-    }
-
-    nonisolated private static func extractErrorMessage(from data: Data, fallback: String) -> String {
-        if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let err = obj["error"] as? [String: Any],
-           let msg = err["message"] as? String,
-           !msg.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return msg
-        }
-        return fallback
-    }
-
-    private func endpointURL(path: String) -> URL? {
-        guard let port = contextPort else { return nil }
-        return URL(string: "http://127.0.0.1:\(port)\(path)")
-    }
-
-    private func localConfigFile() -> URL? {
-        dataDirectory?.appendingPathComponent("screen/config.json")
-    }
-
-    private func loadLocalConfigIfPresent() {
-        guard let file = localConfigFile(),
-              let data = try? Data(contentsOf: file),
-              let decoded = try? JSONDecoder().decode(DesktopScreenConfig.self, from: data) else {
-            return
-        }
-        config = decoded.clamped()
-    }
-
-    private func persistLocalConfig(_ cfg: DesktopScreenConfig) throws {
-        guard let file = localConfigFile() else {
-            throw NSError(
-                domain: "DesktopScreenObserver",
-                code: 1,
-                userInfo: [NSLocalizedDescriptionKey: "Screen config directory is not initialized"]
-            )
-        }
-        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        let data = try encoder.encode(cfg)
-        try data.write(to: file, options: [.atomic])
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
     }
 
     // MARK: - System Sensors & Local Processing
 
-    private struct WindowMetadata: Sendable {
-        let title: String
-        let url: String
-    }
+    private struct WindowMetadata: Sendable { let title: String; let url: String }
 
     nonisolated private static func readFocusedWindowMetadata(pid: pid_t) -> WindowMetadata {
         guard AXIsProcessTrusted() else { return WindowMetadata(title: "", url: "") }
-        let appElement = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(appElement, 0.5)
+        let appEl = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appEl, 0.5)
         var focusedRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &focusedRef) == .success,
-              let focusedRef,
-              CFGetTypeID(focusedRef) == AXUIElementGetTypeID() else {
+        guard AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &focusedRef) == .success,
+              let focusedRef, CFGetTypeID(focusedRef) == AXUIElementGetTypeID() else {
             return WindowMetadata(title: "", url: "")
         }
-        let windowElement = focusedRef as! AXUIElement
-        var titleRef: CFTypeRef?
-        let title: String
-        if AXUIElementCopyAttributeValue(windowElement, kAXTitleAttribute as CFString, &titleRef) == .success,
-           let value = titleRef as? String {
-            title = value
-        } else {
-            title = ""
-        }
-
-        var urlRef: CFTypeRef?
-        let url: String
-        if AXUIElementCopyAttributeValue(windowElement, kAXDocumentAttribute as CFString, &urlRef) == .success,
-           let value = urlRef as? String,
-           value.hasPrefix("http://") || value.hasPrefix("https://") {
-            url = value
-        } else {
-            url = ""
-        }
+        let winEl = focusedRef as! AXUIElement
+        var titleRef: CFTypeRef?, urlRef: CFTypeRef?
+        let title = (AXUIElementCopyAttributeValue(winEl, kAXTitleAttribute as CFString, &titleRef) == .success ? titleRef as? String : nil) ?? ""
+        let rawURL = (AXUIElementCopyAttributeValue(winEl, kAXDocumentAttribute as CFString, &urlRef) == .success ? urlRef as? String : nil) ?? ""
+        let url = (rawURL.hasPrefix("http://") || rawURL.hasPrefix("https://")) ? rawURL : ""
         return WindowMetadata(title: title, url: url)
     }
 
     nonisolated private static func readPowerSnapshot(isScreenLocked: Bool) -> ScreenPowerSnapshot {
         let anyInput = CGEventType(rawValue: ~0) ?? .mouseMoved
-        let hidIdle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: anyInput)
-        let lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
-
-        var isOnAC = true
-        var batteryPercent: Int? = nil
+        let hidIdle = max(0.0, CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: anyInput))
+        var isOnAC = true, batteryPercent: Int? = nil
         if let blob = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
-           let list = IOPSCopyPowerSourcesList(blob)?.takeRetainedValue() as? [CFTypeRef] {
-            for ps in list {
-                guard let desc = IOPSGetPowerSourceDescription(blob, ps)?.takeUnretainedValue() as? [String: Any] else {
-                    continue
-                }
-                if let state = desc[kIOPSPowerSourceStateKey as String] as? String {
-                    isOnAC = (state == (kIOPSACPowerValue as String))
-                }
-                if let cur = desc[kIOPSCurrentCapacityKey as String] as? Int,
-                   let maxCap = desc[kIOPSMaxCapacityKey as String] as? Int,
-                   maxCap > 0 {
-                    batteryPercent = Int((Double(cur) / Double(maxCap)) * 100.0)
-                }
-                break
+           let list = IOPSCopyPowerSourcesList(blob)?.takeRetainedValue() as? [CFTypeRef],
+           let first = list.first,
+           let desc = IOPSGetPowerSourceDescription(blob, first)?.takeUnretainedValue() as? [String: Any] {
+            if let state = desc[kIOPSPowerSourceStateKey as String] as? String { isOnAC = (state == (kIOPSACPowerValue as String)) }
+            if let cur = desc[kIOPSCurrentCapacityKey as String] as? Int, let cap = desc[kIOPSMaxCapacityKey as String] as? Int, cap > 0 {
+                batteryPercent = Int((Double(cur) / Double(cap)) * 100.0)
             }
         }
         return ScreenPowerSnapshot(
-            isOnACPower: isOnAC,
-            isLowPowerMode: lowPower,
-            batteryPercent: batteryPercent,
-            hidIdleSeconds: max(0.0, hidIdle),
-            isScreenLocked: isScreenLocked
+            isOnACPower: isOnAC, isLowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled,
+            batteryPercent: batteryPercent, hidIdleSeconds: hidIdle, isScreenLocked: isScreenLocked
         )
     }
 
     nonisolated private static func captureMainDisplayScreenshot(maxEdge: Int) async -> CGImage? {
         do {
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-            let mainID = CGMainDisplayID()
-            guard let display = content.displays.first(where: { $0.displayID == mainID }) ?? content.displays.first else {
-                return nil
-            }
-            let filter = SCContentFilter(display: display, excludingWindows: [])
+            guard let display = content.displays.first(where: { $0.displayID == CGMainDisplayID() }) ?? content.displays.first else { return nil }
             let cfg = SCStreamConfiguration()
             let scale = min(1.0, Double(maxEdge) / Double(max(1, max(display.width, display.height))))
             cfg.width = max(1, Int(Double(display.width) * scale))
             cfg.height = max(1, Int(Double(display.height) * scale))
             cfg.showsCursor = false
-            return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
-        } catch {
-            return nil
-        }
+            return try await SCScreenshotManager.captureImage(contentFilter: SCContentFilter(display: display, excludingWindows: []), configuration: cfg)
+        } catch { return nil }
     }
 
     nonisolated private static func recognizeText(in image: CGImage) async -> String {
         await Task.detached(priority: .utility) {
-            let request = VNRecognizeTextRequest()
-            request.recognitionLevel = .accurate
-            request.recognitionLanguages = ["zh-Hans", "en-US"]
-            request.usesLanguageCorrection = true
-            let handler = VNImageRequestHandler(cgImage: image, options: [:])
-            do {
-                try handler.perform([request])
-            } catch {
-                return ""
-            }
-            let observations = request.results ?? []
-            var lines: [String] = []
-            lines.reserveCapacity(observations.count)
-            for obs in observations {
-                if let top = obs.topCandidates(1).first {
-                    let trimmed = top.string.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !trimmed.isEmpty {
-                        lines.append(trimmed)
-                    }
-                }
-            }
-            return lines.joined(separator: "\n")
+            let req = VNRecognizeTextRequest()
+            req.recognitionLevel = .accurate
+            req.recognitionLanguages = ["zh-Hans", "en-US"]
+            req.usesLanguageCorrection = true
+            guard (try? VNImageRequestHandler(cgImage: image, options: [:]).perform([req])) != nil else { return "" }
+            return (req.results ?? []).compactMap {
+                let s = $0.topCandidates(1).first?.string.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                return s.isEmpty ? nil : s
+            }.joined(separator: "\n")
         }.value
     }
 
     nonisolated private static func saveKeyframeJPEG(image: CGImage, dataDirectory: URL, now: Date) async -> String? {
         await Task.detached(priority: .utility) {
             let scaled = scaleImage(image, maxEdge: 1280) ?? image
-            let formatter = DateFormatter()
-            formatter.calendar = Calendar(identifier: .gregorian)
-            formatter.locale = Locale(identifier: "en_US_POSIX")
-            formatter.dateFormat = "yyyy-MM-dd"
-            let dayDir = formatter.string(from: now)
+            let fmt = DateFormatter()
+            fmt.calendar = Calendar(identifier: .gregorian)
+            fmt.locale = Locale(identifier: "en_US_POSIX")
+            fmt.dateFormat = "yyyy-MM-dd"
+            let dayDir = fmt.string(from: now)
             let fileName = "\(UUID().uuidString.lowercased()).jpg"
-            let relPath = "\(dayDir)/\(fileName)"
             let root = dataDirectory.appendingPathComponent("screen_frames", isDirectory: true)
             let targetDir = root.appendingPathComponent(dayDir, isDirectory: true)
-            do {
-                try FileManager.default.createDirectory(at: targetDir, withIntermediateDirectories: true)
-                try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path)
-                let destURL = targetDir.appendingPathComponent(fileName)
-                guard let dest = CGImageDestinationCreateWithURL(destURL as CFURL, UTType.jpeg.identifier as CFString, 1, nil) else {
-                    return nil
-                }
-                let opts = [kCGImageDestinationLossyCompressionQuality: 0.65] as CFDictionary
-                CGImageDestinationAddImage(dest, scaled, opts)
-                guard CGImageDestinationFinalize(dest) else { return nil }
-                try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: destURL.path)
-                return relPath
-            } catch {
-                return nil
-            }
+            guard (try? FileManager.default.createDirectory(at: targetDir, withIntermediateDirectories: true)) != nil else { return nil }
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path)
+            let destURL = targetDir.appendingPathComponent(fileName)
+            guard let dest = CGImageDestinationCreateWithURL(destURL as CFURL, UTType.jpeg.identifier as CFString, 1, nil) else { return nil }
+            CGImageDestinationAddImage(dest, scaled, [kCGImageDestinationLossyCompressionQuality: 0.65] as CFDictionary)
+            guard CGImageDestinationFinalize(dest) else { return nil }
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: destURL.path)
+            return "\(dayDir)/\(fileName)"
         }.value
     }
 
@@ -589,22 +369,14 @@ final class DesktopScreenObserver {
         let maxDim = max(image.width, image.height)
         guard maxDim > maxEdge, maxDim > 0 else { return image }
         let scale = Double(maxEdge) / Double(maxDim)
-        let targetW = max(1, Int(Double(image.width) * scale))
-        let targetH = max(1, Int(Double(image.height) * scale))
-        let colorSpace = image.colorSpace ?? CGColorSpaceCreateDeviceRGB()
+        let w = max(1, Int(Double(image.width) * scale)), h = max(1, Int(Double(image.height) * scale))
         guard let ctx = CGContext(
-            data: nil,
-            width: targetW,
-            height: targetH,
-            bitsPerComponent: 8,
-            bytesPerRow: 0,
-            space: colorSpace,
+            data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+            space: image.colorSpace ?? CGColorSpaceCreateDeviceRGB(),
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else {
-            return nil
-        }
+        ) else { return nil }
         ctx.interpolationQuality = .medium
-        ctx.draw(image, in: CGRect(x: 0, y: 0, width: targetW, height: targetH))
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
         return ctx.makeImage()
     }
 }

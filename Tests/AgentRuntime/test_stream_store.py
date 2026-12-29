@@ -1,4 +1,4 @@
-"""Unit and integration tests for StreamStore, modality ingestors, stream tools, and StreamTriage."""
+"""Unit and integration tests for StreamStore, modality ingestors, stream tools, and realtime triage guards."""
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
@@ -17,6 +17,7 @@ sys.path.insert(0, str(ROOT / "Apps/MacApp/Context"))
 sys.path.insert(0, str(ROOT / "Apps/MacApp/Runtime"))
 
 from context_store import ContextStore  # noqa: E402
+from recording_triage import RecordingTriage  # noqa: E402
 from stream_store import (  # noqa: E402
     ALL_EGRESS_POLICIES,
     CLOUD_EGRESS_ALLOWED,
@@ -24,7 +25,6 @@ from stream_store import (  # noqa: E402
     StreamStore,
 )
 from stream_tools import query_streams, read_stream_event, search_streams  # noqa: E402
-from stream_triage import is_eligible_for_realtime_triage, pull_realtime_stream_events  # noqa: E402
 from streams.audio import publish_audio_source  # noqa: E402
 from streams.chat import publish_chat_message  # noqa: E402
 from streams.connectors import clear_connector_events, publish_connector_records  # noqa: E402
@@ -176,7 +176,18 @@ class StreamStoreCoreTests(unittest.TestCase):
         self.assertEqual({e.id for e in all_rows}, {"screen:wechat:1", "screen:ide:1"})
         self.assertIsNotNone(self.store.read_event("screen:wechat:1", egress_allowed=ALL_EGRESS_POLICIES))
 
-    def test_exclude_by_rule_anti_resurrection_and_replace_events_atomic(self) -> None:
+        # Tombstoning a local_only event must NEVER leak it to a cloud consumer even with include_tombstones=True.
+        self.store.exclude_event("screen:wechat:1", reason="user_forget")
+        cloud_delta = self.store.pull_since(
+            "cloud_sync", egress_allowed=CLOUD_EGRESS_ALLOWED, include_tombstones=True, after_seq=0,
+        )["events"]
+        self.assertNotIn("screen:wechat:1", [e.id for e in cloud_delta])
+        local_delta = self.store.pull_since(
+            "local_sync", egress_allowed=ALL_EGRESS_POLICIES, include_tombstones=True, after_seq=0,
+        )["events"]
+        self.assertIn("screen:wechat:1", [e.id for e in local_delta])
+
+    def test_exclude_event_anti_resurrection_and_replace_events_atomic(self) -> None:
         ev1 = StreamEventWrite(
             id="im:feishu:t1:1",
             modality="im",
@@ -192,14 +203,13 @@ class StreamStoreCoreTests(unittest.TestCase):
             routing_flags=frozenset({"search"}),
         )
         self.store.upsert_events([ev1])
-        affected = self.store.exclude_by_rule(scope="origin_prefix", target="momoagent://connector/feishu/", reason="disconnected")
-        self.assertEqual(affected, 1)
+        self.assertTrue(self.store.exclude_event(ev1.id, reason="user_forget"))
         self.assertEqual(
             self.store.query_window(start_at=0.0, end_at=1000.0, egress_allowed=ALL_EGRESS_POLICIES)["events"],
             [],
         )
 
-        # Re-ingesting a matching event must be blocked by the exclusion rule (anti-resurrection).
+        # Re-ingesting a user-forgotten event must be blocked by the permanent tombstone (anti-resurrection).
         res = self.store.upsert_events([ev1])
         self.assertEqual(res, [])
         self.assertEqual(
@@ -330,7 +340,7 @@ class StreamStoreCoreTests(unittest.TestCase):
             self.assertEqual(ev_v3[0].change_kind, "content_updated")
             self.assertIn("林青", [a.get("name") for a in ev_v3[0].actors])
 
-    def test_stream_triage_skips_screen_and_metadata_only_updates(self) -> None:
+    def test_realtime_triage_and_pull_since_skip_screen_and_metadata_only_updates(self) -> None:
         audio_ev = StreamEventWrite(
             id="audio:rt:1",
             modality="audio",
@@ -361,18 +371,41 @@ class StreamStoreCoreTests(unittest.TestCase):
         )
         self.store.upsert_events([audio_ev, screen_ev])
 
-        pulled, next_seq = pull_realtime_stream_events(self.store)
-        self.assertEqual([e.id for e in pulled], ["audio:rt:1"])
-        self.assertTrue(is_eligible_for_realtime_triage(pulled[0]))
+        batch = self.store.pull_since(
+            "realtime_triage",
+            egress_allowed=CLOUD_EGRESS_ALLOWED,
+            routing_flag="realtime",
+            change_kinds=("created", "content_updated"),
+        )
+        self.assertEqual([e.id for e in batch["events"]], ["audio:rt:1"])
 
         # Ack and trigger metadata_updated: must NOT be pulled again as substantive realtime change,
         # and next_ingest_seq must advance past filtered-out rows so future pulls stay O(delta).
-        self.store.ack_cursor("realtime_triage", next_seq)
+        self.store.ack_cursor("realtime_triage", batch["next_ingest_seq"])
         audio_meta = StreamEventWrite(**{**audio_ev.__dict__, "tags": ("retagged",)})
         self.store.upsert_events([audio_meta])
-        pulled2, next_seq2 = pull_realtime_stream_events(self.store)
-        self.assertEqual(pulled2, [])
-        self.assertEqual(next_seq2, self.store.max_ingest_seq())
+        batch2 = self.store.pull_since(
+            "realtime_triage",
+            egress_allowed=CLOUD_EGRESS_ALLOWED,
+            routing_flag="realtime",
+            change_kinds=("created", "content_updated"),
+        )
+        self.assertEqual(batch2["events"], [])
+        self.assertEqual(batch2["next_ingest_seq"], self.store.max_ingest_seq())
+
+        # RecordingTriage.enqueue directly rejects screen events and metadata_updated events.
+        import asyncio
+        from types import SimpleNamespace
+
+        with closing(sqlite3.connect(":memory:")) as tdb:
+            tdb.row_factory = sqlite3.Row
+            triage = RecordingTriage(self.data, SimpleNamespace(db=tdb), asyncio.Event())
+            triage._enabled = lambda: True  # type: ignore[method-assign]
+            triage.enqueue({"trigger_id": "t-screen", "modality": "screen", "change_kind": "created", "text": "x"})
+            triage.enqueue({"trigger_id": "t-meta", "modality": "audio", "change_kind": "metadata_updated", "text": "x"})
+            triage.enqueue({"trigger_id": "t-audio", "modality": "audio", "change_kind": "created", "text": "x"})
+            queued_ids = [r["id"] for r in tdb.execute("SELECT id FROM recording_inbox").fetchall()]
+        self.assertEqual(queued_ids, ["t-audio"])
 
     def test_source_disable_and_reenable_restores_events_while_user_forget_stays_excluded(self) -> None:
         # 1. Phone source enabled -> disabled (evicts) -> re-enabled (accepts new events).
@@ -555,6 +588,38 @@ class StreamStoreCoreTests(unittest.TestCase):
         r = read_stream_event(self.data, id=first_id)
         self.assertEqual(r["id"], first_id)
         self.assertIn("text", r)
+
+    def test_health_rhythm_digest_returns_most_recent_three_daily_steps(self) -> None:
+        from morning_briefing import compute_health_rhythm_digest
+
+        day0 = 1700000000.0  # 2023-11-14 UTC
+        obs = [
+            {
+                "metric": "steps",
+                "unit": "count",
+                "value": 1000 * (i + 1),
+                "start": day0 + i * 86400.0,
+                "end": day0 + i * 86400.0 + 3600.0,
+                "source_name": "iPhone",
+            }
+            for i in range(5)
+        ]
+        with closing(ContextStore(self.ctx_dir)) as cs:
+            publish_health_snapshot(
+                cs.stream_store(),
+                {
+                    "device_id": "dev-steps",
+                    "state": "enabled",
+                    "observed_at": day0 + 5 * 86400.0,
+                    "window_start": day0,
+                    "window_end": day0 + 5 * 86400.0,
+                    "timezone": "UTC",
+                    "observations": obs,
+                },
+            )
+            digest = compute_health_rhythm_digest(cs, now=day0 + 5 * 86400.0)
+        self.assertIsNotNone(digest)
+        self.assertEqual([d["steps"] for d in digest["recent_daily_steps"]], [3000, 4000, 5000])
 
 
 if __name__ == "__main__":

@@ -200,29 +200,17 @@ def _visits_meta_by_device(context) -> dict[str, dict]:
 
 def visit_evidence(context, start, end):
     """Match the recording time, including a visit that the phone still reports as ongoing."""
-    from stream_store import CLOUD_EGRESS_ALLOWED
+    from streams import read_active_snapshot_stream
 
-    meta_map = _visits_meta_by_device(context)
-    active_devs = {
-        dev_id: doc
-        for dev_id, doc in meta_map.items()
-        if isinstance(doc, dict) and doc.get("state") in ("enabled", "foreground_only")
-    }
+    active_devs, events, _ = read_active_snapshot_stream(
+        context.stream_store(), "snapshot_meta:phone:visits", "location", 0.0, float(end) + 86400.0,
+        active_states=("enabled", "foreground_only"), limit=500, order="asc",
+    )
     if not active_devs:
         return []
-    ss = context.stream_store()
-    win = ss.query_window(
-        0.0,
-        float(end) + 86400.0,
-        modalities=["location"],
-        egress_allowed=CLOUD_EGRESS_ALLOWED,
-        limit=500,
-        order="asc",
-    )
     by_dev: dict[str, list] = {}
-    for ev in win["events"]:
-        if ev.device_id in active_devs:
-            by_dev.setdefault(ev.device_id, []).append(ev)
+    for ev in events:
+        by_dev.setdefault(ev.device_id, []).append(ev)
 
     result, seen = [], set()
     for dev_id, evs in by_dev.items():
@@ -296,29 +284,17 @@ def valid_location(record, accuracy_limit):
 
 
 def trajectory_evidence(context, day_start_ts, window_end_ts):
-    from stream_store import CLOUD_EGRESS_ALLOWED
+    from streams import read_active_snapshot_stream
 
-    meta_map = _visits_meta_by_device(context)
-    active_devs = {
-        dev_id: doc
-        for dev_id, doc in meta_map.items()
-        if isinstance(doc, dict) and doc.get("state") in ("enabled", "foreground_only")
-    }
+    active_devs, events, _ = read_active_snapshot_stream(
+        context.stream_store(), "snapshot_meta:phone:visits", "location",
+        float(day_start_ts) - 86400.0, float(window_end_ts) + 60.0,
+        active_states=("enabled", "foreground_only"), limit=500, order="asc",
+    )
     if not active_devs:
         return []
-    ss = context.stream_store()
-    win = ss.query_window(
-        float(day_start_ts) - 86400.0,
-        float(window_end_ts) + 60.0,
-        modalities=["location"],
-        egress_allowed=CLOUD_EGRESS_ALLOWED,
-        limit=500,
-        order="asc",
-    )
     points, seen = [], set()
-    for ev in win["events"]:
-        if ev.device_id not in active_devs:
-            continue
+    for ev in events:
         f = ev.facets
         src_name = str(f.get("source_name") or "")
         stationary = src_name == "CoreLocation visits"

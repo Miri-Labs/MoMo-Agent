@@ -4,12 +4,11 @@ from __future__ import annotations
 from collections import defaultdict
 from contextlib import closing, contextmanager
 import json
-import os
 from pathlib import Path
 import re
 import sqlite3
-import unicodedata
 from typing import Sequence
+import unicodedata
 
 from context_store import Conflict, ContextStore, canonical, digest
 from momo_memory import MoMoMemory, _file_lock
@@ -18,6 +17,7 @@ from stream_store import (
     ALL_EGRESS_POLICIES,
     CLOUD_EGRESS_ALLOWED,
     EgressPolicy,
+    StreamEvent,
     StreamStore,
     VALID_MODALITIES,
     _validate_egress_allowed,
@@ -30,6 +30,12 @@ CHUNK_SIZE = 1200
 CHUNK_OVERLAP = 160
 _INDEX_SCHEMA_VERSION = 2
 _SCHEMA_READY_KEYS: set[tuple[str, int]] = set()
+_INDEXED_FACET_KEYS = frozenset({
+    "connector", "item_type", "item_id", "thread_id", "sender", "channel_name",
+    "app_name", "app_bundle", "window_title", "domain", "url", "seq", "role",
+    "basis", "source_id", "source_revision",
+})
+_MODALITY_BASIS = {"im": "external_connector", "email": "external_connector", "doc": "external_connector", "screen": "screen_observation", "audio": "audio_stream"}
 
 QUERY_HELP = (
     "Search shared Markdown memory and all permitted media streams (audio, screen, Feishu, email, "
@@ -38,51 +44,29 @@ QUERY_HELP = (
     "derived claims, not independent confirmation of their sources."
 )
 SEARCH_SCHEMA = {
-    "name": "search_memory",
-    "description": QUERY_HELP,
-    "parameters": {
-        "type": "object",
-        "properties": {
-            "query": {"type": "string", "minLength": 1, "maxLength": 300},
-            "alternative_queries": {
-                "type": "array",
-                "maxItems": 3,
-                "items": {"type": "string", "minLength": 1, "maxLength": 300},
-            },
-            "kind": {"type": "string", "enum": ["all", *dict.fromkeys(KINDS)]},
-            "limit": {"type": "integer", "minimum": 1, "maximum": 50},
-        },
-        "required": ["query"],
-        "additionalProperties": False,
-    },
+    "name": "search_memory", "description": QUERY_HELP,
+    "parameters": {"type": "object", "properties": {
+        "query": {"type": "string", "minLength": 1, "maxLength": 300},
+        "alternative_queries": {"type": "array", "maxItems": 3, "items": {"type": "string", "minLength": 1, "maxLength": 300}},
+        "kind": {"type": "string", "enum": ["all", *dict.fromkeys(KINDS)]},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 50},
+    }, "required": ["query"], "additionalProperties": False},
 }
 READ_SCHEMA = {
     "name": "read_memory_evidence",
-    "description": (
-        "Read the complete current source of a search hit in pages. Pass its id and revision; "
-        "a changed or deleted source requires a fresh search. Follow next_offset until null."
-    ),
-    "parameters": {
-        "type": "object",
-        "properties": {
-            "id": {"type": "string", "minLength": 1},
-            "revision": {"type": "string", "minLength": 1},
-            "offset": {"type": "integer", "minimum": 0},
-            "limit": {"type": "integer", "minimum": 1, "maximum": 24000},
-        },
-        "required": ["id", "revision"],
-        "additionalProperties": False,
-    },
+    "description": "Read the complete current source of a search hit in pages. Pass its id and revision; a changed or deleted source requires a fresh search. Follow next_offset until null.",
+    "parameters": {"type": "object", "properties": {
+        "id": {"type": "string", "minLength": 1},
+        "revision": {"type": "string", "minLength": 1},
+        "offset": {"type": "integer", "minimum": 0},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 24000},
+    }, "required": ["id", "revision"], "additionalProperties": False},
 }
 
 
 def execute_search_tool(data, name, arguments):
     schema = {"search_memory": SEARCH_SCHEMA, "read_memory_evidence": READ_SCHEMA}[name]["parameters"]
-    if (
-        not isinstance(arguments, dict)
-        or set(arguments) - schema["properties"].keys()
-        or set(schema["required"]) - arguments.keys()
-    ):
+    if not isinstance(arguments, dict) or set(arguments) - schema["properties"].keys() or set(schema["required"]) - arguments.keys():
         raise ValueError("Unexpected or missing search tool arguments")
     search = MemorySearch(data)
     return search.search(**arguments) if name == "search_memory" else search.read(**arguments)
@@ -116,19 +100,43 @@ def _stamp(path: Path) -> str:
 
 
 def _document(
-    identity: str,
-    kind: str,
-    text: str,
-    metadata: dict,
-    title: str = "",
-    *,
-    egress_policy: str = "cloud_ok",
-    start_at: float | None = None,
-    end_at: float | None = None,
-    revision: str | None = None,
+    identity: str, kind: str, text: str, metadata: dict, title: str = "", *,
+    egress_policy: str = "cloud_ok", start_at: float | None = None,
+    end_at: float | None = None, revision: str | None = None,
 ):
     rev = revision if revision is not None else digest(canonical([text, metadata]))
     return (identity, kind, text, canonical(metadata), title, rev, egress_policy, start_at, end_at)
+
+
+def _stream_event_to_doc(ev: StreamEvent) -> tuple:
+    facets = ev.facets or {}
+    meta = {
+        "modality": ev.modality, "channel": ev.channel, "start_at": ev.start_at, "end_at": ev.end_at,
+        "origin_ref": ev.origin_ref, "trust_level": ev.trust_level, "egress_policy": ev.egress_policy,
+        "title": ev.title, "actors": list(ev.actors), "tags": list(ev.tags),
+        **{k: v for k, v in facets.items() if k in _INDEXED_FACET_KEYS},
+    }
+    if ev.modality == "chat":
+        meta.setdefault("created_at", ev.start_at)
+        title_str = str(facets.get("role") or "")
+    else:
+        if ev.modality in ("im", "email", "doc"):
+            meta.setdefault("occurred_at", ev.start_at)
+        if ev.modality in _MODALITY_BASIS:
+            meta.setdefault("basis", _MODALITY_BASIS[ev.modality])
+        title_str = " ".join(
+            p for p in (
+                ev.title,
+                " ".join(str(a.get("name") or "") for a in ev.actors),
+                str(facets.get("app_name") or ""),
+                str(facets.get("domain") or ""),
+                str(facets.get("channel_name") or ""),
+            ) if p
+        )
+    return _document(
+        ev.id, ev.modality, ev.text, meta, title_str,
+        egress_policy=ev.egress_policy, start_at=ev.start_at, end_at=ev.end_at, revision=str(ev.revision),
+    )
 
 
 class MemorySearch:
@@ -137,10 +145,8 @@ class MemorySearch:
         self.path = self.data / "runtime" / "memory-search.sqlite"
 
     def _init_db_schema(self, db: sqlite3.Connection) -> None:
-        uv = int(db.execute("PRAGMA user_version").fetchone()[0])
-        if uv != _INDEX_SCHEMA_VERSION:
-            db.executescript(
-                """
+        if int(db.execute("PRAGMA user_version").fetchone()[0]) != _INDEX_SCHEMA_VERSION:
+            db.executescript("""
                 DROP TRIGGER IF EXISTS delete_passage;
                 DROP TABLE IF EXISTS recall;
                 DROP TABLE IF EXISTS passages;
@@ -150,22 +156,17 @@ class MemorySearch:
                 CREATE TABLE documents(
                     id TEXT PRIMARY KEY,
                     group_id TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
-                    kind TEXT NOT NULL,
-                    content TEXT NOT NULL,
-                    metadata TEXT NOT NULL,
-                    title TEXT NOT NULL,
-                    revision TEXT NOT NULL,
+                    kind TEXT NOT NULL, content TEXT NOT NULL, metadata TEXT NOT NULL,
+                    title TEXT NOT NULL, revision TEXT NOT NULL,
                     egress_policy TEXT NOT NULL DEFAULT 'cloud_ok',
-                    start_at REAL,
-                    end_at REAL
+                    start_at REAL, end_at REAL
                 );
                 CREATE INDEX idx_documents_kind_egress ON documents(kind, egress_policy);
                 CREATE INDEX idx_documents_time ON documents(start_at, end_at);
                 CREATE TABLE passages(
                     id INTEGER PRIMARY KEY,
                     document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
-                    start INTEGER NOT NULL,
-                    end INTEGER NOT NULL
+                    start INTEGER NOT NULL, end INTEGER NOT NULL
                 );
                 CREATE INDEX passages_document ON passages(document_id);
                 CREATE VIRTUAL TABLE recall USING fts5(title, body, tokenize='porter unicode61');
@@ -173,8 +174,7 @@ class MemorySearch:
                     DELETE FROM recall WHERE rowid=old.id;
                 END;
                 PRAGMA user_version=2;
-                """
-            )
+            """)
 
     @contextmanager
     def _index(self):
@@ -203,99 +203,51 @@ class MemorySearch:
     def _upsert_document_in_tx(db: sqlite3.Connection, group: str, doc_tuple: tuple) -> None:
         identity, kind, text, metadata, title, revision, egress_policy, start_at, end_at = doc_tuple
         prev = db.execute(
-            "SELECT kind, content, title, revision, egress_policy, start_at, end_at FROM documents WHERE id=?",
+            "SELECT kind, content, metadata, title, revision, egress_policy, start_at, end_at FROM documents WHERE id=?",
             (identity,),
         ).fetchone()
+        if prev is not None and prev["kind"] == kind and prev["content"] == text and prev["title"] == title:
+            if (prev["metadata"], prev["revision"], prev["egress_policy"], prev["start_at"], prev["end_at"]) != (metadata, revision, egress_policy, start_at, end_at):
+                db.execute(
+                    "UPDATE documents SET metadata=?, revision=?, egress_policy=?, start_at=?, end_at=? WHERE id=?",
+                    (metadata, revision, egress_policy, start_at, end_at, identity),
+                )
+            return
         if prev is not None and prev["kind"] == kind:
-            content_same = prev["content"] == text and prev["title"] == title
-            if content_same:
-                if (
-                    prev["revision"] != revision
-                    or prev["egress_policy"] != egress_policy
-                    or prev["start_at"] != start_at
-                    or prev["end_at"] != end_at
-                ):
-                    db.execute(
-                        "UPDATE documents SET metadata=?, revision=?, egress_policy=?, start_at=?, end_at=? WHERE id=?",
-                        (metadata, revision, egress_policy, start_at, end_at, identity),
-                    )
-                return
-            # Update document and diff passages in place so growing live streams (audio/screen)
-            # keep stable `passages.rowid` without churning unchanged prefix chunks.
             db.execute(
-                "UPDATE documents SET group_id=?, content=?, metadata=?, title=?, revision=?, "
-                "egress_policy=?, start_at=?, end_at=? WHERE id=?",
+                "UPDATE documents SET group_id=?, content=?, metadata=?, title=?, revision=?, egress_policy=?, start_at=?, end_at=? WHERE id=?",
                 (group, text, metadata, title, revision, egress_policy, start_at, end_at, identity),
             )
-            title_terms = " ".join(terms(title, indexing=True))
-            existing_passages = db.execute(
-                "SELECT id, start, end FROM passages WHERE document_id=? ORDER BY id ASC",
-                (identity,),
-            ).fetchall()
-            desired_ranges: list[tuple[int, int]] = []
-            if not text:
-                desired_ranges.append((0, 0))
-            else:
-                for start in range(0, len(text), CHUNK_SIZE - CHUNK_OVERLAP):
-                    end = min(len(text), start + CHUNK_SIZE)
-                    desired_ranges.append((start, end))
-                    if end == len(text):
-                        break
-            prev_content = prev["content"]
-            prev_title = prev["title"]
-            for idx, (start, end) in enumerate(desired_ranges):
-                if idx < len(existing_passages):
-                    p_row = existing_passages[idx]
-                    p_id = int(p_row["id"])
-                    if (
-                        prev_title == title
-                        and int(p_row["start"]) == start
-                        and int(p_row["end"]) == end
-                        and prev_content[start:end] == text[start:end]
-                    ):
-                        continue
-                    db.execute("UPDATE passages SET start=?, end=? WHERE id=?", (start, end, p_id))
-                    db.execute("DELETE FROM recall WHERE rowid=?", (p_id,))
-                    db.execute(
-                        "INSERT INTO recall(rowid,title,body) VALUES(?,?,?)",
-                        (p_id, title_terms, " ".join(terms(text[start:end], indexing=True))),
-                    )
-                else:
-                    cursor = db.execute(
-                        "INSERT INTO passages(document_id,start,end) VALUES(?,?,?)", (identity, start, end)
-                    )
-                    db.execute(
-                        "INSERT INTO recall(rowid,title,body) VALUES(?,?,?)",
-                        (cursor.lastrowid, title_terms, " ".join(terms(text[start:end], indexing=True))),
-                    )
-            if len(existing_passages) > len(desired_ranges):
-                for p_row in existing_passages[len(desired_ranges) :]:
-                    db.execute("DELETE FROM passages WHERE id=?", (int(p_row["id"]),))
-            return
-        if prev is not None:
-            db.execute("DELETE FROM documents WHERE id=?", (identity,))
-        db.execute(
-            "INSERT INTO documents VALUES(?,?,?,?,?,?,?,?,?,?)",
-            (identity, group, kind, text, metadata, title, revision, egress_policy, start_at, end_at),
-        )
-        title_terms = " ".join(terms(title, indexing=True))
-        if not text:
-            cursor = db.execute(
-                "INSERT INTO passages(document_id,start,end) VALUES(?,0,0)", (identity,)
-            )
-            db.execute("INSERT INTO recall(rowid,title,body) VALUES(?,?,?)", (cursor.lastrowid, title_terms, ""))
-            return
-        for start in range(0, len(text), CHUNK_SIZE - CHUNK_OVERLAP):
-            end = min(len(text), start + CHUNK_SIZE)
-            cursor = db.execute(
-                "INSERT INTO passages(document_id,start,end) VALUES(?,?,?)", (identity, start, end)
-            )
+            existing = db.execute("SELECT id, start, end FROM passages WHERE document_id=? ORDER BY id ASC", (identity,)).fetchall()
+        else:
+            if prev is not None:
+                db.execute("DELETE FROM documents WHERE id=?", (identity,))
             db.execute(
-                "INSERT INTO recall(rowid,title,body) VALUES(?,?,?)",
-                (cursor.lastrowid, title_terms, " ".join(terms(text[start:end], indexing=True))),
+                "INSERT INTO documents VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (identity, group, kind, text, metadata, title, revision, egress_policy, start_at, end_at),
             )
-            if end == len(text):
-                break
+            existing = []
+        title_terms = " ".join(terms(title, indexing=True))
+        ranges: list[tuple[int, int]] = [(0, 0)] if not text else []
+        if text:
+            for s in range(0, len(text), CHUNK_SIZE - CHUNK_OVERLAP):
+                e = min(len(text), s + CHUNK_SIZE)
+                ranges.append((s, e))
+                if e == len(text):
+                    break
+        for idx, (start, end) in enumerate(ranges):
+            if idx < len(existing):
+                pid = int(existing[idx]["id"])
+                if prev["title"] == title and int(existing[idx]["start"]) == start and int(existing[idx]["end"]) == end and prev["content"][start:end] == text[start:end]:
+                    continue
+                db.execute("UPDATE passages SET start=?, end=? WHERE id=?", (start, end, pid))
+                db.execute("DELETE FROM recall WHERE rowid=?", (pid,))
+            else:
+                pid = db.execute("INSERT INTO passages(document_id,start,end) VALUES(?,?,?)", (identity, start, end)).lastrowid
+            body_terms = " ".join(terms(text[start:end], indexing=True)) if end > start else ""
+            db.execute("INSERT INTO recall(rowid,title,body) VALUES(?,?,?)", (pid, title_terms, body_terms))
+        for row in existing[len(ranges) :]:
+            db.execute("DELETE FROM passages WHERE id=?", (int(row["id"]),))
 
     def _refresh(self, db: sqlite3.Connection) -> int | None:
         known = dict(db.execute("SELECT id, signature FROM groups"))
@@ -308,10 +260,7 @@ class MemorySearch:
                 return
             documents = load()
             if group in known:
-                existing_ids = {
-                    row["id"]
-                    for row in db.execute("SELECT id FROM documents WHERE group_id=?", (group,))
-                }
+                existing_ids = {r["id"] for r in db.execute("SELECT id FROM documents WHERE group_id=?", (group,))}
                 db.execute("UPDATE groups SET signature=? WHERE id=?", (signature, group))
             else:
                 existing_ids = set()
@@ -329,8 +278,7 @@ class MemorySearch:
         root = memory.memories_dir.resolve()
         notes = []
         with _file_lock(memory.memories_dir / ".notebooks.lock"):
-            files = [p for _, _, p in memory._notebook_files()]
-            files += [memory.memories_dir / name for name in ("USER.md", "MEMORY.md")]
+            files = [p for _, _, p in memory._notebook_files()] + [memory.memories_dir / n for n in ("USER.md", "MEMORY.md")]
             for path in files:
                 if not path.is_file() or not path.resolve().is_relative_to(root):
                     continue
@@ -344,36 +292,25 @@ class MemorySearch:
                     text = path.read_text(encoding="utf-8")
                 except FileNotFoundError:
                     continue
-                doc = _document(
-                    identity,
-                    "note",
-                    text,
-                    {"path": relative, "basis": "derived"},
-                    relative + " " + next(iter(text.splitlines()), ""),
-                )
+                doc = _document(identity, "note", text, {"path": relative, "basis": "derived"}, relative + " " + next(iter(text.splitlines()), ""))
                 notes.append((identity, signature, doc))
         for identity, signature, doc in notes:
             sync_group(identity, signature, lambda doc=doc: [doc])
 
-        # 2. O(delta) unified StreamStore sync covering ALL streams (screen, im, email, doc, calendar, reminder, audio, chat).
+        # 2. O(delta) unified StreamStore sync covering all streams.
         context_path = self.data / "context" / "context.sqlite"
         streams_path = self.data / "context" / "streams.sqlite"
         chat_path = self.data / "runtime" / "conversation.sqlite"
-        has_any_stream_source = streams_path.is_file() or context_path.is_file() or chat_path.is_file()
-        if has_any_stream_source:
+        if streams_path.is_file() or context_path.is_file() or chat_path.is_file():
             with StreamStore(self.data) as ss:
                 if ss.get_meta("migration_status") is None and (context_path.is_file() or chat_path.is_file()):
                     migrate_legacy_stores_to_streams(self.data, stream_store=ss)
-
-                # Reconcile conversation.sqlite edits/deletes into StreamStore only when its file/WAL stat changed.
                 if chat_path.is_file():
                     chat_stamp = _stamp(chat_path)
                     if ss.get_meta("chat_reconcile_stamp") != chat_stamp:
                         reconcile_chat_messages(ss, chat_path)
                         ss.set_meta("chat_reconcile_stamp", chat_stamp)
 
-                # Track synced stream sequence atomically inside memory-search.sqlite so FTS5 and
-                # its cursor commit together (never advancing streams.sqlite before db commits).
                 try:
                     local_seq = int(known.get("__stream_watermark__", "0"))
                 except ValueError:
@@ -381,16 +318,13 @@ class MemorySearch:
                 cur_seq, _ = ss.get_cursor("memory_search")
                 cursor_seq = min(local_seq, cur_seq) if "__stream_watermark__" in known else 0
                 if cursor_seq > ss.max_ingest_seq():
+                    db.execute("DELETE FROM groups WHERE id LIKE 'stream:%'")
                     cursor_seq = 0
 
                 while True:
                     batch = ss.pull_since(
-                        "memory_search",
-                        routing_flag="search",
-                        egress_allowed=ALL_EGRESS_POLICIES,
-                        include_tombstones=True,
-                        after_seq=cursor_seq,
-                        limit=200,
+                        "memory_search", routing_flag="search", egress_allowed=ALL_EGRESS_POLICIES,
+                        include_tombstones=True, after_seq=cursor_seq, limit=200,
                     )
                     events = batch["events"]
                     for ev in events:
@@ -402,64 +336,7 @@ class MemorySearch:
                             "INSERT INTO groups VALUES(?,?) ON CONFLICT(id) DO UPDATE SET signature=excluded.signature",
                             (group_id, str(ev.ingest_seq)),
                         )
-                        meta = {
-                            "modality": ev.modality,
-                            "channel": ev.channel,
-                            "start_at": ev.start_at,
-                            "end_at": ev.end_at,
-                            "origin_ref": ev.origin_ref,
-                            "trust_level": ev.trust_level,
-                            "egress_policy": ev.egress_policy,
-                            "title": ev.title,
-                            "actors": list(ev.actors),
-                            "tags": list(ev.tags),
-                            **{
-                                k: v
-                                for k, v in (ev.facets or {}).items()
-                                if k in (
-                                    "connector", "item_type", "item_id", "thread_id", "sender",
-                                    "channel_name", "app_name", "app_bundle", "window_title",
-                                    "domain", "url", "seq", "role", "basis", "source_id", "source_revision",
-                                )
-                            },
-                        }
-                        # Keep chat basis compatible with existing chat attribution assertions.
-                        if ev.modality == "chat":
-                            meta.setdefault("created_at", ev.start_at)
-                        elif ev.modality in ("im", "email", "doc"):
-                            meta.setdefault("occurred_at", ev.start_at)
-                            meta.setdefault("basis", "external_connector")
-                        elif ev.modality == "screen":
-                            meta.setdefault("basis", "screen_observation")
-                        elif ev.modality == "audio":
-                            meta.setdefault("basis", "audio_stream")
-
-                        if ev.modality == "chat":
-                            title_str = str((ev.facets or {}).get("role") or "")
-                        else:
-                            title_str = " ".join(
-                                p
-                                for p in (
-                                    ev.title,
-                                    " ".join(str(a.get("name") or "") for a in ev.actors),
-                                    str((ev.facets or {}).get("app_name") or ""),
-                                    str((ev.facets or {}).get("domain") or ""),
-                                    str((ev.facets or {}).get("channel_name") or ""),
-                                )
-                                if p
-                            )
-                        doc = _document(
-                            ev.id,
-                            ev.modality,
-                            ev.text,
-                            meta,
-                            title_str,
-                            egress_policy=ev.egress_policy,
-                            start_at=ev.start_at,
-                            end_at=ev.end_at,
-                            revision=str(ev.revision),
-                        )
-                        self._upsert_document_in_tx(db, group_id, doc)
+                        self._upsert_document_in_tx(db, group_id, _stream_event_to_doc(ev))
                     next_seq = int(batch["next_ingest_seq"])
                     if next_seq > cursor_seq:
                         cursor_seq = next_seq
@@ -468,93 +345,55 @@ class MemorySearch:
 
                 if cursor_seq != local_seq or "__stream_watermark__" not in known or cursor_seq != cur_seq:
                     db.execute(
-                        "INSERT INTO groups VALUES('__stream_watermark__', ?) "
-                        "ON CONFLICT(id) DO UPDATE SET signature=excluded.signature",
+                        "INSERT INTO groups VALUES('__stream_watermark__', ?) ON CONFLICT(id) DO UPDATE SET signature=excluded.signature",
                         (str(cursor_seq),),
                     )
                     pending_stream_ack = cursor_seq
 
-        # 3. Per-span audio jump index (`kind='recording'`) exclusively for `/v1/recordings/search`
-        #    character-offset transcript navigation in client detail views.
+        # 3. Per-span audio jump index (`kind='recording'`) for `/v1/recordings/search` client navigation.
         if context_path.is_file():
             store = ContextStore(context_path.parent)
             updates = []
             try:
                 store.db.execute("BEGIN")
-                overrides = defaultdict(list)
-                for row in store.db.execute(
-                    "SELECT source_id,span_id,speaker,is_owner FROM span_speaker_overrides ORDER BY span_id"
-                ):
+                overrides, exclusions = defaultdict(list), defaultdict(list)
+                for row in store.db.execute("SELECT source_id,span_id,speaker,is_owner FROM span_speaker_overrides ORDER BY span_id"):
                     overrides[row["source_id"]].append(tuple(row))
-                exclusions = defaultdict(list)
-                for row in store.db.execute(
-                    "SELECT source_id,speaker,span_ids,recorded_from FROM speaker_exclusions ORDER BY id"
-                ):
+                for row in store.db.execute("SELECT source_id,speaker,span_ids,recorded_from FROM speaker_exclusions ORDER BY id"):
                     exclusions[row["source_id"]].append(tuple(row))
-                rows = store.db.execute("SELECT id,revision,updated FROM sources WHERE deleted=0").fetchall()
-                for row in rows:
+                for row in store.db.execute("SELECT id,revision,updated FROM sources WHERE deleted=0").fetchall():
                     source_id = row["id"]
-                    signature = digest(
-                        canonical([
-                            "source-offset-v1",
-                            row["revision"],
-                            row["updated"],
-                            overrides[source_id],
-                            exclusions[source_id],
-                            exclusions[None],
-                        ])
-                    )
+                    sig = digest(canonical(["source-offset-v1", row["revision"], row["updated"], overrides[source_id], exclusions[source_id], exclusions[None]]))
                     group = "recording:" + source_id
                     live_non_stream.add(group)
-                    if known.get(group) != signature:
-                        payload = json.loads(
-                            store.db.execute("SELECT payload FROM sources WHERE id=?", (row["id"],)).fetchone()[0]
-                        )
-                        spans = store._apply_speaker_overrides(row["id"], payload["spans"])
-                        documents = []
-                        source_offset = 0
+                    if known.get(group) != sig:
+                        payload = json.loads(store.db.execute("SELECT payload FROM sources WHERE id=?", (source_id,)).fetchone()[0])
+                        spans = store._apply_speaker_overrides(source_id, payload["spans"])
+                        docs, source_offset = [], 0
                         for seq, span in enumerate(spans):
                             speaker, owner, _ = classify_transcript_span(span)
-                            documents.append(
-                                _document(
-                                    f"recording:{row['id']}:{span['id']}",
-                                    "recording",
-                                    span["text"],
-                                    {
-                                        "source_id": row["id"],
-                                        "source_revision": row["revision"],
-                                        "span_id": span["id"],
-                                        "recorded_at": span["recorded_at"],
-                                        "source_offset": source_offset,
-                                        "source_end": source_offset + len(span["text"]),
-                                        "speaker": speaker,
-                                        "is_owner": owner,
-                                        "seq": seq,
-                                        "speaker_attribution_excluded": span.get("speaker_attribution_excluded") is True,
-                                        "title": payload.get("title") or row["id"],
-                                        "basis": "transcript",
-                                    },
-                                    speaker or "",
-                                    egress_policy="cloud_ok",
-                                    start_at=float(span["recorded_at"]),
-                                    end_at=float(span.get("end_at") or span["recorded_at"]),
-                                )
-                            )
+                            docs.append(_document(
+                                f"recording:{source_id}:{span['id']}", "recording", span["text"],
+                                {
+                                    "source_id": source_id, "source_revision": row["revision"], "span_id": span["id"],
+                                    "recorded_at": span["recorded_at"], "source_offset": source_offset,
+                                    "source_end": source_offset + len(span["text"]), "speaker": speaker, "is_owner": owner,
+                                    "seq": seq, "speaker_attribution_excluded": span.get("speaker_attribution_excluded") is True,
+                                    "title": payload.get("title") or source_id, "basis": "transcript",
+                                },
+                                speaker or "", egress_policy="cloud_ok",
+                                start_at=float(span["recorded_at"]), end_at=float(span.get("end_at") or span["recorded_at"]),
+                            ))
                             source_offset += len(span["text"]) + 1
-                        updates.append((group, signature, documents))
+                        updates.append((group, sig, docs))
             finally:
                 store.close()
-            for group, signature, documents in updates:
-                sync_group(group, signature, lambda documents=documents: documents)
+            for group, sig, docs in updates:
+                sync_group(group, sig, lambda docs=docs: docs)
 
-        # Prune deleted notes or recording groups (never touch `stream:*`, which is tombstone-managed).
-        stale_non_stream = [
-            key
-            for key in known
-            if not key.startswith("stream:") and key not in live_non_stream
-        ]
+        stale_non_stream = [k for k in known if not k.startswith("stream:") and k not in live_non_stream]
         if stale_non_stream:
-            db.executemany("DELETE FROM groups WHERE id=?", ((key,) for key in stale_non_stream))
+            db.executemany("DELETE FROM groups WHERE id=?", ((k,) for k in stale_non_stream))
         return pending_stream_ack
 
     def _validate_queries(self, query: str, alternative_queries: list[str] | None, limit: int) -> list[str]:
@@ -576,32 +415,23 @@ class MemorySearch:
         return queries
 
     @staticmethod
-    def _expand_kind_filter(kind: str) -> tuple[str, ...] | None:
+    def _expand_kind_filter(kind: str) -> tuple[str, ...]:
         if kind == "all":
-            # Exclude duplicate `audio` segment docs from legacy `search(kind="all")` when per-span
-            # `recording` docs are present, while surfacing note, recording, screen, im, email, doc, calendar, reminder, chat.
             return ("note", "recording", "screen", "im", "email", "doc", "calendar", "reminder", "chat")
         if kind == "connector":
             return ("im", "email", "doc")
         return (kind,)
 
     def _query_db(
-        self,
-        db: sqlite3.Connection,
-        queries: list[str],
-        *,
-        allowed_kinds: Sequence[str] | None,
-        egress_allowed: Sequence[EgressPolicy],
-        start_at: float | None = None,
-        end_at: float | None = None,
-        limit: int = 10,
-        read_tool: str = "read_memory_evidence",
+        self, db: sqlite3.Connection, queries: list[str], *,
+        allowed_kinds: Sequence[str] | None, egress_allowed: Sequence[EgressPolicy],
+        start_at: float | None = None, end_at: float | None = None,
+        limit: int = 10, read_tool: str = "read_memory_evidence",
     ) -> dict:
-        hits, scores, per_query = {}, defaultdict(float), []
-        candidate_overflow = False
-
-        extra_clauses = [f"d.egress_policy IN ({','.join('?' for _ in egress_allowed)})"]
-        extra_params: list = list(egress_allowed)
+        egress = _validate_egress_allowed(egress_allowed)
+        hits, scores, per_query, candidate_overflow = {}, defaultdict(float), [], False
+        extra_clauses = [f"d.egress_policy IN ({','.join('?' for _ in egress)})"]
+        extra_params: list = list(egress)
         if allowed_kinds is not None:
             kinds_tuple = tuple(dict.fromkeys(allowed_kinds))
             extra_clauses.append(f"d.kind IN ({','.join('?' for _ in kinds_tuple)})")
@@ -659,23 +489,12 @@ class MemorySearch:
                 except Exception:
                     pass
             matches.append(match)
-        return {
-            "method": "bm25_multi_query_rrf",
-            "queries": queries,
-            "matches": matches,
-            "has_more": candidate_overflow or len(order) > limit,
-        }
+        return {"method": "bm25_multi_query_rrf", "queries": queries, "matches": matches, "has_more": candidate_overflow or len(order) > limit}
 
     def search_streams(
-        self,
-        query: str,
-        *,
-        alternative_queries: list[str] | None = None,
-        modalities: Sequence[str] | None = None,
-        start_at: float | None = None,
-        end_at: float | None = None,
-        egress_allowed: Sequence[EgressPolicy] = CLOUD_EGRESS_ALLOWED,
-        limit: int = 12,
+        self, query: str, *, alternative_queries: list[str] | None = None, modalities: Sequence[str] | None = None,
+        start_at: float | None = None, end_at: float | None = None,
+        egress_allowed: Sequence[EgressPolicy] = CLOUD_EGRESS_ALLOWED, limit: int = 12,
     ) -> dict:
         """Unified multi-modality search over Markdown notes and StreamStore events."""
         queries = self._validate_queries(query, alternative_queries, limit)
@@ -690,82 +509,37 @@ class MemorySearch:
             allowed = ("note", "audio", "screen", "im", "email", "doc", "calendar", "reminder", "chat")
         with self._index() as db:
             return self._query_db(
-                db,
-                queries,
-                allowed_kinds=allowed,
-                egress_allowed=egress,
-                start_at=start_at,
-                end_at=end_at,
-                limit=limit,
-                read_tool="read_stream_event",
+                db, queries, allowed_kinds=allowed, egress_allowed=egress,
+                start_at=start_at, end_at=end_at, limit=limit, read_tool="read_stream_event",
             )
 
-    def search(
-        self,
-        query,
-        alternative_queries=None,
-        kind="all",
-        limit=10,
-        *,
-        egress_allowed: Sequence[EgressPolicy] = CLOUD_EGRESS_ALLOWED,
-    ):
+    def search(self, query, alternative_queries=None, kind="all", limit=10, *, egress_allowed: Sequence[EgressPolicy] = CLOUD_EGRESS_ALLOWED):
         queries = self._validate_search(query, alternative_queries, kind, limit)
-        allowed_kinds = self._expand_kind_filter(kind)
         with self._index() as db:
-            return self._query_db(
-                db,
-                queries,
-                allowed_kinds=allowed_kinds,
-                egress_allowed=egress_allowed,
-                limit=limit,
-                read_tool="read_memory_evidence",
-            )
+            return self._query_db(db, queries, allowed_kinds=self._expand_kind_filter(kind), egress_allowed=egress_allowed, limit=limit)
 
     def search_batch(self, specs, *, egress_allowed: Sequence[EgressPolicy] = CLOUD_EGRESS_ALLOWED):
-        """Run multiple search specs inside one lock & incremental index refresh."""
         validated = [
-            (
-                self._validate_search(s["query"], s.get("alternative_queries"), s.get("kind", "all"), s.get("limit", 10)),
-                self._expand_kind_filter(s.get("kind", "all")),
-                s.get("limit", 10),
-            )
+            (self._validate_search(s["query"], s.get("alternative_queries"), s.get("kind", "all"), s.get("limit", 10)),
+             self._expand_kind_filter(s.get("kind", "all")), s.get("limit", 10))
             for s in specs
         ]
         with self._index() as db:
-            return [
-                self._query_db(db, queries, allowed_kinds=allowed, egress_allowed=egress_allowed, limit=limit)
-                for queries, allowed, limit in validated
-            ]
+            return [self._query_db(db, q, allowed_kinds=a, egress_allowed=egress_allowed, limit=l) for q, a, l in validated]
 
     @staticmethod
     def _result(row, text, offset, total, *, read_tool: str = "read_memory_evidence"):
         end = offset + len(text)
-        kind_out = row["kind"]
-        if read_tool == "read_memory_evidence" and kind_out in ("im", "email", "doc"):
-            kind_out = "connector"
+        kind_out = "connector" if (read_tool == "read_memory_evidence" and row["kind"] in ("im", "email", "doc")) else row["kind"]
         return {
-            "id": row["id"],
-            "kind": kind_out,
-            "modality": row["kind"],
-            "revision": row["revision"],
-            **json.loads(row["metadata"]),
-            "text": text,
-            "offset": offset,
-            "total_characters": total,
-            "next_offset": end if end < total else None,
-            "truncated": offset > 0 or end < total,
+            "id": row["id"], "kind": kind_out, "modality": row["kind"], "revision": row["revision"],
+            **json.loads(row["metadata"]), "text": text, "offset": offset, "total_characters": total,
+            "next_offset": end if end < total else None, "truncated": offset > 0 or end < total,
             "read": {"tool": read_tool, "arguments": {"id": row["id"], "revision": row["revision"]}},
         }
 
-    def read(
-        self,
-        id,
-        revision,
-        offset=0,
-        limit=12000,
-        *,
-        egress_allowed: Sequence[EgressPolicy] = CLOUD_EGRESS_ALLOWED,
-    ):
+    def read(self, id, revision, offset=0, limit=12000, *, egress_allowed: Sequence[EgressPolicy] = CLOUD_EGRESS_ALLOWED):
+        egress = _validate_egress_allowed(egress_allowed)
         if not isinstance(id, str) or not isinstance(revision, str) or not revision:
             raise ValueError("id and revision are required")
         if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 24000:
@@ -774,7 +548,7 @@ class MemorySearch:
             row = db.execute("SELECT * FROM documents WHERE id=?", (id,)).fetchone()
             if row is None or row["revision"] != revision:
                 raise Conflict("Evidence changed or was deleted; search again for the current source")
-            if row["egress_policy"] not in egress_allowed:
+            if row["egress_policy"] not in egress:
                 raise PermissionError(f"Evidence {id} egress_policy={row['egress_policy']} is not permitted")
             if offset > len(row["content"]):
                 raise ValueError("offset exceeds source length")

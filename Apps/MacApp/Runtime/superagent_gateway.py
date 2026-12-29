@@ -71,9 +71,9 @@ from provider_quota import QuotaCache
 import scheduled_tasks as scheduled_tasks_mod
 from superagent_computer import SuperAgentComputer
 from push_notifications import DEFAULT_GATEWAY_URL, PushOutbox, load_provider
-from stream_triage import (
+from recording_triage import (
     READ_HISTORY, REFERENCE_MARKER, TRANSCRIPT_CARD_CHARS, TRANSCRIPT_SESSION_GAP_SECONDS,
-    StreamTriage, split_transcript_card, transcript_session_start,
+    RecordingTriage, split_transcript_card, transcript_session_start,
 )
 from diagnostics_bundle import (
     DiagnosticsUploadError,
@@ -709,7 +709,7 @@ class SuperAgentGateway:
         self._trigger_wakeup = asyncio.Event()
         # AGY runs its own isolated triage. The DSH source otherwise wakes the full router.
         self.recording_triage = (
-            StreamTriage(
+            RecordingTriage(
                 self.data,
                 self.bridge,
                 self._trigger_wakeup,

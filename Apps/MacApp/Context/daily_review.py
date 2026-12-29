@@ -207,19 +207,18 @@ def _location_timeline_summary(
     Uses pure geometric proximity + time-gap run-length compression with zero semantic labels
     (never infers home/office/weekday/commute in Python; pattern synthesis belongs to Dream).
     """
-    from stream_store import CLOUD_EGRESS_ALLOWED
+    from streams import read_active_snapshot_stream
 
-    ss = store.stream_store()
-    meta_map = ss.load_meta_dict("snapshot_meta:phone:visits")
-    active_docs = [
-        d for d in meta_map.values()
-        if d.get("state") in ("enabled", "foreground_only")
-    ]
-    if not active_docs:
+    cutoff = float(now) - max(1, int(max_days)) * 86400.0
+    upper = float(now) + 300.0
+    active_devs, events, _ = read_active_snapshot_stream(
+        store.stream_store(), "snapshot_meta:phone:visits", "location", cutoff, upper,
+        active_states=("enabled", "foreground_only"), limit=500, order="asc", latest_only=True,
+    )
+    if not active_devs:
         return None
 
-    doc = max(active_docs, key=lambda d: float(d.get("observed_at") or 0.0))
-    target_device = str(doc.get("device_id") or "")
+    doc = next(iter(active_devs.values()))
     tz_name = str(doc.get("timezone") or "").strip()
     tz: _dt.tzinfo = _dt.datetime.fromtimestamp(now).astimezone().tzinfo or _dt.timezone.utc
     if tz_name:
@@ -230,20 +229,8 @@ def _location_timeline_summary(
     else:
         tz_name = str(tz)
 
-    cutoff = float(now) - max(1, int(max_days)) * 86400.0
-    upper = float(now) + 300.0
-    win = ss.query_window(
-        cutoff,
-        upper,
-        modalities=["location"],
-        egress_allowed=CLOUD_EGRESS_ALLOWED,
-        limit=500,
-        order="asc",
-    )
     recs = []
-    for ev in win["events"]:
-        if target_device and ev.device_id != target_device:
-            continue
+    for ev in events:
         f = ev.facets
         try:
             lat = float(f["latitude"])

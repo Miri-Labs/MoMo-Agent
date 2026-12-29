@@ -1,4 +1,4 @@
-"""Comprehensive tests for Mac Screen Stream ingestor, privacy firewall, keyframes, episodes, and HTTP routes."""
+"""Comprehensive tests for Mac Screen Stream ingestor, privacy firewall, keyframes, and HTTP routes."""
 from __future__ import annotations
 
 import base64
@@ -18,7 +18,6 @@ sys.path.insert(0, str(ROOT / "Apps/MacApp/Runtime"))
 
 from context_server import ContextService  # noqa: E402
 from context_store import ContextStore  # noqa: E402
-from episode_builder import build_episodes  # noqa: E402
 from situational_context import read_situational_context  # noqa: E402
 from stream_store import ALL_EGRESS_POLICIES, CLOUD_EGRESS_ALLOWED, StreamEventWrite, StreamStore  # noqa: E402
 from stream_tools import read_stream_event, search_streams  # noqa: E402
@@ -52,11 +51,12 @@ class ScreenStreamTests(unittest.TestCase):
             "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAtoken\n-----END RSA PRIVATE KEY-----",
             "您的验证码：482910，5分钟内有效",
             "Verification code: 993821",
-            "Card: 4532-0151-1283-0366",
+            "Card: 4532-0151-1283-0366 next",
+            "Amex: 3782 822463 10005 ok",
             "OrderNo: 1234567890123456",  # Fails Luhn check -> must stay intact
         ])
         cleaned, count = redact_screen_secrets(sample)
-        self.assertGreaterEqual(count, 8)
+        self.assertGreaterEqual(count, 9)
         self.assertNotIn("sk-proj-", cleaned)
         self.assertNotIn("ghp_123456", cleaned)
         self.assertNotIn("AKIAIOSFODNN7EXAMPLE", cleaned)
@@ -65,9 +65,11 @@ class ScreenStreamTests(unittest.TestCase):
         self.assertNotIn("482910", cleaned)
         self.assertNotIn("993821", cleaned)
         self.assertNotIn("4532-0151-1283-0366", cleaned)
+        self.assertNotIn("3782 822463 10005", cleaned)
         self.assertIn("[REDACTED_SECRET]", cleaned)
         self.assertIn("[REDACTED_OTP]", cleaned)
-        self.assertIn("[REDACTED_CARD]", cleaned)
+        self.assertIn("[REDACTED_CARD] next", cleaned)
+        self.assertIn("[REDACTED_CARD] ok", cleaned)
         self.assertIn("OrderNo: 1234567890123456", cleaned)
 
     def test_privacy_wall_blocks_password_managers_secure_input_incognito_and_excluded_apps(self) -> None:
@@ -87,7 +89,7 @@ class ScreenStreamTests(unittest.TestCase):
         rows = self.store.query_window(start_at=0.0, end_at=base_ts + 1000.0, modalities=["screen"], egress_allowed=ALL_EGRESS_POLICIES)["events"]
         self.assertEqual(rows, [])
 
-    def test_sliding_window_coalescing_dedupe_seal_and_brief_switch_guard(self) -> None:
+    def test_sliding_window_coalescing_dedupe_switch_seal_and_idle_flush(self) -> None:
         save_screen_config(self.data, {"enabled": True, "mode": "full"})
         t0 = 1700200000.0
 
@@ -102,7 +104,7 @@ class ScreenStreamTests(unittest.TestCase):
         self.assertTrue(r1["accepted"])
         seg1 = r1["event_id"]
 
-        # Obs 2 in same window repeats sidebar line + adds one new line -> coalesces into SAME event without repeating sidebar!
+        # Obs 2 in same window repeats sidebar line + adds new line -> coalesces without repeating sidebar.
         r2 = self.ingestor.ingest_observation(self.store, {
             "captured_at": t0 + 30.0,
             "app_bundle": "com.todesktop.230313mzl4w4u92",
@@ -112,25 +114,7 @@ class ScreenStreamTests(unittest.TestCase):
         })
         self.assertEqual(r2["event_id"], seg1)
 
-        # Brief 3-second switch to Finder even AFTER >8s idle in Cursor must NOT fragment seg1!
-        r_brief = self.ingestor.ingest_observation(self.store, {
-            "captured_at": t0 + 45.0,
-            "app_bundle": "com.apple.finder",
-            "app_name": "Finder",
-            "window_title": "Downloads",
-            "ocr_text": "invoice.pdf",
-        })
-        self.assertTrue(r_brief["accepted"])
-        r_back = self.ingestor.ingest_observation(self.store, {
-            "captured_at": t0 + 48.0,
-            "app_bundle": "com.todesktop.230313mzl4w4u92",
-            "app_name": "Cursor",
-            "window_title": "stream_store.py — MoMo-Agent",
-            "ocr_text": "def ack_cursor():\n    pass",
-        })
-        self.assertEqual(r_back["event_id"], seg1)
-
-        # Sustained switch (>=8s dwell) to Chrome must coalesce all Chrome frames into ONE event and seal seg1.
+        # Debounced switch to Chrome seals seg1 and coalesces all Chrome frames into ONE new segment.
         r_ch1 = self.ingestor.ingest_observation(self.store, {
             "captured_at": t0 + 52.0,
             "app_bundle": "com.google.Chrome",
@@ -147,18 +131,12 @@ class ScreenStreamTests(unittest.TestCase):
             "url": "https://github.com/Miri-Labs/MoMo-Agent/pull/1",
             "ocr_text": "PR overview line 2",
         })
-        r_ch3 = self.ingestor.ingest_observation(self.store, {
-            "captured_at": t0 + 62.0,
-            "app_bundle": "com.google.Chrome",
-            "app_name": "Chrome",
-            "window_title": "GitHub PR",
-            "url": "https://github.com/Miri-Labs/MoMo-Agent/pull/1",
-            "ocr_text": "PR overview line 3",
-        })
+        self.assertNotEqual(r_ch1["event_id"], seg1)
         self.assertEqual(r_ch1["event_id"], r_ch2["event_id"])
-        self.assertEqual(r_ch2["event_id"], r_ch3["event_id"])
-        ev1_sealed = self.store.read_event(seg1, egress_allowed=CLOUD_EGRESS_ALLOWED)
-        self.assertTrue(ev1_sealed["boundary_complete"])
+        ev1 = self.store.read_event(seg1, egress_allowed=CLOUD_EGRESS_ALLOWED)
+        self.assertTrue(ev1["boundary_complete"])
+        self.assertEqual(ev1["text"].count("Explorer Sidebar Header"), 1)
+        self.assertIn("def pull_since", ev1["text"])
 
         # Exceeding 10-minute segment limit seals Chrome and opens a fresh event.
         r_seal = self.ingestor.ingest_observation(self.store, {
@@ -170,15 +148,9 @@ class ScreenStreamTests(unittest.TestCase):
             "ocr_text": "new ten minute segment content",
         })
         self.assertNotEqual(r_seal["event_id"], r_ch1["event_id"])
+        self.assertTrue(self.store.read_event(r_ch1["event_id"], egress_allowed=CLOUD_EGRESS_ALLOWED)["boundary_complete"])
 
-        ev1 = self.store.read_event(seg1, egress_allowed=CLOUD_EGRESS_ALLOWED)
-        self.assertIsNotNone(ev1)
-        self.assertTrue(ev1["boundary_complete"])
-        self.assertEqual(ev1["text"].count("Explorer Sidebar Header"), 1)
-        self.assertIn("def pull_since", ev1["text"])
-        self.assertIn("def ack_cursor", ev1["text"])
-
-        # Idle flush seals the open second segment after >180s silence.
+        # Idle flush seals the open segment after >180s silence.
         sealed = self.ingestor.flush_idle(self.store, now=t0 + 950.0)
         self.assertGreaterEqual(sealed, 1)
         ev2 = self.store.read_event(r_seal["event_id"], egress_allowed=CLOUD_EGRESS_ALLOWED)
@@ -207,7 +179,7 @@ class ScreenStreamTests(unittest.TestCase):
         self.assertFalse(mid_f.exists())
         self.assertTrue(new_f.exists())
 
-        # Ingest a Cursor event referencing new.jpg AND a WeChat event (local_only by default).
+        # Ingest a Cursor event referencing new.jpg, then a second frame without a keyframe (capture_mode must stay ocr_and_keyframe).
         r_cursor = self.ingestor.ingest_observation(self.store, {
             "captured_at": now - 5,
             "app_bundle": "com.todesktop.230313mzl4w4u92",
@@ -216,6 +188,14 @@ class ScreenStreamTests(unittest.TestCase):
             "ocr_text": "架构图评审要点",
             "keyframe_ref": "2026-12-29/new.jpg",
         })
+        r_cursor2 = self.ingestor.ingest_observation(self.store, {
+            "captured_at": now - 4,
+            "app_bundle": "com.todesktop.230313mzl4w4u92",
+            "app_name": "Cursor",
+            "window_title": "design.md",
+            "ocr_text": "补充段落二",
+        })
+        self.assertEqual(r_cursor["event_id"], r_cursor2["event_id"])
         r_wechat = self.ingestor.ingest_observation(self.store, {
             "captured_at": now - 2,
             "app_bundle": "com.tencent.xinWeChat",
@@ -230,6 +210,7 @@ class ScreenStreamTests(unittest.TestCase):
         # Default read_stream_event MUST NOT include keyframes; explicit include_keyframes=True attaches base64 JPEG!
         plain = read_stream_event(self.data, id=r_cursor["event_id"])
         self.assertNotIn("keyframes", plain)
+        self.assertEqual(plain["facets"]["capture_mode"], "ocr_and_keyframe")
         with_kf = read_stream_event(self.data, id=r_cursor["event_id"], include_keyframes=True)
         self.assertEqual(len(with_kf["keyframes"]), 1)
         self.assertEqual(with_kf["keyframes"][0]["mime_type"], "image/jpeg")
@@ -251,79 +232,39 @@ class ScreenStreamTests(unittest.TestCase):
         self.assertEqual(cfg["keyframe_retention_hours"], 0)
         self.assertFalse(new_f.exists())
 
-    def test_situational_context_and_episode_builder_integrate_screen_stream(self) -> None:
+        # Disabled observation with an orphan keyframe_ref must unlink that file immediately.
+        save_screen_config(self.data, {"enabled": False, "keyframe_retention_hours": 24})
+        orphan_dir = self.data / "screen_frames" / "2026-12-29"
+        orphan_dir.mkdir(parents=True, exist_ok=True)
+        orphan = orphan_dir / "orphan.jpg"
+        orphan.write_bytes(b"\xff\xd8\xff" + b"Z" * 256)
+        dis = self.ingestor.ingest_observation(self.store, {
+            "captured_at": now,
+            "app_bundle": "com.todesktop.230313mzl4w4u92",
+            "app_name": "Cursor",
+            "window_title": "design.md",
+            "keyframe_ref": "2026-12-29/orphan.jpg",
+        })
+        self.assertFalse(dis["accepted"])
+        self.assertEqual(dis["reason"], "disabled")
+        self.assertFalse(orphan.exists())
+
+    def test_situational_context_integrates_screen_stream(self) -> None:
         save_screen_config(self.data, {"enabled": True, "mode": "full"})
         now = 1700300000.0
         self.ingestor.ingest_observation(self.store, {
             "captured_at": now - 120,
             "app_bundle": "com.todesktop.230313mzl4w4u92",
             "app_name": "Cursor",
-            "window_title": "episode_builder.py",
-            "ocr_text": "正在调试多流聚合 Episode Builder",
+            "window_title": "stream_store.py",
+            "ocr_text": "正在调试统一媒介流",
         })
-        self.store.upsert_events([
-            StreamEventWrite(
-                id="audio:ep:1",
-                modality="audio",
-                channel="mac_mic",
-                start_at=now - 180,
-                end_at=now - 60,
-                boundary_complete=True,
-                title="架构对齐",
-                text="[我] 屏幕流和录音按时间轴聚合成 Episode",
-                actors=({"name": "我", "role": "owner"}, {"name": "林青", "role": "contact"}),
-                origin_ref="momoagent://recording/ep1",
-                trust_level="observed_ambient",
-                egress_policy="cloud_ok",
-                routing_flags=frozenset({"search", "dream"}),
-            ),
-            StreamEventWrite(
-                id="calendar:ep:1",
-                modality="calendar",
-                channel="phone_calendar",
-                start_at=now - 300,
-                end_at=now + 1500,
-                boundary_complete=True,
-                title="架构设计评审",
-                text="架构设计评审会议",
-                origin_ref="momoagent://phone/calendar/ep1",
-                trust_level="self_authored",
-                egress_policy="cloud_ok",
-                routing_flags=frozenset({"search", "situational"}),
-            ),
-            StreamEventWrite(
-                id="location:ep:1",
-                modality="location",
-                channel="phone_visits",
-                start_at=now - 600,
-                end_at=now + 600,
-                boundary_complete=True,
-                title="公司办公室",
-                text="停留于 公司办公室",
-                facets={"place_name": "公司办公室"},
-                origin_ref="momoagent://phone/visits/ep1",
-                trust_level="observed_ambient",
-                egress_policy="cloud_ok",
-                routing_flags=frozenset({"search", "situational"}),
-            ),
-        ])
-
         # Situational context includes recent_screen + concise_summary screen mention.
         with closing(ContextStore(self.ctx_dir)) as cs:
             sit = read_situational_context(cs, data_dir=self.data, now=now)
         self.assertIn("recent_screen", sit)
         self.assertEqual(sit["recent_screen"]["active_app"], "Cursor")
         self.assertIn("屏幕 Cursor", sit["concise_summary"])
-
-        # Episode builder fuses all 4 overlapping modalities into 1 Episode!
-        ep_bundle = build_episodes(self.data, start_at=now - 900, end_at=now + 1800, egress_allowed=CLOUD_EGRESS_ALLOWED)
-        episodes = ep_bundle["episodes"]
-        self.assertEqual(len(episodes), 1)
-        ep = episodes[0]
-        self.assertTrue({"screen", "audio", "calendar", "location"}.issubset(set(ep["modalities"])))
-        self.assertIn("架构设计评审", ep["title"])
-        self.assertEqual(ep["tracks"]["location"][0]["title"], "公司办公室")
-        self.assertEqual(ep["tracks"]["screen"][0]["facets"]["app_name"], "Cursor")
 
     def test_context_server_screen_and_stream_http_endpoints(self) -> None:
         import urllib.request
@@ -384,10 +325,6 @@ class ScreenStreamTests(unittest.TestCase):
             q_res = _req("GET", "/v1/streams/query?start=1700390000&end=1700410000&modalities=screen")
             self.assertEqual(len(q_res["items"]), 1)
             self.assertEqual(q_res["items"][0]["modality"], "screen")
-
-            ep_res = _req("GET", "/v1/streams/episodes?start=1700390000&end=1700410000")
-            self.assertEqual(len(ep_res["episodes"]), 1)
-            self.assertIn("screen", ep_res["episodes"][0]["modalities"])
 
             # Fresh (<24h) keyframe MUST be deleted when prune explicitly sends retention_hours=0, max_mb=0.
             fresh_dir = self.data / "screen_frames" / "2026-12-29"

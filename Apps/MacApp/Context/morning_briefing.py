@@ -164,27 +164,14 @@ def _local_tz(name: str | None) -> _dt.tzinfo:
 
 def compute_health_rhythm_digest(store: ContextStore, now: float) -> dict | None:
     """Summarize sleep stages, 7-day HRV/RHR baselines vs latest, workouts, and activity rings from StreamStore."""
-    from stream_store import CLOUD_EGRESS_ALLOWED
+    from streams import read_active_snapshot_stream
 
-    ss = store.stream_store()
-    meta_map = ss.load_meta_dict("snapshot_meta:health")
-    enabled_devices = {
-        dev_id: doc
-        for dev_id, doc in meta_map.items()
-        if doc.get("state") == "enabled"
-    }
+    enabled_devices, h_events, _ = read_active_snapshot_stream(
+        store.stream_store(), "snapshot_meta:health", "health", float(now) - 10 * 86400, float(now) + 86400,
+        limit=200, order="desc",
+    )
     if not enabled_devices:
         return None
-
-    h_win = ss.query_window(
-        float(now) - 10 * 86400,
-        float(now) + 86400,
-        modalities=["health"],
-        egress_allowed=CLOUD_EGRESS_ALLOWED,
-        limit=200,
-        order="desc",
-    )
-    h_events = [e for e in h_win["events"] if e.device_id in enabled_devices]
 
     sleep_items: list[dict] = []
     workout_items: list[dict] = []
@@ -283,7 +270,7 @@ def compute_health_rhythm_digest(store: ContextStore, now: float) -> dict | None
         "recent_sleep_sessions": sleep_items,
         "recovery_baselines": baselines,
         "latest_vitals": latest_vitals,
-        "recent_daily_steps": daily_steps[-3:],
+        "recent_daily_steps": sorted(daily_steps, key=lambda d: d["date"])[-3:],
         "recent_activity_rings": ring_items,
         "recent_workouts": workout_items,
     }

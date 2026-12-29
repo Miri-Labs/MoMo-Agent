@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from audio_pipeline import aggregate_acoustic_tags, format_acoustic_cue, query_acoustic_chunks
 from device_telemetry import probe_mac_telemetry
 from stream_store import CLOUD_EGRESS_ALLOWED, StreamStore
+from streams import read_active_snapshot_stream
 
 WEEKDAYS_ZH = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
 
@@ -468,117 +469,89 @@ def read_situational_context(store, data_dir=None, now: float | None = None) -> 
     }
 
     # 3. Mobility & Place (from StreamStore)
-    enabled_motion = next((d for d in motion_meta if d.get("state") == "enabled"), None)
-    motion_state = (
-        "enabled"
-        if enabled_motion is not None
-        else (motion_meta[0]["state"] if motion_meta else "not_synced")
+    motion_devs, m_events, motion_state = read_active_snapshot_stream(
+        ss, "snapshot_meta:phone:motion", "motion", now_ts - 48 * 3600, now_ts + 60,
+        limit=20, order="desc", latest_only=True,
     )
+    enabled_motion = next(iter(motion_devs.values()), None)
     motion_info = None
-    if enabled_motion is not None:
-        m_win = ss.query_window(
-            now_ts - 48 * 3600,
-            now_ts + 60,
-            modalities=["motion"],
-            egress_allowed=CLOUD_EGRESS_ALLOWED,
-            limit=20,
-            order="desc",
-        )
-        m_events = [e for e in m_win["events"] if e.device_id == enabled_motion["device_id"]]
-        if m_events:
-            m_events.sort(key=lambda e: (e.end_at, e.start_at))
-            latest_m = m_events[-1]
-            snap_age = max(0.0, now_ts - float(enabled_motion["observed_at"]))
-            rec_age = max(0.0, now_ts - latest_m.end_at) if latest_m.boundary_complete else snap_age
-            if snap_age < 1800 and rec_age < 1800:
-                mf = latest_m.facets
-                r_ids = mf.get("record_ids") or [latest_m.id]
-                motion_info = {
-                    "id": str(r_ids[-1]),
-                    "activity": str(mf.get("activity") or "unknown"),
-                    "start": latest_m.start_at,
-                    "end": latest_m.end_at if latest_m.boundary_complete else None,
-                    "source_name": str(mf.get("source_name") or "iPhone"),
-                    "age_seconds": round(rec_age, 1),
-                    "snapshot_age_seconds": round(snap_age, 1),
-                }
-            else:
-                motion_state = "stale"
-
-    enabled_visits = next((d for d in visit_meta if d.get("state") in ("enabled", "foreground_only")), None)
-    visit_info = None
-    if enabled_visits is not None:
-        v_win = ss.query_window(
-            now_ts - 9 * 86400,
-            now_ts + 300,
-            modalities=["location"],
-            egress_allowed=CLOUD_EGRESS_ALLOWED,
-            limit=100,
-            order="desc",
-        )
-        v_events = [e for e in v_win["events"] if e.device_id == enabled_visits["device_id"]]
-        if v_events:
-            def _v_sort_key(ev):
-                f = ev.facets
-                ongoing = bool(f.get("has_arrival", True) and not f.get("has_departure", ev.boundary_complete))
-                return (float("inf") if ongoing else ev.end_at, ev.start_at)
-            v_events.sort(key=_v_sort_key)
-            latest_v = v_events[-1]
-            vf = latest_v.facets
-            has_arr = bool(vf.get("has_arrival", True))
-            has_dep = bool(vf.get("has_departure", latest_v.boundary_complete))
-            ongoing = has_arr and not has_dep
-            v_title = latest_v.title if latest_v.title and latest_v.title != "到访地点" else None
-            visit_ref_ts = latest_v.end_at if has_dep else latest_v.start_at
-            visit_age = round(max(0.0, now_ts - visit_ref_ts), 1)
-            visit_snap_age = round(max(0.0, now_ts - float(enabled_visits["observed_at"])), 1)
-            visit_stale = bool(not ongoing and (visit_age > 12 * 3600 or visit_snap_age > 24 * 3600))
-            visit_info = {
-                "id": str(vf.get("record_id") or latest_v.id),
-                **({"title": v_title} if v_title else {}),
-                "latitude": vf.get("latitude"),
-                "longitude": vf.get("longitude"),
-                "accuracy": vf.get("accuracy"),
-                "start": latest_v.start_at if has_arr else None,
-                "end": latest_v.end_at if has_dep else None,
-                "start_local": _fmt_iso(latest_v.start_at, tz) if has_arr else None,
-                "end_local": _fmt_iso(latest_v.end_at, tz) if has_dep else None,
-                "ongoing": ongoing,
-                "source_name": str(vf.get("source_name") or ""),
-                "age_seconds": visit_age,
-                "snapshot_age_seconds": visit_snap_age,
-                "stale": visit_stale,
+    if enabled_motion is not None and m_events:
+        m_events.sort(key=lambda e: (e.end_at, e.start_at))
+        latest_m = m_events[-1]
+        snap_age = max(0.0, now_ts - float(enabled_motion["observed_at"]))
+        rec_age = max(0.0, now_ts - latest_m.end_at) if latest_m.boundary_complete else snap_age
+        if snap_age < 1800 and rec_age < 1800:
+            mf = latest_m.facets
+            r_ids = mf.get("record_ids") or [latest_m.id]
+            motion_info = {
+                "id": str(r_ids[-1]),
+                "activity": str(mf.get("activity") or "unknown"),
+                "start": latest_m.start_at,
+                "end": latest_m.end_at if latest_m.boundary_complete else None,
+                "source_name": str(mf.get("source_name") or "iPhone"),
+                "age_seconds": round(rec_age, 1),
+                "snapshot_age_seconds": round(snap_age, 1),
             }
+        else:
+            motion_state = "stale"
+
+    visit_devs, v_events, visit_state = read_active_snapshot_stream(
+        ss, "snapshot_meta:phone:visits", "location", now_ts - 9 * 86400, now_ts + 300,
+        active_states=("enabled", "foreground_only"), limit=100, order="desc", latest_only=True,
+    )
+    enabled_visits = next(iter(visit_devs.values()), None)
+    visit_info = None
+    if enabled_visits is not None and v_events:
+        def _v_sort_key(ev):
+            f = ev.facets
+            ongoing = bool(f.get("has_arrival", True) and not f.get("has_departure", ev.boundary_complete))
+            return (float("inf") if ongoing else ev.end_at, ev.start_at)
+        v_events.sort(key=_v_sort_key)
+        latest_v = v_events[-1]
+        vf = latest_v.facets
+        has_arr = bool(vf.get("has_arrival", True))
+        has_dep = bool(vf.get("has_departure", latest_v.boundary_complete))
+        ongoing = has_arr and not has_dep
+        v_title = latest_v.title if latest_v.title and latest_v.title != "到访地点" else None
+        visit_ref_ts = latest_v.end_at if has_dep else latest_v.start_at
+        visit_age = round(max(0.0, now_ts - visit_ref_ts), 1)
+        visit_snap_age = round(max(0.0, now_ts - float(enabled_visits["observed_at"])), 1)
+        visit_stale = bool(not ongoing and (visit_age > 12 * 3600 or visit_snap_age > 24 * 3600))
+        visit_info = {
+            "id": str(vf.get("record_id") or latest_v.id),
+            **({"title": v_title} if v_title else {}),
+            "latitude": vf.get("latitude"),
+            "longitude": vf.get("longitude"),
+            "accuracy": vf.get("accuracy"),
+            "start": latest_v.start_at if has_arr else None,
+            "end": latest_v.end_at if has_dep else None,
+            "start_local": _fmt_iso(latest_v.start_at, tz) if has_arr else None,
+            "end_local": _fmt_iso(latest_v.end_at, tz) if has_dep else None,
+            "ongoing": ongoing,
+            "source_name": str(vf.get("source_name") or ""),
+            "age_seconds": visit_age,
+            "snapshot_age_seconds": visit_snap_age,
+            "stale": visit_stale,
+        }
     mobility_and_place = {
         "motion_state": motion_state,
         "motion": motion_info,
-        "visit_state": enabled_visits["state"] if enabled_visits else (visit_meta[0]["state"] if visit_meta else "not_synced"),
+        "visit_state": visit_state,
         "visit": visit_info,
     }
 
     # 4. Body & Sleep (from StreamStore)
-    enabled_health = next((d for d in health_meta if d.get("state") == "enabled"), None)
-    health_state = (
-        "enabled"
-        if enabled_health is not None
-        else (health_meta[0]["state"] if health_meta else "not_synced")
+    health_devs, h_events, health_state = read_active_snapshot_stream(
+        ss, "snapshot_meta:health", "health", now_ts - 10 * 86400, now_ts + 86400,
+        limit=200, order="desc", latest_only=True,
     )
+    enabled_health = next(iter(health_devs.values()), None)
     latest_sleep = None
     today_activity = {"date": today_str, "steps": None, "steps_age_seconds": None, "activity_summary": None}
     recent_workouts: list[dict] = []
     vitals: dict[str, dict] = {}
 
     if enabled_health is not None:
-        h_dev = enabled_health["device_id"]
-        h_win = ss.query_window(
-            now_ts - 10 * 86400,
-            now_ts + 86400,
-            modalities=["health"],
-            egress_allowed=CLOUD_EGRESS_ALLOWED,
-            limit=200,
-            order="desc",
-        )
-        h_events = [e for e in h_win["events"] if e.device_id == h_dev]
         sleep_events = [e for e in h_events if e.facets.get("subkind") == "sleep"]
         if sleep_events:
             sleep_events.sort(key=lambda e: e.end_at, reverse=True)
@@ -668,21 +641,15 @@ def read_situational_context(store, data_dir=None, now: float | None = None) -> 
     }
 
     # 5. Schedule (Calendar + Reminders from StreamStore + Today Todos)
-    enabled_cal = next((d for d in calendar_meta if d.get("state") == "enabled"), None)
+    horizon_12h = now_ts + 12 * 3600
+    horizon_36h = now_ts + 36 * 3600
+    cal_devs, cal_events, calendar_state = read_active_snapshot_stream(
+        ss, "snapshot_meta:phone:calendar", "calendar", now_ts, horizon_36h,
+        limit=100, order="asc", latest_only=True,
+    )
     upcoming_events: list[dict] = []
     extended_events: list[dict] = []
-    if enabled_cal is not None:
-        horizon_12h = now_ts + 12 * 3600
-        horizon_36h = now_ts + 36 * 3600
-        cal_win = ss.query_window(
-            now_ts,
-            horizon_36h,
-            modalities=["calendar"],
-            egress_allowed=CLOUD_EGRESS_ALLOWED,
-            limit=100,
-            order="asc",
-        )
-        cal_events = [e for e in cal_win["events"] if e.device_id == enabled_cal["device_id"]]
+    if cal_devs:
         matching_events = [ev for ev in cal_events if ev.end_at >= now_ts and ev.start_at <= horizon_12h]
         matching_events.sort(key=lambda ev: (bool(ev.facets.get("all_day")), ev.start_at))
         for ev in matching_events[:20]:
@@ -716,18 +683,12 @@ def read_situational_context(store, data_dir=None, now: float | None = None) -> 
                 "starts_in_hours": round((ev.start_at - now_ts) / 3600.0, 1),
             })
 
-    enabled_rem = next((d for d in reminder_meta if d.get("state") == "enabled"), None)
+    rem_devs, rem_events, reminders_state = read_active_snapshot_stream(
+        ss, "snapshot_meta:phone:reminders", "reminder", 0.0, now_ts + 365 * 86400,
+        limit=100, order="asc", latest_only=True,
+    )
     due_reminders: list[dict] = []
-    if enabled_rem is not None:
-        rem_win = ss.query_window(
-            0.0,
-            now_ts + 365 * 86400,
-            modalities=["reminder"],
-            egress_allowed=CLOUD_EGRESS_ALLOWED,
-            limit=100,
-            order="asc",
-        )
-        rem_events = [e for e in rem_win["events"] if e.device_id == enabled_rem["device_id"]]
+    if rem_devs:
         rem_events.sort(
             key=lambda ev: (
                 0 if (ev.facets.get("has_due") and ev.start_at <= now_ts + 36 * 3600) else (1 if ev.facets.get("has_due") else 2),
@@ -751,8 +712,8 @@ def read_situational_context(store, data_dir=None, now: float | None = None) -> 
     today_todos = _load_open_today_todos(data_dir, now_ts, limit=16, tz=tz)
 
     schedule = {
-        "calendar_state": enabled_cal["state"] if enabled_cal else (calendar_meta[0]["state"] if calendar_meta else "not_synced"),
-        "reminders_state": enabled_rem["state"] if enabled_rem else (reminder_meta[0]["state"] if reminder_meta else "not_synced"),
+        "calendar_state": calendar_state,
+        "reminders_state": reminders_state,
         "upcoming_events": upcoming_events,
         "extended_events": extended_events,
         "due_reminders": due_reminders,

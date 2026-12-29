@@ -1382,7 +1382,7 @@ def _cmd_streams(data: Path, args: argparse.Namespace) -> dict:
 
     mods = [m for m in (getattr(args, "modality", None) or []) if m]
     if args.action == "query":
-        return query_streams(
+        return _redact_host_grant_tokens(query_streams(
             data,
             start=args.start,
             end=args.end,
@@ -1390,11 +1390,11 @@ def _cmd_streams(data: Path, args: argparse.Namespace) -> dict:
             limit=args.limit if args.limit is not None else 40,
             cursor=args.cursor,
             egress_allowed=CLOUD_EGRESS_ALLOWED,
-        )
+        ))
     if args.action == "search":
         if not str(args.target or "").strip():
             raise ValueError("search requires a query argument")
-        return search_streams(
+        return _redact_host_grant_tokens(search_streams(
             data,
             query=str(args.target),
             alternative_queries=list(getattr(args, "alternative_query", None) or []) or None,
@@ -1403,10 +1403,10 @@ def _cmd_streams(data: Path, args: argparse.Namespace) -> dict:
             end=args.end,
             limit=min(args.limit if args.limit is not None else 12, 50),
             egress_allowed=CLOUD_EGRESS_ALLOWED,
-        )
+        ))
     if not str(args.target or "").strip():
         raise ValueError("read requires an event id")
-    return read_stream_event(
+    return _redact_host_grant_tokens(read_stream_event(
         data,
         id=str(args.target),
         revision=args.revision,
@@ -1414,34 +1414,7 @@ def _cmd_streams(data: Path, args: argparse.Namespace) -> dict:
         limit=args.limit if args.limit is not None else 12000,
         include_keyframes=bool(getattr(args, "include_keyframes", False)),
         egress_allowed=CLOUD_EGRESS_ALLOWED,
-    )
-
-
-def _cmd_screen(data: Path, args: argparse.Namespace) -> dict:
-    from stream_store import ALL_EGRESS_POLICIES, StreamStore
-    from streams.screen import load_screen_config, prune_screen_keyframes, save_screen_config
-
-    if args.action == "prune":
-        return prune_screen_keyframes(data)
-    if args.action == "config":
-        updates = {}
-        if args.enabled is not None:
-            updates["enabled"] = _parse_bool_flag(args.enabled)
-        if args.mode is not None:
-            updates["mode"] = args.mode
-        if args.retention_hours is not None:
-            updates["keyframe_retention_hours"] = args.retention_hours
-        if args.max_mb is not None:
-            updates["keyframe_max_mb"] = args.max_mb
-        if args.default_egress is not None:
-            updates["default_egress_policy"] = args.default_egress
-        if updates:
-            return save_screen_config(data, updates)
-        return load_screen_config(data)
-    cfg = load_screen_config(data)
-    with StreamStore(data) as ss:
-        counts = ss.count_by_modality(egress_allowed=ALL_EGRESS_POLICIES)
-    return {"config": cfg, "screen_event_count": counts.get("screen", 0)}
+    ))
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -1769,14 +1742,6 @@ def _build_parser() -> argparse.ArgumentParser:
     streams_cmd.add_argument("--cursor", default=None)
     streams_cmd.add_argument("--include-keyframes", action="store_true")
 
-    screen_cmd = sub.add_parser("screen", help="Inspect or configure the Mac screen activity stream", allow_abbrev=False)
-    screen_cmd.add_argument("action", nargs="?", choices=("status", "config", "prune"), default="status")
-    screen_cmd.add_argument("--enabled", default=None, help="Enable or disable screen stream (true|false)")
-    screen_cmd.add_argument("--mode", choices=("off", "metadata_only", "full"), default=None)
-    screen_cmd.add_argument("--retention-hours", type=int, default=None)
-    screen_cmd.add_argument("--max-mb", type=int, default=None)
-    screen_cmd.add_argument("--default-egress", choices=("redacted_cloud_ok", "local_only"), default=None)
-
     return parser
 
 
@@ -1830,7 +1795,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         "scheduled-tasks": _cmd_scheduled_tasks,
         "diagnostics": _cmd_diagnostics,
         "streams": _cmd_streams,
-        "screen": _cmd_screen,
     }
     try:
         output = handlers[args.command](data, args)

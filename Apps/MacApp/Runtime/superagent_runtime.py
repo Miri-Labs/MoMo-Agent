@@ -180,7 +180,6 @@ MOMO_PROMPT_CONFIG = {
             "  - 按时间窗浏览多媒介流：`\"$DSH_SUPERAGENT_MOMO_CLI\" streams query --start \"YYYY-MM-DD\" --end \"YYYY-MM-DD\" [--modality audio --modality screen]`（MCP：`query_streams` / `momo_query_streams`）\n"
             "  - 跨记忆笔记与全媒介检索：`\"$DSH_SUPERAGENT_MOMO_CLI\" streams search \"问题\" --alternative-query \"检索词\"`（MCP：`search_streams` / `momo_search_streams`）\n"
             "  - 分页读取单条事件原文（询问近期屏幕画面/图表细节时加 `--include-keyframes`）：`\"$DSH_SUPERAGENT_MOMO_CLI\" streams read \"<event_id>\" --offset 0 --limit 12000`（MCP：`read_stream_event` / `momo_read_stream_event`）\n"
-            "  - 查看或调整 Mac 屏幕流配置：`\"$DSH_SUPERAGENT_MOMO_CLI\" screen status|config|prune`\n"
             "- 列出同步录音：`\"$DSH_SUPERAGENT_MOMO_CLI\" recordings --limit 25`\n"
             "- 用户问起生活插画时，读取实际后台状态：`\"$DSH_SUPERAGENT_MOMO_CLI\" life-illustrations`；按 next_cursor 续读，不编造生成进度或重试结果。\n"
             "- 读取完整录音转写：`\"$DSH_SUPERAGENT_MOMO_CLI\" recording <source_id> --offset 0 --limit 12000`（跟进 `next_offset` 直至 `null`）\n"
