@@ -187,6 +187,11 @@
       "file": "src/app/sessions.ts, src/sources/momo.ts, tests/runtime.spec.ts, lib/index.js, lib/momo-watch.js",
       "reason": "Hot-inject MIND.md (first-person Theory-of-Mind live state, 8000-char defensive safety belt) inside tail systemPrompt.context('momo-memory'), exclude MIND.MD from the Top-80 vault index, and admit stream='scheduled_task' in MomoStreamSchema/momoLink so scheduled tasks (including Horizon Review) route cleanly on DSH even when lifeSignals is off.",
       "validation": "LC_ALL=C pnpm --dir Vendor/SuperAgent check passed (tsc --noEmit, 63/63 active test files, and tsdown build)."
+    },
+    {
+      "file": "src/app/sessions.ts, src/app/tools/momo-pim.ts, tests/momo-pim.spec.ts, lib/index.js, lib/momo-watch.d.ts",
+      "reason": "Converge DSH MoMo context read/search tools onto the unified Media Stream primitives (`query_streams`, `search_streams`, `read_stream_event` with optional `include_keyframes` for recent Mac screen activity) backed by `context/streams.sqlite`, retiring single-modality read tools (`list_recordings`, `read_recording`, `phone_context`, `read_health`, `list_connector_activity`, `search_memory`, `read_memory_evidence`) and updating worker/memory prompt guidance.",
+      "validation": "LC_ALL=C pnpm --dir Vendor/SuperAgent typecheck && test && build (including tests/momo-pim.spec.ts), Tests/Support/check-architecture-invariants.py PASS, and Tests/Support/run-agent-runtime-tests.py (1043/1043 OK)."
     }
   ]
 }
