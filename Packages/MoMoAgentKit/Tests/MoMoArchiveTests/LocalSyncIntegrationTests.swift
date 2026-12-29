@@ -285,6 +285,24 @@ struct LocalSyncIntegrationTests {
             expectedReceiverDeviceID: receiverID,
             expectedLibraryInstanceID: libraryID,
             preferDirectWiFi: true) != nil)
+
+        // 3. If iOS transitions a previously .ready NWListener into .waiting after background suspension,
+        //    handleListenerState(.waiting) must immediately drop the stale port (currentEndpoint() == nil)
+        //    and awaitCurrentEndpoint() must replace the wedged listener with a fresh probeable endpoint.
+        let portBeforeWaiting = URL(string: loopbackURL)?.port
+        server.simulateListenerWaitingForTesting()
+        #expect(server.currentEndpoint() == nil)
+        let awaitedFromWaiting = try #require(await server.awaitCurrentEndpoint(timeout: 2.0))
+        let waitingLoopbackURL = try #require(awaitedFromWaiting.baseURLs.first(where: { $0.contains("127.0.0.1") }))
+        if let portBeforeWaiting {
+            #expect(URL(string: waitingLoopbackURL)?.port != portBeforeWaiting)
+        }
+        let recoveredFromWaiting = try LocalSyncEndpoint(baseURLs: [waitingLoopbackURL], bearerToken: awaitedFromWaiting.bearerToken)
+        #expect(await client.probe(
+            endpoint: recoveredFromWaiting,
+            expectedReceiverDeviceID: receiverID,
+            expectedLibraryInstanceID: libraryID,
+            preferDirectWiFi: true) != nil)
     }
 
     private func makeTestWAV(frameCount: Int, fillByte: UInt8 = 0) -> Data {

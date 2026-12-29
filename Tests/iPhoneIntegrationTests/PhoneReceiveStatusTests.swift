@@ -1107,6 +1107,98 @@ final class PhoneReceiveStatusTests: XCTestCase {
         XCTAssertEqual(payload["audio_block_rejected"] as? Bool, true)
         XCTAssertEqual(try LinkWireFormat.controlReplyMessage(payload), .receiverIdentity(fixture.identity))
     }
+
+    func testBackgroundStatusReplyReturnsLiveLocalSyncEndpointWithoutOpeningRecordingScreen() async throws {
+        let fixture = try await Fixture()
+        let coordinator = fixture.coordinator()
+        let server = try LocalSyncServer(
+            handlers: LocalSyncHandlers(
+                receiverDeviceID: fixture.receiver,
+                libraryInstanceID: fixture.archive.libraryInstanceID,
+                receiveChunk: { envelope, data in
+                    try await fixture.archive.receiveDirectChunk(
+                        envelope: envelope, audioData: data,
+                        receiverDeviceID: fixture.receiver, libraryInstanceID: fixture.archive.libraryInstanceID)
+                },
+                applyReceipts: { items in try await fixture.archive.applyReceipts(items) }
+            ),
+            includeLoopback: true
+        )
+        try server.start()
+        defer { server.stop() }
+        coordinator.attachLocalSync(server)
+
+        var heldWindows = 0
+        coordinator.beginBackgroundSyncGrant = {
+            heldWindows += 1
+            return {}
+        }
+
+        // Simulate Watch sending a background status_request while iPhone is NOT on any recording page:
+        // statusReplyProvider awaits a live LocalSyncEndpoint and returns it inline in the reply.
+        let transport = try WatchConnectivityTransport(
+            preserveFile: { _, _ in },
+            preserveControl: { _ in },
+            event: { _ in },
+            statusReplyProvider: { _ in
+                Task { @MainActor in coordinator.holdBackgroundSyncWindow(seconds: 15) }
+                let endpoint = await server.awaitCurrentEndpoint(timeout: 2.0)
+                return try await fixture.archive.phoneStatus(
+                    sourceBuild: "bg-port-test",
+                    localSync: endpoint,
+                    refreshObservation: true)
+            }
+        )
+        let replied = expectation(description: "Background status_request replies with live LocalSyncEndpoint")
+        var replyMetadata: [String: Any]?
+        transport.session(WCSession.default, didReceiveMessage: LinkWireFormat.statusRequestMetadata(viewing: false)) { reply in
+            replyMetadata = reply
+            replied.fulfill()
+        }
+        await fulfillment(of: [replied], timeout: 5)
+        let metadata = try XCTUnwrap(replyMetadata)
+        let snapshot = try LinkWireFormat.statusSnapshot(metadata)
+        guard case .phone(let phone) = snapshot.payload else {
+            return XCTFail("Expected phone status payload in reply")
+        }
+        let endpoint = try XCTUnwrap(phone.localSync)
+        XCTAssertTrue(endpoint.baseURLs.contains { $0.contains("127.0.0.1:") })
+        XCTAssertGreaterThanOrEqual(heldWindows, 1)
+    }
+
+    func testConcurrentPublishStatusCoalescesCleanly() async throws {
+        let fixture = try await Fixture()
+        let coordinator = fixture.coordinator()
+        let server = try LocalSyncServer(
+            handlers: LocalSyncHandlers(
+                receiverDeviceID: fixture.receiver,
+                libraryInstanceID: fixture.archive.libraryInstanceID,
+                receiveChunk: { envelope, data in
+                    try await fixture.archive.receiveDirectChunk(
+                        envelope: envelope, audioData: data,
+                        receiverDeviceID: fixture.receiver, libraryInstanceID: fixture.archive.libraryInstanceID)
+                },
+                applyReceipts: { items in try await fixture.archive.applyReceipts(items) }
+            ),
+            includeLoopback: true
+        )
+        try server.start()
+        defer { server.stop() }
+        coordinator.attachLocalSync(server)
+
+        // Fire 4 overlapping publishStatus calls (simulating foreground Chat tab + onEndpointChanged + reconcile)
+        // and verify they coalesce cleanly without errors or out-of-order state.
+        var failures: [String] = []
+        coordinator.onFailure = { failures.append($0) }
+        async let p1: Void = coordinator.publishStatus(refreshObservation: true)
+        async let p2: Void = coordinator.publishStatus(refreshObservation: false)
+        async let p3: Void = coordinator.publishStatus(refreshObservation: true)
+        async let p4: Void = coordinator.publishStatus(refreshObservation: false)
+        _ = await (p1, p2, p3, p4)
+        XCTAssertTrue(failures.isEmpty)
+        let endpoint = await server.awaitCurrentEndpoint(timeout: 2.0)
+        XCTAssertNotNil(endpoint)
+    }
 }
 
 private actor PhoneReceiptRecoverySleeper {

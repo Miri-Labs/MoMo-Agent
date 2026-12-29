@@ -110,7 +110,8 @@ public struct StatusRequestBudget: Sendable {
         now: TimeInterval,
         hasReceivedPeerStatus: Bool,
         phoneStatusSignature: String?,
-        hasPendingInteractiveWork: Bool
+        hasPendingInteractiveWork: Bool,
+        hasPendingAudioBacklog: Bool = false
     ) -> ReachabilityActions {
         let pushPhoneStatus: Bool
         if let signature = phoneStatusSignature {
@@ -118,8 +119,9 @@ public struct StatusRequestBudget: Sendable {
         } else {
             pushPhoneStatus = false
         }
-        let requestPeerStatus = !hasReceivedPeerStatus && shouldRequest(kind: .passive, now: now)
-        let notifySubmissionChanged = hasPendingInteractiveWork || !hasReceivedPeerStatus
+        let requestPeerStatus = (!hasReceivedPeerStatus || hasPendingAudioBacklog)
+            && shouldRequest(kind: .passive, now: now)
+        let notifySubmissionChanged = hasPendingInteractiveWork || hasPendingAudioBacklog || !hasReceivedPeerStatus
         return ReachabilityActions(
             pushPhoneStatus: pushPhoneStatus,
             requestPeerStatus: requestPeerStatus,

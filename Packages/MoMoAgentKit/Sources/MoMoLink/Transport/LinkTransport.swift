@@ -21,6 +21,7 @@ public enum LinkEvent: Sendable {
     case audioBlockSourceInvalid(chunkID: UUID)
     case controlPreserved
     case controlSubmissionChanged
+    case reachabilityRestored
     case controlTransportFinished(message: ControlMessage, failure: TransportFailure?)
     case statusReceived(StatusSnapshot, origin: StatusReceptionOrigin)
     case selectedWatchChanged(SelectedWatchContext)
@@ -56,6 +57,7 @@ public struct TransportFailure: Error, Sendable, Equatable {
 /// Tracks only system transport work; durable retry and deletion belong to the stores.
 public struct LinkSubmissionState: Sendable {
     public static let maximumOutstandingFiles = 4
+    public static let fallbackMaximumOutstandingFiles = 2
     public static let bulkMaximumOutstandingFiles = 6
     public static let initialReceiptWaitDelay: TimeInterval = 900
     public static let maximumReceiptWaitDelay: TimeInterval = 3_600

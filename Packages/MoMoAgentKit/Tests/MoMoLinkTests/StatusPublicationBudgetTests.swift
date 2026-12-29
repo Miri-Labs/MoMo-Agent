@@ -160,6 +160,42 @@ struct StatusPublicationBudgetTests {
         #expect(rebound.pushPhoneStatus)
     }
 
+    @Test func reachabilityRestoreWithPendingAudioBacklogRefreshesPeerStatusAndWakesReconcile() {
+        var budget = StatusRequestBudget()
+        // Initial cold handshake establishes peer status at t=0.
+        let cold = budget.reachabilityRestored(
+            now: 0,
+            hasReceivedPeerStatus: false,
+            phoneStatusSignature: nil,
+            hasPendingInteractiveWork: false,
+            hasPendingAudioBacklog: false
+        )
+        #expect(cold == .init(pushPhoneStatus: false, requestPeerStatus: true, notifySubmissionChanged: true))
+
+        // After an offline interval (>=60s), reachability returning with admitted audio backlog
+        // must BOTH refresh peer status (to fetch fresh LocalSync port) AND wake reconcile even
+        // when peer status was already received earlier and no transferFile retry timer exists.
+        let recovered = budget.reachabilityRestored(
+            now: 120,
+            hasReceivedPeerStatus: true,
+            phoneStatusSignature: nil,
+            hasPendingInteractiveWork: false,
+            hasPendingAudioBacklog: true
+        )
+        #expect(recovered == .init(pushPhoneStatus: false, requestPeerStatus: true, notifySubmissionChanged: true))
+
+        // Rapid reachability flaps within the 60s passive window suppress duplicate status_request
+        // while still waking reconcile for active direct sync.
+        let rapidFlap = budget.reachabilityRestored(
+            now: 140,
+            hasReceivedPeerStatus: true,
+            phoneStatusSignature: nil,
+            hasPendingInteractiveWork: false,
+            hasPendingAudioBacklog: true
+        )
+        #expect(rapidFlap == .init(pushPhoneStatus: false, requestPeerStatus: false, notifySubmissionChanged: true))
+    }
+
     @Test func pendingReceiptBucketsAlignWithLocalBulkSyncThresholds() {
         #expect(StatusRequestBudget.pendingReceiptBucket(for: 0) == "0")
         #expect(StatusRequestBudget.pendingReceiptBucket(for: 1) == "1-15")
