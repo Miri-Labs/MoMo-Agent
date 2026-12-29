@@ -6,6 +6,7 @@ Runs in <100ms with zero external dependencies. Intended for local verification 
 from __future__ import annotations
 
 import ast
+from collections import Counter
 import json
 from pathlib import Path
 import re
@@ -1238,17 +1239,395 @@ def _find_workflow_yaml_and_shell_violations(
 
 
 _SCHEMA_HELPER_NAME_RE = re.compile(r"^(?:ensure|init)_[a-z0-9_]*_schema$")
+_ANY_SCHEMA_HELPER_NAME_RE = re.compile(r"^_?(?:ensure|init)(?:_[a-z0-9_]+)?_schema(?:_[a-z0-9_]+)?$")
+_SQLITE_PER_CONN_PRAGMA_RE = re.compile(
+    r"(?i)\bPRAGMA\s+(?:[a-z_]+\.)?(synchronous|busy_timeout|foreign_keys|temp_store|cache_size|query_only)\s*(?:=|\()"
+)
+_SCHEMA_READY_IDENT_RE = re.compile(r"schema_ready", re.IGNORECASE)
+_SCHEMA_CACHE_GUARD_RE = re.compile(r"(?:schema_ready|initialized_[a-z0-9_]*db|needs_init)", re.IGNORECASE)
+_SET_MUTATING_METHODS = frozenset({"add", "update", "discard", "remove", "pop", "clear"})
 _FENCE_TOKEN_IN_REGEX_RE = re.compile(r"(?:```|`\{3|~\{3|\[`~\]|\[~`\])")
 _MULTILINE_BODY_IN_REGEX_RE = re.compile(r"(?:\\s\\S|\[\\s\\S\]|\.\*\?|\.\+\?|\[\^`\]|\\1)")
 
 
-def _ast_has_schema_ready_cache(node: ast.AST) -> bool:
+def _iter_macapp_python_asts(macapp_root: Path):
+    for sub in ("Context", "Runtime", "Access"):
+        sub_dir = macapp_root / sub
+        if not sub_dir.is_dir():
+            continue
+        for path in sorted(sub_dir.rglob("*.py")):
+            if "__pycache__" in path.parts or path.name.startswith("test_"):
+                continue
+            try:
+                tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            except SyntaxError:
+                continue
+            yield path, tree
+
+
+def _is_type_checking_guard(test: ast.AST) -> bool:
+    return (isinstance(test, ast.Name) and test.id == "TYPE_CHECKING") or (
+        isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING"
+    )
+
+
+def _iter_child_stmt_blocks(stmt: ast.stmt, *, skip_type_checking: bool = False):
+    if isinstance(stmt, ast.If):
+        if not (skip_type_checking and _is_type_checking_guard(stmt.test)):
+            yield stmt.body
+        if stmt.orelse:
+            yield stmt.orelse
+    elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+        yield stmt.body
+    elif isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
+        yield stmt.body
+        if stmt.orelse:
+            yield stmt.orelse
+    elif isinstance(stmt, ast.Try):
+        yield stmt.body
+        for handler in stmt.handlers:
+            yield handler.body
+        if stmt.orelse:
+            yield stmt.orelse
+        if stmt.finalbody:
+            yield stmt.finalbody
+
+
+def _iter_name_assignments(stmt: ast.stmt):
+    if isinstance(stmt, ast.Assign):
+        for target in stmt.targets:
+            if isinstance(target, ast.Name):
+                yield target.id, stmt.value
+    elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is not None:
+        yield stmt.target.id, stmt.value
+
+
+def _ast_matches_ident(node: ast.AST, pattern: re.Pattern[str]) -> bool:
     for sub in ast.walk(node):
-        if isinstance(sub, ast.Name) and "schema_ready" in sub.id.lower():
+        if isinstance(sub, ast.Name) and pattern.search(sub.id):
             return True
-        if isinstance(sub, ast.Attribute) and "schema_ready" in sub.attr.lower():
+        if isinstance(sub, ast.Attribute) and pattern.search(sub.attr):
             return True
     return False
+
+
+def _ast_has_schema_ready_cache(node: ast.AST) -> bool:
+    return _ast_matches_ident(node, _SCHEMA_READY_IDENT_RE)
+
+
+def _walk_without_nested_defs(node: ast.AST):
+    yield node
+    for child in ast.iter_child_nodes(node):
+        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        yield from _walk_without_nested_defs(child)
+
+
+def _ast_stmts_always_return(stmts: list[ast.stmt]) -> bool:
+    for stmt in stmts:
+        if isinstance(stmt, ast.Return):
+            return True
+        if isinstance(stmt, (ast.With, ast.AsyncWith)) and _ast_stmts_always_return(stmt.body):
+            return True
+        if (
+            isinstance(stmt, ast.If)
+            and stmt.orelse
+            and _ast_stmts_always_return(stmt.body)
+            and _ast_stmts_always_return(stmt.orelse)
+        ):
+            return True
+    return False
+
+
+def _sql_literal_text(expr: ast.AST) -> str | None:
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+        return expr.value
+    if isinstance(expr, ast.JoinedStr):
+        return "".join(
+            part.value if isinstance(part, ast.Constant) and isinstance(part.value, str) else "{}"
+            for part in expr.values
+        )
+    return None
+
+
+def _find_per_conn_pragmas_in_node(node: ast.AST) -> list[tuple[int, str]]:
+    found: list[tuple[int, str]] = []
+    for sub in _walk_without_nested_defs(node):
+        if not isinstance(sub, ast.Call):
+            continue
+        _, name = _ast_call_name(sub)
+        if name not in ("execute", "executescript") or not sub.args:
+            continue
+        sql_text = _sql_literal_text(sub.args[0])
+        if sql_text:
+            for match in _SQLITE_PER_CONN_PRAGMA_RE.finditer(sql_text):
+                found.append((sub.lineno, match.group(1).lower()))
+    return found
+
+
+def _find_sqlite_cached_per_connection_pragma_violations(macapp_root: Path) -> list[str]:
+    """Flag per-connection SQLite PRAGMAs trapped inside schema-ready caches or schema-init helpers.
+
+    Unlike `PRAGMA journal_mode=WAL` (persisted in the database header), `synchronous`,
+    `busy_timeout`, `foreign_keys`, `temp_store`, `cache_size`, and `query_only` apply per
+    connection and silently revert to defaults on cached 2nd+ connections when placed inside
+    `*_SCHEMA_READY*` guards or schema-init helpers.
+    """
+    violations: list[str] = []
+    for path, tree in _iter_macapp_python_asts(macapp_root):
+        rel = str(path.relative_to(macapp_root))
+        reported: set[tuple[int, str]] = set()
+
+        def _record(lineno: int, pragma: str, context: str) -> None:
+            key = (lineno, pragma)
+            if key in reported:
+                return
+            reported.add(key)
+            violations.append(
+                f"{rel}:{lineno}: per-connection `PRAGMA {pragma}` runs inside {context}; "
+                "execute connection-scoped PRAGMAs on every connection outside schema-ready cache guards "
+                "(CODING_STANDARDS.md §2)"
+            )
+
+        def _scan_stmts(stmts: list[ast.stmt], *, in_schema_guard: bool, fn_name: str) -> bool:
+            after_cache_return = in_schema_guard
+            for stmt in stmts:
+                if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    continue
+                if after_cache_return:
+                    for lineno, pragma in _find_per_conn_pragmas_in_node(stmt):
+                        _record(lineno, pragma, f"schema-cached path in {fn_name}()")
+                    continue
+                if isinstance(stmt, ast.If) and _ast_matches_ident(stmt.test, _SCHEMA_CACHE_GUARD_RE):
+                    _scan_stmts(stmt.body, in_schema_guard=True, fn_name=fn_name)
+                    _scan_stmts(stmt.orelse, in_schema_guard=True, fn_name=fn_name)
+                    if _ast_stmts_always_return(stmt.body) or _ast_stmts_always_return(stmt.orelse):
+                        after_cache_return = True
+                    continue
+                if isinstance(stmt, (ast.With, ast.AsyncWith)):
+                    if _scan_stmts(stmt.body, in_schema_guard=False, fn_name=fn_name):
+                        after_cache_return = True
+                elif isinstance(stmt, ast.Try):
+                    body_cached = _scan_stmts(stmt.body, in_schema_guard=False, fn_name=fn_name)
+                    for handler in stmt.handlers:
+                        _scan_stmts(handler.body, in_schema_guard=False, fn_name=fn_name)
+                    _scan_stmts(stmt.orelse, in_schema_guard=body_cached, fn_name=fn_name)
+                    _scan_stmts(stmt.finalbody, in_schema_guard=False, fn_name=fn_name)
+                    if body_cached:
+                        after_cache_return = True
+                else:
+                    for block in _iter_child_stmt_blocks(stmt):
+                        _scan_stmts(block, in_schema_guard=False, fn_name=fn_name)
+            return after_cache_return
+
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            if _ANY_SCHEMA_HELPER_NAME_RE.match(node.name):
+                for lineno, pragma in _find_per_conn_pragmas_in_node(node):
+                    _record(lineno, pragma, f"schema-init helper {node.name}()")
+            else:
+                _scan_stmts(node.body, in_schema_guard=False, fn_name=node.name)
+    return violations
+
+
+def _find_python_module_all_export_violations(macapp_root: Path) -> list[str]:
+    """Verify Python `__all__` integrity and relative re-export <-> submodule `__all__` symmetry."""
+    parsed = list(_iter_macapp_python_asts(macapp_root))
+    mod_all_sets: dict[Path, set[str]] = {}
+    mod_records: list[tuple[Path, ast.Module, str, set[str], list[str], bool, list[tuple[int, str | None]]]] = []
+    violations: list[str] = []
+
+    def _resolve_relative_import(path: Path, level: int, module: str | None) -> Path | None:
+        if level < 1 or level > len(path.parents):
+            return None
+        base = path.parents[level - 1]
+        parts = module.split(".") if module else []
+        candidates = (
+            [base.joinpath(*parts).with_suffix(".py"), base.joinpath(*parts, "__init__.py")]
+            if parts
+            else [base / "__init__.py"]
+        )
+        return next((cand for cand in candidates if cand in mod_all_sets), None)
+
+    def _extract_getattr_guarded_names(fn: ast.FunctionDef) -> set[str]:
+        if not fn.args.args:
+            return set()
+        param = fn.args.args[0].arg
+        names: set[str] = set()
+        for sub in ast.walk(fn):
+            if not isinstance(sub, ast.Compare) or not (isinstance(sub.left, ast.Name) and sub.left.id == param):
+                continue
+            for op, comp in zip(sub.ops, sub.comparators):
+                if isinstance(op, ast.Eq) and isinstance(comp, ast.Constant) and isinstance(comp.value, str):
+                    names.add(comp.value)
+                elif isinstance(op, ast.In) and isinstance(comp, (ast.Tuple, ast.List, ast.Set)):
+                    for elt in comp.elts:
+                        if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                            names.add(elt.value)
+        return names
+
+    def _extract_all_literal(expr: ast.AST | None) -> tuple[list[str] | None, bool]:
+        if isinstance(expr, ast.Call):
+            owner, cname = _ast_call_name(expr)
+            if owner is None and cname in ("list", "tuple", "set", "frozenset") and not expr.keywords:
+                if not expr.args:
+                    return [], False
+                if len(expr.args) == 1:
+                    expr = expr.args[0]
+        if not isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+            return None, False
+        items: list[str] = []
+        for elt in expr.elts:
+            if not (isinstance(elt, ast.Constant) and isinstance(elt.value, str)):
+                return None, True
+            items.append(elt.value)
+        return items, False
+
+    def _collect_runtime_defs_and_imports(
+        stmts: list[ast.stmt],
+        defs: set[str],
+        rel_imports: list[ast.ImportFrom],
+        star_imports: list[tuple[int, str | None]],
+    ) -> bool:
+        has_external_star = False
+        for stmt in stmts:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                defs.add(stmt.name)
+            elif isinstance(stmt, ast.Assign):
+                for tgt in stmt.targets:
+                    defs.update(_extract_assigned_names(tgt))
+            elif isinstance(stmt, ast.AnnAssign):
+                defs.update(_extract_assigned_names(stmt.target))
+            elif isinstance(stmt, ast.Import):
+                for alias in stmt.names:
+                    defs.add(alias.asname or alias.name.split(".")[0])
+            elif isinstance(stmt, ast.ImportFrom):
+                if stmt.level >= 1:
+                    rel_imports.append(stmt)
+                for alias in stmt.names:
+                    if alias.name == "*":
+                        if stmt.level >= 1:
+                            star_imports.append((stmt.level, stmt.module))
+                        else:
+                            has_external_star = True
+                    else:
+                        defs.add(alias.asname or alias.name)
+            else:
+                for block in _iter_child_stmt_blocks(stmt, skip_type_checking=True):
+                    if _collect_runtime_defs_and_imports(block, defs, rel_imports, star_imports):
+                        has_external_star = True
+        return has_external_star
+
+    rel_imports_by_path: dict[Path, list[ast.ImportFrom]] = {}
+    for path, tree in parsed:
+        rel = str(path.relative_to(macapp_root))
+        defs: set[str] = set()
+        rel_imports: list[ast.ImportFrom] = []
+        star_imports: list[tuple[int, str | None]] = []
+        has_external_star = _collect_runtime_defs_and_imports(tree.body, defs, rel_imports, star_imports)
+        rel_imports_by_path[path] = rel_imports
+
+        getattr_fn = next(
+            (stmt for stmt in tree.body if isinstance(stmt, ast.FunctionDef) and stmt.name == "__getattr__"),
+            None,
+        )
+        skip_undef_check = has_external_star
+        if getattr_fn is not None:
+            lazy_names = _extract_getattr_guarded_names(getattr_fn)
+            if lazy_names:
+                defs.update(lazy_names)
+            else:
+                skip_undef_check = True
+
+        all_items: list[str] | None = None
+        for stmt in tree.body:
+            for name, val in _iter_name_assignments(stmt):
+                if name != "__all__":
+                    continue
+                extracted, bad_elt = _extract_all_literal(val)
+                if bad_elt:
+                    violations.append(f"{rel}: __all__ contains non-string literal entry")
+                all_items = extracted
+            if (
+                isinstance(stmt, ast.AugAssign)
+                and isinstance(stmt.target, ast.Name)
+                and stmt.target.id == "__all__"
+            ):
+                if isinstance(stmt.op, ast.Add) and all_items is not None:
+                    extra, bad_elt = _extract_all_literal(stmt.value)
+                    if bad_elt:
+                        violations.append(f"{rel}: __all__ += contains non-string literal entry")
+                        all_items = None
+                    elif extra is None:
+                        all_items = None
+                    else:
+                        all_items.extend(extra)
+                else:
+                    all_items = None
+
+        if all_items is None:
+            continue
+        dups = sorted(name for name, count in Counter(all_items).items() if count > 1)
+        if dups:
+            violations.append(f"{rel}: duplicate entries in __all__: {dups}")
+        mod_all_sets[path] = set(all_items)
+        mod_records.append((path, tree, rel, defs, all_items, skip_undef_check, star_imports))
+
+    for path, _tree, rel, defs, all_items, skip_undef_check, star_imports in mod_records:
+        all_set = mod_all_sets[path]
+        effective_defs = set(defs)
+        unresolved_star = skip_undef_check
+        for level, module in star_imports:
+            target = _resolve_relative_import(path, level, module)
+            if target is not None:
+                effective_defs.update(mod_all_sets[target])
+            else:
+                unresolved_star = True
+        if not unresolved_star:
+            missing = sorted(name for name in all_set if name not in effective_defs)
+            if missing:
+                violations.append(f"{rel}: __all__ exports undefined symbol(s): {missing}")
+
+        for stmt in rel_imports_by_path[path]:
+            target_path = _resolve_relative_import(path, stmt.level, stmt.module)
+            if target_path is None:
+                continue
+            sub_all = mod_all_sets[target_path]
+            sub_rel = str(target_path.relative_to(macapp_root))
+            for alias in stmt.names:
+                if alias.name == "*":
+                    continue
+                exported_as = alias.asname or alias.name
+                if exported_as in all_set and alias.name not in sub_all:
+                    violations.append(
+                        f"{rel}: re-exports `{alias.name}` in __all__ from `{sub_rel}`, "
+                        f"but `{alias.name}` is missing from `{sub_rel}:__all__`"
+                    )
+    return violations
+
+
+def _find_superagent_upstream_manifest_violations(
+    manifest_text: str, rel_path: str = "Vendor/SuperAgent.UPSTREAM.json"
+) -> list[str]:
+    """Validate `Vendor/SuperAgent.UPSTREAM.json` structure and non-empty string `local_patches` entries."""
+    try:
+        data = json.loads(manifest_text)
+    except json.JSONDecodeError as exc:
+        return [f"{rel_path}: invalid JSON: {exc}"]
+    patches = data.get("local_patches") if isinstance(data, dict) else None
+    if not isinstance(patches, list) or not patches:
+        return [f"{rel_path}: must be a JSON object with a non-empty `local_patches` list"]
+    violations: list[str] = []
+    for idx, entry in enumerate(patches):
+        if not isinstance(entry, dict):
+            violations.append(f"{rel_path}: local_patches[{idx}] must be an object")
+            continue
+        for field in ("file", "reason"):
+            val = entry.get(field)
+            if not (isinstance(val, str) and val.strip()):
+                violations.append(f"{rel_path}: local_patches[{idx}] missing non-empty string `{field}`")
+    return violations
 
 
 def _ast_call_name(call: ast.Call) -> tuple[str | None, str | None]:
@@ -1263,24 +1642,9 @@ def _ast_call_name(call: ast.Call) -> tuple[str | None, str | None]:
 
 def _find_uncached_per_request_sqlite_ddl_violations(macapp_root: Path) -> list[str]:
     """Flag non-`__init__` Python helpers that open `sqlite3.connect` and run DDL without a schema cache."""
-    py_files: list[Path] = []
-    for sub in ("Context", "Runtime", "Access"):
-        sub_dir = macapp_root / sub
-        if not sub_dir.is_dir():
-            continue
-        for path in sorted(sub_dir.rglob("*.py")):
-            if "__pycache__" in path.parts or path.name.startswith("test_"):
-                continue
-            py_files.append(path)
-
-    parsed: list[tuple[Path, ast.AST]] = []
+    parsed = list(_iter_macapp_python_asts(macapp_root))
     cached_schema_helpers: set[str] = set()
-    for path in py_files:
-        try:
-            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        except SyntaxError:
-            continue
-        parsed.append((path, tree))
+    for _path, tree in parsed:
         for node in ast.walk(tree):
             if (
                 isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
@@ -1916,6 +2280,81 @@ def _walk_without_nested_stmts(node: ast.AST):
         yield from _walk_without_nested_stmts(child)
 
 
+def _ast_extract_module_string_sets(
+    tree: ast.Module,
+    names: set[str] | frozenset[str],
+) -> dict[str, set[str] | None]:
+    """Strictly extract module-level string-set definitions for `names`.
+
+    Supports plain set/list/tuple literals, `frozenset(...)`/`set(...)`/`tuple(...)`/`list(...)`,
+    `|` unions, chained assignments, and top-level `|=` updates. Any missing, unparseable,
+    dynamically computed, conditionally reassigned, or in-place mutated symbol maps to `None`
+    (never silently defaulting to `set()`).
+    """
+    resolved: dict[str, set[str] | None] = {}
+
+    def _eval_set_expr(expr: ast.AST | None) -> set[str] | None:
+        if expr is None:
+            return None
+        if isinstance(expr, (ast.Set, ast.List, ast.Tuple)):
+            out: set[str] = set()
+            for elt in expr.elts:
+                if not (isinstance(elt, ast.Constant) and isinstance(elt.value, str)):
+                    return None
+                out.add(elt.value)
+            return out
+        if isinstance(expr, ast.Call):
+            owner, cname = _ast_call_name(expr)
+            if owner is not None or cname not in ("frozenset", "set", "tuple", "list") or expr.keywords:
+                return None
+            return set() if not expr.args else (_eval_set_expr(expr.args[0]) if len(expr.args) == 1 else None)
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.BitOr):
+            left, right = _eval_set_expr(expr.left), _eval_set_expr(expr.right)
+            return None if left is None or right is None else (left | right)
+        if isinstance(expr, ast.Name) and resolved.get(expr.id) is not None:
+            return set(resolved[expr.id])
+        return None
+
+    def _invalidate_nested_mutations(stmts: list[ast.stmt]) -> None:
+        for stmt in stmts:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            for name, _ in _iter_name_assignments(stmt):
+                resolved[name] = None
+            if isinstance(stmt, ast.AugAssign) and isinstance(stmt.target, ast.Name):
+                resolved[stmt.target.id] = None
+            for sub in _walk_without_nested_defs(stmt):
+                if isinstance(sub, ast.Call):
+                    owner, method = _ast_call_name(sub)
+                    if owner is not None and method in _SET_MUTATING_METHODS:
+                        resolved[owner] = None
+            for block in _iter_child_stmt_blocks(stmt):
+                _invalidate_nested_mutations(block)
+
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        assigned = list(_iter_name_assignments(node))
+        if assigned:
+            val = _eval_set_expr(assigned[0][1])
+            for target_name, _ in assigned:
+                resolved[target_name] = None if val is None else set(val)
+        elif isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
+            cur = resolved.get(node.target.id)
+            rhs = _eval_set_expr(node.value) if isinstance(node.op, ast.BitOr) else None
+            resolved[node.target.id] = (cur | rhs) if cur is not None and rhs is not None else None
+        else:
+            for sub in _walk_without_nested_defs(node):
+                if isinstance(sub, ast.Call):
+                    owner, method = _ast_call_name(sub)
+                    if owner is not None and method in _SET_MUTATING_METHODS:
+                        resolved[owner] = None
+            for block in _iter_child_stmt_blocks(node):
+                _invalidate_nested_mutations(block)
+
+    return {name: resolved.get(name) for name in names}
+
+
 def _find_agy_chat_router_isolation_violations(
     gateway_src: str,
     policies_src: str,
@@ -1930,44 +2369,34 @@ def _find_agy_chat_router_isolation_violations(
     except SyntaxError as exc:
         return [f"AGY chat router isolation syntax error: {exc}"]
 
-    # 1. policies.py: CHAT_ROUTER_MCP_TOOLS and WORKER_MCP_TOOLS must stay strictly disjoint from other tool sets.
-    router_tools_val: set[str] | None = None
-    worker_tools_val: set[str] = set()
-    non_router_tools_val: set[str] = set()
+    # 1. policies.py: CHAT_ROUTER_MCP_TOOLS, WORKER_MCP_TOOLS, and every non-router capability set must be explicitly
+    #    parsed as non-empty string sets (never silently defaulted to `set()`) and stay strictly disjoint.
     _non_router_sets = {
         "MOMO_MCP_WRITE_TOOLS",
         "MOMO_MCP_READONLY_TOOLS",
         "MOMO_MCP_NETWORK_READ_TOOLS",
         "DREAM_MCP_READ_TOOLS",
     }
-    for node in pol_ast.body:
-        target_name = None
-        value_node = None
-        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-            target_name = node.target.id
-            value_node = node.value
-        elif isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-            target_name = node.targets[0].id
-            value_node = node.value
-        if target_name in ({"CHAT_ROUTER_MCP_TOOLS", "WORKER_MCP_TOOLS"} | _non_router_sets) and isinstance(value_node, ast.Call):
-            extracted: set[str] = set()
-            for arg in value_node.args:
-                if isinstance(arg, (ast.Set, ast.List, ast.Tuple)):
-                    for elt in arg.elts:
-                        if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
-                            extracted.add(elt.value)
-            if target_name == "CHAT_ROUTER_MCP_TOOLS":
-                router_tools_val = extracted
-            elif target_name == "WORKER_MCP_TOOLS":
-                worker_tools_val = extracted
-            else:
-                non_router_tools_val |= extracted
+    extracted_sets = _ast_extract_module_string_sets(
+        pol_ast, {"CHAT_ROUTER_MCP_TOOLS", "WORKER_MCP_TOOLS"} | _non_router_sets
+    )
+    router_tools_val = extracted_sets["CHAT_ROUTER_MCP_TOOLS"]
+    worker_tools_val = extracted_sets["WORKER_MCP_TOOLS"]
+    missing_non_router = sorted(name for name in _non_router_sets if not extracted_sets.get(name))
     if not router_tools_val or not {"momo_dispatch_worker", "momo_attach_worker", "momo_manage_worker"}.issubset(router_tools_val):
         violations.append("backends/agy/policies.py: CHAT_ROUTER_MCP_TOOLS must declare momo_dispatch_worker, momo_attach_worker, and momo_manage_worker")
-    elif router_tools_val & (non_router_tools_val | worker_tools_val):
-        violations.append("backends/agy/policies.py: CHAT_ROUTER_MCP_TOOLS must remain strictly disjoint from read/write/network/Dream/worker tools")
-    if worker_tools_val & non_router_tools_val:
-        violations.append("backends/agy/policies.py: WORKER_MCP_TOOLS must remain strictly disjoint from generic read/write/network/Dream tools")
+    if not worker_tools_val or "momo_complete_task" not in worker_tools_val:
+        violations.append("backends/agy/policies.py: WORKER_MCP_TOOLS must declare momo_complete_task as a non-empty literal string set")
+    if missing_non_router:
+        violations.append(
+            f"backends/agy/policies.py: non-router capability tool sets must be declared as non-empty literal string sets (missing/empty: {missing_non_router})"
+        )
+    else:
+        non_router_tools_val: set[str] = set().union(*(extracted_sets[name] or set() for name in _non_router_sets))
+        if router_tools_val and (router_tools_val & (non_router_tools_val | (worker_tools_val or set()))):
+            violations.append("backends/agy/policies.py: CHAT_ROUTER_MCP_TOOLS must remain strictly disjoint from read/write/network/Dream/worker tools")
+        if worker_tools_val and (worker_tools_val & non_router_tools_val):
+            violations.append("backends/agy/policies.py: WORKER_MCP_TOOLS must remain strictly disjoint from generic read/write/network/Dream tools")
 
     # 2. gateway.py: warm Chat Router client must disable --dangerously-skip-permissions.
     fn_warm_chat = _find_func_ast(gw_ast, "_ensure_warm_chat_client", class_name="AgyGateway")
@@ -7080,9 +7509,16 @@ def main() -> int:
         "WatchRuntime.swift: connectivityGrant must skip historical ledger pruning, bound file scans to 32, refresh pendingChunkCount+pendingBytes together, memoize completed maintenance, and cancel foreground maintenance in both setPresentationActive and beginConnectivityGrant",
     )
 
-    # 40. Repo-wide per-request SQLite DDL caching (§2) & runtime momo-choices parser-differential guard (§6)
+    # 40. Repo-wide per-request SQLite DDL & per-connection PRAGMA caching (§2), Python `__all__` symmetry,
+    #     SuperAgent upstream patch manifest sanity, and runtime momo-choices parser-differential guard (§6)
     for violation in _find_uncached_per_request_sqlite_ddl_violations(ROOT / "Apps/MacApp"):
         FAILURES.append(f"SQLite DDL cache hygiene: {violation}")
+    for violation in _find_sqlite_cached_per_connection_pragma_violations(ROOT / "Apps/MacApp"):
+        FAILURES.append(f"SQLite per-connection PRAGMA hygiene: {violation}")
+    for violation in _find_python_module_all_export_violations(ROOT / "Apps/MacApp"):
+        FAILURES.append(f"Python __all__ export integrity: {violation}")
+    for violation in _find_superagent_upstream_manifest_violations(read("Vendor/SuperAgent.UPSTREAM.json")):
+        FAILURES.append(f"SuperAgent UPSTREAM manifest: {violation}")
     for violation in _find_runtime_momo_choices_flat_regex_violations(ROOT / "Apps/MacApp/Runtime"):
         FAILURES.append(f"Runtime momo-choices parser hygiene: {violation}")
 
