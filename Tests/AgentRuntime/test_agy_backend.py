@@ -5509,6 +5509,437 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(probe_exh[0], 2)
             self.assertIn("超时", str(probe_to_ctx.exception))
 
+    def test_worker_reply_channel_isolates_intermediate_narration_and_handles_followups(self) -> None:
+        import queue
+        from backends.agy.acp_client import AcpTurnResult
+        from backends.agy.triage import WorkerReplyChannel
+
+        captured_prompts: list[tuple[str, str]] = []
+
+        def _make_fake_client(turn_behaviors: list[Any]):
+            idx = [0]
+
+            class _FakeWorkerClient:
+                alive = True
+
+                def start(self, **kw):
+                    return {}
+
+                def new_session(self, **kw):
+                    captured_prompts.append((str(kw.get("system_prompt_append") or ""), ""))
+                    return "worker-sid"
+
+                def set_model(self, sid, model_id, **kw):
+                    pass
+
+                def prompt(self, sid, content, **kw):
+                    i = idx[0]
+                    idx[0] += 1
+                    if captured_prompts:
+                        captured_prompts[-1] = (captured_prompts[-1][0], str(content))
+                    out = turn_behaviors[i](content)
+                    return out if isinstance(out, AcpTurnResult) else AcpTurnResult(text=out)
+
+                def close_session(self, sid, **kw):
+                    pass
+
+                def close(self):
+                    self.alive = False
+
+            return lambda _cwd: _FakeWorkerClient()
+
+        dummy_mcp = [{"name": "momo", "type": "http", "url": "http://127.0.0.1:9/mcp", "headers": []}]
+
+        # 1. Explicit chat worker: validation rejects bad types/silent drop; valid latest submission wins and isolates stdout.
+        ch1 = WorkerReplyChannel(allow_silent_drop=False)
+        for bad_kw in (
+            {"status": "dropped", "summary": "nope"},
+            {"status": "deposited", "summary": "nope"},
+            {"status": "completed", "reply_text": "   "},
+            {"status": "completed", "reply_text": None},
+            {"status": "completed", "reply_text": {"oops": 1}},
+            {"status": "completed", "reply_text": ["oops"]},
+            {"status": 123, "reply_text": "hi"},
+            {"status": "completed", "reply_text": "hi", "summary": ["bad"]},
+        ):
+            with self.assertRaises(ValueError):
+                ch1.submit(**bad_kw)
+        self.assertIsNone(ch1.consume())
+
+        def _noisy_then_submit(_content: str) -> str:
+            self.assertTrue(ch1.submit(reply_text="初稿")["ok"])
+            self.assertTrue(ch1.submit(reply_text="最终精炼结论：PR #519 已通过复审并提交。")["ok"])
+            with self.assertRaises(ValueError):
+                ch1.submit(status="completed", reply_text="")
+            return "已派发独立子 Agent 开展复审。\n\n正在等待 2 项 CI 检查完成。\n\n已提交最终回复。"
+
+        w1 = AgyWorkerRunner(self.data, client_factory=_make_fake_client([_noisy_then_submit]), mcp_servers=dummy_mcp)
+        r1 = w1.run_task(
+            ticket_id="agy-chat-chan-1", title="提 PR", scope="修复回传", is_explicit_chat=True, reply_channel=ch1
+        )
+        self.assertEqual(r1.status, "completed")
+        self.assertEqual(r1.reply_text, "最终精炼结论：PR #519 已通过复审并提交。")
+        self.assertIsNone(ch1.consume())  # consume() atomically clears slot
+        self.assertIn("momo_submit_reply", captured_prompts[-1][0])
+        self.assertIn("momo_submit_reply", captured_prompts[-1][1])
+
+        # 2. Graceful fallback when worker does not call momo_submit_reply (no MCP or omitted call).
+        ch2 = WorkerReplyChannel(allow_silent_drop=False)
+        w2 = AgyWorkerRunner(self.data, client_factory=_make_fake_client([lambda _c: "直接回答：1 + 1 = 2。"]))
+        r2 = w2.run_task(
+            ticket_id="agy-chat-chan-2", title="问答", scope="算术", is_explicit_chat=True, reply_channel=ch2
+        )
+        self.assertEqual(r2.reply_text, "直接回答：1 + 1 = 2。")
+        self.assertNotIn("momo_submit_reply", captured_prompts[-1][0])
+
+        # 3a. Follow-up turn calling momo_submit_reply with empty stdout replaces Turn 1's submission.
+        ch3 = WorkerReplyChannel(allow_silent_drop=False)
+        fq3: queue.Queue[tuple[int | None, str]] = queue.Queue()
+        fq3.put((None, "顺便把测试结果也补上"))
+
+        def _t3_first(_c: str) -> str:
+            ch3.submit(reply_text="初版答复")
+            return "初版过程旁白"
+
+        def _t3_second(_c: str) -> str:
+            ch3.submit(reply_text="更新版答复（含全绿测试结果）")
+            return ""  # empty stdout after tool call must still deliver submitted reply
+
+        w3 = AgyWorkerRunner(self.data, client_factory=_make_fake_client([_t3_first, _t3_second]), mcp_servers=dummy_mcp)
+        r3 = w3.run_task(
+            ticket_id="agy-chat-chan-3", title="跟进", scope="补测", is_explicit_chat=True, followup_queue=fq3, reply_channel=ch3
+        )
+        self.assertEqual(r3.reply_text, "更新版答复（含全绿测试结果）")
+
+        # 3b. Follow-up turn replying in plain text supersedes stale Turn 1 submission.
+        ch4 = WorkerReplyChannel(allow_silent_drop=False)
+        fq4: queue.Queue[tuple[int | None, str]] = queue.Queue()
+        fq4.put((None, "改为直接汇报一句话"))
+
+        def _t4_first(_c: str) -> str:
+            ch4.submit(reply_text="旧版提交")
+            return "旧版旁白"
+
+        w4 = AgyWorkerRunner(
+            self.data, client_factory=_make_fake_client([_t4_first, lambda _c: "二轮纯文本最终答复"]), mcp_servers=dummy_mcp
+        )
+        r4 = w4.run_task(
+            ticket_id="agy-chat-chan-4", title="跟进回退", scope="纯文本", is_explicit_chat=True, followup_queue=fq4, reply_channel=ch4
+        )
+        self.assertEqual(r4.reply_text, "二轮纯文本最终答复")
+
+        # 3c. Cancelled follow-up never leaks Turn 1's submitted reply.
+        ch5 = WorkerReplyChannel(allow_silent_drop=False)
+        fq5: queue.Queue[tuple[int | None, str]] = queue.Queue()
+        fq5.put((None, "再补充一点"))
+
+        def _t5_first(_c: str) -> str:
+            ch5.submit(reply_text="不应发出的初版")
+            return "初版旁白"
+
+        w5 = AgyWorkerRunner(
+            self.data,
+            client_factory=_make_fake_client([_t5_first, lambda _c: AcpTurnResult(text="", stop_reason="cancelled")]),
+            mcp_servers=dummy_mcp,
+        )
+        r5 = w5.run_task(
+            ticket_id="agy-chat-chan-5", title="取消", scope="中止", is_explicit_chat=True, followup_queue=fq5, reply_channel=ch5
+        )
+        self.assertEqual(r5.status, "cancelled")
+        self.assertEqual(r5.reply_text, "")
+
+        # 4. Proactive worker cleanly deposits/drops (both explicit status and mistaken completed+[deposited]).
+        for silent_kind, summary_text in (("deposited", "已静默更新 projects/momo-agent.md"), ("dropped", "已线下处理无增量")):
+            ch_p = WorkerReplyChannel(allow_silent_drop=True)
+
+            def _proactive_silent(_c: str, kind=silent_kind, note=summary_text, ch=ch_p) -> str:
+                self.assertTrue(ch.submit(status=kind, summary=note)["ok"])
+                return "先查一下录音和今日待办，确认无需打扰主人。"
+
+            wp = AgyWorkerRunner(self.data, client_factory=_make_fake_client([_proactive_silent]), mcp_servers=dummy_mcp)
+            rp = wp.run_task(
+                ticket_id=f"agy-work-{silent_kind}", title="后台巡检", scope="核查", is_explicit_chat=False, reply_channel=ch_p
+            )
+            self.assertEqual(rp.status, "dropped")
+            self.assertEqual(rp.reply_text, "")
+            self.assertTrue(rp.summary.startswith(f"[{silent_kind}]"), msg=rp.summary)
+            self.assertIn(summary_text, rp.summary)
+
+        ch_mistake = WorkerReplyChannel(allow_silent_drop=True)
+
+        def _proactive_mistaken_completed(_c: str) -> str:
+            ch_mistake.submit(status="completed", reply_text="[deposited] 已静默更新活页")
+            return "旁白"
+
+        wm = AgyWorkerRunner(self.data, client_factory=_make_fake_client([_proactive_mistaken_completed]), mcp_servers=dummy_mcp)
+        rm = wm.run_task(ticket_id="agy-work-mistake", title="巡检", scope="核查", is_explicit_chat=False, reply_channel=ch_mistake)
+        self.assertEqual(rm.status, "dropped")
+        self.assertEqual(rm.reply_text, "")
+        self.assertIn("[deposited]", rm.summary)
+
+    async def test_worker_submit_reply_mcp_http_scoping_and_end_to_end_gateway_delivery(self) -> None:
+        from aiohttp.test_utils import TestClient, TestServer
+        from backends.agy.mcp_bridge import handle_mcp_jsonrpc
+        from backends.agy.policies import WORKER_MCP_TOOLS
+        from backends.agy.triage import WorkerReplyChannel
+
+        gw = AgyGateway(
+            self.data,
+            self.connection,
+            python_executable=Path(sys.executable),
+            base_env={},
+            client_factory=self._client_factory,
+            manage_acp=False,
+        )
+        app = gw.create_app()
+        async with TestServer(app) as server:
+            gw.connection["port"] = server.port
+            async with TestClient(server) as client:
+                router_token = gw._mcp_servers(router_only=True)[0]["headers"][0]["value"]
+                ro_token = gw._mcp_servers(read_only=True)[0]["headers"][0]["value"]
+                rw_token = gw._mcp_servers(read_only=False)[0]["headers"][0]["value"]
+
+                # 1. Non-worker scopes (router, ro, unscoped rw) never expose or allow momo_submit_reply.
+                for tok_name, tok in (("router", router_token), ("ro", ro_token), ("rw_unscoped", rw_token)):
+                    resp_list = await client.post(
+                        "/momo/internal/agy/mcp",
+                        headers={"X-MoMo-Bridge": tok},
+                        json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+                    )
+                    self.assertEqual(resp_list.status, 200)
+                    names = {t["name"] for t in (await resp_list.json())["result"]["tools"]}
+                    self.assertTrue(names.isdisjoint(WORKER_MCP_TOOLS), f"{tok_name} leaked worker tools: {names}")
+                    resp_call = await client.post(
+                        "/momo/internal/agy/mcp",
+                        headers={"X-MoMo-Bridge": tok},
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": 2,
+                            "method": "tools/call",
+                            "params": {"name": "momo_submit_reply", "arguments": {"reply_text": "hi"}},
+                        },
+                    )
+                    self.assertEqual((await resp_call.json())["error"]["code"], -32003)
+
+                # 2. Inactive/forged X-MoMo-Worker-Ticket or wrong token scope returns HTTP 403;
+                #    direct handle_mcp_jsonrpc defense-in-depth also hides and rejects inactive tickets.
+                for tok in (rw_token, ro_token, router_token):
+                    bad_hdr = await client.post(
+                        "/momo/internal/agy/mcp",
+                        headers={"X-MoMo-Bridge": tok, "X-MoMo-Worker-Ticket": "agy-chat-nonexistent"},
+                        json={"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}},
+                    )
+                    self.assertEqual(bad_hdr.status, 403)
+                direct_list = await handle_mcp_jsonrpc(
+                    gw, {"jsonrpc": "2.0", "id": 31, "method": "tools/list", "params": {}}, worker_ticket_id="agy-chat-nonexistent"
+                )
+                assert direct_list is not None
+                self.assertNotIn("momo_submit_reply", {t["name"] for t in direct_list["result"]["tools"]})
+                direct_call = await handle_mcp_jsonrpc(
+                    gw,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 32,
+                        "method": "tools/call",
+                        "params": {"name": "momo_submit_reply", "arguments": {"reply_text": "hi"}},
+                    },
+                    worker_ticket_id="agy-chat-nonexistent",
+                )
+                assert direct_call is not None
+                self.assertEqual(direct_call["error"]["code"], -32003)
+
+                # 3. Concurrent active worker tickets stay isolated; RO/Router/mixed-memory headers rejected; invalid args return isError=True.
+                tid_a, tid_b = "agy-chat-live-a", "agy-chat-live-b"
+                ch_a, ch_b = WorkerReplyChannel(allow_silent_drop=False), WorkerReplyChannel(allow_silent_drop=False)
+                gw._worker_reply_channels[tid_a] = ch_a
+                gw._worker_reply_channels[tid_b] = ch_b
+                gw._active_memory_sessions = {"momo-review-test"}
+                try:
+                    for bad_hdrs in (
+                        {"X-MoMo-Bridge": ro_token, "X-MoMo-Worker-Ticket": tid_a},
+                        {"X-MoMo-Bridge": router_token, "X-MoMo-Worker-Ticket": tid_a},
+                        {"X-MoMo-Bridge": rw_token, "X-MoMo-Worker-Ticket": tid_a, "X-MoMo-Memory-Session": "momo-review-test"},
+                    ):
+                        hijack = await client.post(
+                            "/momo/internal/agy/mcp",
+                            headers=bad_hdrs,
+                            json={"jsonrpc": "2.0", "id": 4, "method": "tools/list", "params": {}},
+                        )
+                        self.assertEqual(hijack.status, 403)
+
+                    hdrs_a = {h["name"]: h["value"] for h in gw._mcp_servers(read_only=False, worker_ticket_id=tid_a)[0]["headers"]}
+                    hdrs_b = {h["name"]: h["value"] for h in gw._mcp_servers(read_only=False, worker_ticket_id=tid_b)[0]["headers"]}
+                    self.assertEqual(hdrs_a.get("X-MoMo-Worker-Ticket"), tid_a)
+
+                    w_list = await client.post(
+                        "/momo/internal/agy/mcp",
+                        headers=hdrs_a,
+                        json={"jsonrpc": "2.0", "id": 5, "method": "tools/list", "params": {}},
+                    )
+                    self.assertIn("momo_submit_reply", {t["name"] for t in (await w_list.json())["result"]["tools"]})
+
+                    # Invalid arguments return standard MCP isError=True.
+                    for bad_args in ({"reply_text": {"not": "str"}}, {"status": "dropped", "summary": "x"}, {"reply_text": "  "}):
+                        bad_call = await client.post(
+                            "/momo/internal/agy/mcp",
+                            headers=hdrs_a,
+                            json={"jsonrpc": "2.0", "id": 60, "method": "tools/call", "params": {"name": "momo_submit_reply", "arguments": bad_args}},
+                        )
+                        self.assertTrue((await bad_call.json())["result"]["isError"], bad_args)
+
+                    w_call_a = await client.post(
+                        "/momo/internal/agy/mcp",
+                        headers=hdrs_a,
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": 6,
+                            "method": "tools/call",
+                            "params": {"name": "momo_submit_reply", "arguments": {"reply_text": "Worker A 干净结论。"}},
+                        },
+                    )
+                    self.assertFalse((await w_call_a.json())["result"]["isError"])
+                    self.assertIsNone(ch_b.consume())
+                    sub_a = ch_a.consume()
+                    assert sub_a is not None
+                    self.assertEqual(sub_a.reply_text, "Worker A 干净结论。")
+
+                    # Closing ticket A immediately rejects A (403) while B remains active.
+                    gw._worker_reply_channels.pop(tid_a, None)
+                    self.assertEqual(
+                        (
+                            await client.post(
+                                "/momo/internal/agy/mcp",
+                                headers=hdrs_a,
+                                json={"jsonrpc": "2.0", "id": 7, "method": "tools/list", "params": {}},
+                            )
+                        ).status,
+                        403,
+                    )
+                    w_call_b = await client.post(
+                        "/momo/internal/agy/mcp",
+                        headers=hdrs_b,
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": 8,
+                            "method": "tools/call",
+                            "params": {"name": "momo_submit_reply", "arguments": {"reply_text": "Worker B 独立结论。"}},
+                        },
+                    )
+                    self.assertFalse((await w_call_b.json())["result"]["isError"])
+                    sub_b = ch_b.consume()
+                    assert sub_b is not None
+                    self.assertEqual(sub_b.reply_text, "Worker B 独立结论。")
+                finally:
+                    gw._worker_reply_channels.pop(tid_a, None)
+                    gw._worker_reply_channels.pop(tid_b, None)
+                    gw._active_memory_sessions.discard("momo-review-test")
+
+                # 4. End-to-end _run_chat_worker: submits over live HTTP, unregisters channel before delivery, persists only submitted reply.
+                import queue
+                import urllib.request
+                from backends.agy.acp_client import AcpTurnResult
+
+                e2e_tid, e2e_run_id, e2e_work_id = "agy-chat-e2e-submit", "run_e2e_submit_1", "work_e2e_submit_1"
+                now_ts = time.time()
+                with gw.bridge.db:
+                    gw.bridge.db.execute(
+                        "INSERT INTO chat_runs(run_id, operation_id, session_id, work_id, title, status, ticket_id, created_at, updated_at) "
+                        "VALUES (?, ?, ?, ?, ?, 'started', ?, ?, ?)",
+                        (e2e_run_id, f"op-{e2e_run_id}", "main", e2e_work_id, "端到端提交", e2e_tid, now_ts, now_ts),
+                    )
+                fq_e2e: queue.Queue[tuple[int | None, str]] = queue.Queue()
+                lock_e2e, stop_e2e = threading.Lock(), threading.Event()
+                gw._active_workers[e2e_tid] = {
+                    "kind": "chat",
+                    "title": "端到端提交",
+                    "attached_runs": [{"run_id": e2e_run_id, "work_id": e2e_work_id, "thread_id": f"chat:{e2e_work_id}", "message_id": ""}],
+                }
+                gw._active_worker_queues[e2e_tid] = fq_e2e
+                gw._worker_attach_locks[e2e_tid] = lock_e2e
+                gw._active_stops[e2e_tid] = stop_e2e
+
+                class _LiveMcpSubmittingClient:
+                    alive = True
+
+                    def __init__(self) -> None:
+                        self._mcp_cfg: dict[str, Any] = {}
+
+                    def start(self, **kw):
+                        return {}
+
+                    def new_session(self, **kw):
+                        servers = kw.get("mcp_servers") or []
+                        self._mcp_cfg = dict(servers[0]) if servers else {}
+                        return "e2e-sid"
+
+                    def set_model(self, sid, model_id, **kw):
+                        pass
+
+                    def prompt(self, sid, content, **kw):
+                        req_hdrs = {h["name"]: h["value"] for h in self._mcp_cfg.get("headers") or []}
+                        req_hdrs["Content-Type"] = "application/json"
+                        payload = json.dumps(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": 99,
+                                "method": "tools/call",
+                                "params": {
+                                    "name": "momo_submit_reply",
+                                    "arguments": {"reply_text": "端到端交付：只保留这一句干净结论。"},
+                                },
+                            },
+                            ensure_ascii=False,
+                        ).encode("utf-8")
+                        req = urllib.request.Request(str(self._mcp_cfg["url"]), data=payload, headers=req_hdrs, method="POST")
+                        with urllib.request.urlopen(req, timeout=5.0) as resp:
+                            body = json.loads(resp.read().decode("utf-8"))
+                            assert not body["result"]["isError"], body
+                        return AcpTurnResult(text="正在拉取依赖...\n\n正在等子 Agent 复审...\n\n已提交。")
+
+                    def close_session(self, sid, **kw):
+                        pass
+
+                    def close(self):
+                        self.alive = False
+
+                channel_cleared_before_delivery = [False]
+                orig_deliver = gw._deliver_segmented_reply
+
+                async def _spy_deliver(*args, **kwargs):
+                    channel_cleared_before_delivery[0] = e2e_tid not in gw._worker_reply_channels
+                    return await orig_deliver(*args, **kwargs)
+
+                orig_factory = gw._client_factory
+                gw._client_factory = lambda _cwd: _LiveMcpSubmittingClient()
+                gw._deliver_segmented_reply = _spy_deliver  # type: ignore[method-assign]
+                try:
+                    await gw._run_chat_worker(
+                        ticket_id=e2e_tid,
+                        title="端到端提交",
+                        scope="验证通道分离",
+                        context_text="测试上下文",
+                        work_id=e2e_work_id,
+                        chat_mode="standard",
+                        worktree_dir=gw.dsh_work_dir / e2e_tid,
+                        stop_ev=stop_e2e,
+                        followup_queue=fq_e2e,
+                        attach_lock=lock_e2e,
+                    )
+                finally:
+                    gw._client_factory = orig_factory
+                    gw._deliver_segmented_reply = orig_deliver  # type: ignore[method-assign]
+
+                self.assertTrue(channel_cleared_before_delivery[0])
+                self.assertNotIn(e2e_tid, gw._worker_reply_channels)
+                rows = [
+                    str(r["content"])
+                    for r in gw.store.db.execute(
+                        "SELECT content FROM messages WHERE role='assistant' AND run_id=? ORDER BY seq ASC",
+                        (e2e_run_id,),
+                    ).fetchall()
+                ]
+                self.assertEqual(rows, ["端到端交付：只保留这一句干净结论。"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -69,6 +69,7 @@ from .triage import (
     AgyTriageRunner,
     AgyWorkerRunner,
     TriageDecision,
+    WorkerReplyChannel,
     WorkerTrace,
     build_proactive_orchestrator_system_prompt,
     build_proactive_trigger_prompt,
@@ -222,6 +223,7 @@ class AgyGateway(SuperAgentGateway):
         self._chat_worker_sem = asyncio.Semaphore(MAX_CONCURRENT_CHAT_WORKERS)
         self._active_workers: dict[str, dict[str, Any]] = {}
         self._active_worker_queues: dict[str, queue.Queue[tuple[int | None, str]]] = {}
+        self._worker_reply_channels: dict[str, WorkerReplyChannel] = {}
         self._worker_attach_locks: dict[str, threading.Lock] = {}
         self._worker_closing: set[str] = set()
         self._worker_traces: OrderedDict[str, WorkerTrace] = OrderedDict()
@@ -304,10 +306,31 @@ class AgyGateway(SuperAgentGateway):
                         return web.json_response(_mcp_tool_result_reply(body.get("id"), {"error": reason}, is_error=True))
             if refresh_hb and (hb := getattr(self, "_memory_review_heartbeats", {}).get(mem_sid)):
                 hb()
-        reply = await handle_mcp_jsonrpc(self, body, read_only=read_only, router_only=router_only, session_id=mem_sid)
+        raw_worker_ticket = request.headers.get("X-MoMo-Worker-Ticket", "").strip()
+        worker_ticket_id = ""
+        if raw_worker_ticket:
+            active_channels = getattr(self, "_worker_reply_channels", {})
+            if read_only or router_only or raw_worker_ticket not in active_channels:
+                return web.json_response({"error": "forbidden"}, status=403)
+            worker_ticket_id = raw_worker_ticket
+        reply = await handle_mcp_jsonrpc(
+            self,
+            body,
+            read_only=read_only,
+            router_only=router_only,
+            session_id=mem_sid,
+            worker_ticket_id=worker_ticket_id,
+        )
         return web.Response(status=202) if reply is None else web.json_response(reply)
 
-    def _mcp_servers(self, *, read_only: bool = False, router_only: bool = False, memory_session_id: str = "") -> list[dict[str, Any]]:
+    def _mcp_servers(
+        self,
+        *,
+        read_only: bool = False,
+        router_only: bool = False,
+        memory_session_id: str = "",
+        worker_ticket_id: str = "",
+    ) -> list[dict[str, Any]]:
         port = self.connection.get("port")
         token = self._mcp_router_token if router_only else (self._mcp_ro_token if read_only else self._mcp_rw_token)
         if not port or not token:
@@ -315,6 +338,8 @@ class AgyGateway(SuperAgentGateway):
         headers = [{"name": "X-MoMo-Bridge", "value": token}]
         if memory_session_id and not router_only:
             headers.append({"name": "X-MoMo-Memory-Session", "value": memory_session_id})
+        if worker_ticket_id and not read_only and not router_only:
+            headers.append({"name": "X-MoMo-Worker-Ticket", "value": worker_ticket_id})
         return [{"name": "momo", "type": "http", "url": f"http://127.0.0.1:{int(port)}/momo/internal/agy/mcp", "headers": headers}]
 
     # ── Environment, Memory Snapshots & Warm ACP Processes ─────────────────────
@@ -2222,35 +2247,41 @@ class AgyGateway(SuperAgentGateway):
                     self._stop_active_worker_on_loop(ticket_id, reason="已停止")
                     return
                 mem_snapshot, _ = self._read_memory_snapshot()
-                worker = AgyWorkerRunner(
-                    self.data, momo_cli_path=self._momo_cli_path, client_factory=self._client_factory,
-                    env=self._acp_env(), add_dirs=(), mcp_servers=self._mcp_servers(read_only=False),
-                    worktrees_root=self.dsh_work_dir, model=self.model_name,
-                    timeout=self._chat_total_timeout, idle_timeout=self._chat_idle_timeout,
-                    segmented_reply=self._segmented_active,
-                )
+                reply_channel = WorkerReplyChannel(allow_silent_drop=False)
+                self._worker_reply_channels[ticket_id] = reply_channel
+                try:
+                    worker = AgyWorkerRunner(
+                        self.data, momo_cli_path=self._momo_cli_path, client_factory=self._client_factory,
+                        env=self._acp_env(), add_dirs=(), mcp_servers=self._mcp_servers(read_only=False, worker_ticket_id=ticket_id),
+                        worktrees_root=self.dsh_work_dir, model=self.model_name,
+                        timeout=self._chat_total_timeout, idle_timeout=self._chat_idle_timeout,
+                        segmented_reply=self._segmented_active,
+                    )
 
-                def _publish_if_running() -> None:
-                    if not self._stopping:
-                        with suppress(Exception):
-                            self.publish_live_state()
+                    def _publish_if_running() -> None:
+                        if not self._stopping:
+                            with suppress(Exception):
+                                self.publish_live_state()
 
-                def _on_trace(tr: WorkerTrace) -> None:
-                    self._record_worker_trace(ticket_id, tr)
-                    if not self._stopping and (now_m := time.monotonic()) - last_trace_publish[0] >= 0.8:
-                        last_trace_publish[0] = now_m
-                        with suppress(RuntimeError):
-                            loop.call_soon_threadsafe(_publish_if_running)
+                    def _on_trace(tr: WorkerTrace) -> None:
+                        self._record_worker_trace(ticket_id, tr)
+                        if not self._stopping and (now_m := time.monotonic()) - last_trace_publish[0] >= 0.8:
+                            last_trace_publish[0] = now_m
+                            with suppress(RuntimeError):
+                                loop.call_soon_threadsafe(_publish_if_running)
 
-                t_worker = time.monotonic()
-                log.info("agy.chat_worker_start ticket_id=%s work_id=%s model=%s", ticket_id, work_id, self.model_name)
-                res = await asyncio.to_thread(
-                    worker.run_task,
-                    ticket_id=ticket_id, title=title, scope=scope, context_text=context_text,
-                    memory_snapshot=mem_snapshot, is_explicit_chat=True, chat_mode=chat_mode,
-                    stop=stop_ev, on_trace=_on_trace, followup_queue=followup_queue,
-                    seal_followup=_seal_followup, on_closing=_mark_closing, max_followup_turns=6,
-                )
+                    t_worker = time.monotonic()
+                    log.info("agy.chat_worker_start ticket_id=%s work_id=%s model=%s", ticket_id, work_id, self.model_name)
+                    res = await asyncio.to_thread(
+                        worker.run_task,
+                        ticket_id=ticket_id, title=title, scope=scope, context_text=context_text,
+                        memory_snapshot=mem_snapshot, is_explicit_chat=True, chat_mode=chat_mode,
+                        stop=stop_ev, on_trace=_on_trace, followup_queue=followup_queue,
+                        seal_followup=_seal_followup, on_closing=_mark_closing, max_followup_turns=6,
+                        reply_channel=reply_channel,
+                    )
+                finally:
+                    self._worker_reply_channels.pop(ticket_id, None)
                 _mark_closing()
                 worker_ms = int((time.monotonic() - t_worker) * 1000)
                 if res.trace is not None:
@@ -2686,19 +2717,25 @@ class AgyGateway(SuperAgentGateway):
                     self.publish_live_state()
                     return
                 mem_snapshot, _ = self._read_memory_snapshot()
-                worker = AgyWorkerRunner(
-                    self.data, momo_cli_path=self._momo_cli_path, client_factory=self._client_factory,
-                    env=self._acp_env(), add_dirs=(), mcp_servers=self._mcp_servers(read_only=False),
-                    worktrees_root=self.dsh_work_dir, model=self.model_name, segmented_reply=self._segmented_active,
-                )
-                t_worker = time.monotonic()
-                log.info("agy.worker_start ticket_id=%s model=%s", ticket_id, self.model_name)
-                res = await asyncio.to_thread(
-                    worker.run_task,
-                    ticket_id=ticket_id, title=title, scope=scope, context_text=context_text,
-                    source_id=source_id, memory_snapshot=mem_snapshot, stop=stop_ev,
-                    on_trace=lambda tr: self._record_worker_trace(ticket_id, tr), followup_queue=followup_queue,
-                )
+                reply_channel = WorkerReplyChannel(allow_silent_drop=True)
+                self._worker_reply_channels[ticket_id] = reply_channel
+                try:
+                    worker = AgyWorkerRunner(
+                        self.data, momo_cli_path=self._momo_cli_path, client_factory=self._client_factory,
+                        env=self._acp_env(), add_dirs=(), mcp_servers=self._mcp_servers(read_only=False, worker_ticket_id=ticket_id),
+                        worktrees_root=self.dsh_work_dir, model=self.model_name, segmented_reply=self._segmented_active,
+                    )
+                    t_worker = time.monotonic()
+                    log.info("agy.worker_start ticket_id=%s model=%s", ticket_id, self.model_name)
+                    res = await asyncio.to_thread(
+                        worker.run_task,
+                        ticket_id=ticket_id, title=title, scope=scope, context_text=context_text,
+                        source_id=source_id, memory_snapshot=mem_snapshot, stop=stop_ev,
+                        on_trace=lambda tr: self._record_worker_trace(ticket_id, tr), followup_queue=followup_queue,
+                        reply_channel=reply_channel,
+                    )
+                finally:
+                    self._worker_reply_channels.pop(ticket_id, None)
                 if res.trace is not None:
                     self._record_worker_trace(ticket_id, res.trace)
                 outcome = "dropped" if (res.status == "completed" and not (res.reply_text or "").strip()) else ("completed" if res.status == "completed" else ("stopped" if res.status == "cancelled" else res.status))

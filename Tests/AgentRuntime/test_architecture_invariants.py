@@ -1170,6 +1170,22 @@ jobs:
         v3b = INV._find_agy_chat_router_isolation_violations(gw_src, m3b, mcp_src)
         self.assertTrue(any("strictly disjoint" in v for v in v3b), v3b)
 
+        m3c = pol_src.replace(
+            '"momo_manage_worker",\n})',
+            '"momo_manage_worker",\n    "momo_submit_reply",\n})',
+            1,
+        )
+        v3c = INV._find_agy_chat_router_isolation_violations(gw_src, m3c, mcp_src)
+        self.assertTrue(any("strictly disjoint" in v for v in v3c), v3c)
+
+        m3d = pol_src.replace(
+            '"momo_pim_write",\n})',
+            '"momo_pim_write",\n    "momo_submit_reply",\n})',
+            1,
+        )
+        v3d = INV._find_agy_chat_router_isolation_violations(gw_src, m3d, mcp_src)
+        self.assertTrue(any("WORKER_MCP_TOOLS" in v and "strictly disjoint" in v for v in v3d), v3d)
+
         # Mutation 4: dropping immediate acknowledgement delivery from _mcp_dispatch_chat_worker or _mcp_attach_chat_worker fails.
         m4 = gw_src.replace('"kind": "acknowledgement",', '"kind": "reply",', 1)
         v4 = INV._find_agy_chat_router_isolation_violations(m4, pol_src, mcp_src)

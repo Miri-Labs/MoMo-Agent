@@ -23,6 +23,7 @@ from .policies import (
     DREAM_MCP_READ_TOOLS,
     MOMO_MCP_NETWORK_READ_TOOLS,
     MOMO_MCP_READONLY_TOOLS,
+    WORKER_MCP_TOOLS,
 )
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
@@ -301,6 +302,33 @@ CHAT_ROUTER_MCP_TOOL_SPECS: list[dict[str, Any]] = [
     ),
 ]
 
+# Delivery-only MCP tool scoped strictly to active background Worker sessions.
+WORKER_MCP_TOOL_SPECS: list[dict[str, Any]] = [
+    _spec(
+        "momo_submit_reply",
+        (
+            "Submit the final user-facing MoMo reply (or silent proactive outcome) for this background Worker task "
+            "once all tool calls, subagent reviews, verification, and file writes are complete."
+        ),
+        {
+            "reply_text": _p(
+                "string",
+                description="Final concise user-facing reply in MoMo's voice (may include 附件 links and a ```momo-choices block). Omit when status is 'deposited' or 'dropped'.",
+            ),
+            "status": _p(
+                "string",
+                enum=["completed", "deposited", "dropped"],
+                default="completed",
+                description="Use 'completed' to deliver reply_text; for proactive tasks only, use 'deposited' or 'dropped' to end silently.",
+            ),
+            "summary": _p(
+                "string",
+                description="Optional short internal summary for silent 'deposited'/'dropped' outcomes.",
+            ),
+        },
+    ),
+]
+
 _MEMORY_OP_MAP: dict[str, str] = {
     "momo_list_recordings": "list_recordings",
     "momo_read_recording": "read_recording",
@@ -366,6 +394,7 @@ async def _execute_mcp_tool(
     arguments: dict[str, Any],
     *,
     session_id: str = "",
+    worker_ticket_id: str = "",
 ) -> Any:
     args = dict(arguments) if isinstance(arguments, dict) else {}
     if name in _MEMORY_OP_MAP:
@@ -484,6 +513,17 @@ async def _execute_mcp_tool(
         char_limit = max(500, min(int(args.get("char_limit") or 6000), 24000))
         return await asyncio.to_thread(momo_cli.run_host_web_extract, gateway.data, urls, char_limit)
 
+    if name == "momo_submit_reply":
+        channels = getattr(gateway, "_worker_reply_channels", None)
+        channel = channels.get(worker_ticket_id) if isinstance(channels, dict) and worker_ticket_id else None
+        if channel is None:
+            raise PermissionError("No active worker reply channel for this session")
+        return channel.submit(
+            reply_text=args.get("reply_text", ""),
+            status=args.get("status", "completed"),
+            summary=args.get("summary", ""),
+        )
+
     raise ValueError(f"Unknown MoMo MCP tool: {name}")
 
 
@@ -543,6 +583,7 @@ async def handle_mcp_jsonrpc(
     read_only: bool = False,
     router_only: bool = False,
     session_id: str = "",
+    worker_ticket_id: str = "",
 ) -> dict[str, Any] | None:
     """Process one JSON-RPC 2.0 MCP HTTP request with server-side capability scoping.
 
@@ -551,6 +592,8 @@ async def handle_mcp_jsonrpc(
       scoped to `CHAT_ROUTER_MCP_TOOLS` (`momo_dispatch_worker`, `momo_attach_worker`,
       `momo_manage_worker`); all execution, PIM, memory, and web tools are omitted and rejected.
     - On non-router tokens (`ro` and `rw`), `CHAT_ROUTER_MCP_TOOLS` are never exposed or callable.
+    - `momo_submit_reply` (`WORKER_MCP_TOOLS`) is ONLY exposed/callable on RW tokens bound to an
+      active `worker_ticket_id` (`X-MoMo-Worker-Ticket`); otherwise omitted and rejected with `-32003`.
     - `momo_read_daily_evidence` is ONLY exposed/callable when `session_id.startswith("momo-review-")`
       (on both RO and RW tokens); otherwise omitted from `tools/list` and rejected with `-32003`.
     - When `read_only=True` and a valid `momo-review-*` memory review session is active, server-side
@@ -577,13 +620,18 @@ async def handle_mcp_jsonrpc(
                 allowed_tools = DREAM_MCP_READ_TOOLS - {"momo_read_daily_evidence"}
             else:
                 allowed_tools = MOMO_MCP_READONLY_TOOLS | MOMO_MCP_NETWORK_READ_TOOLS
+            scoped_specs = [s for s in MOMO_MCP_TOOL_SPECS if s["name"] in allowed_tools]
         else:
             allowed_tools = frozenset(
                 s["name"]
                 for s in MOMO_MCP_TOOL_SPECS
                 if s["name"] != "momo_read_daily_evidence" or is_review_session
             )
-        scoped_specs = [s for s in MOMO_MCP_TOOL_SPECS if s["name"] in allowed_tools]
+            scoped_specs = [s for s in MOMO_MCP_TOOL_SPECS if s["name"] in allowed_tools]
+            active_channels = getattr(gateway, "_worker_reply_channels", None)
+            if worker_ticket_id and not session_id and isinstance(active_channels, dict) and worker_ticket_id in active_channels:
+                allowed_tools = allowed_tools | WORKER_MCP_TOOLS
+                scoped_specs = scoped_specs + list(WORKER_MCP_TOOL_SPECS)
 
     handled, static_reply = _mcp_static_reply(
         method,
@@ -607,7 +655,13 @@ async def handle_mcp_jsonrpc(
             if router_only:
                 res = await gateway._execute_router_mcp_tool(tool_name, tool_args)
             else:
-                res = await _execute_mcp_tool(gateway, tool_name, tool_args, session_id=session_id)
+                res = await _execute_mcp_tool(
+                    gateway,
+                    tool_name,
+                    tool_args,
+                    session_id=session_id,
+                    worker_ticket_id=worker_ticket_id,
+                )
             return _mcp_tool_result_reply(req_id, res, is_error=False)
         except Exception as exc:
             return _mcp_tool_result_reply(req_id, {"error": str(exc)}, is_error=True)

@@ -230,6 +230,77 @@ class WorkerTrace:
             return True
 
 
+@dataclass(frozen=True)
+class WorkerSubmittedReply:
+    """Explicit final reply or silent outcome submitted via `momo_submit_reply`."""
+
+    status: str  # "completed" | "deposited" | "dropped"
+    reply_text: str = ""
+    summary: str = ""
+
+
+class WorkerReplyChannel:
+    """Thread-safe per-turn explicit delivery slot for a background AGY Worker."""
+
+    def __init__(self, *, allow_silent_drop: bool) -> None:
+        self.allow_silent_drop = bool(allow_silent_drop)
+        self._lock = threading.Lock()
+        self._submission: WorkerSubmittedReply | None = None
+
+    def reset(self) -> None:
+        with self._lock:
+            self._submission = None
+
+    def submit(
+        self,
+        *,
+        reply_text: Any = "",
+        status: Any = "completed",
+        summary: Any = "",
+    ) -> dict[str, Any]:
+        if status is not None and not isinstance(status, str):
+            raise ValueError("status must be a string ('completed', 'deposited', or 'dropped').")
+        norm_status = (status or "completed").strip().lower()
+        if norm_status not in ("completed", "deposited", "dropped"):
+            raise ValueError(f"Invalid status {status!r}; expected 'completed', 'deposited', or 'dropped'.")
+        if reply_text is not None and not isinstance(reply_text, str):
+            raise ValueError("reply_text must be a string.")
+        if summary is not None and not isinstance(summary, str):
+            raise ValueError("summary must be a string.")
+        text = (reply_text or "").strip()
+        clean_summary = (summary or "").strip()
+        if norm_status in ("deposited", "dropped"):
+            if not self.allow_silent_drop:
+                raise ValueError(
+                    "Explicit user chat tasks cannot be silently dropped or deposited; "
+                    "pass status='completed' with reply_text."
+                )
+            sub = WorkerSubmittedReply(status=norm_status, reply_text="", summary=clean_summary)
+            with self._lock:
+                self._submission = sub
+            return {
+                "ok": True,
+                "status": norm_status,
+                "instruction": "Silent outcome recorded. End your turn briefly without sending a user-facing message.",
+            }
+        if not text:
+            raise ValueError("reply_text is required when status='completed'.")
+        sub = WorkerSubmittedReply(status="completed", reply_text=text, summary=clean_summary)
+        with self._lock:
+            self._submission = sub
+        return {
+            "ok": True,
+            "status": "completed",
+            "reply_chars": len(text),
+            "instruction": "Final user-facing reply recorded. End your turn briefly without repeating it.",
+        }
+
+    def consume(self) -> WorkerSubmittedReply | None:
+        with self._lock:
+            sub, self._submission = self._submission, None
+            return sub
+
+
 @dataclass
 class WorkerResult:
     """Outcome of an isolated AGY worktree worker run."""
@@ -673,6 +744,7 @@ class AgyWorkerRunner:
         seal_followup: Callable[[], list[str]] | None = None,
         on_closing: Callable[[], None] | None = None,
         max_followup_turns: int = 3,
+        reply_channel: WorkerReplyChannel | None = None,
     ) -> WorkerResult:
         from superagent_runtime import MOMO_PROMPT_CONFIG
 
@@ -681,9 +753,11 @@ class AgyWorkerRunner:
         worktree_root = self._worktrees_root / tid
         worktree_root.mkdir(parents=True, exist_ok=True, mode=0o700)
         trace = WorkerTrace(ticket_id=tid, worktree_path=str(worktree_root))
+        has_submit_reply = bool(reply_channel is not None and self._mcp_servers)
 
         cli_str = str(self.momo_cli_path) if self.momo_cli_path else ""
         if self._mcp_servers:
+            submit_tool_item = "、`momo_submit_reply`" if has_submit_reply else ""
             tool_note = (
                 "你已接入完整的 MoMo Host MCP 工具（`momo_situation`、`momo_list_recordings`、`momo_read_recording`、"
                 "`momo_search_recordings`、`momo_search_memory`、`momo_read_memory_evidence`、`momo_list_notebooks`、"
@@ -691,13 +765,20 @@ class AgyWorkerRunner:
                 "`momo_update_core_memory`、`momo_relabel_speakers`、`momo_list_connector_activity`、"
                 "`momo_list_people_roster`、`momo_session_search`、`momo_phone_context`、`momo_recording_reference`、"
                 "`momo_list_today_todos`、`momo_manage_today_todo`、`momo_list_scheduled_tasks`、`momo_manage_scheduled_task`、"
-                "`momo_pim_read`、`momo_pim_write`、`momo_web_search`、`momo_web_extract`），以及完整的本机命令行能力（`gh`、`lark-cli`、`git`、"
+                f"`momo_pim_read`、`momo_pim_write`、`momo_web_search`、`momo_web_extract`{submit_tool_item}），以及完整的本机命令行能力（`gh`、`lark-cli`、`git`、"
                 f"`python3`、`pytest`、`rg`、`{cli_str or 'momo-cli'}` 等）。\n"
             )
         else:
             tool_note = f"可通过 MoMo CLI：`{cli_str or 'momo-cli'}`（环境变量 `$DSH_SUPERAGENT_MOMO_CLI`，含 `pim` 子命令）与本机命令行操作。\n"
 
         if is_explicit_chat:
+            delivery_rule = (
+                "- **最终交付（`momo_submit_reply`）**：执行期间的普通输出不会发给主人。"
+                "全部查证、子 Agent 复审、校验与附件写入完成后，调用 `momo_submit_reply(reply_text=...)` 提交最终那一条精炼 Momo 回复"
+                "（含可选 `附件：` 行与 ` ```momo-choices ` 卡片），随后简短结束本轮，勿重复粘贴全文。\n"
+                if has_submit_reply
+                else "- 执行工具或等待后台任务期间勿输出过程播报，全部查实后再一次性输出最终精炼 Momo 回复。\n"
+            )
             role_section = (
                 f"# 角色：MoMo 后台执行 Worker（显式对话任务）· 当前隔离工作区：`{worktree_root}`\n"
                 f"{tool_note}"
@@ -709,9 +790,17 @@ class AgyWorkerRunner:
                 "- **行动知会与附件交付**：严格遵循上方分流契约——1–2 项可见状态变更（待办、提醒/日历/备忘录、定时任务、本地分支/代码或记忆规则）在 2–4 句正文写全「具体操作 + 对象完整标题/名称 + 关键参数」；≥3 项批量明细或长排障/方案对比写入当前工作区 `<清晰中文标题>.md`，并在同气泡末尾单独一行附相对路径 `附件：[标题](<文件名.md>)`（不留悬空冒号，不贴本机绝对路径）。\n"
                 "- 仅当涉及真正不可逆或对外产生外部影响的操作（如替主人发送飞书/邮件、`git push`、修改生产配置或删除重要数据）前，先核实前提，再用 ```momo-choices 卡片或在回复中征得主人确认。\n"
                 "- 交付文件（`.md` / `.html` / `.pdf` 等）只交付当前工作区内已核实的文件，每行一个，如 `附件：[查看明细](<清理核验清单.md>)`；无法交付时直接说明。\n"
-                "- **严禁静默丢单**：这是主人显式发起的对话请求，禁止输出 `[deposited]` 或 `[dropped]` 静默跳过，务必给出诚实、有用的最终回复。"
+                f"{delivery_rule}"
+                "- **严禁静默丢单**：这是主人显式发起的对话请求，禁止输出 `[deposited]` 或 `[dropped]`（或传 `status='deposited'/'dropped'`）静默跳过，务必给出诚实、有用的最终回复。"
             )
         else:
+            proactive_delivery_rule = (
+                "- **最终交付（`momo_submit_reply`）**：执行期间的普通输出不会发给主人。全部查实完成后，"
+                "需通知主人时调用 `momo_submit_reply(reply_text=...)`；若未做任何用户可见状态变更且无需打扰，"
+                "调 `momo_submit_reply(status='deposited'|'dropped', summary=...)` 安静结案后简短结束本轮。"
+                if has_submit_reply
+                else "- 仅当本轮未执行任何用户可见状态变更、且查实后确认无需打扰主人时：若静默更新了 `memories/` 活页则在回复开头标注 `[deposited]`，若确认已解决/无实质增量则在回复开头标注 `[dropped]` 安静结案。"
+            )
             role_section = (
                 f"# 当前隔离任务工作区（worktree）：`{worktree_root}`\n"
                 f"{tool_note}"
@@ -720,7 +809,7 @@ class AgyWorkerRunner:
                 "- 更新 `memories/` 活页前先用 `momo_read_notebook` 读取现有内容再精准合并，避免覆盖旧细节。\n"
                 "- 严禁擅自执行对外发消息/发邮件、`git push`、改生产配置或直接修改用户主仓库分支；此类需要主人拍板的下一步，先查清前提，再用 ```momo-choices 卡片请主人一键确认。\n"
                 "- 交付交互 `.html` 原型或长明细/深度分析 `.md` 文档时，直接将文件写到当前 worktree 目录下，聊天正文保持 2–4 句摘要与决策点，并在摘要末尾单独一行用工作区相对路径附上链接（与正文同气泡），例如：`附件：[打开标注台](<欧莱雅标注台.html>)`。\n"
-                "- 仅当本轮未执行任何用户可见状态变更、且查实后确认无需打扰主人时：若静默更新了 `memories/` 活页则在回复开头标注 `[deposited]`，若确认已解决/无实质增量则在回复开头标注 `[dropped]` 安静结案。"
+                f"{proactive_delivery_rule}"
             )
 
         sys_parts = [
@@ -784,13 +873,18 @@ class AgyWorkerRunner:
         except Exception as ego_exc:
             log.warning("agy.worker_ego_graph_skipped ticket_id=%s err=%s", tid, ego_exc)
 
+        deliver_clause = (
+            "全部完成后调用 `momo_submit_reply` 提交"
+            if has_submit_reply
+            else "并给出"
+        )
         prompt = (
             f"任务标题：{title}\n"
             f"执行范围：{scope}\n"
             + (f"关联录音 source_id：{source_id}\n" if source_id else "")
             + (f"\n触发上下文：\n{context_text}\n" if context_text.strip() else "")
             + (f"\n{ego_graph_section}\n" if ego_graph_section else "")
-            + "\n请直接动手推进核实，并给出自然精炼、真实可核查的 Momo 管家汇报（如有值得主人一键拍板的下一步，附 `momo-choices` 卡片）。"
+            + f"\n请直接动手推进核实，{deliver_clause}自然精炼、真实可核查的 Momo 管家汇报（如有值得主人一键拍板的下一步，附 `momo-choices` 卡片）。"
         )
         desired_model = self._resolve_model()
         try:
@@ -827,7 +921,10 @@ class AgyWorkerRunner:
                 if trace.record_acp_update(su, cli_path=cli_str) and on_trace is not None:
                     on_trace(trace)
 
+            latest_submission: WorkerSubmittedReply | None = None
             try:
+                if reply_channel is not None:
+                    reply_channel.reset()
                 turn: AcpTurnResult = client.prompt(
                     sid,
                     prompt,
@@ -837,6 +934,8 @@ class AgyWorkerRunner:
                     stop=stop,
                     on_update=_on_update,
                 )
+                if reply_channel is not None:
+                    latest_submission = reply_channel.consume()
                 followup_turns = 0
                 while (
                     (followup_queue is not None or seal_followup is not None)
@@ -885,19 +984,25 @@ class AgyWorkerRunner:
                     except Exception as ego_exc:
                         log.warning("agy.worker_followup_ego_skipped ticket_id=%s err=%s", tid, ego_exc)
                     ego_suffix = f"\n\n{followup_ego}" if followup_ego else ""
+                    followup_submit = "完成后再次调用 `momo_submit_reply` 提交" if has_submit_reply else "输出"
                     if is_explicit_chat:
                         followup_prompt = (
-                            "[主人刚刚补充/纠偏的新消息]\n"
-                            f"{merged_chunks}{ego_suffix}\n\n"
-                            "请结合刚才已核实的进展与主人的最新补充/修正继续完善处理，输出更新后的完整 Momo 管家答复。"
+                            f"[主人刚刚补充/纠偏的新消息]\n{merged_chunks}{ego_suffix}\n\n"
+                            f"请结合刚才已核实的进展与主人的最新补充/修正继续完善处理，{followup_submit}更新后的完整 Momo 管家答复。"
                         )
                     else:
-                        followup_prompt = (
-                            "[新到达的关联补充上下文]\n"
-                            f"{merged_chunks}{ego_suffix}\n\n"
-                            "请结合刚才已核实的结论与这段新上下文继续补充或纠偏，输出更新后的最终 Momo 管家汇报；"
-                            "若新片段显示事项已当场解决或无需打扰主人，且未做可见状态变更，可在开头标注 `[deposited]` 或 `[dropped]` 安静结案。"
+                        silent_hint = (
+                            "传 `status='deposited'` 或 `status='dropped'` 安静结案"
+                            if has_submit_reply
+                            else "可在开头标注 `[deposited]` 或 `[dropped]` 安静结案"
                         )
+                        followup_prompt = (
+                            f"[新到达的关联补充上下文]\n{merged_chunks}{ego_suffix}\n\n"
+                            f"请结合刚才已核实的结论与这段新上下文继续补充或纠偏，{followup_submit}更新后的最终 Momo 管家汇报；"
+                            f"若新片段显示事项已当场解决或无需打扰主人且未做可见状态变更，{silent_hint}。"
+                        )
+                    if reply_channel is not None:
+                        reply_channel.reset()
                     followup_turn = client.prompt(
                         sid,
                         followup_prompt,
@@ -910,7 +1015,12 @@ class AgyWorkerRunner:
                     if followup_turn.stop_reason == "cancelled" or (stop is not None and stop.is_set()):
                         turn = followup_turn
                         break
-                    if followup_turn.text.strip():
+                    followup_sub = reply_channel.consume() if reply_channel is not None else None
+                    if followup_sub is not None:
+                        latest_submission = followup_sub
+                        turn = followup_turn
+                    elif followup_turn.text.strip():
+                        latest_submission = None
                         turn = followup_turn
             finally:
                 if on_closing is not None:
@@ -929,17 +1039,40 @@ class AgyWorkerRunner:
                     trace=trace,
                 )
 
-            reply = turn.text.strip()
+            if (
+                latest_submission is not None
+                and latest_submission.status in ("deposited", "dropped")
+                and not is_explicit_chat
+            ):
+                tag = f"[{latest_submission.status}]"
+                note = latest_submission.summary or f"已静默结案：{title}"
+                clean_note = note if note.lower().startswith(tag) else f"{tag} {note}"
+                return WorkerResult(
+                    ticket_id=tid,
+                    status="dropped",
+                    summary=sanitize_message_breaks(clean_note, replacement=" ")[:600],
+                    reply_text="",
+                    worktree_path=worktree_root,
+                    trace=trace,
+                )
+
+            if latest_submission is not None and latest_submission.reply_text:
+                reply = latest_submission.reply_text
+                explicit_summary = latest_submission.summary
+            else:
+                reply = turn.text.strip()
+                explicit_summary = ""
             lower_reply = reply.lower()
             is_silent_drop = (
                 not is_explicit_chat
                 and ("[deposited]" in lower_reply or lower_reply.startswith("[dropped]"))
             )
             status = "dropped" if is_silent_drop else "completed"
+            summary_source = reply if is_silent_drop else (explicit_summary or reply)
             return WorkerResult(
                 ticket_id=tid,
                 status=status,
-                summary=sanitize_message_breaks(reply, replacement=" ")[:600] or f"已完成：{title}",
+                summary=sanitize_message_breaks(summary_source, replacement=" ")[:600] or f"已完成：{title}",
                 reply_text="" if is_silent_drop else reply,
                 worktree_path=worktree_root,
                 trace=trace,
@@ -959,7 +1092,9 @@ __all__ = [
     "AgyTriageRunner",
     "AgyWorkerRunner",
     "TriageDecision",
+    "WorkerReplyChannel",
     "WorkerResult",
+    "WorkerSubmittedReply",
     "WorkerTrace",
     "_build_triage_system_prompt",
     "build_proactive_orchestrator_system_prompt",

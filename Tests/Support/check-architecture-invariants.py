@@ -1930,8 +1930,9 @@ def _find_agy_chat_router_isolation_violations(
     except SyntaxError as exc:
         return [f"AGY chat router isolation syntax error: {exc}"]
 
-    # 1. policies.py: CHAT_ROUTER_MCP_TOOLS must exist and stay strictly disjoint from all execution/read/write/Dream tools.
+    # 1. policies.py: CHAT_ROUTER_MCP_TOOLS and WORKER_MCP_TOOLS must stay strictly disjoint from other tool sets.
     router_tools_val: set[str] | None = None
+    worker_tools_val: set[str] = set()
     non_router_tools_val: set[str] = set()
     _non_router_sets = {
         "MOMO_MCP_WRITE_TOOLS",
@@ -1948,7 +1949,7 @@ def _find_agy_chat_router_isolation_violations(
         elif isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
             target_name = node.targets[0].id
             value_node = node.value
-        if target_name in ({"CHAT_ROUTER_MCP_TOOLS"} | _non_router_sets) and isinstance(value_node, ast.Call):
+        if target_name in ({"CHAT_ROUTER_MCP_TOOLS", "WORKER_MCP_TOOLS"} | _non_router_sets) and isinstance(value_node, ast.Call):
             extracted: set[str] = set()
             for arg in value_node.args:
                 if isinstance(arg, (ast.Set, ast.List, ast.Tuple)):
@@ -1957,12 +1958,16 @@ def _find_agy_chat_router_isolation_violations(
                             extracted.add(elt.value)
             if target_name == "CHAT_ROUTER_MCP_TOOLS":
                 router_tools_val = extracted
+            elif target_name == "WORKER_MCP_TOOLS":
+                worker_tools_val = extracted
             else:
                 non_router_tools_val |= extracted
     if not router_tools_val or not {"momo_dispatch_worker", "momo_attach_worker", "momo_manage_worker"}.issubset(router_tools_val):
         violations.append("backends/agy/policies.py: CHAT_ROUTER_MCP_TOOLS must declare momo_dispatch_worker, momo_attach_worker, and momo_manage_worker")
-    elif router_tools_val & non_router_tools_val:
-        violations.append("backends/agy/policies.py: CHAT_ROUTER_MCP_TOOLS must remain strictly disjoint from read/write/network/Dream tools")
+    elif router_tools_val & (non_router_tools_val | worker_tools_val):
+        violations.append("backends/agy/policies.py: CHAT_ROUTER_MCP_TOOLS must remain strictly disjoint from read/write/network/Dream/worker tools")
+    if worker_tools_val & non_router_tools_val:
+        violations.append("backends/agy/policies.py: WORKER_MCP_TOOLS must remain strictly disjoint from generic read/write/network/Dream tools")
 
     # 2. gateway.py: warm Chat Router client must disable --dangerously-skip-permissions.
     fn_warm_chat = _find_func_ast(gw_ast, "_ensure_warm_chat_client", class_name="AgyGateway")
