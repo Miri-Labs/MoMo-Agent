@@ -278,3 +278,28 @@ def read_stream_event(
     if include_keyframes and res.get("modality") == "screen":
         res["keyframes"] = load_event_keyframes(data_dir, res.get("facets") or {}, max_frames=3)
     return res
+
+
+def split_keyframe_media(payload: Any) -> tuple[Any, list[dict[str, str]]]:
+    """Strip inline base64 keyframe payloads for text/JSON serialization and return MCP image blocks."""
+    if not isinstance(payload, dict) or not isinstance(payload.get("keyframes"), list):
+        return payload, []
+    sanitized: list[Any] = []
+    images: list[dict[str, str]] = []
+    changed = False
+    for frame in payload["keyframes"]:
+        if isinstance(frame, dict) and "data_base64" in frame:
+            changed = True
+            b64 = frame.get("data_base64")
+            if isinstance(b64, str) and b64:
+                images.append({
+                    "type": "image",
+                    "data": b64,
+                    "mimeType": str(frame.get("mime_type") or "image/jpeg"),
+                })
+            sanitized.append({k: v for k, v in frame.items() if k != "data_base64"})
+        else:
+            sanitized.append(frame)
+    if not changed:
+        return payload, []
+    return {**payload, "keyframes": sanitized}, images

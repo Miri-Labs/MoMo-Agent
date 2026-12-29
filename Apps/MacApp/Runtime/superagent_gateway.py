@@ -206,6 +206,13 @@ _TODAY_TODO_WRITE_OPS = frozenset({
 })
 
 
+def _strip_inline_media(payload: Any) -> Any:
+    if isinstance(payload, dict) and isinstance(payload.get("keyframes"), list):
+        from stream_tools import split_keyframe_media
+        return split_keyframe_media(payload)[0]
+    return payload
+
+
 def search_recording_evidence(data, args):
     result = MemorySearch(data).search(args.get("query"), args.get("alternative_queries"),
                                       kind="recording", limit=args.get("limit", 15))
@@ -4869,7 +4876,9 @@ class SuperAgentGateway:
             except Exception as exc:
                 return json.dumps({"success": False, "error": f"Invalid tool JSON arguments: {exc}"}, ensure_ascii=False)
             try:
-                return json.dumps(self._run_memory_tool_op(name[5:] if name.startswith("mcp__") else name, args, session_id=session_id, mem_store=mem_store), ensure_ascii=False)
+                op_name = name[5:] if name.startswith("mcp__") else name
+                res = _strip_inline_media(self._run_memory_tool_op(op_name, args, session_id=session_id, mem_store=mem_store))
+                return json.dumps(res, ensure_ascii=False)
             except Exception as exc:
                 return json.dumps({"error": str(exc)}, ensure_ascii=False)
 
@@ -6871,7 +6880,7 @@ class SuperAgentGateway:
                     raise PermissionError(f"Operation '{op}' is not allowed in this memory session")
                 if hb := getattr(self, "_memory_review_heartbeats", {}).get(memory_session_id):
                     hb()
-                res = await asyncio.to_thread(self._run_memory_tool_op, op, args, session_id=memory_session_id)
+                res = _strip_inline_media(await asyncio.to_thread(self._run_memory_tool_op, op, args, session_id=memory_session_id))
                 ok = bool(res.get("success", True)) and "error" not in res
                 return web.json_response({"ok": ok, **res})
             ticket_id = str(body.get("ticket_id") or "").strip()
@@ -6910,7 +6919,7 @@ class SuperAgentGateway:
                         if origin and (origin["trigger_id"] != trigger_id or origin["status"] == "cancelled"):
                             raise PermissionError("Chat run was cancelled or superseded")
             if op in (_MEMORY_READ_OPS | _MEMORY_WRITE_OPS):
-                res = await asyncio.to_thread(self._run_memory_tool_op, op, args)
+                res = _strip_inline_media(await asyncio.to_thread(self._run_memory_tool_op, op, args))
                 ok = bool(res.get("success", True)) and "error" not in res
                 return web.json_response({"ok": ok, **res})
             if op in (_TODAY_TODO_READ_OPS | _TODAY_TODO_WRITE_OPS):

@@ -470,12 +470,19 @@ def _mcp_tool_result_reply(
     is_error: bool = False,
     max_result_chars: int = 32000,
 ) -> dict[str, Any]:
-    text = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False)
+    clean_payload = payload
+    image_blocks: list[dict[str, Any]] = []
+    if isinstance(payload, dict) and isinstance(payload.get("keyframes"), list):
+        from stream_tools import split_keyframe_media
+
+        clean_payload, image_blocks = split_keyframe_media(payload)
+    text = clean_payload if isinstance(clean_payload, str) else json.dumps(clean_payload, ensure_ascii=False)
+    content: list[dict[str, Any]] = [{"type": "text", "text": text[:max_result_chars]}, *image_blocks]
     return {
         "jsonrpc": "2.0",
         "id": req_id,
         "result": {
-            "content": [{"type": "text", "text": text[:max_result_chars]}],
+            "content": content,
             "isError": is_error,
         },
     }

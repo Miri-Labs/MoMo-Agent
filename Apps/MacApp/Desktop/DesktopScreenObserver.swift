@@ -18,8 +18,7 @@ final class DesktopScreenObserver {
     var lastError: String?
     var lastCapturedAt: Date?
     var lastBlockedReason: String?
-
-    var hasScreenRecordingPermission: Bool { CGPreflightScreenCaptureAccess() }
+    private(set) var hasScreenRecordingPermission = CGPreflightScreenCaptureAccess()
 
     @ObservationIgnored private var contextPort: UInt16?
     @ObservationIgnored private var apiKey = ""
@@ -44,11 +43,19 @@ final class DesktopScreenObserver {
         self.contextPort = contextPort
         self.apiKey = apiKey
         self.dataDirectory = dataDirectory
+        refreshPermissionState()
         installObserversIfNeeded()
         isRunning = true
         Task { [weak self] in
             await self?.refreshConfig()
             self?.ensureLoopState()
+        }
+    }
+
+    func refreshPermissionState() {
+        let granted = CGPreflightScreenCaptureAccess()
+        if hasScreenRecordingPermission != granted {
+            hasScreenRecordingPermission = granted
         }
     }
 
@@ -61,6 +68,7 @@ final class DesktopScreenObserver {
     }
 
     func refreshConfig() async {
+        refreshPermissionState()
         guard case .success(let data) = await sendRequest(method: "GET", path: "/v1/streams/screen/config", body: nil),
               let decoded = try? JSONDecoder().decode(DesktopScreenConfig.self, from: data) else { return }
         config = decoded.clamped()
@@ -69,6 +77,7 @@ final class DesktopScreenObserver {
     }
 
     func updateConfig(_ next: DesktopScreenConfig) async {
+        refreshPermissionState()
         let clamped = next.clamped()
         let wasEnabled = config.enabled
         guard let body = try? JSONEncoder().encode(clamped) else { return }
@@ -121,12 +130,14 @@ final class DesktopScreenObserver {
         guard observers.isEmpty else { return }
         let ws = NSWorkspace.shared.notificationCenter
         let dist = DistributedNotificationCenter.default()
+        let appCenter = NotificationCenter.default
         let bindings: [(NotificationCenter, Notification.Name, @MainActor (DesktopScreenObserver) -> Void)] = [
             (ws, NSWorkspace.didActivateApplicationNotification, { $0.scheduleDebouncedCapture() }),
             (ws, NSWorkspace.screensDidSleepNotification, { obs in obs.isScreenLocked = true; Task { await obs.flushNow() } }),
             (ws, NSWorkspace.screensDidWakeNotification, { $0.isScreenLocked = false }),
             (dist, Notification.Name("com.apple.screenIsLocked"), { obs in obs.isScreenLocked = true; Task { await obs.flushNow() } }),
             (dist, Notification.Name("com.apple.screenIsUnlocked"), { $0.isScreenLocked = false }),
+            (appCenter, NSApplication.didBecomeActiveNotification, { $0.refreshPermissionState() }),
         ]
         for (center, name, handler) in bindings {
             let token = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
@@ -192,6 +203,7 @@ final class DesktopScreenObserver {
 
         var ocrText = "", dhashHex = "", keyframeRelPath = ""
         var nextDHash: UInt64?
+        refreshPermissionState()
         var effectiveCaptureMode = (throttle.effectiveMode == .full && hasScreenRecordingPermission) ? "full" : "metadata_only"
 
         if effectiveCaptureMode == "full" {

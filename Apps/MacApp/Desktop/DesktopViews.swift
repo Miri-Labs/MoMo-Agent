@@ -2838,6 +2838,7 @@ struct DesktopSettings: View {
             else if model.managingSpeech { open(.speech); model.managingSpeech = false }
             else if model.managingDiagnostics { open(.advanced); model.managingDiagnostics = false }
         }
+        .onDisappear { permissions.stopMonitoringIfStandalone() }
         .sheet(isPresented: $showingProactivePromptEditor) {
             DesktopProactivePromptEditorSheet(model: model)
         }
@@ -3270,6 +3271,16 @@ struct DesktopSettings: View {
                                 .foregroundStyle(model.screenObserver.hasScreenRecordingPermission ? .secondary : MoMoPalette.failure)
                         }
                         Spacer(minLength: 12)
+                        if !model.screenObserver.hasScreenRecordingPermission {
+                            Button("打开设置") {
+                                model.screenObserver.refreshPermissionState()
+                                if !model.screenObserver.hasScreenRecordingPermission {
+                                    permissions.open(.screenRecording)
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                            .accessibilityIdentifier("settings.screenStream.openPermissionSettings")
+                        }
                         if model.screenObserver.config.keyframeRetentionHours > 0 {
                             Button("清空关键帧") {
                                 Task { await model.screenObserver.clearKeyframesNow() }
@@ -3280,6 +3291,7 @@ struct DesktopSettings: View {
                     }
                 }
             }
+            .onAppear { model.screenObserver.refreshPermissionState() }
         }
     }
 

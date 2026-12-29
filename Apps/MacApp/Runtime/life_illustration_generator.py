@@ -280,11 +280,13 @@ class CodexIllustrationGenerator:
 
     def _memory_tool_specs_and_runner(self):
         import copy
+        from stream_store import CLOUD_EGRESS_ALLOWED
         from stream_tools import (
             READ_STREAM_EVENT_SCHEMA,
             SEARCH_STREAMS_SCHEMA,
             read_stream_event as _read_stream_event,
             search_streams as _search_streams,
+            split_keyframe_media as _split_keyframe_media,
         )
 
         openai_tools = [
@@ -297,11 +299,13 @@ class CodexIllustrationGenerator:
                 parsed = json.loads(raw_args or '{}')
                 if not isinstance(parsed, dict):
                     return json.dumps({'error': 'Tool arguments must be a JSON object'}, ensure_ascii=False)
-                clean_args = {k: v for k, v in parsed.items() if v is not None}
+                clean_args = {k: v for k, v in parsed.items() if v is not None and k != 'egress_allowed'}
                 if name == 'search_streams':
-                    out = _search_streams(self.data, **clean_args)
+                    out = _search_streams(self.data, egress_allowed=CLOUD_EGRESS_ALLOWED, **clean_args)
                 elif name == 'read_stream_event':
-                    out = _read_stream_event(self.data, **clean_args)
+                    out, _ = _split_keyframe_media(
+                        _read_stream_event(self.data, egress_allowed=CLOUD_EGRESS_ALLOWED, **clean_args)
+                    )
                 else:
                     return json.dumps({'error': f'Unsupported tool: {name}'}, ensure_ascii=False)
                 return json.dumps(out, ensure_ascii=False)[:12_000]

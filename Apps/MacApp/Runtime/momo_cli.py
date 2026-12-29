@@ -1378,7 +1378,7 @@ def _cmd_telemetry(data: Path, args: argparse.Namespace) -> dict:
 
 def _cmd_streams(data: Path, args: argparse.Namespace) -> dict:
     from stream_store import CLOUD_EGRESS_ALLOWED
-    from stream_tools import query_streams, read_stream_event, search_streams
+    from stream_tools import query_streams, read_stream_event, search_streams, split_keyframe_media
 
     mods = [m for m in (getattr(args, "modality", None) or []) if m]
     if args.action == "query":
@@ -1406,7 +1406,7 @@ def _cmd_streams(data: Path, args: argparse.Namespace) -> dict:
         ))
     if not str(args.target or "").strip():
         raise ValueError("read requires an event id")
-    return _redact_host_grant_tokens(read_stream_event(
+    res = read_stream_event(
         data,
         id=str(args.target),
         revision=args.revision,
@@ -1414,7 +1414,9 @@ def _cmd_streams(data: Path, args: argparse.Namespace) -> dict:
         limit=args.limit if args.limit is not None else 12000,
         include_keyframes=bool(getattr(args, "include_keyframes", False)),
         egress_allowed=CLOUD_EGRESS_ALLOWED,
-    ))
+    )
+    clean, _ = split_keyframe_media(res)
+    return _redact_host_grant_tokens(clean)
 
 
 def _build_parser() -> argparse.ArgumentParser:

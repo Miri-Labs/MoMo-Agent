@@ -1,14 +1,17 @@
 """Unified Media Stream MCP server for the MoMo context service."""
+import json
 import os
 from pathlib import Path
 
 from mcp.server import MCPServer
+from mcp.types import ImageContent, TextContent
 from context_store import ContextStore
 from stream_store import CLOUD_EGRESS_ALLOWED
 from stream_tools import (
     query_streams as _query_streams,
     read_stream_event as _read_stream_event,
     search_streams as _search_streams,
+    split_keyframe_media as _split_keyframe_media,
 )
 
 server = MCPServer("MoMo Agent streams")
@@ -75,9 +78,9 @@ def read_stream_event(
     offset: int = 0,
     limit: int = 12000,
     include_keyframes: bool = False,
-) -> dict:
+) -> list[TextContent | ImageContent]:
     """Read complete text of a media stream event or Markdown memory note in pages. For screen events, pass include_keyframes=true only when asked about visual details."""
-    return _read_stream_event(
+    res = _read_stream_event(
         _context_dir(),
         id=id,
         revision=revision or None,
@@ -86,6 +89,13 @@ def read_stream_event(
         include_keyframes=include_keyframes,
         egress_allowed=CLOUD_EGRESS_ALLOWED,
     )
+    clean, images = _split_keyframe_media(res)
+    blocks: list[TextContent | ImageContent] = [
+        TextContent(type="text", text=json.dumps(clean, ensure_ascii=False)),
+    ]
+    for img in images:
+        blocks.append(ImageContent(type="image", data=img["data"], mimeType=img["mimeType"]))
+    return blocks
 
 
 if os.environ.get("MOMO_MEMORY_ONLY") == "1":

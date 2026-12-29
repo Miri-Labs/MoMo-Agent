@@ -479,7 +479,13 @@ def load_event_keyframes(data_dir: str | Path, facets: dict[str, Any], *, max_fr
                 continue
             raw = candidate.read_bytes()
             if 0 < len(raw) <= 2_000_000:
-                out.append({"ref": rel, "mime_type": "image/jpeg", "byte_count": len(raw), "data_base64": base64.b64encode(raw).decode("ascii")})
+                out.append({
+                    "ref": rel,
+                    "path": str(candidate),
+                    "mime_type": "image/jpeg",
+                    "byte_count": len(raw),
+                    "data_base64": base64.b64encode(raw).decode("ascii"),
+                })
         except OSError:
             continue
     return out

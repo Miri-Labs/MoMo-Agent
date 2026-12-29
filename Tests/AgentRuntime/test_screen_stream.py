@@ -339,6 +339,203 @@ class ScreenStreamTests(unittest.TestCase):
             service.server.shutdown()
             service.server.server_close()
 
+    def test_keyframe_multimodal_mcp_and_text_transports(self) -> None:
+        """MCP layers must emit real image blocks (never truncated base64 text); CLI/DSH/illustration text bridges must strip base64 and keep path."""
+        import asyncio
+        import subprocess
+        import urllib.request
+        from backends.agy.mcp_bridge import EphemeralMcpHttpServer, MOMO_MCP_TOOL_SPECS, _mcp_tool_result_reply
+        from life_illustration_generator import CodexIllustrationGenerator
+        from superagent_gateway import SuperAgentGateway
+
+        save_screen_config(self.data, {"enabled": True, "mode": "full", "keyframe_retention_hours": 24})
+        frames_dir = self.data / "screen_frames" / "2026-12-30"
+        frames_dir.mkdir(parents=True, exist_ok=True)
+        # >36 KB raw -> >48 KB base64, well beyond the 32,000-char MCP text cap!
+        raw_jpeg = b"\xff\xd8\xff" + (b"M" * 40_000)
+        kf_path = frames_dir / "big.jpg"
+        kf_path.write_bytes(raw_jpeg)
+        expected_b64 = base64.b64encode(raw_jpeg).decode("ascii")
+
+        obs = self.ingestor.ingest_observation(self.store, {
+            "captured_at": 1700500000.0,
+            "app_bundle": "com.todesktop.230313mzl4w4u92",
+            "app_name": "Cursor",
+            "window_title": "architecture.md",
+            "ocr_text": "图表预览页",
+            "keyframe_ref": "2026-12-30/big.jpg",
+        })
+        self.assertTrue(obs["accepted"])
+        event_id = obs["event_id"]
+
+        # Also store a local_only WeChat screen event to verify cloud tool runners cannot override egress_allowed.
+        wechat_obs = self.ingestor.ingest_observation(self.store, {
+            "captured_at": 1700500060.0,
+            "app_bundle": "com.tencent.xinWeChat",
+            "app_name": "WeChat",
+            "window_title": "私密聊天",
+            "ocr_text": "私密财务数字 998877",
+        })
+        self.assertTrue(wechat_obs["accepted"])
+        wechat_event_id = wechat_obs["event_id"]
+
+        # 1. Core read_stream_event returns both path and data_base64.
+        raw_res = read_stream_event(self.data, id=event_id, include_keyframes=True)
+        self.assertEqual(len(raw_res["keyframes"]), 1)
+        self.assertEqual(Path(raw_res["keyframes"][0]["path"]).resolve(), kf_path.resolve())
+        self.assertEqual(raw_res["keyframes"][0]["data_base64"], expected_b64)
+
+        # 2. AGY HTTP MCP reply & live EphemeralMcpHttpServer round-trip emit clean JSON text + untruncated image block.
+        reply = _mcp_tool_result_reply(1, raw_res)
+        blocks = reply["result"]["content"]
+        self.assertEqual(len(blocks), 2)
+        self.assertEqual(blocks[0]["type"], "text")
+        text_doc = json.loads(blocks[0]["text"])
+        self.assertNotIn("data_base64", text_doc["keyframes"][0])
+        self.assertEqual(Path(text_doc["keyframes"][0]["path"]).resolve(), kf_path.resolve())
+        self.assertEqual(blocks[1]["type"], "image")
+        self.assertEqual(blocks[1]["mimeType"], "image/jpeg")
+        self.assertEqual(blocks[1]["data"], expected_b64)
+
+        read_spec = [s for s in MOMO_MCP_TOOL_SPECS if s["name"] == "momo_read_stream_event"]
+        with EphemeralMcpHttpServer(
+            tool_specs=read_spec,
+            call_tool=lambda name, a: read_stream_event(self.data, **a),
+            server_name="momo-screen-test-mcp",
+            max_result_chars=12_000,
+        ) as srv:
+            req = urllib.request.Request(
+                srv.url,
+                data=json.dumps({
+                    "jsonrpc": "2.0",
+                    "id": 7,
+                    "method": "tools/call",
+                    "params": {"name": "momo_read_stream_event", "arguments": {"id": event_id, "include_keyframes": True}},
+                }).encode(),
+                headers={"Content-Type": "application/json", "X-MoMo-Bridge": srv.token},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                http_reply = json.loads(resp.read().decode())
+        http_blocks = http_reply["result"]["content"]
+        self.assertFalse(http_reply["result"]["isError"])
+        self.assertEqual(len(http_blocks), 2)
+        self.assertNotIn("data_base64", json.loads(http_blocks[0]["text"])["keyframes"][0])
+        self.assertEqual(http_blocks[1]["type"], "image")
+        self.assertEqual(http_blocks[1]["data"], expected_b64)
+
+        # 3. Stdio context_mcp: both MCPServer.call_tool and real stdio JSON-RPC pipe emit [TextContent, ImageContent].
+        import context_mcp
+        prev_ctx_env = os.environ.get("MOMO_CONTEXT_DIRECTORY")
+        os.environ["MOMO_CONTEXT_DIRECTORY"] = str(self.ctx_dir)
+        try:
+            call_res = asyncio.run(
+                context_mcp.server.call_tool("read_stream_event", {"id": event_id, "include_keyframes": True})
+            )
+        finally:
+            if prev_ctx_env is None:
+                os.environ.pop("MOMO_CONTEXT_DIRECTORY", None)
+            else:
+                os.environ["MOMO_CONTEXT_DIRECTORY"] = prev_ctx_env
+        self.assertFalse(call_res.is_error)
+        self.assertEqual(len(call_res.content), 2)
+        self.assertEqual(call_res.content[0].type, "text")
+        mcp_doc = json.loads(call_res.content[0].text)
+        self.assertNotIn("data_base64", mcp_doc["keyframes"][0])
+        self.assertEqual(Path(mcp_doc["keyframes"][0]["path"]).resolve(), kf_path.resolve())
+        self.assertEqual(call_res.content[1].type, "image")
+        self.assertEqual(call_res.content[1].mime_type, "image/jpeg")
+        self.assertEqual(call_res.content[1].data, expected_b64)
+
+        stdio_proc = subprocess.Popen(
+            [sys.executable, "-B", str(ROOT / "Apps/MacApp/Context/context_mcp.py")],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env={**os.environ, "MOMO_CONTEXT_DIRECTORY": str(self.ctx_dir), "PYTHONDONTWRITEBYTECODE": "1"},
+        )
+        try:
+            assert stdio_proc.stdin is not None and stdio_proc.stdout is not None
+            stdio_proc.stdin.write(json.dumps({
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "test", "version": "1.0"}},
+            }) + "\n")
+            stdio_proc.stdin.flush()
+            init_reply = json.loads(stdio_proc.stdout.readline())
+            self.assertEqual(init_reply["id"], 1)
+            self.assertNotIn("error", init_reply)
+            stdio_proc.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n")
+            stdio_proc.stdin.write(json.dumps({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {"name": "read_stream_event", "arguments": {"id": event_id, "include_keyframes": True}},
+            }) + "\n")
+            stdio_proc.stdin.flush()
+            tool_reply = json.loads(stdio_proc.stdout.readline())
+            stdio_proc.stdin.close()
+            stdio_proc.wait(timeout=10)
+        finally:
+            if stdio_proc.poll() is None:
+                stdio_proc.kill()
+                stdio_proc.wait(timeout=5)
+            if stdio_proc.stdout is not None:
+                stdio_proc.stdout.close()
+            if stdio_proc.stderr is not None:
+                stdio_proc.stderr.close()
+        self.assertEqual(tool_reply["id"], 2)
+        stdio_blocks = tool_reply["result"]["content"]
+        self.assertFalse(tool_reply["result"].get("isError", False))
+        self.assertEqual(len(stdio_blocks), 2)
+        self.assertNotIn("data_base64", json.loads(stdio_blocks[0]["text"])["keyframes"][0])
+        self.assertEqual(stdio_blocks[1]["type"], "image")
+        self.assertEqual(stdio_blocks[1]["mimeType"], "image/jpeg")
+        self.assertEqual(stdio_blocks[1]["data"], expected_b64)
+
+        # 4. CLI strips data_base64 and preserves path.
+        cli = subprocess.run(
+            [sys.executable, str(ROOT / "Apps/MacApp/Runtime/momo_cli.py"),
+             "--data-dir", str(self.data), "streams", "read", event_id, "--include-keyframes"],
+            text=True, capture_output=True, check=True,
+            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+        )
+        cli_doc = json.loads(cli.stdout)
+        self.assertEqual(len(cli_doc["keyframes"]), 1)
+        self.assertNotIn("data_base64", cli_doc["keyframes"][0])
+        self.assertEqual(Path(cli_doc["keyframes"][0]["path"]).resolve(), kf_path.resolve())
+
+        # 5. DSH /momo/internal/superagent/pim JSON bridge strips data_base64 and preserves path.
+        gateway = SuperAgentGateway.__new__(SuperAgentGateway)
+        gateway.data, gateway.dsh_ready, gateway.bridge_secret = self.data, False, "test-secret"
+
+        class _Req:
+            headers = {"X-MoMo-Bridge": "test-secret"}
+            async def read(self_inner):
+                return json.dumps({
+                    "op": "read_stream_event",
+                    "args": {"id": event_id, "include_keyframes": True},
+                }).encode()
+
+        pim_resp = asyncio.run(gateway.handle_internal_pim(_Req()))
+        self.assertEqual(pim_resp.status, 200)
+        pim_doc = json.loads(pim_resp.text)
+        self.assertEqual(len(pim_doc["keyframes"]), 1)
+        self.assertNotIn("data_base64", pim_doc["keyframes"][0])
+        self.assertEqual(Path(pim_doc["keyframes"][0]["path"]).resolve(), kf_path.resolve())
+
+        # 6. Codex CodexIllustrationGenerator text tool runner strips data_base64, keeps path, and blocks egress override.
+        illus_gen = CodexIllustrationGenerator.__new__(CodexIllustrationGenerator)
+        illus_gen.data = self.data
+        _, run_illus_tool = illus_gen._memory_tool_specs_and_runner()
+        illus_doc = json.loads(run_illus_tool("read_stream_event", json.dumps({"id": event_id, "include_keyframes": True})))
+        self.assertEqual(len(illus_doc["keyframes"]), 1)
+        self.assertNotIn("data_base64", illus_doc["keyframes"][0])
+        self.assertEqual(Path(illus_doc["keyframes"][0]["path"]).resolve(), kf_path.resolve())
+        injected_err = json.loads(run_illus_tool("read_stream_event", json.dumps({
+            "id": wechat_event_id,
+            "egress_allowed": ["local_only", "redacted_cloud_ok", "cloud_ok"],
+        })))
+        self.assertIn("error", injected_err)
+
 
 if __name__ == "__main__":
     unittest.main()

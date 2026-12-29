@@ -8,6 +8,7 @@ import SwiftUI
     private var accessory: PermissionGuidePanel?
     private var following: Task<Void, Never>?
     private var displayedPermission: DesktopPermissionKind?
+    private var stopMonitoringOnReturn = false
     private var listFrame: CGRect?
     private var lastSettingsFrame: CGRect?
     private var lastListCheck = Date.distantPast
@@ -32,6 +33,7 @@ import SwiftUI
             panel.center()
             overview = panel
         }
+        stopMonitoringOnReturn = false
         state.refresh()
         returnToOverview()
         startMonitoring()
@@ -51,15 +53,23 @@ import SwiftUI
     }
 
     func stopMonitoring() {
+        stopMonitoringOnReturn = false
         following?.cancel(); following = nil
         accessory?.orderOut(nil)
         state.returnToOverview()
         displayedPermission = nil
     }
 
+    func stopMonitoringIfStandalone() {
+        if stopMonitoringOnReturn { stopMonitoring() }
+    }
+
     func open(_ kind: DesktopPermissionKind) {
         state.openSettings(kind)
         guard state.selected == kind, state.failure == nil else { return }
+        if overview?.isVisible != true && following == nil {
+            stopMonitoringOnReturn = true
+        }
         displayedPermission = kind
         lastListCheck = .distantPast
         if accessory == nil {
@@ -88,6 +98,10 @@ import SwiftUI
         displayedPermission = nil
         accessory?.orderOut(nil)
         NSApp.activate(ignoringOtherApps: true)
+        if stopMonitoringOnReturn {
+            stopMonitoring()
+            return
+        }
         guard let overview else { return }
         if let content = overview.contentView { overview.setContentSize(content.fittingSize) }
         overview.makeKeyAndOrderFront(nil)

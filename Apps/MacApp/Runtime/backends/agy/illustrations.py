@@ -1116,12 +1116,13 @@ class AgyIllustrationGenerator:
                                 )
                             }
                         call_count[0] += 1
+                    from stream_store import CLOUD_EGRESS_ALLOWED
                     from stream_tools import read_stream_event as _read_stream_event, search_streams as _search_streams
 
-                    clean_args = {k: v for k, v in (args or {}).items() if v is not None}
+                    clean_args = {k: v for k, v in (args or {}).items() if v is not None and k != "egress_allowed"}
                     if tool_name == "momo_search_streams":
-                        return _search_streams(self.data, **clean_args)
-                    return _read_stream_event(self.data, **clean_args)
+                        return _search_streams(self.data, egress_allowed=CLOUD_EGRESS_ALLOWED, **clean_args)
+                    return _read_stream_event(self.data, egress_allowed=CLOUD_EGRESS_ALLOWED, **clean_args)
 
                 system_append = (
                     f"{SCENE_POLICY}\n\n"

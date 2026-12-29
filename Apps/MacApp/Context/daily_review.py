@@ -16,12 +16,12 @@ import transcript_ingestion as ingestion
 
 PAGES_PER_RUN = 4
 # Large recordings (>3 raw 32KB batches) are passed as lightweight time-window pointers
-# instead of pre-sliced pages; the Dream agent inspects them on demand via read_recording / subagent.
+# instead of pre-sliced pages; the Dream agent inspects them on demand via read_stream_event / subagent.
 AUTONOMOUS_DIGEST_PAGE_THRESHOLD = 3
 
 
 def _build_recording_window_pointer(store, source_job, source_batches):
-    """Lightweight factual pointer for a large recording; lets the agent explore via read_recording or subagent."""
+    """Lightweight factual pointer for a large recording; lets the agent explore via read_stream_event or subagent."""
     all_parts = [p for b in source_batches for p in (b.get("passages") or [])]
     if not all_parts:
         return None
