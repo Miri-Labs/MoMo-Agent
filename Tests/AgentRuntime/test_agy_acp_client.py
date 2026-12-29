@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "Apps/MacApp/Runtime"))
@@ -160,6 +162,121 @@ def handle_prompt(rid, params):
                 emit({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "cancelled"}})
                 return
             time.sleep(0.05)
+        emit({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+        return
+
+    if "SILENT_LOG_WORK:" in text:
+        parts = text.split("SILENT_LOG_WORK:", 1)[1].strip().split()[0].split("|")
+        log_path, count_s, interval_s, mode = parts[0], int(parts[1]), int(parts[2]) / 1000.0, parts[3]
+        for idx in range(count_s):
+            if sid in cancelled:
+                cancelled.discard(sid)
+                emit({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "cancelled"}})
+                return
+            with open(log_path, "a", encoding="utf-8") as fh:
+                if mode == "active":
+                    fh.write(
+                        f"I1229 15:00:0{idx % 10}.000000 395 http_helpers.go:974] "
+                        f"URL: https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse "
+                        f"Trace: 0xabc{idx} ResponseID: resp{idx}\n"
+                    )
+                else:
+                    fh.write(
+                        f"I1229 15:00:0{idx % 10}.000000 4672 http_helpers.go:974] "
+                        f"URL: https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels Trace: 0xdef{idx}\n"
+                        f"I1229 15:00:0{idx % 10}.100000 4673 http_helpers.go:974] "
+                        f"URL: https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist Trace: 0x123{idx}\n"
+                        f"I1229 15:00:0{idx % 10}.200000 3590 browser.go:414] token refreshed, new expiry=2026-12-29\n"
+                    )
+                fh.flush()
+            time.sleep(interval_s)
+        emit({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": f"LOG_WORK_DONE={mode}:{count_s}"},
+                },
+            },
+        })
+        emit({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+        return
+
+    if "SILENT_CHILD_ACTIVE:" in text:
+        import subprocess as _sp
+        dur_s = int(text.split("SILENT_CHILD_ACTIVE:", 1)[1].strip().split()[0]) / 1000.0
+        worker_code = (
+            "import time\n"
+            f"end = time.monotonic() + {dur_s!r}\n"
+            "while time.monotonic() < end:\n"
+            "    sum(i * i for i in range(40000))\n"
+        )
+        child = _sp.Popen([sys.executable, "-c", worker_code], start_new_session=True)
+        try:
+            while child.poll() is None:
+                if sid in cancelled:
+                    cancelled.discard(sid)
+                    child.terminate()
+                    child.wait(timeout=2.0)
+                    emit({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "cancelled"}})
+                    return
+                time.sleep(0.02)
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=2.0)
+        emit({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "CHILD_ACTIVE_DONE"},
+                },
+            },
+        })
+        emit({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+        return
+
+    if "SILENT_CHILD_DETACHED:" in text:
+        import subprocess as _sp
+        pid_file = text.split("SILENT_CHILD_DETACHED:", 1)[1].strip().split()[0]
+        child = _sp.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+        with open(pid_file, "w", encoding="utf-8") as fh:
+            fh.write(str(child.pid))
+        emit({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": f"DETACHED_PID={child.pid}"},
+                },
+            },
+        })
+        emit({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+        return
+
+    if "SILENT_CHILD_HUNG" in text:
+        import subprocess as _sp
+        child = _sp.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+        try:
+            for _ in range(200):
+                if sid in cancelled:
+                    cancelled.discard(sid)
+                    child.terminate()
+                    child.wait(timeout=2.0)
+                    emit({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "cancelled"}})
+                    return
+                time.sleep(0.03)
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=2.0)
         emit({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
         return
 
@@ -971,6 +1088,259 @@ class AgyAcpClientTests(unittest.TestCase):
             client.resume_session("sess-auth", cwd=self.worktree)
         self.assertEqual(calls, ["session/resume"])
         self.assertTrue(is_transient_resume_error(auth_ctx.exception))
+
+    def test_liveness_probes_survive_silent_subagent_and_active_child_but_abort_housekeeping_or_hung_child(self) -> None:
+        from backends.agy.acp_client import (
+            _AcpLogProgressTracker,
+            _extract_cli_log_file_arg,
+            _is_active_acp_log_line,
+            _parse_ps_descendants,
+        )
+
+        # 1. Pure unit checks: log line classification, rotation/truncation, and ps descendant parsing.
+        self.assertTrue(
+            _is_active_acp_log_line(
+                "I1229 15:24:13.235 393 http_helpers.go:974] URL: https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse Trace: 0x1"
+            )
+        )
+        self.assertTrue(_is_active_acp_log_line("I1229 15:24:12.373 69 server.go:1563] Created conversation abc"))
+        for noise in (
+            "I1229 14:14:05.820 4845 http_helpers.go:974] URL: https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist Trace: 0x1",
+            "I1229 14:14:06.226 4844 http_helpers.go:974] URL: https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels Trace: 0x2",
+            "I1229 14:06:07.648 4686 server.go:9692] [RemoteControl] Mendel flags or policy changed",
+            "I1229 13:36:52.705 3590 browser.go:414] token refreshed, new expiry=2026-12-29",
+            "E1229 14:05:12.857 100 errorreport.go:271] Failed to poll ListExperiments",
+        ):
+            self.assertFalse(_is_active_acp_log_line(noise), msg=f"Housekeeping line misclassified as active: {noise}")
+
+        # Rotation/truncation & missing-file graceful degradation on _AcpLogProgressTracker.
+        rot_log = self.root / "rotating.log"
+        tracker = _AcpLogProgressTracker(rot_log)
+        self.assertFalse(tracker.has_progress())  # missing file does not crash
+        rot_log.write_text("I1229 00:00:01 1 http_helpers.go] URL: ...:loadCodeAssist\n", encoding="utf-8")
+        self.assertFalse(tracker.has_progress())
+        with open(rot_log, "a", encoding="utf-8") as fh:
+            fh.write("I1229 00:00:02 1 http_helpers.go] URL: ...:streamGenerateContent?alt=sse\n")
+        self.assertTrue(tracker.has_progress())
+        self.assertFalse(tracker.has_progress())  # already consumed
+        # Truncate and write fresh active line -> resets offset cleanly.
+        rot_log.write_text("I1229 00:00:03 1 server.go] Created conversation child-1\n", encoding="utf-8")
+        self.assertTrue(tracker.has_progress())
+
+        # Large >1MB burst: drains to EOF in one call (catches tail active line AND leaves no stale carryover).
+        burst_noise = ("I1229 00:00:04 1 http_helpers.go] URL: ...:loadCodeAssist\n") * 22_000
+        with open(rot_log, "a", encoding="utf-8") as fh:
+            fh.write(burst_noise)
+            fh.write("I1229 00:00:05 1 http_helpers.go] URL: ...:streamGenerateContent?alt=sse\n")
+        self.assertTrue(tracker.has_progress())
+        self.assertFalse(tracker.has_progress())  # fully drained; no stale carryover
+
+        with open(rot_log, "a", encoding="utf-8") as fh:
+            fh.write("I1229 00:00:06 1 http_helpers.go] URL: ...:streamGenerateContent?alt=sse\n")
+            fh.write(burst_noise)
+        self.assertTrue(tracker.has_progress())
+        self.assertFalse(tracker.has_progress())  # drained past trailing >1MB noise too
+
+        # ps tree parser handles grandchildren, zombies, and cyclic malformed ps rows.
+        ps_sample = "\n".join([
+            "  100     1 Ss   0:01.00",
+            "  200   100 Ss+  0:00.10",  # direct child (detached session)
+            "  300   200 R    0:04.25",  # grandchild actively running
+            "  301   200 Z+   0:00.00",  # zombie must be ignored
+            "  400   999 S    0:00.50",  # unrelated tree
+            "  500   501 S    0:00.01",  # synthetic cycle
+            "  501   500 S    0:00.01",
+        ])
+        self.assertEqual(_parse_ps_descendants(ps_sample, 100), ((200, "0:00.10"), (300, "0:04.25")))
+        self.assertEqual(_parse_ps_descendants(ps_sample, 500), ((501, "0:00.01"),))
+        self.assertEqual(_parse_ps_descendants(ps_sample, 99999), ())
+
+        # 2. End-to-end with fake ACP server:
+        acp_log = self.root / "worker-acp.log"
+        client = AgyAcpClient(
+            cwd=self.worktree,
+            cmd_override=[sys.executable, "-u", str(self.server_script)],
+            cli_log_file=acp_log,
+        )
+        try:
+            client.start()
+            sid = client.new_session(cwd=self.worktree)
+
+            # 2a. Silent stdout + active subagent streamGenerateContent log entries survives well past idle_timeout!
+            turn_active = client.prompt(
+                sid,
+                f"SILENT_LOG_WORK:{acp_log}|10|60|active",
+                policy=DenyAllPolicy(),
+                timeout=None,
+                idle_timeout=0.25,
+            )
+            self.assertEqual(turn_active.stop_reason, "end_turn")
+            self.assertEqual(turn_active.text, "LOG_WORK_DONE=active:10")
+
+            # 2b. Warm client reuse: Turn 1's prior log entries + Turn 2 housekeeping-only log lines MUST still trip idle_timeout!
+            with self.assertRaises(AcpTimeoutError) as hk_ctx:
+                client.prompt(
+                    sid,
+                    f"SILENT_LOG_WORK:{acp_log}|12|60|housekeeping",
+                    policy=DenyAllPolicy(),
+                    timeout=None,
+                    idle_timeout=0.22,
+                )
+            self.assertEqual(hk_ctx.exception.reason, "idle_timeout")
+            self.assertIn("stalled with no activity", str(hk_ctx.exception))
+
+            # 2c. Silent stdout + active child process in its own session (setsid) survives past idle_timeout!
+            sid_child = client.new_session(cwd=self.worktree)
+            turn_child = client.prompt(
+                sid_child,
+                "SILENT_CHILD_ACTIVE:480",
+                policy=DenyAllPolicy(),
+                timeout=None,
+                idle_timeout=0.26,
+            )
+            self.assertEqual(turn_child.stop_reason, "end_turn")
+            self.assertEqual(turn_child.text, "CHILD_ACTIVE_DONE")
+
+            # 2d. Silent stdout + frozen/hung child process (zero CPU delta) aborts on schedule at idle_timeout,
+            #     even when one `ps` probe fails mid-wait (must not wipe baseline into false liveness).
+            sid_hung = client.new_session(cwd=self.worktree)
+            from backends.agy import acp_client as _acp_mod
+
+            real_snap = _acp_mod._snapshot_descendant_processes
+            snap_calls = [0]
+
+            def _flaky_snap(root_pid: int):
+                snap_calls[0] += 1
+                if snap_calls[0] == 2:
+                    return None
+                return real_snap(root_pid)
+
+            with mock.patch.object(_acp_mod, "_snapshot_descendant_processes", side_effect=_flaky_snap):
+                with self.assertRaises(AcpTimeoutError) as hung_ctx:
+                    client.prompt(
+                        sid_hung,
+                        "SILENT_CHILD_HUNG",
+                        policy=DenyAllPolicy(),
+                        timeout=None,
+                        idle_timeout=0.28,
+                    )
+            self.assertEqual(hung_ctx.exception.reason, "idle_timeout")
+
+            # 2d2. Stop event arriving during a slow liveness probe resolves as cancelled (not total_timeout/idle_timeout).
+            sid_cancel_probe = client.new_session(cwd=self.worktree)
+            stop_during_probe = threading.Event()
+
+            def _slow_snap_sets_stop(root_pid: int):
+                stop_during_probe.set()
+                time.sleep(0.18)
+                return ()
+
+            with mock.patch.object(_acp_mod, "_snapshot_descendant_processes", side_effect=_slow_snap_sets_stop):
+                with self.assertRaises(AcpTimeoutError) as cancel_probe_ctx:
+                    client.prompt(
+                        sid_cancel_probe,
+                        "HANG_FOREVER",
+                        policy=DenyAllPolicy(),
+                        timeout=0.15,
+                        idle_timeout=0.12,
+                        stop=stop_during_probe,
+                    )
+            self.assertEqual(cancel_probe_ctx.exception.reason, "cancelled")
+
+            # 2e. max_silent_timeout caps continuous stdout silence even while active log entries keep arriving!
+            sid_cap = client.new_session(cwd=self.worktree)
+            with self.assertRaises(AcpTimeoutError) as silent_cap_ctx:
+                client.prompt(
+                    sid_cap,
+                    f"SILENT_LOG_WORK:{acp_log}|20|60|active",
+                    policy=DenyAllPolicy(),
+                    timeout=None,
+                    idle_timeout=0.25,
+                    max_silent_timeout=0.45,
+                )
+            self.assertEqual(silent_cap_ctx.exception.reason, "idle_timeout")
+            self.assertIn("max silent duration", str(silent_cap_ctx.exception))
+
+            # 2f. Explicit hard total timeout still takes precedence over active log probes!
+            sid_hard = client.new_session(cwd=self.worktree)
+            with self.assertRaises(AcpTimeoutError) as hard_ctx:
+                client.prompt(
+                    sid_hard,
+                    f"SILENT_LOG_WORK:{acp_log}|20|60|active",
+                    policy=DenyAllPolicy(),
+                    timeout=0.30,
+                    idle_timeout=0.25,
+                )
+            self.assertEqual(hard_ctx.exception.reason, "total_timeout")
+
+            # 2g. client.close() also reaps detached setsid() descendant processes (no leaked orphans).
+            sid_det = client.new_session(cwd=self.worktree)
+            det_pid_file = self.root / "detached.pid"
+            det_turn = client.prompt(sid_det, f"SILENT_CHILD_DETACHED:{det_pid_file}", policy=DenyAllPolicy())
+            detached_pid = int(det_pid_file.read_text(encoding="utf-8").strip())
+            self.assertIn(f"DETACHED_PID={detached_pid}", det_turn.text)
+            os.kill(detached_pid, 0)  # alive before close()
+        finally:
+            client.close()
+        # Detached child must be gone after close()!
+        with self.assertRaises(ProcessLookupError):
+            os.kill(detached_pid, 0)
+        # Caller-supplied cli_log_file is never deleted by client.close().
+        self.assertTrue(acp_log.exists())
+
+        # 3. Auto-allocated temp --cli_log_file lifecycle & cleanup (including failed start).
+        self.assertEqual(_extract_cli_log_file_arg(["--cli_log_file", "/tmp/a.log"]), Path("/tmp/a.log"))
+        self.assertEqual(_extract_cli_log_file_arg(["--log-file=/tmp/b.log"]), Path("/tmp/b.log"))
+        self.assertIsNone(_extract_cli_log_file_arg(["--disable-telemetry"]))
+
+        auto_client = AgyAcpClient(binary="/nonexistent/agy-binary-for-test", cwd=self.worktree, cli_dir_name=None)
+        # Calling _build_command() directly without start() allocates no temp file.
+        self.assertNotIn("--cli_log_file", auto_client._build_command())
+        self.assertIsNone(auto_client._active_log_file)
+
+        captured_log_paths: list[Path] = []
+        orig_build = auto_client._build_command
+
+        def _spy_build() -> list[str]:
+            cmd = orig_build()
+            p = _extract_cli_log_file_arg(cmd)
+            if p is not None:
+                captured_log_paths.append(p)
+                self.assertTrue(p.exists())
+                self.assertEqual(p.stat().st_mode & 0o777, 0o600)
+            return cmd
+
+        with mock.patch.object(auto_client, "_build_command", side_effect=_spy_build):
+            with self.assertRaises(FileNotFoundError):
+                auto_client.start()
+        self.assertEqual(len(captured_log_paths), 1)
+        # Owned temp log file is cleaned up even when Popen fails!
+        self.assertFalse(captured_log_paths[0].exists())
+
+        # Extra-arg --cli_log_file is respected without duplicating the flag or deleting caller's file,
+        # and takes precedence consistently with _build_command() even if cli_log_file= was also given.
+        user_extra_log = self.root / "extra-arg.log"
+        user_extra_log.write_text("", encoding="utf-8")
+        extra_client = AgyAcpClient(
+            binary="/nonexistent/agy-binary-for-test",
+            cwd=self.worktree,
+            cli_dir_name=None,
+            cli_log_file=self.root / "ignored-explicit.log",
+            extra_args=("--cli_log_file", str(user_extra_log)),
+        )
+        seen_active_log: list[Path | None] = []
+        orig_extra_build = extra_client._build_command
+
+        def _spy_extra_build() -> list[str]:
+            seen_active_log.append(extra_client._active_log_file)
+            return orig_extra_build()
+
+        with mock.patch.object(extra_client, "_build_command", side_effect=_spy_extra_build):
+            with self.assertRaises(FileNotFoundError):
+                extra_client.start()
+        self.assertEqual(seen_active_log, [user_extra_log])
+        self.assertEqual(extra_client._build_command().count("--cli_log_file"), 1)
+        self.assertTrue(user_extra_log.exists())
 
 
 if __name__ == "__main__":
