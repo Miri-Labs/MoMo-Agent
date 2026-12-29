@@ -172,13 +172,8 @@ class ContextStore:
                     state TEXT NOT NULL, run_id TEXT, first_attempt REAL, replay_before REAL, error TEXT);
                 CREATE TABLE IF NOT EXISTS memory_exclusions (source_id TEXT PRIMARY KEY REFERENCES sources(id));
                 CREATE TABLE IF NOT EXISTS mutations (id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, receipt TEXT NOT NULL);
-                CREATE TABLE IF NOT EXISTS health_snapshots (
-                    device_id TEXT PRIMARY KEY, revision INTEGER NOT NULL, payload TEXT NOT NULL, synced_at REAL NOT NULL);
                 CREATE TABLE IF NOT EXISTS device_telemetry_snapshots (
                     device_id TEXT PRIMARY KEY, revision INTEGER NOT NULL, payload TEXT NOT NULL, synced_at REAL NOT NULL);
-                CREATE TABLE IF NOT EXISTS phone_source_snapshots (
-                    device_id TEXT NOT NULL, kind TEXT NOT NULL, revision INTEGER NOT NULL, payload TEXT NOT NULL,
-                    synced_at REAL NOT NULL, PRIMARY KEY(device_id,kind));
                 CREATE TABLE IF NOT EXISTS timeline_day_contexts (
                     day_key TEXT PRIMARY KEY, device_id TEXT NOT NULL, payload TEXT NOT NULL,
                     updated_at REAL NOT NULL, is_finalized INTEGER NOT NULL DEFAULT 0);

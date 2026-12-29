@@ -323,19 +323,22 @@ class MemorySearch:
 
                 while True:
                     batch = ss.pull_since(
-                        "memory_search", routing_flag="search", egress_allowed=ALL_EGRESS_POLICIES,
+                        "memory_search", egress_allowed=ALL_EGRESS_POLICIES,
                         include_tombstones=True, after_seq=cursor_seq, limit=200,
                     )
                     events = batch["events"]
                     for ev in events:
                         group_id = f"stream:{ev.id}"
-                        if ev.deleted or ev.excluded:
-                            db.execute("DELETE FROM groups WHERE id=?", (group_id,))
+                        if ev.deleted or ev.excluded or "search" not in ev.routing_flags:
+                            if group_id in known:
+                                db.execute("DELETE FROM groups WHERE id=?", (group_id,))
+                                known.pop(group_id, None)
                             continue
                         db.execute(
                             "INSERT INTO groups VALUES(?,?) ON CONFLICT(id) DO UPDATE SET signature=excluded.signature",
                             (group_id, str(ev.ingest_seq)),
                         )
+                        known[group_id] = str(ev.ingest_seq)
                         self._upsert_document_in_tx(db, group_id, _stream_event_to_doc(ev))
                     next_seq = int(batch["next_ingest_seq"])
                     if next_seq > cursor_seq:

@@ -5188,13 +5188,19 @@ def _find_voiceprint_async_rematch_and_per_source_txn_violations(
     return violations
 
 
-_LEGACY_STREAM_TABLE_SQL_RE = re.compile(r"\b(?:FROM|JOIN)\s+(phone_source_snapshots|health_snapshots|connector_items)\b", re.IGNORECASE)
+_LEGACY_STREAM_TABLE_SQL_RE = re.compile(r"\b(?:FROM|JOIN|INTO)\s+(phone_source_snapshots|health_snapshots|connector_items)\b", re.IGNORECASE)
 _LEGACY_TABLE_ALLOWED_FILES = frozenset({
-    "Apps/MacApp/Context/context_store.py",
-    "Apps/MacApp/Context/connectors.py",
-    "Apps/MacApp/Context/phone_sources.py",
-    "Apps/MacApp/Context/health_store.py",
     "Apps/MacApp/Context/stream_migration.py",
+})
+_SOURCES_TABLE_SQL_RE = re.compile(r"\b(?:FROM|JOIN)\s+sources\b", re.IGNORECASE)
+_AUDIO_STREAM_ONLY_CONSUMERS = frozenset({
+    "Apps/MacApp/Context/life_pulse.py",
+    "Apps/MacApp/Context/memory_graph.py",
+    "Apps/MacApp/Context/horizon_review.py",
+    "Apps/MacApp/Context/weekly_wrapped.py",
+    "Apps/MacApp/Context/situational_context.py",
+    "Apps/MacApp/Context/personal_context.py",
+    "Apps/MacApp/Context/morning_briefing.py",
 })
 _RETIRED_CONTEXT_MCP_TOOLS = frozenset({"list_recordings", "read_recording", "read_phone_context", "read_health"})
 _RETIRED_AGY_MCP_TOOLS = frozenset({
@@ -5247,7 +5253,15 @@ def _find_unified_media_stream_invariants_violations(
             for m in _LEGACY_STREAM_TABLE_SQL_RE.finditer(n.value)
         }
         if found:
-            violations.append(f"{rel_path}: downstream consumer queries legacy table(s) {sorted(found)}; must read via StreamStore")
+            violations.append(f"{rel_path}: queries retired silo table(s) {sorted(found)}; must use StreamStore directly")
+        if rel_path in _AUDIO_STREAM_ONLY_CONSUMERS:
+            found_sources = any(
+                _SOURCES_TABLE_SQL_RE.search(n.value)
+                for n in ast.walk(tree)
+                if isinstance(n, ast.Constant) and isinstance(n.value, str) and id(n) not in docstrings
+            )
+            if found_sources:
+                violations.append(f"{rel_path}: semantic consumer queries raw `sources` table directly; must read audio via StreamStore")
 
     # 2. StreamStore read APIs require explicit keyword-only `egress_allowed` with no default; validate rejects screen+realtime.
     if (ss_tree := _parse_ast_or_record(stream_store_py, "Apps/MacApp/Context/stream_store.py", violations)) is not None:
@@ -5257,7 +5271,7 @@ def _find_unified_media_stream_invariants_violations(
             violations.append("Apps/MacApp/Context/stream_store.py: missing class StreamStore")
         else:
             methods = {n.name: n for n in ss_cls.body if isinstance(n, ast.FunctionDef)}
-            for mname in ("query_window", "pull_since", "read_event"):
+            for mname in ("query_window", "pull_since", "read_event", "get_events_by_ids"):
                 fn = methods.get(mname)
                 kw_names = [a.arg for a in fn.args.kwonlyargs] if fn else []
                 if fn is None:

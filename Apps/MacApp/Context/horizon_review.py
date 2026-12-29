@@ -7,7 +7,6 @@ Zero custom LLM layer, zero regex business heuristics, zero hardcoded decay thre
 from __future__ import annotations
 
 from collections import defaultdict
-from contextlib import closing
 import datetime as dt
 import json
 from pathlib import Path
@@ -17,7 +16,6 @@ from typing import Any
 
 from memory_graph import _GENERIC_SPEAKER_RE, _extract_person_meta
 from momo_memory import memory_home
-from transcript_speakers import classify_transcript_span
 
 DEFAULT_LOOKBACK_DAYS = 45
 DEFAULT_HORIZON_TASK_ID = "st_horizon_review"
@@ -260,15 +258,20 @@ def build_weekly_activity_matrix(
             bucket["last_preview"] = preview
 
     con = _ro_connect(base / "context" / "context.sqlite")
-    if con is not None:
-        with closing(con) as db:
-            tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-            streams_db = base / "context" / "streams.sqlite"
-            resolver = _AliasResolver(vault_dir, db, tables, streams_db=streams_db)
+    streams_db = base / "context" / "streams.sqlite"
+    if con is not None or streams_db.is_file():
+        try:
+            tables = (
+                {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                if con is not None
+                else set()
+            )
+            resolver = _AliasResolver(vault_dir, con, tables, streams_db=streams_db)
 
-            # 1. Feishu DMs, focused groups (<=15 participants), and Email via unified StreamStore
+            # 1. Feishu DMs, focused groups (<=15 participants), Email, and Voice turns via unified StreamStore
             if streams_db.is_file():
                 from stream_store import StreamStore
+                from streams.audio import iter_audio_stream_turns
                 from streams.connectors import iter_connector_stream_messages
 
                 with StreamStore(base / "context") as sstore:
@@ -280,6 +283,7 @@ def build_weekly_activity_matrix(
                         connectors=("feishu", "email"),
                         limit=4000,
                     )
+                    audio_turns = iter_audio_stream_turns(sstore, since=start_ts, until=end_ts, limit=2000)
 
                 sid_best_name: dict[str, str] = {}
                 thread_events: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -354,47 +358,16 @@ def build_weekly_activity_matrix(
                             continue
                         _record(resolver.canonicalize(raw_sender), ev["occurred_at"], ch_label, snippet or "(无文本预览)")
 
-            # 2. Voice recording spans (bounded on both ends; strictly `start_ts <= recorded_at <= end_ts`)
-            if "sources" in tables:
-                overrides: dict[tuple[str, str], tuple[str, int]] = {}
-                if "span_speaker_overrides" in tables:
-                    for ov in db.execute("SELECT source_id, span_id, speaker, is_owner FROM span_speaker_overrides"):
-                        overrides[(str(ov["source_id"]), str(ov["span_id"]))] = (
-                            str(ov["speaker"] or ""),
-                            int(ov["is_owner"] or 0),
-                        )
-
-                src_rows = db.execute(
-                    """SELECT id, payload FROM sources
-                       WHERE deleted = 0
-                         AND updated >= ?
-                         AND COALESCE(CAST(json_extract(payload, '$.recorded_at') AS REAL), updated) <= ?
-                       ORDER BY updated ASC""",
-                    (start_ts - 86400.0, end_ts + 86400.0),
-                ).fetchall()
-                for srow in src_rows:
-                    sid = str(srow["id"])
-                    try:
-                        spans = (json.loads(srow["payload"] or "{}")).get("spans") or []
-                    except Exception:
+                # 2. Voice recording turns via unified StreamStore (strictly `start_ts <= recorded_at <= end_ts`)
+                for t in audio_turns:
+                    spk = str(t["speaker"] or "").strip()
+                    if t["is_owner"] is True or not spk or resolver.is_owner_or_generic(spk):
                         continue
-                    for sp in spans:
-                        if not isinstance(sp, dict):
-                            continue
-                        ra = sp.get("recorded_at")
-                        if not isinstance(ra, (int, float)) or ra < start_ts or ra > end_ts:
-                            continue
-                        ov = overrides.get((sid, str(sp.get("id") or "")))
-                        if ov is not None:
-                            sp_eff = dict(sp)
-                            sp_eff["speaker"] = ov[0]
-                            sp_eff["is_owner"] = bool(ov[1])
-                        else:
-                            sp_eff = sp
-                        spk, is_owner, body = classify_transcript_span(sp_eff)
-                        if is_owner is True or not spk or resolver.is_owner_or_generic(spk):
-                            continue
-                        _record(resolver.canonicalize(spk), float(ra), "录音", _clean_preview(body) if body else "(语音片段)")
+                    body = str(t["text"] or "")
+                    _record(resolver.canonicalize(spk), float(t["recorded_at"]), "录音", _clean_preview(body) if body else "(语音片段)")
+        finally:
+            if con is not None:
+                con.close()
 
     rows: list[dict[str, Any]] = []
     for bucket in entities.values():

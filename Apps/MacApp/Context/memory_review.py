@@ -327,8 +327,6 @@ def people_context(store, data, *, days: int = 14, now: float | None = None) -> 
     """Pure factual people snapshot: voiceprints, existing `people/*.md`, active speakers, true 1v1 DMs, focused group co-occurrence, and alias clues."""
     from collections import Counter, defaultdict
     from momo_memory import memory_home
-    from transcript_speakers import classify_transcript_span
-
     now_ts = time.time() if now is None else float(now)
     lookback = max(1, min(int(days or 14), 60))
     cutoff = now_ts - lookback * 86400.0
@@ -369,44 +367,38 @@ def people_context(store, data, *, days: int = 14, now: float | None = None) -> 
                 **({"notes": str(row["notes"]).strip()[:100]} if str(row["notes"] or "").strip() else {}),
             })
 
+    from streams.audio import iter_audio_stream_turns
+
     speakers: dict[str, dict] = {}
     peer_co: Counter[tuple[str, str]] = Counter()
-    for row in store.db.execute(
-        "SELECT id, payload FROM sources WHERE deleted=0 AND updated>=? ORDER BY updated DESC LIMIT 120",
-        (cutoff - 86400.0,),
-    ).fetchall():
-        try:
-            spans = store._apply_speaker_overrides(row["id"], (json.loads(row["payload"] or "{}")).get("spans") or [])
-        except Exception:
+    turns_by_source: defaultdict[str, list[tuple[float, str]]] = defaultdict(list)
+    for t in iter_audio_stream_turns(
+        store.stream_store(), since=cutoff, until=now_ts + 300.0, limit=2000, order="desc",
+    ):
+        label = str(t["speaker"] or "").strip()
+        if t["is_owner"] is True or not label or _is_generic_person_label(label, owner_keys):
             continue
-        timed_non_owner: list[tuple[float, str]] = []
-        for sp in spans:
-            ra = sp.get("recorded_at")
-            if isinstance(ra, (int, float)) and float(ra) < cutoff:
-                continue
-            label, is_owner, _ = classify_transcript_span(sp)
-            if is_owner is True or not label or _is_generic_person_label(label, owner_keys):
-                continue
-            st = speakers.setdefault(label, {"name": label, "spans": 0, "_days": set()})
-            st["spans"] += 1
-            if isinstance(ra, (int, float)):
-                ts_val = float(ra)
-                st["_days"].add(time.strftime("%Y-%m-%d", time.localtime(ts_val)))
-                timed_non_owner.append((ts_val, label))
-        # Temporal-proximity voice co-occurrence (<=10 min apart) prevents full-day recordings
-        # from falsely linking home family members with office colleagues.
-        if len(timed_non_owner) >= 2:
-            timed_non_owner.sort(key=lambda x: x[0])
-            source_pairs: set[tuple[str, str]] = set()
-            last_seen_at: dict[str, float] = {}
-            for ts_val, lbl in timed_non_owner:
-                for other_lbl, other_ts in last_seen_at.items():
-                    if other_lbl != lbl and (ts_val - other_ts) <= _VOICE_COOCCURRENCE_WINDOW_SEC:
-                        a, b = sorted((lbl, other_lbl))
-                        source_pairs.add((a, b))
-                last_seen_at[lbl] = ts_val
-            for pair in source_pairs:
-                peer_co[pair] += 2
+        ts_val = float(t["recorded_at"])
+        st = speakers.setdefault(label, {"name": label, "spans": 0, "_days": set()})
+        st["spans"] += 1
+        st["_days"].add(time.strftime("%Y-%m-%d", time.localtime(ts_val)))
+        turns_by_source[t["source_id"]].append((ts_val, label))
+    # Temporal-proximity voice co-occurrence (<=10 min apart) prevents full-day recordings
+    # from falsely linking home family members with office colleagues.
+    for timed_non_owner in turns_by_source.values():
+        if len(timed_non_owner) < 2:
+            continue
+        timed_non_owner.sort(key=lambda x: x[0])
+        source_pairs: set[tuple[str, str]] = set()
+        last_seen_at: dict[str, float] = {}
+        for ts_val, lbl in timed_non_owner:
+            for other_lbl, other_ts in last_seen_at.items():
+                if other_lbl != lbl and (ts_val - other_ts) <= _VOICE_COOCCURRENCE_WINDOW_SEC:
+                    a, b = sorted((lbl, other_lbl))
+                    source_pairs.add((a, b))
+            last_seen_at[lbl] = ts_val
+        for pair in source_pairs:
+            peer_co[pair] += 2
     recent_speakers = sorted(
         [{"name": s["name"], "spans": s["spans"], "days": len(s["_days"])} for s in speakers.values()],
         key=lambda x: (-x["spans"], x["name"]),

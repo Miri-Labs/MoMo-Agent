@@ -1,7 +1,7 @@
 """Pure derived Threads & People Memory Graph + Active-Focus context engine.
 
 Strictly read-only over Markdown memory notebooks (`memories/**/*.md`) and existing
-behavioral evidence in `context.sqlite` (`voice_profiles`, `sources`) and `streams.sqlite` (`im`, `calendar`, `reminder`).
+behavioral evidence in `context.sqlite` (`voice_profiles`) and `streams.sqlite` (`audio`, `im`, `calendar`, `reminder`).
 Never writes inferred facts into SQLite — materializes rebuildable derived snapshots under
 `runtime/memory-graph-cache.json` keyed by content-addressed watermarks. Zero LLM tokens used.
 """
@@ -815,7 +815,7 @@ def _extract_behavioral_signals(
     con: sqlite3.Connection | None,
     tables: set[str],
 ) -> dict[str, Any]:
-    """Read-only extraction of voice profiles, recent recordings (per-source cached), and Feishu threads."""
+    """Read-only extraction of voice profiles, recent audio stream turns, and Feishu threads."""
     out: dict[str, Any] = {
         "voice_profiles": [],
         "owner_keys": {"我", "本人", "owner", "me", "user"},
@@ -826,14 +826,15 @@ def _extract_behavioral_signals(
         "peer_co_30d": Counter(),
         "peer_co_kind": defaultdict(set),
     }
-    if con is None:
+    streams_db = data_dir / "context" / "streams.sqlite"
+    if con is None and not streams_db.is_file():
         return out
 
     now_ts = dt.datetime.combine(today, dt.time(23, 59, 59)).timestamp()
     cutoff_30 = now_ts - 30 * 86400.0
     cutoff_7 = now_ts - 7 * 86400.0
 
-    if "voice_profiles" in tables:
+    if con is not None and "voice_profiles" in tables:
         for row in con.execute("SELECT name, aliases, memory_file, is_owner FROM voice_profiles"):
             try:
                 aliases = [str(a).strip() for a in json.loads(row["aliases"] or "[]") if str(a).strip()]
@@ -851,124 +852,16 @@ def _extract_behavioral_signals(
                     "memory_file": row["memory_file"],
                 })
 
-    streams_db = data_dir / "context" / "streams.sqlite"
     if streams_db.is_file():
         from stream_store import StreamStore
-        from streams.connectors import extract_stream_owner_keys
+        from streams.audio import iter_audio_stream_turns
+        from streams.connectors import extract_stream_owner_keys, iter_connector_stream_messages
 
         with StreamStore(data_dir / "context") as sstore:
             out["owner_keys"].update(extract_stream_owner_keys(sstore))
-
-    def is_owner_or_generic(name: str) -> bool:
-        c = str(name or "").strip()
-        if not c or c.lower() in out["owner_keys"] or c.startswith(("我（", "我(")):
-            return True
-        return bool(_GENERIC_SPEAKER_RE.match(c))
-
-    # 1. Recordings with lightweight per-source summary cache under runtime/
-    if "sources" in tables:
-        rec_cache_path = data_dir / "runtime" / "memory-graph-rec-cache.json"
-        rec_cache: dict[str, dict[str, Any]] = {}
-        if rec_cache_path.is_file():
-            try:
-                loaded = json.loads(rec_cache_path.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict) and loaded.get("version") == 1 and isinstance(loaded.get("sources"), dict):
-                    rec_cache = loaded["sources"]
-            except Exception:
-                rec_cache = {}
-
-        overrides: dict[str, dict[str, tuple[str, int]]] = defaultdict(dict)
-        if "span_speaker_overrides" in tables:
-            for r in con.execute("SELECT source_id, span_id, speaker, is_owner FROM span_speaker_overrides"):
-                overrides[r["source_id"]][r["span_id"]] = (str(r["speaker"] or ""), int(r["is_owner"] or 0))
-
-        rec_cache_dirty = False
-        live_source_ids: set[str] = set()
-        for row in con.execute(
-            "SELECT id, revision, updated FROM sources WHERE deleted=0 AND updated>=? ORDER BY updated DESC LIMIT 90",
-            (cutoff_30 - 86400.0,),
-        ):
-            sid = str(row["id"])
-            live_source_ids.add(sid)
-            ov = overrides.get(sid, {})
-            ov_sig = hashlib.sha1(
-                json.dumps(sorted(ov.items()), ensure_ascii=False).encode("utf-8")
-            ).hexdigest()[:12] if ov else "0"
-            sig = f"{row['revision']}:{int(row['updated'] or 0)}:{ov_sig}"
-            cached_src = rec_cache.get(sid)
-
-            if cached_src and cached_src.get("sig") == sig:
-                events = cached_src.get("events") or []
-            else:
-                payload_row = con.execute("SELECT payload FROM sources WHERE id=?", (sid,)).fetchone()
-                events = []
-                if payload_row and payload_row["payload"]:
-                    try:
-                        spans = (json.loads(payload_row["payload"])).get("spans") or []
-                    except Exception:
-                        spans = []
-                    for sp in spans:
-                        ra = sp.get("recorded_at")
-                        if not isinstance(ra, (int, float)):
-                            continue
-                        sp_id = sp.get("id")
-                        if sp_id in ov:
-                            lbl, is_own = ov[sp_id]
-                            if is_own:
-                                continue
-                        else:
-                            if sp.get("is_owner") is True:
-                                continue
-                            lbl = sp.get("speaker") or sp.get("speaker_name") or ""
-                        lbl = str(lbl or "").strip()
-                        if is_owner_or_generic(lbl):
-                            continue
-                        events.append([float(ra), lbl])
-                rec_cache[sid] = {"sig": sig, "events": events}
-                rec_cache_dirty = True
-
-            timed_7: list[tuple[float, str]] = []
-            timed_30: list[tuple[float, str]] = []
-            for ts, lbl in events:
-                if ts < cutoff_30 or is_owner_or_generic(lbl):
-                    continue
-                day_s = time.strftime("%Y-%m-%d", time.localtime(ts))
-                vs = out["voice_stats"].setdefault(lbl, {"spans_7d": 0, "spans_30d": 0, "_days": set(), "last_day": ""})
-                vs["spans_30d"] += 1
-                vs["_days"].add(day_s)
-                if day_s > vs["last_day"]:
-                    vs["last_day"] = day_s
-                timed_30.append((ts, lbl))
-                if ts >= cutoff_7:
-                    vs["spans_7d"] += 1
-                    timed_7.append((ts, lbl))
-
-            for timed, counter in ((timed_30, out["peer_co_30d"]), (timed_7, out["peer_co_7d"])):
-                if len(timed) < 2:
-                    continue
-                timed.sort(key=lambda x: x[0])
-                pairs: set[tuple[str, str]] = set()
-                last_at: dict[str, float] = {}
-                for ts, lbl in timed:
-                    for other_lbl, other_ts in last_at.items():
-                        if other_lbl != lbl and (ts - other_ts) <= 600.0:
-                            pairs.add(tuple(sorted((lbl, other_lbl))))
-                    last_at[lbl] = ts
-                for pair in pairs:
-                    counter[pair] += 2
-                    out["peer_co_kind"][pair].add("voice")
-
-        if rec_cache_dirty:
-            pruned = {k: v for k, v in rec_cache.items() if k in live_source_ids}
-            _atomic_write_json(rec_cache_path, {"version": 1, "sources": pruned})
-
-    # 2. Feishu DMs & focused groups (<=15 participants) via unified StreamStore
-    if streams_db.is_file():
-        from stream_store import StreamStore
-        from streams.connectors import iter_connector_stream_messages
-
-        threads: dict[str, dict[str, Any]] = {}
-        with StreamStore(data_dir / "context") as sstore:
+            audio_turns = iter_audio_stream_turns(
+                sstore, since=cutoff_30, until=now_ts + 60.0, limit=2000, order="desc",
+            )
             im_msgs = iter_connector_stream_messages(
                 sstore,
                 since=cutoff_30,
@@ -977,6 +870,61 @@ def _extract_behavioral_signals(
                 connectors=("feishu",),
                 limit=4000,
             )
+    else:
+        audio_turns = []
+        im_msgs = []
+
+    def is_owner_or_generic(name: str) -> bool:
+        c = str(name or "").strip()
+        if not c or c.lower() in out["owner_keys"] or c.startswith(("我（", "我(")):
+            return True
+        return bool(_GENERIC_SPEAKER_RE.match(c))
+
+    # 1. Audio stream turns (indexed in StreamStore; no legacy `sources` SQL or sidecar cache needed)
+    turns_by_source: dict[str, list[tuple[float, str]]] = defaultdict(list)
+    for t in audio_turns:
+        if t["is_owner"] is True:
+            continue
+        lbl = str(t["speaker"] or "").strip()
+        if is_owner_or_generic(lbl):
+            continue
+        turns_by_source[t["source_id"]].append((float(t["recorded_at"]), lbl))
+
+    for events in turns_by_source.values():
+        timed_7: list[tuple[float, str]] = []
+        timed_30: list[tuple[float, str]] = []
+        for ts, lbl in events:
+            if ts < cutoff_30:
+                continue
+            day_s = time.strftime("%Y-%m-%d", time.localtime(ts))
+            vs = out["voice_stats"].setdefault(lbl, {"spans_7d": 0, "spans_30d": 0, "_days": set(), "last_day": ""})
+            vs["spans_30d"] += 1
+            vs["_days"].add(day_s)
+            if day_s > vs["last_day"]:
+                vs["last_day"] = day_s
+            timed_30.append((ts, lbl))
+            if ts >= cutoff_7:
+                vs["spans_7d"] += 1
+                timed_7.append((ts, lbl))
+
+        for timed, counter in ((timed_30, out["peer_co_30d"]), (timed_7, out["peer_co_7d"])):
+            if len(timed) < 2:
+                continue
+            timed.sort(key=lambda x: x[0])
+            pairs: set[tuple[str, str]] = set()
+            last_at: dict[str, float] = {}
+            for ts, lbl in timed:
+                for other_lbl, other_ts in last_at.items():
+                    if other_lbl != lbl and (ts - other_ts) <= 600.0:
+                        pairs.add(tuple(sorted((lbl, other_lbl))))
+                last_at[lbl] = ts
+            for pair in pairs:
+                counter[pair] += 2
+                out["peer_co_kind"][pair].add("voice")
+
+    # 2. Feishu DMs & focused groups (<=15 participants) via unified StreamStore
+    if im_msgs:
+        threads: dict[str, dict[str, Any]] = {}
         for msg in im_msgs:
             tid = str(msg["thread_id"] or "")
             if not tid:
@@ -2017,9 +1965,10 @@ def refresh_memory_graph(
         md_wm, entries = _compute_vault_watermark(memory_home(base) / "memories")
         db_path = base / "context" / "context.sqlite"
         ctx_stat = _stat_sqlite_with_wal(db_path)
+        st_stat = _stat_sqlite_with_wal(base / "context" / "streams.sqlite")
         td_stat = _stat_sqlite_with_wal(base / "runtime" / "interest_reading.sqlite")
         cv_stat = _stat_sqlite_with_wal(base / "runtime" / "conversation.sqlite", bucket_seconds=300)
-        input_sig = f"v{GRAPH_SCHEMA_VERSION}:{today.isoformat()}:{md_wm}:{ctx_stat}:{td_stat}:{cv_stat}:{int(now_ts // 3600)}"
+        input_sig = f"v{GRAPH_SCHEMA_VERSION}:{today.isoformat()}:{md_wm}:{ctx_stat}:{st_stat}:{td_stat}:{cv_stat}:{int(now_ts // 3600)}"
 
         existing = _load_cached(base)
         if not force and existing is not None and (store is None or ctx_stat is not None) and existing.get("_input_sig") == input_sig:

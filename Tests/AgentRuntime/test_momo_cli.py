@@ -182,11 +182,10 @@ class MoMoCLITests(unittest.TestCase):
             self.assertNotIn(self.token, json.dumps(err))
 
     def test_search_memory_supports_connector_kind_and_connectors_activity(self) -> None:
-        from connectors import _upsert_connector_item, ensure_connector_tables
+        from connectors import _upsert_connector_item
 
         store = ContextStore(self.data / "context")
         try:
-            ensure_connector_tables(store.db)
             now = time.time()
             _upsert_connector_item(
                 store,

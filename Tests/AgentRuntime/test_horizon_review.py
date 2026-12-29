@@ -298,6 +298,8 @@ class MindStateAndHorizonReviewTests(unittest.IsolatedAsyncioTestCase):
                        VALUES(?, 'owner', 1, 1, 'rev1', 'h1', 0, ?, ?, ?)""",
                     ("src-1", "内部同步", json.dumps(payload, ensure_ascii=False), _ts("2026-12-06", 16)),
                 )
+            from streams.audio import publish_audio_source
+            publish_audio_source(store, store.stream_store(), "src-1")
 
         jdir = self.data / "memories" / "journal" / "2026-12"
         jdir.mkdir(parents=True, exist_ok=True)

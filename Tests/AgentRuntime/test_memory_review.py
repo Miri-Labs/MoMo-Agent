@@ -1339,8 +1339,6 @@ class MorningChatBriefingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(win_7d["items"]), 2)
 
         # 2. Seed confirmed voiceprints (unlinked) and connector messages (Feishu).
-        from connectors import ensure_connector_tables
-        ensure_connector_tables(store.db)
         with store.write():
             for vid, name, is_owner in (
                 ("vp-owner", "我", 1),
@@ -1368,20 +1366,6 @@ class MorningChatBriefingTests(unittest.IsolatedAsyncioTestCase):
             for idx, (sender, title, days_ago, body) in enumerate(conn_rows):
                 ts = now_ts - days_ago * 86400
                 meta_str = json.dumps({"sender_name": sender, "chat_name": title}, ensure_ascii=False)
-                store.db.execute(
-                    """INSERT INTO connector_items(id, connector, item_type, thread_id, title, sender, channel, content, occurred_at, updated_at, metadata)
-                       VALUES(?, 'feishu', 'message', ?, ?, ?, 'chat', ?, ?, ?, ?)""",
-                    (
-                        f"feishu:msg:{idx}",
-                        f"thread:{title}",
-                        title,
-                        sender,
-                        body,
-                        ts,
-                        ts,
-                        meta_str,
-                    ),
-                )
                 stream_conn_records.append(
                     {
                         "id": f"feishu:msg:{idx}",

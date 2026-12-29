@@ -1,7 +1,6 @@
 """One-shot idempotent backfill from legacy context.sqlite & conversation.sqlite into streams.sqlite."""
 from __future__ import annotations
 
-from contextlib import closing
 import json
 from pathlib import Path
 import sqlite3
@@ -117,7 +116,8 @@ def migrate_legacy_stores_to_streams(
                 if status.get("phone") != 1:
                     if _table_exists(cs.db, "phone_source_snapshots"):
                         p_rows = cs.db.execute(
-                            "SELECT payload FROM phone_source_snapshots ORDER BY device_id, kind"
+                            "SELECT device_id, kind, revision, payload, synced_at "
+                            "FROM phone_source_snapshots ORDER BY device_id, kind"
                         ).fetchall()
                         for r in p_rows:
                             try:
@@ -125,7 +125,14 @@ def migrate_legacy_stores_to_streams(
                             except Exception:
                                 continue
                             if isinstance(doc, dict):
-                                publish_phone_snapshot(ss, doc)
+                                doc.setdefault("device_id", str(r["device_id"]))
+                                doc.setdefault("kind", str(r["kind"]))
+                                doc.setdefault("revision", int(r["revision"] or 1))
+                                publish_phone_snapshot(
+                                    ss,
+                                    doc,
+                                    synced_at=float(r["synced_at"]) if r["synced_at"] is not None else None,
+                                )
                                 stats["phone_snapshots"] += 1
                     status["phone"] = 1
                     _save_status(ss, status)
@@ -134,7 +141,8 @@ def migrate_legacy_stores_to_streams(
                 if status.get("health") != 1:
                     if _table_exists(cs.db, "health_snapshots"):
                         h_rows = cs.db.execute(
-                            "SELECT payload FROM health_snapshots ORDER BY device_id"
+                            "SELECT device_id, revision, payload, synced_at "
+                            "FROM health_snapshots ORDER BY device_id"
                         ).fetchall()
                         for r in h_rows:
                             try:
@@ -142,7 +150,15 @@ def migrate_legacy_stores_to_streams(
                             except Exception:
                                 continue
                             if isinstance(doc, dict):
-                                publish_health_snapshot(ss, doc)
+                                doc.setdefault("device_id", str(r["device_id"]))
+                                doc.setdefault("revision", int(r["revision"] or 1))
+                                for k in ("observations", "sleep_sessions", "workouts", "activity_summaries"):
+                                    doc.setdefault(k, [])
+                                publish_health_snapshot(
+                                    ss,
+                                    doc,
+                                    synced_at=float(r["synced_at"]) if r["synced_at"] is not None else None,
+                                )
                                 stats["health_snapshots"] += 1
                     status["health"] = 1
                     _save_status(ss, status)

@@ -83,7 +83,13 @@ class StreamMigrationTests(unittest.TestCase):
                     ],
                 )
 
-                # Legacy phone_source_snapshots
+                # Legacy phone_source_snapshots (simulating pre-refactor disk DB)
+                cs.db.execute(
+                    """CREATE TABLE IF NOT EXISTS phone_source_snapshots (
+                        device_id TEXT NOT NULL, kind TEXT NOT NULL, revision INTEGER NOT NULL,
+                        payload TEXT NOT NULL, synced_at REAL NOT NULL, PRIMARY KEY(device_id, kind)
+                    )"""
+                )
                 visit_snap = {
                     "device_id": "iphone-1",
                     "kind": "visits",
@@ -120,7 +126,13 @@ class StreamMigrationTests(unittest.TestCase):
                     ],
                 )
 
-                # Legacy health_snapshots (HealthKit v2 schema with sleep_sessions)
+                # Legacy health_snapshots (simulating pre-refactor disk DB)
+                cs.db.execute(
+                    """CREATE TABLE IF NOT EXISTS health_snapshots (
+                        device_id TEXT PRIMARY KEY, revision INTEGER NOT NULL,
+                        payload TEXT NOT NULL, synced_at REAL NOT NULL
+                    )"""
+                )
                 health_snap = {
                     "device_id": "iphone-1",
                     "state": "enabled",
@@ -218,6 +230,71 @@ class StreamMigrationTests(unittest.TestCase):
         with closing(StreamStore(self.ctx_dir)) as ss:
             counts_after = ss.count_by_modality(egress_allowed=ALL_EGRESS_POLICIES)
             self.assertEqual(counts_before, counts_after)
+
+    def test_migrated_phone_and_health_preserve_conflict_and_idempotency_semantics(self) -> None:
+        from context_store import Conflict
+        from health_store import sync_health
+        from phone_sources import sync_phone_source
+
+        dev = str(uuid.uuid4())
+        cal_payload = {
+            "device_id": dev,
+            "kind": "calendar",
+            "revision": 3,
+            "state": "enabled",
+            "observed_at": 1700005000.0,
+            "window_start": 1700000000.0,
+            "window_end": 1700020000.0,
+            "timezone": "Asia/Shanghai",
+            "records": [{
+                "id": "cal-mig-1", "source_name": "Work", "title": "迁移前会议",
+                "start": 1700006000.0, "end": 1700009600.0, "all_day": False,
+            }],
+        }
+        health_v1_payload = {
+            "device_id": dev,
+            "revision": 4,
+            "state": "enabled",
+            "observed_at": 1700005500.0,
+            "window_start": 1699950000.0,
+            "window_end": 1700005500.0,
+            "timezone": "UTC",
+            "observations": [{
+                "metric": "heart_rate", "unit": "count/min", "value": 68,
+                "start": 1700005000.0, "end": 1700005060.0,
+                "source_name": "Watch", "source_bundle": "com.apple.health",
+            }],
+        }
+        with closing(ContextStore(self.ctx_dir)) as cs:
+            with cs.write():
+                cs.db.execute(
+                    "INSERT INTO phone_source_snapshots(device_id, kind, revision, payload, synced_at) VALUES(?,?,?,?,?)",
+                    (dev, "calendar", 3, json.dumps(cal_payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False), 1700005010.0),
+                )
+                cs.db.execute(
+                    "INSERT INTO health_snapshots(device_id, revision, payload, synced_at) VALUES(?,?,?,?)",
+                    (dev, 4, json.dumps(health_v1_payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False), 1700005510.0),
+                )
+
+        migrate_legacy_stores_to_streams(self.data, force=True)
+
+        with closing(ContextStore(self.ctx_dir)) as cs:
+            # Exact same-revision replay must succeed idempotently.
+            self.assertEqual(sync_phone_source(cs, cal_payload)["revision"], 3)
+            self.assertEqual(sync_health(cs, health_v1_payload)["revision"], 4)
+
+            # Same-revision mutated payload must raise Conflict (fail-closed, never silently accepted).
+            bad_cal = {**cal_payload, "records": [{**cal_payload["records"][0], "title": "篡改标题"}]}
+            with self.assertRaises(Conflict):
+                sync_phone_source(cs, bad_cal)
+            bad_health = {**health_v1_payload, "observations": [{**health_v1_payload["observations"][0], "value": 99}]}
+            with self.assertRaises(Conflict):
+                sync_health(cs, bad_health)
+
+            # Rev 4 with identical records must NOT spuriously advance ContextStore Dream revision.
+            rev_before = cs.revision
+            sync_phone_source(cs, {**cal_payload, "revision": 4, "observed_at": 1700005100.0})
+            self.assertEqual(cs.revision, rev_before)
 
 
 if __name__ == "__main__":

@@ -621,6 +621,314 @@ class StreamStoreCoreTests(unittest.TestCase):
         self.assertIsNotNone(digest)
         self.assertEqual([d["steps"] for d in digest["recent_daily_steps"]], [3000, 4000, 5000])
 
+    def test_audio_embedded_newline_relabel_and_order_desc_preserve_turn_meta(self) -> None:
+        from streams.audio import iter_audio_stream_turns
+
+        with closing(ContextStore(self.ctx_dir)) as cs:
+            lib, sess, dev = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
+            sp1, sp2 = str(uuid.uuid4()), str(uuid.uuid4())
+            t1 = "[说话人 1] 第一行内容\n第二行延续"
+            t2 = "[我] 明天上午确认一下排期方案和交付节点"
+            receipt = cs.sync_source({
+                "library_id": lib,
+                "session_id": sess,
+                "device_id": dev,
+                "generation": 2,
+                "version": 3,
+                "deleted": False,
+                "recorded_at": 1700000000.0,
+                "spans": [
+                    {"id": sp1, "text": t1, "speaker": "说话人 1", "is_owner": False, "recorded_at": 1700000000.0, "end_at": 1700000005.0},
+                    {"id": sp2, "text": t2, "speaker": "我", "is_owner": True, "recorded_at": 1700000010.0, "end_at": 1700000018.0},
+                ],
+                "text_sha256": _sha256(f"{t1}\n{t2}"),
+            })
+            src_id = receipt["source_id"]
+            ev = cs.stream_store().query_window(
+                0.0, 2000000000.0, modalities=["audio"], egress_allowed=ALL_EGRESS_POLICIES,
+            )["events"][0]
+            self.assertEqual(len(ev.text.splitlines()), len(ev.facets["turn_meta"]))
+
+            turns = iter_audio_stream_turns(cs.stream_store(), since=1699990000.0, until=1700010000.0)
+            self.assertEqual([t["span_id"] for t in turns], [sp1, sp2])
+            self.assertEqual(turns[0]["text"], "第一行内容 第二行延续")
+            self.assertEqual(turns[1]["version"], 3)
+            self.assertEqual(turns[1]["generation"], 2)
+
+            # Confirmed speaker override must strip stale `[说话人 1]` prefix cleanly (no double tag).
+            cs.db.execute(
+                "INSERT OR REPLACE INTO span_speaker_overrides(source_id, span_id, speaker, is_owner, reason, updated_at) VALUES(?,?,?,?,?,?)",
+                (src_id, sp1, "林青", 0, "confirmed", 1700000100.0),
+            )
+            cs.db.commit()
+            publish_audio_source(cs, cs.stream_store(), src_id)
+            turns_relabeled = iter_audio_stream_turns(cs.stream_store(), since=1699990000.0, until=1700010000.0)
+            self.assertEqual(turns_relabeled[0]["speaker"], "林青")
+            self.assertEqual(turns_relabeled[0]["is_owner"], False)
+            self.assertEqual(turns_relabeled[0]["text"], "第一行内容 第二行延续")
+            self.assertNotIn("说话人 1", turns_relabeled[0]["text"])
+
+            # `order="desc"` with a tight limit keeps the newest segments and returns them chronologically.
+            for idx in range(5):
+                ts = 1700100000.0 + idx * 7200.0
+                cs.stream_store().upsert_events([
+                    StreamEventWrite(
+                        id=f"audio:ord:{idx}",
+                        modality="audio",
+                        channel="watch_audio",
+                        start_at=ts,
+                        end_at=ts + 10.0,
+                        boundary_complete=True,
+                        title=f"seg-{idx}",
+                        text=f"[10:00 林青] 片段 {idx}",
+                        actors=({"name": "林青", "role": "contact"},),
+                        facets={"source_id": f"ord-{idx}", "turn_meta": [[ts, ts + 10.0, "c", "林青", f"sp-{idx}"]]},
+                        origin_ref=f"momoagent://source/ord-{idx}/sp-{idx}",
+                        trust_level="observed_ambient",
+                        egress_policy="cloud_ok",
+                        routing_flags=frozenset({"search", "pulse"}),
+                    )
+                ])
+            newest = iter_audio_stream_turns(
+                cs.stream_store(), since=1700090000.0, until=1700200000.0, limit=2, order="desc",
+            )
+            self.assertEqual([t["span_id"] for t in newest], ["sp-3", "sp-4"])
+
+    def test_phone_and_health_refresh_stability_aged_out_isolation_and_gt500_health(self) -> None:
+        from context_store import Conflict
+        from health_store import read_health, sync_health
+        from phone_sources import read_phone_sources, sync_phone_source
+
+        dev = str(uuid.uuid4())
+        with closing(ContextStore(self.ctx_dir)) as cs:
+            # 1. Phone foreground refresh rev 1 -> rev 2: unchanged event keeps same ingest_seq;
+            #    aged-out event remains in StreamStore history but is excluded from read_phone_sources.
+            sync_phone_source(cs, {
+                "device_id": dev,
+                "kind": "calendar",
+                "revision": 1,
+                "state": "enabled",
+                "observed_at": 1700100000.0,
+                "window_start": 1700000000.0,
+                "window_end": 1700200000.0,
+                "timezone": "UTC",
+                "records": [
+                    {"id": "c-old", "source_name": "Work", "title": "旧会议", "start": 1700010000.0, "end": 1700013600.0, "all_day": False},
+                    {"id": "c-cur", "source_name": "Work", "title": "当前会议", "start": 1700150000.0, "end": 1700153600.0, "all_day": False},
+                ],
+            })
+            cur_ev_1 = cs.stream_store().read_event(f"calendar:{dev}:c-cur", egress_allowed=ALL_EGRESS_POLICIES)
+            sync_phone_source(cs, {
+                "device_id": dev,
+                "kind": "calendar",
+                "revision": 2,
+                "state": "enabled",
+                "observed_at": 1700120000.0,
+                "window_start": 1700050000.0,
+                "window_end": 1700250000.0,
+                "timezone": "UTC",
+                "records": [
+                    {"id": "c-cur", "source_name": "Work", "title": "当前会议", "start": 1700150000.0, "end": 1700153600.0, "all_day": False},
+                ],
+            })
+            cur_ev_2 = cs.stream_store().read_event(f"calendar:{dev}:c-cur", egress_allowed=ALL_EGRESS_POLICIES)
+            self.assertEqual(cur_ev_1["ingest_seq"], cur_ev_2["ingest_seq"])
+            # Aged-out `c-old` is preserved in StreamStore history...
+            self.assertIsNotNone(cs.stream_store().read_event(f"calendar:{dev}:c-old", egress_allowed=ALL_EGRESS_POLICIES))
+            # ...yet read_phone_sources returns ONLY the current snapshot's records.
+            snap_recs = read_phone_sources(cs, "calendar")["items"][0]["records"]
+            self.assertEqual([r["id"] for r in snap_recs], ["c-cur"])
+
+            # Reminder optional fields (`end`, `all_day`, empty title vs omitted title) and same-second motion segments round-trip losslessly.
+            sync_phone_source(cs, {
+                "device_id": dev,
+                "kind": "reminders",
+                "revision": 1,
+                "state": "enabled",
+                "observed_at": 1700100000.0,
+                "window_start": 1700000000.0,
+                "window_end": 1700100000.0,
+                "timezone": "UTC",
+                "records": [
+                    {"id": "r-empty-title", "source_name": "Inbox", "title": "", "start": 1700090000.0, "end": 1700093600.0, "all_day": True},
+                    {"id": "r-no-title", "source_name": "Inbox"},
+                ],
+            })
+            rem_by_id = {r["id"]: r for r in read_phone_sources(cs, "reminders")["items"][0]["records"]}
+            self.assertEqual(rem_by_id["r-empty-title"]["title"], "")
+            self.assertEqual(rem_by_id["r-empty-title"]["end"], 1700093600.0)
+            self.assertTrue(rem_by_id["r-empty-title"]["all_day"])
+            self.assertNotIn("title", rem_by_id["r-no-title"])
+            self.assertNotIn("start", rem_by_id["r-no-title"])
+
+            sync_phone_source(cs, {
+                "device_id": dev,
+                "kind": "motion",
+                "revision": 1,
+                "state": "enabled",
+                "observed_at": 1700100000.0,
+                "window_start": 1700090000.0,
+                "window_end": 1700100000.0,
+                "timezone": "UTC",
+                "records": [
+                    {"id": "m1", "title": "walking", "source_name": "iPhone", "start": 1700099000.1, "end": 1700099000.2},
+                    {"id": "m2", "title": "stationary", "source_name": "iPhone", "start": 1700099000.3, "end": 1700099000.4},
+                    {"id": "m3", "title": "walking", "source_name": "iPhone", "start": 1700099000.5, "end": 1700099000.6},
+                ],
+            })
+            motion_ids = [r["id"] for r in read_phone_sources(cs, "motion")["items"][0]["records"]]
+            self.assertEqual(motion_ids, ["m1", "m2", "m3"])
+
+            # Concurrent conflicting revision=3 uploads: atomic check-then-act allows exactly one writer.
+            def _race(title: str) -> str:
+                with closing(ContextStore(self.ctx_dir)) as local_cs:
+                    try:
+                        sync_phone_source(local_cs, {
+                            "device_id": dev,
+                            "kind": "calendar",
+                            "revision": 3,
+                            "state": "enabled",
+                            "observed_at": 1700130000.0,
+                            "window_start": 1700050000.0,
+                            "window_end": 1700250000.0,
+                            "timezone": "UTC",
+                            "records": [
+                                {"id": "c-race", "source_name": "Work", "title": title, "start": 1700160000.0, "end": 1700163600.0, "all_day": False},
+                            ],
+                        })
+                        return "ok"
+                    except Conflict:
+                        return "conflict"
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                outcomes = sorted(fut.result() for fut in [pool.submit(_race, "A"), pool.submit(_race, "B")])
+            self.assertEqual(outcomes, ["conflict", "ok"])
+
+            # 2. >520 historical health events must NOT truncate read_health's current snapshot,
+            #    and unchanged health refresh must NOT bump ingest_seq on unchanged sleep/workout events.
+            hist_events = [
+                StreamEventWrite(
+                    id=f"health:{dev}:sleep:old-{i}",
+                    modality="health",
+                    channel="ios_healthkit",
+                    device_id=dev,
+                    start_at=1600000000.0 + i * 86400.0,
+                    end_at=1600028800.0 + i * 86400.0,
+                    boundary_complete=True,
+                    title="历史睡眠",
+                    text="历史睡眠",
+                    facets={"subkind": "sleep", "sleep_id": f"old-{i}", "asleep_seconds": 28800.0},
+                    origin_ref=f"momoagent://health/{dev}/sleep/old-{i}",
+                    trust_level="observed_ambient",
+                    egress_policy="cloud_ok",
+                    routing_flags=frozenset({"situational", "dream"}),
+                )
+                for i in range(520)
+            ]
+            cs.stream_store().upsert_events(hist_events)
+            health_v1 = {
+                "device_id": dev,
+                "revision": 1,
+                "state": "enabled",
+                "observed_at": 1700200000.0,
+                "window_start": 1700100000.0,
+                "window_end": 1700200000.0,
+                "timezone": "UTC",
+                "observations": [],
+                "sleep_sessions": [{
+                    "id": "cur-slp", "start": 1700150000.0, "end": 1700178800.0,
+                    "asleep_seconds": 28800.0, "in_bed_seconds": 30000.0,
+                    "deep_seconds": 7200.0, "core_seconds": 14400.0, "rem_seconds": 7200.0, "awake_seconds": 1200.0,
+                    "source_name": "Watch", "source_bundle": "com.apple.health",
+                }],
+                "workouts": [{
+                    "id": "cur-wk", "activity_type": "running", "start": 1700180000.0, "end": 1700181800.0,
+                    "duration_seconds": 1800.0, "active_energy_kcal": 250.0, "distance_meters": 4000.0,
+                    "source_name": "Watch", "source_bundle": "com.apple.health",
+                }],
+                "activity_summaries": [{
+                    "date": "2023-11-16", "active_energy_kcal": 500.0, "active_energy_goal_kcal": 600.0,
+                    "exercise_minutes": 35.0, "exercise_goal_minutes": 30.0, "stand_hours": 11.0, "stand_goal_hours": 12.0,
+                }],
+            }
+            sync_health(cs, health_v1)
+            snap = read_health(cs, now=1700200010.0)["items"][0]
+            self.assertEqual([s["id"] for s in snap["sleep_sessions"]], ["cur-slp"])
+            self.assertEqual([w["id"] for w in snap["workouts"]], ["cur-wk"])
+            self.assertEqual([a["date"] for a in snap["activity_summaries"]], ["2023-11-16"])
+
+            slp_ev_1 = cs.stream_store().read_event(f"health:{dev}:sleep:cur-slp", egress_allowed=ALL_EGRESS_POLICIES)
+            sync_health(cs, {**health_v1, "revision": 2, "observed_at": 1700200100.0, "window_end": 1700200100.0})
+            slp_ev_2 = cs.stream_store().read_event(f"health:{dev}:sleep:cur-slp", egress_allowed=ALL_EGRESS_POLICIES)
+            self.assertEqual(slp_ev_1["ingest_seq"], slp_ev_2["ingest_seq"])
+
+    def test_connector_bucket_shift_exact_lookup_and_archive_only_cloud_eviction(self) -> None:
+        import connectors
+        from streams.connectors import iter_connector_records, read_connector_record, upsert_connector_item
+
+        with closing(ContextStore(self.ctx_dir)) as cs:
+            ss = cs.stream_store()
+            # 1. Exact ID matching (`m1` vs `m10`) + bucket shift removes stale entry from prior bucket.
+            self.assertTrue(upsert_connector_item(ss, {
+                "id": "feishu:msg:m10", "connector": "feishu", "item_type": "feishu_message",
+                "thread_id": "oc_shift", "title": "群聊", "sender": "林青", "channel": "核心群",
+                "content": "[核心群] [林青] 消息十", "occurred_at": 1790.0, "metadata": {},
+            }))
+            self.assertTrue(upsert_connector_item(ss, {
+                "id": "feishu:msg:m1", "connector": "feishu", "item_type": "feishu_message",
+                "thread_id": "oc_shift", "title": "群聊", "sender": "林青", "channel": "核心群",
+                "content": "[核心群] [林青] 消息一", "occurred_at": 1795.0, "metadata": {},
+            }))
+            got_m1 = read_connector_record(ss, "feishu:msg:m1")
+            self.assertIsNotNone(got_m1)
+            self.assertEqual(got_m1["id"], "feishu:msg:m1")
+            self.assertIn("消息一", got_m1["content"])
+
+            # Shift `m1` across 900s bucket boundary (1795 -> 1810): must relocate cleanly without duplication.
+            self.assertTrue(upsert_connector_item(ss, {
+                "id": "feishu:msg:m1", "connector": "feishu", "item_type": "feishu_message",
+                "thread_id": "oc_shift", "title": "群聊", "sender": "林青", "channel": "核心群",
+                "content": "[核心群] [林青] 消息一（时间更新）", "occurred_at": 1810.0, "metadata": {},
+            }))
+            all_im = iter_connector_records(ss, connector="feishu")
+            self.assertEqual(sorted(r["id"] for r in all_im), ["feishu:msg:m1", "feishu:msg:m10"])
+
+            # Dropping a never-stored IM item must be a no-op returning False.
+            self.assertFalse(upsert_connector_item(ss, {
+                "id": "feishu:msg:never", "connector": "feishu", "item_type": "feishu_message",
+                "thread_id": "oc_shift", "title": "群聊", "sender": "Bot", "channel": "核心群",
+                "content": "ignored", "occurred_at": 1820.0, "metadata": {"policy_action": "drop"},
+            }))
+
+            # 2. Email flipping `allow -> archive_only` must be evicted from cloud FTS5 search immediately,
+            #    while staying readable via local connector APIs, and restored when the rule is deleted.
+            now_ts = 1700300000.0
+            connectors._upsert_connector_item(
+                cs, item_id="email:bill-evict", connector="email", item_type="email",
+                thread_id="t-bill", title="季度服务器账单", sender="billing@cloud.example",
+                channel="me@example.com/INBOX", content="本期服务器账单核对详情",
+                occurred_at=now_ts - 60.0, metadata={"account": "me@example.com", "policy_action": "allow"},
+            )
+            hits_live = search_streams(self.data, query="服务器账单", modalities=["email"])
+            self.assertEqual(len(hits_live["matches"]), 1)
+
+            connectors.upsert_connector_policy_rule(
+                self.data, cs,
+                {"id": "archive-cloud-bill", "connector": "email", "action": "archive_only", "match": {"sender_contains": ["billing@cloud.example"]}},
+            )
+            # Cloud search and query must NOT leak the archived email.
+            self.assertEqual(search_streams(self.data, query="服务器账单", modalities=["email"])["matches"], [])
+            self.assertEqual(query_streams(self.data, start=0.0, end=now_ts + 60.0, modalities=["email"])["items"], [])
+            self.assertEqual(connectors.recent_connector_digest(cs, hours=24.0, now=now_ts), [])
+            # Local connector APIs still see it.
+            self.assertIsNotNone(connectors.read_connector_item(cs, "email:bill-evict"))
+            self.assertEqual(connectors.connectors_status(self.data, cs)["connectors"]["email"]["item_count"], 1)
+
+            # Deleting the rule restores cloud search visibility.
+            connectors.delete_connector_policy_rule(self.data, cs, "archive-cloud-bill")
+            hits_restored = search_streams(self.data, query="服务器账单", modalities=["email"])
+            self.assertEqual(len(hits_restored["matches"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3119,6 +3119,14 @@ class VoiceprintStore:
         v6 = _run(stream_tools_py=stream_tools_py.replace("egress_allowed: Sequence[EgressPolicy] = CLOUD_EGRESS_ALLOWED", "egress_allowed: Sequence[EgressPolicy] = ALL_EGRESS_POLICIES", 1))
         self.assertTrue(any("CLOUD_EGRESS_ALLOWED" in v for v in v6), v6)
 
+        # Mutation 7: writing back to retired `connector_items` in connectors.py or reading raw `sources` in life_pulse.py must fail.
+        bad_silo = dict(stream_py_sources)
+        bad_silo["Apps/MacApp/Context/connectors.py"] = 'def f(db):\n    db.execute("INSERT INTO connector_items VALUES(1)")\n'
+        bad_silo["Apps/MacApp/Context/life_pulse.py"] = 'def f(db):\n    return db.execute("SELECT id FROM sources").fetchall()\n'
+        v7 = _run(python_sources=bad_silo)
+        self.assertTrue(any("connector_items" in v and "connectors.py" in v for v in v7), v7)
+        self.assertTrue(any("sources" in v and "life_pulse.py" in v for v in v7), v7)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -335,6 +335,9 @@ class StreamStore:
 
     @contextmanager
     def write(self):
+        if self.db.in_transaction:
+            yield
+            return
         self.db.execute("BEGIN IMMEDIATE")
         try:
             yield
@@ -688,6 +691,31 @@ class StreamStore:
             "truncated": offset > 0 or end_pos < total,
         })
         return result
+
+    def get_events_by_ids(
+        self,
+        event_ids: Sequence[str],
+        *,
+        egress_allowed: Sequence[EgressPolicy],
+    ) -> list[StreamEvent]:
+        egress = _validate_egress_allowed(egress_allowed)
+        ordered_ids = list(dict.fromkeys(str(eid) for eid in event_ids if eid))
+        if not ordered_ids:
+            return []
+        by_id: dict[str, StreamEvent] = {}
+        egress_ph = ",".join("?" for _ in egress)
+        for i in range(0, len(ordered_ids), 400):
+            chunk = ordered_ids[i : i + 400]
+            id_ph = ",".join("?" for _ in chunk)
+            rows = self.db.execute(
+                f"SELECT * FROM stream_events WHERE deleted=0 AND excluded=0 "
+                f"AND egress_policy IN ({egress_ph}) AND id IN ({id_ph})",
+                [*egress, *chunk],
+            ).fetchall()
+            for r in rows:
+                ev = _row_to_event(r)
+                by_id[ev.id] = ev
+        return [by_id[eid] for eid in ordered_ids if eid in by_id]
 
     def count_by_modality(self, *, egress_allowed: Sequence[EgressPolicy]) -> dict[str, int]:
         egress = _validate_egress_allowed(egress_allowed)

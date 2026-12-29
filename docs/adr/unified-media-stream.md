@@ -18,7 +18,7 @@ MoMo Agent 的产品定位是 Personal Agent，目标是将现实声音、屏幕
 ## 决策
 
 1. **三层分离与独立 `streams.sqlite` 真源**
-   - 采集与原始物理资产层（`Apps/MacApp/Context/streams/`）按媒介物理规律保持隔离：音频保留 `context.sqlite` 中的 `audio_chunks`、`voice_*` 与客户端同步 `sources`/`source_spans`；屏幕保留 `<data_dir>/screen_frames/` 滚动关键帧目录；瞬态设备状态（电量、磁盘、`HIDIdleTime`）仅保留最新快照，不进入历史事件流。
+   - 采集与原始物理资产层（`Apps/MacApp/Context/streams/`）按媒介物理规律保持隔离：音频保留 `context.sqlite` 中的 `audio_chunks`、`voice_*` 与客户端增量同步 `sources`（仅限同步协议、声纹标注与播放器逐句定位）；屏幕保留 `<data_dir>/screen_frames/` 滚动关键帧目录；手机源、健康数据与外部连接器全部直接写入 `streams.sqlite`，不再建立或双写 `phone_source_snapshots`、`health_snapshots`、`connector_items` 三张旧竖井表；瞬态设备状态（电量、磁盘、`HIDIdleTime`）仅保留最新快照，不进入历史事件流。
    - 规范化媒介流真源落盘于独立的 `context/streams.sqlite`（WAL 模式），仅保留 3 张核心表（`stream_meta`、`stream_events`、`stream_cursors`），彻底隔离高频屏幕写入与音频同步写锁。
    - 每次写入、内容更新、元数据更新或墓碑排除均在同事务内递增单调 `ingest_seq` 并标记 `change_kind`（`created` / `content_updated` / `metadata_updated` / `tombstoned`），匿名说话人聚类编号从 `content_hash` 剥离以避免无意义抖动。
 
@@ -37,5 +37,5 @@ MoMo Agent 的产品定位是 Personal Agent，目标是将现实声音、屏幕
    - `streams/screen.py` 将同工作上下文的连续去重 OCR 聚合成 1–10 分钟工作段（`routing_flags` 禁止含 `realtime`），默认保留 24 小时 / 200 MB 低分辨率压缩关键帧（支持一键切为 OCR 后即焚），仅在用户显式追问视觉细节时随 `read_stream_event(include_keyframes=True)` 按需返回。
 
 5. **兼容边界与静态守卫**
-   - iPhone / Watch / Android 调用的 `/v1/*` 写入口保持线协议兼容，服务端入口转发至 `streams/*` 写入 `streams.sqlite`；启动时执行一次性幂等历史迁移并将主动游标对齐至安全水位，避免历史刷屏。
-   - 在 `Tests/Support/check-architecture-invariants.py` 中新增静态守卫，锁定下游禁止直读已退役物理表、强制显式 `egress_allowed`、屏幕流禁入 `realtime` 且与 `DesktopLease` 隔离。
+   - iPhone / Watch / Android 调用的 `/v1/*` 写入口保持线协议兼容，服务端入口直接写入 `streams.sqlite`；启动时对旧盘可能残留的历史表执行一次性幂等迁移并将主动游标对齐至安全水位，避免历史刷屏。
+   - 在 `Tests/Support/check-architecture-invariants.py` 中新增静态守卫，锁定除一次性升级迁移 `stream_migration.py` 外全仓禁止读写 `phone_source_snapshots`、`health_snapshots`、`connector_items`，锁定语义消费方禁止直读原始 `sources` 表，强制显式 `egress_allowed`，屏幕流禁入 `realtime` 且与 `DesktopLease` 隔离。
