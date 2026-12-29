@@ -5991,6 +5991,76 @@ class ActionDisclosurePromptContractTests(unittest.TestCase):
         self.assertIn("行动知会硬规则（通用，不限工具类型）", replies_ov)
         self.assertIn("绝对静默结案，不调用 `orchestrator_reply`", replies_ov)
 
+    def test_prompt_config_enforces_two_channel_concise_chat_and_md_attachment_contract(self) -> None:
+        from backends.agy.segmented_reply import (
+            SEGMENTED_REPLY_PROMPT_HINT,
+            SegmentedReplyConfig,
+            split_into_bubbles,
+        )
+        from conversation_store import collect_deliverable_attachments, strip_delivery_directives
+        from superagent_runtime import MOMO_PROMPT_CONFIG
+
+        comm = MOMO_PROMPT_CONFIG["communication"]
+        delivery = MOMO_PROMPT_CONFIG["delivery"]
+        worker_ov = MOMO_PROMPT_CONFIG["overrides"]["runtime/worker"]["text"]
+        work_ov = MOMO_PROMPT_CONFIG["overrides"]["runtime/work"]["text"]
+
+        # Contradictory clauses that caused wall-of-text replies are removed.
+        self.assertNotIn("拒绝无意义 Markdown 附件", delivery)
+        self.assertNotIn("长方案/正式报告/代码说明除外", comm)
+        self.assertNotIn("长方案、正式报告或代码说明仍保持工整清晰", SEGMENTED_REPLY_PROMPT_HINT)
+        self.assertNotIn("纯待办/日程变更绝不附多余 `.md`", work_ov)
+
+        # Unified two-channel split holds across comm, delivery, DSH worker result_text, and segmented hint.
+        self.assertIn("聊天与附件的分流契约", comm)
+        self.assertIn("≥3 项批量操作明细", comm)
+        self.assertIn("<examples>", delivery)
+        self.assertIn("默认 `.md` 附件", worker_ov)
+        self.assertIn("遵循聊天与附件分流", worker_ov)
+        self.assertIn("不要在摘要正文与 `附件：` 行之间放 `<message_break/>`", SEGMENTED_REPLY_PROMPT_HINT)
+
+        # Real behavioral boundary: canonical summary + same-bubble `.md` attachment (+ optional choices card)
+        # parses cleanly through split_into_bubbles, collect_deliverable_attachments, and strip_delivery_directives.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "workspace"
+            ticket = root / "ticket"
+            ticket.mkdir(parents=True)
+            (ticket / "磁盘深度清理核验清单.md").write_text("# 核验清单\n\n- 项目 1\n- 项目 2\n- 项目 3\n", encoding="utf-8")
+
+            summary_plus_att = (
+                "四项深度清理都办妥啦，可用空间从 91 GiB 升到 287 GiB，逐项清单整理在下面文档里了。\n\n"
+                "附件：[查看四项磁盘清理核验清单](<磁盘深度清理核验清单.md>)"
+            )
+            cfg = SegmentedReplyConfig(enabled=True)
+            bubbles = split_into_bubbles(summary_plus_att, cfg)
+            self.assertEqual(len(bubbles), 1)
+            errors: list[str] = []
+            atts = collect_deliverable_attachments(
+                bubbles[0], allowed_roots=[root], extra_dirs=[ticket], delivery_errors=errors
+            )
+            self.assertEqual(errors, [])
+            self.assertEqual([a["name"] for a in (atts or [])], ["磁盘深度清理核验清单.md"])
+            clean_text = strip_delivery_directives(bubbles[0])
+            self.assertTrue(clean_text.startswith("四项深度清理都办妥啦"))
+            self.assertNotIn("附件：", clean_text)
+
+            with_choices = (
+                summary_plus_att
+                + '<message_break/>```momo-choices\n{"kind":"decision","title":"处理 PR #1486？","reply":"处理"}\n```'
+            )
+            choice_bubbles = split_into_bubbles(with_choices, cfg)
+            self.assertEqual(len(choice_bubbles), 2)
+            atts_b0 = collect_deliverable_attachments(
+                choice_bubbles[0], allowed_roots=[root], extra_dirs=[ticket], allow_legacy_scan=False
+            )
+            atts_b1 = collect_deliverable_attachments(
+                choice_bubbles[1], allowed_roots=[root], extra_dirs=[ticket], allow_legacy_scan=False
+            )
+            self.assertEqual([a["name"] for a in (atts_b0 or [])], ["磁盘深度清理核验清单.md"])
+            self.assertIsNone(atts_b1)
+            self.assertTrue(strip_delivery_directives(choice_bubbles[0]).endswith("整理在下面文档里了。"))
+            self.assertTrue(choice_bubbles[1].startswith("```momo-choices"))
+
 
 class BenchmarkContributeSkillContractTests(unittest.TestCase):
     def test_prompt_config_registers_benchmark_contribute_skill_with_privacy_gate_and_confirmation(self) -> None:

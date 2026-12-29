@@ -256,6 +256,7 @@ class StreamStore:
             self.db.row_factory = sqlite3.Row
             self.db.execute("PRAGMA foreign_keys=ON")
             self.db.execute("PRAGMA busy_timeout=10000")
+            self.db.execute("PRAGMA synchronous=NORMAL")
             with _SCHEMA_LOCK:
                 needs_init = existing_id is None or existing_id not in _SCHEMA_READY_KEYS
             if needs_init:
@@ -266,7 +267,6 @@ class StreamStore:
 
     def _init_schema(self) -> None:
         self.db.execute("PRAGMA journal_mode=WAL")
-        self.db.execute("PRAGMA synchronous=NORMAL")
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS stream_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             INSERT OR IGNORE INTO stream_meta VALUES ('schema_version', '1');

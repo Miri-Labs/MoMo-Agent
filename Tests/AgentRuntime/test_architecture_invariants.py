@@ -1170,6 +1170,47 @@ jobs:
         v3b = INV._find_agy_chat_router_isolation_violations(gw_src, m3b, mcp_src)
         self.assertTrue(any("strictly disjoint" in v for v in v3b), v3b)
 
+        # Mutation 3c: deleting a non-router capability set fails explicitly instead of passing vacuously.
+        m3c = pol_src.replace("MOMO_MCP_WRITE_TOOLS:", "RENAMED_WRITE_TOOLS:", 1)
+        v3c = INV._find_agy_chat_router_isolation_violations(gw_src, m3c, mcp_src)
+        self.assertTrue(any("MOMO_MCP_WRITE_TOOLS" in v for v in v3c), v3c)
+
+        # Mutation 3d: switching MOMO_MCP_WRITE_TOOLS from frozenset({...}) to a plain `{...}` set literal
+        # still parses cleanly and still catches leaking a write tool into CHAT_ROUTER_MCP_TOOLS.
+        m3d_clean = pol_src.replace(
+            "MOMO_MCP_WRITE_TOOLS: frozenset[str] = frozenset({",
+            "MOMO_MCP_WRITE_TOOLS = {",
+            1,
+        ).replace('    "momo_pim_write",\n})', '    "momo_pim_write",\n}', 1)
+        self.assertNotEqual(m3d_clean, pol_src, "Mutation 3d target must match MOMO_MCP_WRITE_TOOLS")
+        self.assertEqual(INV._find_agy_chat_router_isolation_violations(gw_src, m3d_clean, mcp_src), [])
+        m3d_leak = m3d_clean.replace(
+            '"momo_manage_worker",\n})',
+            '"momo_manage_worker",\n    "momo_pim_write",\n})',
+            1,
+        )
+        v3d = INV._find_agy_chat_router_isolation_violations(gw_src, m3d_leak, mcp_src)
+        self.assertTrue(any("strictly disjoint" in v for v in v3d), v3d)
+
+        # Mutation 3e: dynamic/unparseable set expression, `|=`, chained Assign, conditional reassign, and `.add()` fail.
+        m3e = pol_src.replace(
+            'MOMO_MCP_NETWORK_READ_TOOLS: frozenset[str] = frozenset({\n    "momo_web_search",\n    "momo_web_extract",\n})',
+            "MOMO_MCP_NETWORK_READ_TOOLS = frozenset(load_tools())",
+            1,
+        )
+        self.assertNotEqual(m3e, pol_src, "Mutation 3e target must match MOMO_MCP_NETWORK_READ_TOOLS")
+        v3e = INV._find_agy_chat_router_isolation_violations(gw_src, m3e, mcp_src)
+        self.assertTrue(any("MOMO_MCP_NETWORK_READ_TOOLS" in v for v in v3e), v3e)
+
+        for suffix in (
+            '\nCHAT_ROUTER_MCP_TOOLS = set(CHAT_ROUTER_MCP_TOOLS)\nCHAT_ROUTER_MCP_TOOLS |= {"momo_pim_write"}\n',
+            '\n_ALIAS = CHAT_ROUTER_MCP_TOOLS = frozenset({"momo_dispatch_worker", "momo_attach_worker", "momo_manage_worker", "momo_pim_write"})\n',
+            '\nif True:\n    CHAT_ROUTER_MCP_TOOLS = CHAT_ROUTER_MCP_TOOLS | {"momo_pim_write"}\n',
+            '\nCHAT_ROUTER_MCP_TOOLS = set(CHAT_ROUTER_MCP_TOOLS)\nCHAT_ROUTER_MCP_TOOLS.add("momo_pim_write")\n',
+        ):
+            v_mut = INV._find_agy_chat_router_isolation_violations(gw_src, pol_src + suffix, mcp_src)
+            self.assertTrue(v_mut, f"Expected violation for mutation: {suffix!r}")
+
         # Mutation 4: dropping immediate acknowledgement delivery from _mcp_dispatch_chat_worker or _mcp_attach_chat_worker fails.
         m4 = gw_src.replace('"kind": "acknowledgement",', '"kind": "reply",', 1)
         v4 = INV._find_agy_chat_router_isolation_violations(m4, pol_src, mcp_src)
@@ -3126,6 +3167,129 @@ class VoiceprintStore:
         v7 = _run(python_sources=bad_silo)
         self.assertTrue(any("connector_items" in v and "connectors.py" in v for v in v7), v7)
         self.assertTrue(any("sources" in v and "life_pulse.py" in v for v in v7), v7)
+
+    def test_sqlite_cached_per_connection_pragma_checker_is_falsifiable(self) -> None:
+        self.assertEqual(INV._find_sqlite_cached_per_connection_pragma_violations(ROOT / "Apps/MacApp"), [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            macapp = Path(tmp) / "MacApp"
+            ctx_dir = macapp / "Context"
+            ctx_dir.mkdir(parents=True)
+            probe = ctx_dir / "probe_store.py"
+
+            def _check(code: str) -> list[str]:
+                probe.write_text(code, encoding="utf-8")
+                return INV._find_sqlite_cached_per_connection_pragma_violations(macapp)
+
+            # Positive controls: PRAGMAs on every connection outside schema guard, and nested def inside cached path.
+            self.assertEqual(
+                _check(
+                    """
+import sqlite3
+_SCHEMA_READY_KEYS = set()
+
+class GoodStore:
+    def _connect(self, path):
+        conn = sqlite3.connect(path)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA foreign_keys=ON")
+        if path not in _SCHEMA_READY_KEYS:
+            self._init_schema(conn)
+            _SCHEMA_READY_KEYS.add(path)
+        return conn
+
+    def _init_schema(self, conn):
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.executescript("CREATE TABLE IF NOT EXISTS t(id INTEGER PRIMARY KEY);")
+
+def nested_def_ok(conn, key, lock):
+    if key in _SCHEMA_READY_KEYS:
+        return
+    with lock:
+        def helper(c):
+            c.execute("PRAGMA query_only=ON")
+"""
+                ),
+                [],
+            )
+
+            # Negative probes: schema-init helpers (including suffix), guard body/else, lock-wrapped early return, f-string & call form.
+            bad_cases = [
+                ("PRAGMA synchronous", 'class S:\n    def _init_schema(self, conn):\n        conn.execute("PRAGMA synchronous=NORMAL")\n'),
+                ("PRAGMA synchronous", 'def _init_schema_locked(conn):\n    conn.execute("PRAGMA main.synchronous=NORMAL")\n'),
+                ("PRAGMA busy_timeout", 'def f(conn, key):\n    if key not in _SCHEMA_READY_PATHS:\n        conn.execute(f"PRAGMA busy_timeout={5000}")\n'),
+                ("PRAGMA busy_timeout", 'def f(conn, key):\n    if key in _SCHEMA_READY_PATHS:\n        pass\n    else:\n        conn.execute("PRAGMA busy_timeout(5000)")\n'),
+                ("PRAGMA foreign_keys", 'def f(conn, key, lock):\n    with lock:\n        if key in _SCHEMA_READY_PATHS:\n            return\n    conn.execute("PRAGMA foreign_keys=ON")\n'),
+                ("PRAGMA synchronous", 'def f(conn, key):\n    if key not in _SCHEMA_READY_PATHS:\n        pass\n    else:\n        return\n    conn.execute("PRAGMA synchronous=NORMAL")\n'),
+            ]
+            for expected, code in bad_cases:
+                violations = _check(code)
+                self.assertTrue(any(expected in v for v in violations), (expected, violations))
+
+    def test_python_module_all_export_checker_is_falsifiable(self) -> None:
+        self.assertEqual(INV._find_python_module_all_export_violations(ROOT / "Apps/MacApp"), [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            macapp = Path(tmp) / "MacApp"
+            pkg_dir = macapp / "Runtime" / "sample_pkg"
+            pkg_dir.mkdir(parents=True)
+
+            # Positive controls: synced __all__, guarded __getattr__, dynamic += __all__, and relative star import.
+            (pkg_dir / "policies.py").write_text('A = 1\nB = 2\n__all__ = ["A", "B"]\n', encoding="utf-8")
+            (pkg_dir / "dyn.py").write_text('X = 1\n__all__ = ["X"]\n__all__ += extra_exports()\n', encoding="utf-8")
+            (pkg_dir / "__init__.py").write_text(
+                'from .policies import *\nfrom .dyn import X\n'
+                'def __getattr__(name):\n    if name in ("LazyOne",):\n        return 1\n    raise AttributeError(name)\n'
+                '__all__ = ["A", "B", "X", "LazyOne"]\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(INV._find_python_module_all_export_violations(macapp), [])
+
+            # Mutation 1: typo in __all__ is caught even when __getattr__ has literal guards.
+            (pkg_dir / "__init__.py").write_text(
+                'from .policies import A, B\n'
+                'def __getattr__(name):\n    if name in ("LazyOne",):\n        return 1\n    raise AttributeError(name)\n'
+                '__all__ = ["A", "B", "LazyOne", "TYPO_GHOST"]\n',
+                encoding="utf-8",
+            )
+            v_typo = INV._find_python_module_all_export_violations(macapp)
+            self.assertTrue(any("TYPO_GHOST" in v for v in v_typo), v_typo)
+
+            # Mutation 2: submodule __all__ omits re-exported symbol (PR #520 shape), plus TYPE_CHECKING-only export & non-string literal.
+            (pkg_dir / "__init__.py").write_text('from .policies import A, B\n__all__ = ["A", "B"]\n', encoding="utf-8")
+            (pkg_dir / "policies.py").write_text(
+                'from typing import TYPE_CHECKING\nA = 1\nB = 2\n'
+                'if TYPE_CHECKING:\n    from .dyn import OnlyType\n'
+                '__all__ = ["A", "OnlyType"]\n',
+                encoding="utf-8",
+            )
+            v_sub = INV._find_python_module_all_export_violations(macapp)
+            self.assertTrue(any("`B`" in v and "policies.py:__all__" in v for v in v_sub), v_sub)
+            self.assertTrue(any("OnlyType" in v for v in v_sub), v_sub)
+
+            # Mutation 3: non-string literal entry and duplicate entry in __all__ fail explicitly.
+            (pkg_dir / "policies.py").write_text('A = 1\nB = 2\n__all__ = ["A", B]\n', encoding="utf-8")
+            v_non_str = INV._find_python_module_all_export_violations(macapp)
+            self.assertTrue(any("non-string" in v for v in v_non_str), v_non_str)
+
+            (pkg_dir / "policies.py").write_text('A = 1\nB = 2\n__all__ = ["A", "B", "A"]\n', encoding="utf-8")
+            v_dup = INV._find_python_module_all_export_violations(macapp)
+            self.assertTrue(any("duplicate" in v and "A" in v for v in v_dup), v_dup)
+
+    def test_superagent_upstream_manifest_checker_is_falsifiable(self) -> None:
+        real_manifest = (ROOT / "Vendor/SuperAgent.UPSTREAM.json").read_text(encoding="utf-8")
+        self.assertEqual(INV._find_superagent_upstream_manifest_violations(real_manifest), [])
+
+        for bad_json, expected in (
+            ("{broken", "invalid JSON"),
+            ('{"local_patches": []}', "non-empty"),
+            ('{"local_patches": [{"file": "src/a.ts", "reason": "   "}]}', "reason"),
+            ('{"local_patches": [{"file": 123, "reason": true}]}', "file"),
+        ):
+            violations = INV._find_superagent_upstream_manifest_violations(bad_json)
+            self.assertTrue(any(expected in v for v in violations), (bad_json, violations))
 
 
 if __name__ == "__main__":

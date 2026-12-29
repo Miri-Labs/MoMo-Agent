@@ -1112,6 +1112,7 @@ class TestAgyGatewaySegmentedIntegration(unittest.IsolatedAsyncioTestCase):
             is_explicit_chat=True,
         )
         self.assertNotIn(SEGMENTED_REPLY_PROMPT_HINT, captured_prompts[-1])
+        self.assertNotIn("<message_break/>", captured_prompts[-1])
         self.assertNotIn("<message_break/>", res_off.summary)
         self.assertIn("<message_break/>", res_off.reply_text)
 
