@@ -41,6 +41,9 @@ final class PhoneReceiveCoordinator {
     private var backgroundSyncRelease: (@Sendable () -> Void)?
     private var backgroundSyncHoldTask: Task<Void, Never>?
     private var backgroundSyncHoldID: UUID?
+    private var statusPublishTask: Task<Void, Never>?
+    private var statusPublishRequested = false
+    private var statusPublishRefreshRequested = false
     private let logger = Logger(subsystem: "com.momoagent.ios", category: "WatchStatus")
     var beginBackgroundSyncGrant: (() -> (@Sendable () -> Void)?)?
     var onChanged: @MainActor () async -> Void = {}
@@ -63,6 +66,7 @@ final class PhoneReceiveCoordinator {
         recoveryTask?.cancel()
         coalescedChangedTask?.cancel()
         backgroundSyncHoldTask?.cancel()
+        statusPublishTask?.cancel()
         backgroundSyncRelease?()
     }
 
@@ -72,6 +76,7 @@ final class PhoneReceiveCoordinator {
     }
     func attachLocalSync(_ server: LocalSyncServer?) { self.localSyncServer = server }
     func ensureLocalSyncListening() { localSyncServer?.ensureListening() }
+    var selectedWatchSourceDeviceID: UUID? { selectedWatchWatermark?.sourceDeviceID }
 
     func holdBackgroundSyncWindow(seconds: TimeInterval = 15) {
         if backgroundSyncRelease == nil {
@@ -307,7 +312,8 @@ final class PhoneReceiveCoordinator {
             if watchHasPendingChunks {
                 holdBackgroundSyncWindow(seconds: 15)
             }
-            if selectedWatchWatermark?.sourceDeviceID != previousSource || (watchHasPendingChunks && beginBackgroundSyncGrant != nil) {
+            if selectedWatchWatermark?.sourceDeviceID != previousSource
+                || (watchHasPendingChunks && (beginBackgroundSyncGrant != nil || localSyncServer != nil)) {
                 await publishStatus(refreshObservation: true)
                 await reconcile()
             }
@@ -916,6 +922,27 @@ final class PhoneReceiveCoordinator {
     }
 
     func publishStatus(refreshObservation: Bool = false) async {
+        statusPublishRequested = true
+        statusPublishRefreshRequested = statusPublishRefreshRequested || refreshObservation
+        if let existing = statusPublishTask {
+            await existing.value
+            return
+        }
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.statusPublishTask = nil }
+            while self.statusPublishRequested {
+                let refresh = self.statusPublishRefreshRequested
+                self.statusPublishRequested = false
+                self.statusPublishRefreshRequested = false
+                await self.performPublishStatus(refreshObservation: refresh)
+            }
+        }
+        statusPublishTask = task
+        await task.value
+    }
+
+    private func performPublishStatus(refreshObservation: Bool) async {
         do { try await archive.writeSyncDiagnostic(minimumInterval: 600, skipIfUnchanged: !refreshObservation) }
         catch { logger.notice("Receive diagnostic deferred: \(String(describing: error), privacy: .public)") }
         if active {
@@ -926,8 +953,14 @@ final class PhoneReceiveCoordinator {
         guard active, let transport, transport.canSendToPeer else { return }
         do {
             let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "development"
+            let endpoint: LocalSyncEndpoint?
+            if refreshObservation, let localSyncServer {
+                endpoint = await localSyncServer.awaitCurrentEndpoint()
+            } else {
+                endpoint = localSyncServer?.currentEndpoint()
+            }
             let snapshot = try await archive.phoneStatus(sourceBuild: build, sourceDeviceID: selectedWatchWatermark?.sourceDeviceID,
-                localSync: localSyncServer?.currentEndpoint(), refreshObservation: refreshObservation)
+                localSync: endpoint, refreshObservation: refreshObservation)
             guard active, transport.canSendToPeer else { return }
             try transport.updateStatus(snapshot)
         } catch { reportTransportFailure(TransportFailure(error), context: String(localized: "手机处理状态尚未同步")) }

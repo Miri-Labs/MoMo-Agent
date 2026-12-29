@@ -382,110 +382,107 @@ final class WatchCaptureReliabilityTests: XCTestCase {
     }
 
     func testSilentWatchFileQueueKeepsBoundedRecoveryOnlyForActionableAudio() {
-        let full = LinkSubmissionState.bulkMaximumOutstandingFiles
-        XCTAssertEqual(WatchTransportPolicy.fileBacklogRecheckDelay(hasActionableAudio: true, hasAdmittedAudio: true,
-            outstandingFileCount: full, peerAvailable: true, interactive: true), 45)
-        XCTAssertEqual(WatchTransportPolicy.fileBacklogRecheckDelay(hasActionableAudio: true, hasAdmittedAudio: true,
-            outstandingFileCount: full, peerAvailable: true, interactive: false), 300)
-        XCTAssertNil(WatchTransportPolicy.fileBacklogRecheckDelay(hasActionableAudio: false, hasAdmittedAudio: false,
-            outstandingFileCount: full, peerAvailable: false, interactive: true))
-        XCTAssertEqual(WatchTransportPolicy.fileBacklogRecheckDelay(hasActionableAudio: true, hasAdmittedAudio: true,
-            outstandingFileCount: full, peerAvailable: false, interactive: true), 300)
-        XCTAssertNil(WatchTransportPolicy.fileBacklogRecheckDelay(hasActionableAudio: true, hasAdmittedAudio: false,
-            outstandingFileCount: 0, peerAvailable: true, interactive: true))
+        let full = LinkSubmissionState.fallbackMaximumOutstandingFiles
+        XCTAssertEqual(full, 2)
+        // Reachable mode bypasses transferFile via AudioBlock/LocalSync, so no BLE fallback recheck timer is needed.
+        XCTAssertNil(WatchTransportPolicy.fileBacklogRecheckDelay(
+            hasActionableAudio: true, hasAdmittedAudio: true,
+            outstandingFileCount: full, peerAvailable: true, isReachable: true, fallbackQueueStalled: false))
+        // Unreachable moving fallback queue rechecks every 300s.
+        XCTAssertEqual(WatchTransportPolicy.fileBacklogRecheckDelay(
+            hasActionableAudio: true, hasAdmittedAudio: true,
+            outstandingFileCount: full, peerAvailable: true, isReachable: false, fallbackQueueStalled: false), 300)
+        // Unreachable stalled fallback queue (0-byte progress >= 15 min) pauses silently until reachability returns.
+        XCTAssertNil(WatchTransportPolicy.fileBacklogRecheckDelay(
+            hasActionableAudio: true, hasAdmittedAudio: true,
+            outstandingFileCount: full, peerAvailable: true, isReachable: false, fallbackQueueStalled: true))
+        XCTAssertNil(WatchTransportPolicy.fileBacklogRecheckDelay(
+            hasActionableAudio: false, hasAdmittedAudio: false,
+            outstandingFileCount: full, peerAvailable: false, isReachable: false, fallbackQueueStalled: false))
+        XCTAssertEqual(WatchTransportPolicy.fileBacklogRecheckDelay(
+            hasActionableAudio: true, hasAdmittedAudio: true,
+            outstandingFileCount: full, peerAvailable: false, isReachable: false, fallbackQueueStalled: false), 300)
+        XCTAssertNil(WatchTransportPolicy.fileBacklogRecheckDelay(
+            hasActionableAudio: true, hasAdmittedAudio: false,
+            outstandingFileCount: 0, peerAvailable: true, isReachable: false, fallbackQueueStalled: false))
     }
 
     func testMissingReconciliationResponseWaitsForTheRoundAndSubmissionGrace() {
-        let foreground = WatchTransportPolicy.reconciliationTiming(interactive: true)
-        XCTAssertFalse(foreground.isDue(now: 89, lastRoundAt: 0, oldestSubmissionAt: nil))
-        XCTAssertTrue(foreground.isDue(now: 90, lastRoundAt: 0, oldestSubmissionAt: nil))
-        XCTAssertFalse(foreground.isDue(now: 90, lastRoundAt: 0, oldestSubmissionAt: 30))
-        XCTAssertTrue(foreground.isDue(now: 120, lastRoundAt: 0, oldestSubmissionAt: 30))
-
-        let background = WatchTransportPolicy.reconciliationTiming(interactive: false)
-        XCTAssertFalse(background.isDue(now: 299, lastRoundAt: 0, oldestSubmissionAt: nil))
-        XCTAssertTrue(background.isDue(now: 300, lastRoundAt: 0, oldestSubmissionAt: nil))
+        let timing = WatchTransportPolicy.reconciliationTiming()
+        XCTAssertEqual(timing, .init(roundInterval: 300, graceInterval: 300))
+        XCTAssertFalse(timing.isDue(now: 299, lastRoundAt: 0, oldestSubmissionAt: nil))
+        XCTAssertTrue(timing.isDue(now: 300, lastRoundAt: 0, oldestSubmissionAt: nil))
+        XCTAssertFalse(timing.isDue(now: 300, lastRoundAt: 0, oldestSubmissionAt: 30))
+        XCTAssertTrue(timing.isDue(now: 330, lastRoundAt: 0, oldestSubmissionAt: 30))
     }
 
     func testWatchTransportPolicyReservesWiFiAndCoalescesUnattendedControls() {
-        // Wi-Fi bulk sync never wakes for single steady-state chunks, even while peer is viewing.
-        XCTAssertFalse(WatchTransportPolicy.shouldTriggerLocalBulkSync(interactive: true, pendingChunkCount: 0, phonePendingReceiptCount: 0))
-        XCTAssertFalse(WatchTransportPolicy.shouldTriggerLocalBulkSync(interactive: true, pendingChunkCount: 2, phonePendingReceiptCount: 5))
-        XCTAssertTrue(WatchTransportPolicy.shouldTriggerLocalBulkSync(interactive: true, pendingChunkCount: 3, phonePendingReceiptCount: 0))
-        XCTAssertTrue(WatchTransportPolicy.shouldTriggerLocalBulkSync(interactive: true, pendingChunkCount: 0, phonePendingReceiptCount: 16, hasLocalPendingReceipts: true))
-        XCTAssertFalse(WatchTransportPolicy.shouldTriggerLocalBulkSync(interactive: true, pendingChunkCount: 0, phonePendingReceiptCount: 16, hasLocalPendingReceipts: false))
-        XCTAssertFalse(WatchTransportPolicy.shouldTriggerLocalBulkSync(interactive: false, pendingChunkCount: 5, phonePendingReceiptCount: 31))
-        XCTAssertTrue(WatchTransportPolicy.shouldTriggerLocalBulkSync(interactive: false, pendingChunkCount: 6, phonePendingReceiptCount: 0))
-
-        // Unattended 5-chunk BLE batch at t=300s is NOT preempted at t=360s when chunk #6 seals.
+        // Wi-Fi bulk sync never wakes for <6 chunks or un-admitted battery-batched chunks, and never subtracts zombie BLE slots.
+        XCTAssertFalse(WatchTransportPolicy.shouldTriggerLocalBulkSync(hasAdmittedAudio: true, pendingChunkCount: 0, phonePendingReceiptCount: 0))
+        XCTAssertFalse(WatchTransportPolicy.shouldTriggerLocalBulkSync(hasAdmittedAudio: true, pendingChunkCount: 5, phonePendingReceiptCount: 31))
+        XCTAssertFalse(WatchTransportPolicy.shouldTriggerLocalBulkSync(hasAdmittedAudio: false, pendingChunkCount: 6, phonePendingReceiptCount: 0))
+        XCTAssertTrue(WatchTransportPolicy.shouldTriggerLocalBulkSync(hasAdmittedAudio: true, pendingChunkCount: 6, phonePendingReceiptCount: 0))
+        XCTAssertTrue(WatchTransportPolicy.shouldTriggerLocalBulkSync(hasAdmittedAudio: false, pendingChunkCount: 0, phonePendingReceiptCount: 32, hasLocalPendingReceipts: true))
+        XCTAssertFalse(WatchTransportPolicy.shouldTriggerLocalBulkSync(hasAdmittedAudio: false, pendingChunkCount: 0, phonePendingReceiptCount: 32, hasLocalPendingReceipts: false))
+        // Invalid localSync sources never starve AudioBlock/fallback by repeatedly triggering Wi-Fi.
         XCTAssertFalse(WatchTransportPolicy.shouldTriggerLocalBulkSync(
-            interactive: false, pendingChunkCount: 6, outstandingBLEFileCount: 5, phonePendingReceiptCount: 0
-        ))
-        // Once 6 additional unqueued chunks accumulate on top of a stalled 5-chunk BLE queue, Wi-Fi rescues it.
-        XCTAssertTrue(WatchTransportPolicy.shouldTriggerLocalBulkSync(
-            interactive: false, pendingChunkCount: 11, outstandingBLEFileCount: 5, phonePendingReceiptCount: 0
-        ))
-        // Invalid localSync sources never starve BLE transferFile by repeatedly triggering Wi-Fi.
-        XCTAssertFalse(WatchTransportPolicy.shouldTriggerLocalBulkSync(
-            interactive: false, pendingChunkCount: 6, invalidLocalSyncChunkCount: 6, phonePendingReceiptCount: 0
-        ))
-        XCTAssertFalse(WatchTransportPolicy.shouldTriggerLocalBulkSync(
-            interactive: false, pendingChunkCount: 1, phonePendingReceiptCount: 40, hasLocalPendingReceipts: false
+            hasAdmittedAudio: true, pendingChunkCount: 6, invalidLocalSyncChunkCount: 6, phonePendingReceiptCount: 0
         ))
 
-        // Unattended reconciliation stays on 300s cadence and background transferUserInfo (no interactive 7007 churn),
-        // switching to interactive only when iPhone pending receipts exceed normal <5 deferred batching.
-        XCTAssertEqual(WatchTransportPolicy.reconciliationTiming(interactive: false), .init(roundInterval: 300, graceInterval: 300))
-        XCTAssertEqual(WatchTransportPolicy.reconciliationTiming(interactive: true), .init(roundInterval: 90, graceInterval: 90))
-        XCTAssertFalse(WatchTransportPolicy.shouldAllowInteractiveControl(interactive: false))
-        XCTAssertTrue(WatchTransportPolicy.shouldAllowInteractiveControl(interactive: true))
-        XCTAssertFalse(WatchTransportPolicy.shouldAllowInteractiveControl(interactive: false, phonePendingReceiptCount: 4, isReachable: true))
-        XCTAssertTrue(WatchTransportPolicy.shouldAllowInteractiveControl(interactive: false, phonePendingReceiptCount: 6, isReachable: true))
-        XCTAssertFalse(WatchTransportPolicy.shouldAllowInteractiveControl(interactive: false, phonePendingReceiptCount: 12, isReachable: false))
+        // Reconciliation & control pacing have zero UI-visibility dependency.
+        XCTAssertEqual(WatchTransportPolicy.reconciliationTiming(), .init(roundInterval: 300, graceInterval: 300))
+        XCTAssertFalse(WatchTransportPolicy.shouldAllowInteractiveControl(phonePendingReceiptCount: 0, isReachable: false))
+        XCTAssertFalse(WatchTransportPolicy.shouldAllowInteractiveControl(phonePendingReceiptCount: 4, isReachable: true))
+        XCTAssertTrue(WatchTransportPolicy.shouldAllowInteractiveControl(phonePendingReceiptCount: 6, isReachable: true))
+        XCTAssertTrue(WatchTransportPolicy.shouldAllowInteractiveControl(phonePendingReceiptCount: 0, isReachable: true, explicitReplay: true))
+        XCTAssertFalse(WatchTransportPolicy.shouldAllowInteractiveControl(phonePendingReceiptCount: 12, isReachable: false, explicitReplay: true))
 
-        // Backlog with stale/missing phone status refreshes status passively to discover fresh LocalSync URLs & receipt counts.
-        XCTAssertTrue(WatchTransportPolicy.shouldRefreshPeerStatusForBacklog(
-            pendingChunkCount: 1, phoneStatusAge: nil, hasLocalSync: false, isReachable: true
-        ))
+        // Backlog with admitted audio refreshes stale/missing phone status passively to discover fresh LocalSync URLs.
         XCTAssertFalse(WatchTransportPolicy.shouldRefreshPeerStatusForBacklog(
-            pendingChunkCount: 1, phoneStatusAge: nil, hasLocalSync: false, isReachable: false
-        ))
-        XCTAssertFalse(WatchTransportPolicy.shouldRefreshPeerStatusForBacklog(
-            pendingChunkCount: 5, phoneStatusAge: 600, hasLocalSync: false, isReachable: true
-        ))
-        XCTAssertFalse(WatchTransportPolicy.shouldRefreshPeerStatusForBacklog(
-            pendingChunkCount: 10, phoneStatusAge: 60, hasLocalSync: false, isReachable: true
+            hasAdmittedAudio: false, pendingChunkCount: 6, phoneStatusAge: nil, hasLocalSync: false, isReachable: true
         ))
         XCTAssertTrue(WatchTransportPolicy.shouldRefreshPeerStatusForBacklog(
-            pendingChunkCount: 10, phoneStatusAge: 120, hasLocalSync: false, isReachable: true
+            hasAdmittedAudio: true, pendingChunkCount: 1, phoneStatusAge: nil, hasLocalSync: false, isReachable: true
         ))
         XCTAssertFalse(WatchTransportPolicy.shouldRefreshPeerStatusForBacklog(
-            pendingChunkCount: 10, phoneStatusAge: 150, hasLocalSync: true, isReachable: true
+            hasAdmittedAudio: true, pendingChunkCount: 1, phoneStatusAge: nil, hasLocalSync: false, isReachable: false
+        ))
+        XCTAssertFalse(WatchTransportPolicy.shouldRefreshPeerStatusForBacklog(
+            hasAdmittedAudio: true, pendingChunkCount: 5, phoneStatusAge: 600, hasLocalSync: false, isReachable: true
+        ))
+        XCTAssertFalse(WatchTransportPolicy.shouldRefreshPeerStatusForBacklog(
+            hasAdmittedAudio: true, pendingChunkCount: 10, phoneStatusAge: 60, hasLocalSync: false, isReachable: true
         ))
         XCTAssertTrue(WatchTransportPolicy.shouldRefreshPeerStatusForBacklog(
-            pendingChunkCount: 10, phoneStatusAge: 180, hasLocalSync: true, isReachable: true
+            hasAdmittedAudio: true, pendingChunkCount: 10, phoneStatusAge: 120, hasLocalSync: false, isReachable: true
+        ))
+        XCTAssertFalse(WatchTransportPolicy.shouldRefreshPeerStatusForBacklog(
+            hasAdmittedAudio: true, pendingChunkCount: 10, phoneStatusAge: 150, hasLocalSync: true, isReachable: true
+        ))
+        XCTAssertTrue(WatchTransportPolicy.shouldRefreshPeerStatusForBacklog(
+            hasAdmittedAudio: true, pendingChunkCount: 10, phoneStatusAge: 180, hasLocalSync: true, isReachable: true
         ))
 
-        // Matured receipt batches confirm interactively when reachable (outside connectivity grants) so delivered=1 closes ledger pruning.
-        XCTAssertTrue(WatchTransportPolicy.shouldAllowInteractiveReceiptBatch(interactive: false, connectivityGrant: false, isReachable: true))
-        XCTAssertFalse(WatchTransportPolicy.shouldAllowInteractiveReceiptBatch(interactive: false, connectivityGrant: false, isReachable: false))
-        XCTAssertFalse(WatchTransportPolicy.shouldAllowInteractiveReceiptBatch(interactive: true, connectivityGrant: true, isReachable: true))
+        // Matured receipt batches confirm interactively when reachable (outside connectivity grants).
+        XCTAssertTrue(WatchTransportPolicy.shouldAllowInteractiveReceiptBatch(connectivityGrant: false, isReachable: true))
+        XCTAssertFalse(WatchTransportPolicy.shouldAllowInteractiveReceiptBatch(connectivityGrant: false, isReachable: false))
+        XCTAssertFalse(WatchTransportPolicy.shouldAllowInteractiveReceiptBatch(connectivityGrant: true, isReachable: true))
 
-        // Unattended recording coalesces receiptApplied up to 5 items / 300s, flushing immediately when interactive/charging/stopped.
+        // Battery recording coalesces receiptApplied up to 5 items / 300s, flushing immediately when charging or stopped.
         XCTAssertTrue(WatchTransportPolicy.shouldDeferReceiptAppliedBatch(
-            interactive: false, connectivityGrant: false, isChargingOrFull: false, isRecording: true, itemCount: 4, oldestAge: 299
+            connectivityGrant: false, isChargingOrFull: false, isRecording: true, itemCount: 4, oldestAge: 299
         ))
         XCTAssertFalse(WatchTransportPolicy.shouldDeferReceiptAppliedBatch(
-            interactive: false, connectivityGrant: false, isChargingOrFull: false, isRecording: true, itemCount: 5, oldestAge: 10
+            connectivityGrant: false, isChargingOrFull: false, isRecording: true, itemCount: 5, oldestAge: 10
         ))
         XCTAssertFalse(WatchTransportPolicy.shouldDeferReceiptAppliedBatch(
-            interactive: false, connectivityGrant: false, isChargingOrFull: false, isRecording: true, itemCount: 1, oldestAge: 300
+            connectivityGrant: false, isChargingOrFull: false, isRecording: true, itemCount: 1, oldestAge: 300
         ))
         XCTAssertFalse(WatchTransportPolicy.shouldDeferReceiptAppliedBatch(
-            interactive: true, connectivityGrant: false, isChargingOrFull: false, isRecording: true, itemCount: 1, oldestAge: 1
+            connectivityGrant: false, isChargingOrFull: true, isRecording: true, itemCount: 1, oldestAge: 1
         ))
         XCTAssertFalse(WatchTransportPolicy.shouldDeferReceiptAppliedBatch(
-            interactive: false, connectivityGrant: false, isChargingOrFull: false, isRecording: false, itemCount: 1, oldestAge: 1
+            connectivityGrant: false, isChargingOrFull: false, isRecording: false, itemCount: 1, oldestAge: 1
         ))
     }
 

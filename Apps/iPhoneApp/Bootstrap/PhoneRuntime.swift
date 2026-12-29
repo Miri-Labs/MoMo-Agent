@@ -45,7 +45,6 @@ final class PhoneRuntime {
     @ObservationIgnored private var transportActivated = false
     @ObservationIgnored private var fileProtectionRepaired = false
     @ObservationIgnored private var isForeground = false
-    @ObservationIgnored private var pendingForegroundBatchFlush = false
     @ObservationIgnored private let playbackEarphoneLeaseBridge = PlaybackEarphoneLeaseBridge()
     @ObservationIgnored private var lastAudioMaintenance: Date?
     @ObservationIgnored private var audioMaintenance: Task<Void, Never>?
@@ -234,12 +233,6 @@ final class PhoneRuntime {
             guard let self else { return }
             self.library.updateCurrentWatchStatus(observation)
             self.remoteAgent.updateWatchStatus(observation)
-            if self.isForeground, self.pendingForegroundBatchFlush,
-               let observation, !observation.restored, observation.observedAt != nil,
-               case .watch(let status) = observation.snapshot.payload, status.audioBatchVersion == 1 {
-                self.pendingForegroundBatchFlush = false
-                self.transport?.requestPeerStatus(viewing: true)
-            }
         }
         remoteAgent.watchPeerStateLabel = { [weak receiver] in
             switch receiver?.peerState ?? .notPaired {
@@ -431,6 +424,10 @@ final class PhoneRuntime {
         transport?.allowControlReplay()
         requestWatchStatus(viewing: false)
         if isChatTabActive, libraryPresentationDeferred {
+            // Rebind and push fresh LocalSync endpoint immediately regardless of active tab.
+            Task { @MainActor [weak self] in
+                await self?.receiver.publishStatus(refreshObservation: true)
+            }
             scheduleDeferredForegroundLibraryWork()
             return
         }
@@ -516,24 +513,13 @@ final class PhoneRuntime {
     }
 
     func requestWatchStatus(viewing requestedViewing: Bool = false) {
-        var viewing = false
-        if requestedViewing, isForeground {
-            if let observation = receiver.currentWatchStatus,
-               case .watch(let status) = observation.snapshot.payload, status.audioBatchVersion == 1 {
-                viewing = true
-                pendingForegroundBatchFlush = false
-            } else {
-                pendingForegroundBatchFlush = true
-            }
-        }
-        transport?.requestPeerStatus(viewing: viewing, passive: false)
+        transport?.requestPeerStatus(viewing: requestedViewing && isForeground, passive: false)
     }
 
     /// Runs synchronously on scene deactivation, before iOS can suspend the process.
     func leavingForeground() {
         guard isForeground else { return }
         isForeground = false
-        pendingForegroundBatchFlush = false
         deferredLibraryTask?.cancel()
         deferredLibraryTask = nil
         deferredLibraryCompletionTask?.cancel()

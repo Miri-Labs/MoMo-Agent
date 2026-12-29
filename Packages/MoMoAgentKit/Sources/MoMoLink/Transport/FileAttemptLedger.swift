@@ -25,13 +25,9 @@ public struct FileTransferObservation: Sendable {
     }
 }
 
-/// A small restart-safe journal. Only actual SDK byte progress renews the lease.
+/// A small restart-safe journal. Only actual SDK byte progress renews the stall clock.
 public struct FileAttemptLedger: Codable, Sendable, Equatable {
     public static let lease: TimeInterval = 15 * 60
-    public static let backgroundLease: TimeInterval = 6 * 60 * 60
-    public static let interactiveZeroProgressLease: TimeInterval = 90
-    public static let interactiveStallLease: TimeInterval = 45
-    public static let cooldown: TimeInterval = 5 * 60
     public private(set) var controlGeneration = UUID()
     public private(set) var acceptsLegacyControlCallbacks = true
     public private(set) var controlScopeID: UUID?
@@ -50,20 +46,8 @@ public struct FileAttemptLedger: Codable, Sendable, Equatable {
     }
 
     public mutating func clearCompletedSubmissions(chunkIDs: [UUID]? = nil) {
-        if let chunkIDs {
-            for id in chunkIDs {
-                guard var entry = attempts[id] else { continue }
-                entry.completedAt = nil
-                entry.receiptWaitDelay = nil
-                if !entry.outstanding && entry.cancellationRequestedAt == nil && entry.retryNotBefore == nil {
-                    attempts.removeValue(forKey: id)
-                } else {
-                    attempts[id] = entry
-                }
-            }
-            return
-        }
-        for id in Array(attempts.keys) {
+        let targets = chunkIDs ?? Array(attempts.keys)
+        for id in targets {
             guard var entry = attempts[id] else { continue }
             entry.completedAt = nil
             entry.receiptWaitDelay = nil
@@ -147,11 +131,6 @@ public struct FileAttemptLedger: Codable, Sendable, Equatable {
         }
     }
 
-    public func allowsAudioBlockRecovery(chunkID: UUID) -> Bool {
-        guard let attempt = attempts[chunkID] else { return false }
-        return attempt.cancellationRequestedAt != nil && !attempt.outstanding
-    }
-
     public func allowsInteractiveAudioBlock(for envelope: ManifestEnvelope) throws -> Bool {
         if let attempt = attempts[envelope.manifest.chunkID] {
             guard attempt.manifestSHA256 == envelope.manifestSHA256 else {
@@ -179,57 +158,6 @@ public struct FileAttemptLedger: Codable, Sendable, Equatable {
         return attemptID
     }
 
-    public func stalledCandidate(now: Date, eligibleChunkIDs: Set<UUID>? = nil,
-                                 stallLease: TimeInterval = Self.lease,
-                                 interactiveZeroProgressLease: TimeInterval? = nil,
-                                 interactiveStallLease: TimeInterval? = nil) -> FileTransferAttempt? {
-        stalledCandidates(now: now, limit: 1, eligibleChunkIDs: eligibleChunkIDs,
-            stallLease: stallLease, interactiveZeroProgressLease: interactiveZeroProgressLease,
-            interactiveStallLease: interactiveStallLease).first
-    }
-
-    /// Offer the bounded queue so an original that cannot be retried does not hide later candidates.
-    public func stalledCandidates(now: Date, limit: Int, eligibleChunkIDs: Set<UUID>? = nil,
-                                  stallLease: TimeInterval = Self.lease,
-                                  interactiveZeroProgressLease: TimeInterval? = nil,
-                                  interactiveStallLease: TimeInterval? = nil) -> [FileTransferAttempt] {
-        guard limit > 0 else { return [] }
-        let baseLease = max(Self.lease, stallLease)
-        let stalled = attempts.values.filter {
-            let requiredLease = Self.requiredStallLease(
-                for: $0,
-                baseLease: baseLease,
-                interactiveZeroProgressLease: interactiveZeroProgressLease,
-                interactiveStallLease: interactiveStallLease)
-            return $0.outstanding && $0.cancellationRequestedAt == nil
-                && now.timeIntervalSince($0.lastProgressAt) >= requiredLease
-                && (eligibleChunkIDs?.contains($0.chunkID) ?? true)
-        }.sorted { lhs, rhs in
-            lhs.lastProgressAt == rhs.lastProgressAt ? lhs.chunkID.uuidString < rhs.chunkID.uuidString
-                : lhs.lastProgressAt < rhs.lastProgressAt
-        }
-        return Array(stalled.prefix(limit))
-    }
-
-    /// Persist this decision before calling SDK cancel. Keep the slot until the SDK actually drops it.
-    public mutating func requestCancellation(_ candidate: FileTransferAttempt, now: Date,
-                                             stallLease: TimeInterval = Self.lease,
-                                             interactiveZeroProgressLease: TimeInterval? = nil,
-                                             interactiveStallLease: TimeInterval? = nil) -> Bool {
-        guard let current = attempts[candidate.chunkID], current == candidate,
-              current.outstanding, current.cancellationRequestedAt == nil else { return false }
-        let baseLease = max(Self.lease, stallLease)
-        let requiredLease = Self.requiredStallLease(
-            for: current,
-            baseLease: baseLease,
-            interactiveZeroProgressLease: interactiveZeroProgressLease,
-            interactiveStallLease: interactiveStallLease)
-        guard now.timeIntervalSince(current.lastProgressAt) >= requiredLease else { return false }
-        attempts[candidate.chunkID]?.cancellationRequestedAt = now
-        attempts[candidate.chunkID]?.retryNotBefore = now.addingTimeInterval(Self.cooldown)
-        return true
-    }
-
     public func hasRecentProgress(within window: TimeInterval, now: Date) -> Bool {
         guard window > 0 else { return false }
         return attempts.values.contains {
@@ -238,8 +166,8 @@ public struct FileAttemptLedger: Codable, Sendable, Equatable {
         }
     }
 
-    /// Read-only check for UI honesty: reports when outstanding non-cancelling background
-    /// file attempts have had no byte progress across the queue for at least `threshold`.
+    /// Read-only check: reports when outstanding non-cancelling background file attempts
+    /// have had no byte progress across the entire queue for at least `threshold`.
     public func hasStalledOutstanding(olderThan threshold: TimeInterval, now: Date = Date()) -> Bool {
         guard threshold > 0 else { return false }
         let active = attempts.values.filter { $0.outstanding && $0.cancellationRequestedAt == nil }
@@ -248,22 +176,6 @@ public struct FileAttemptLedger: Codable, Sendable, Equatable {
             return false
         }
         return active.contains { now.timeIntervalSince($0.lastProgressAt) >= threshold }
-    }
-
-    private static func requiredStallLease(for attempt: FileTransferAttempt,
-                                           baseLease: TimeInterval,
-                                           interactiveZeroProgressLease: TimeInterval?,
-                                           interactiveStallLease: TimeInterval?) -> TimeInterval {
-        if attempt.completedUnits == 0 {
-            if let interactiveZeroProgressLease {
-                return min(baseLease, interactiveZeroProgressLease)
-            }
-            return baseLease
-        }
-        if let interactiveStallLease {
-            return min(baseLease, interactiveStallLease)
-        }
-        return baseLease
     }
 
     public func acceptsFileCallback(chunkID: UUID, attemptID: UUID?) -> Bool {

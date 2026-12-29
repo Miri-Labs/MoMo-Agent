@@ -45,6 +45,7 @@ public final class LocalSyncServer: @unchecked Sendable {
     private var listener: NWListener?
     private var listenerGeneration: UInt64 = 0
     private var listenerActive = false
+    private var listenerWaiting = false
     private var pathMonitor: NWPathMonitor?
     private var listeningPort: UInt16?
     private var activeConnections = 0
@@ -105,11 +106,34 @@ public final class LocalSyncServer: @unchecked Sendable {
         }
     }
 
-    /// Rebinds `NWListener` if iOS reclaimed the listening socket while the app was suspended in background.
+    /// Rebinds `NWListener` if iOS reclaimed or stalled the listening socket while the app was suspended in background.
     public func ensureListening() {
+        var stalledListener: NWListener?
+        var cancelledWork: DispatchWorkItem?
+        var shouldStart = false
         lock.lock()
-        let shouldStart = !stopped && !listenerActive && (wifiAvailable || includeLoopback)
+        if !stopped && (wifiAvailable || includeLoopback) {
+            if !listenerActive {
+                shouldStart = true
+            } else if listenerWaiting {
+                listenerGeneration &+= 1
+                listenerActive = false
+                listenerWaiting = false
+                listeningPort = nil
+                stalledListener = listener
+                listener = nil
+                cancelledWork = restartWorkItem
+                restartWorkItem = nil
+                shouldStart = true
+            }
+        }
         lock.unlock()
+        cancelledWork?.cancel()
+        if let stalledListener {
+            stalledListener.stateUpdateHandler = nil
+            stalledListener.newConnectionHandler = nil
+            stalledListener.cancel()
+        }
         guard shouldStart else { return }
         restartListenerOrScheduleRetry(resetBackoff: true)
     }
@@ -137,6 +161,7 @@ public final class LocalSyncServer: @unchecked Sendable {
         stopped = true
         listenerGeneration &+= 1
         listenerActive = false
+        listenerWaiting = false
         listeningPort = nil
         lastPublishedURLs = []
         let currentListener = listener
@@ -231,6 +256,7 @@ public final class LocalSyncServer: @unchecked Sendable {
                 lock.unlock()
                 return
             }
+            listenerWaiting = false
             listeningPort = nwListener.port?.rawValue
             restartAttempts = 0
             let pendingWork = restartWorkItem
@@ -238,6 +264,18 @@ public final class LocalSyncServer: @unchecked Sendable {
             let callback = onEndpointChanged
             lock.unlock()
             pendingWork?.cancel()
+            notifyEndpointChangedIfNeeded(callback)
+
+        case .waiting:
+            lock.lock()
+            guard !stopped, listenerGeneration == generation else {
+                lock.unlock()
+                return
+            }
+            listenerWaiting = true
+            listeningPort = nil
+            let callback = onEndpointChanged
+            lock.unlock()
             notifyEndpointChangedIfNeeded(callback)
 
         case .failed:
@@ -251,6 +289,7 @@ public final class LocalSyncServer: @unchecked Sendable {
             listenerGeneration &+= 1
             let nextGeneration = listenerGeneration
             listenerActive = false
+            listenerWaiting = false
             listeningPort = nil
             if listener === nwListener {
                 listener = nil
@@ -287,6 +326,7 @@ public final class LocalSyncServer: @unchecked Sendable {
             }
             listenerGeneration &+= 1
             listenerActive = false
+            listenerWaiting = false
             listeningPort = nil
             if listener === nwListener {
                 listener = nil
@@ -378,6 +418,19 @@ public final class LocalSyncServer: @unchecked Sendable {
             }
             lock.unlock()
             handleListenerState(.failed(.posix(.ECANCELED)), listener: current, generation: generation)
+        }
+    }
+
+    func simulateListenerWaitingForTesting() {
+        queue.sync {
+            lock.lock()
+            guard !stopped, let current = listener else {
+                lock.unlock()
+                return
+            }
+            let generation = listenerGeneration
+            lock.unlock()
+            handleListenerState(.waiting(.posix(.ECONNABORTED)), listener: current, generation: generation)
         }
     }
 
