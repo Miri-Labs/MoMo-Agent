@@ -1171,6 +1171,10 @@
             }
           }
         }
+        const workRefRow = turnNode.querySelector(':scope > .work-ref-row');
+        if (workRefRow) {
+          entries.push({ kind: 'break' });
+        }
         const actions = turnNode.querySelector(':scope > .actions');
         if (actions && !actions.hidden) {
           entries.push({ kind: 'break' });
@@ -1309,7 +1313,7 @@
         if (!view.assistantAttachments) {
           view.assistantAttachments = element('div','assistant-attachments');
           view.assistantAttachments.setAttribute('data-markdown-copy','exclude');
-          view.node.insertBefore(view.assistantAttachments, view.actions || null);
+          view.node.insertBefore(view.assistantAttachments, view.workRefRow || view.actions || null);
         }
         const cards = turn.attachments.map(item => buildAssistantAttachmentCard(item, view.node));
         view.assistantAttachments.replaceChildren(...cards);
@@ -1319,6 +1323,39 @@
       view.assistantAttachments.remove();
       view.assistantAttachments = null;
       view.attachmentSignature = null;
+    }
+    const workRef = turn.workRef && turn.workRef.id ? turn.workRef : null;
+    if (workRef && turn.state !== 'streaming') {
+      const wrSteps = Number(workRef.step_count ?? workRef.stepCount ?? 0) || 0;
+      const wrTitle = String(workRef.title || '').trim() || t('子任务详情');
+      const wrLocale = globalThis.MoMoChatLocalization?.locale || '';
+      const workRefSig = JSON.stringify([workRef.id, wrTitle, wrSteps, workRef.status || '', wrLocale]);
+      if (view.workRefSignature !== workRefSig) {
+        view.workRefSignature = workRefSig;
+        if (!view.workRefRow) {
+          view.workRefRow = element('div', 'work-ref-row');
+          view.workRefRow.setAttribute('data-markdown-copy', 'exclude');
+          view.node.insertBefore(view.workRefRow, view.actions || null);
+        }
+        const chip = element('button', 'work-ref-chip');
+        chip.type = 'button';
+        chip.dataset.action = 'openWorkDetail';
+        chip.dataset.workId = String(workRef.id);
+        chip.setAttribute('aria-label', `${wrTitle} · ${t('查看详情')}`);
+        const mark = element('span', 'work-ref-mark', '✦');
+        mark.setAttribute('aria-hidden', 'true');
+        const titleEl = element('span', 'work-ref-title', wrTitle);
+        const metaText = wrSteps > 0 ? `· ${t('{0} 步', wrSteps)} · ${t('查看详情')}` : `· ${t('查看详情')}`;
+        const metaEl = element('span', 'work-ref-meta', metaText);
+        const chev = element('span', 'work-ref-chevron', '›');
+        chev.setAttribute('aria-hidden', 'true');
+        chip.append(mark, titleEl, metaEl, chev);
+        view.workRefRow.replaceChildren(chip);
+      }
+    } else if (view.workRefRow) {
+      view.workRefRow.remove();
+      view.workRefRow = null;
+      view.workRefSignature = null;
     }
     if (!view.actions) {
       view.actions = element('div','actions');
@@ -2517,6 +2554,11 @@
     if (action.dataset.action === 'jumpToReply') {
       const targetID = action.dataset.replyTarget || '';
       if (targetID) jumpToQuotedMessage(targetID);
+      return;
+    }
+    if (action.dataset.action === 'openWorkDetail') {
+      const workID = String(action.dataset.workId || '').trim();
+      if (workID) post('openWorkDetail', { sessionID: session, workID });
       return;
     }
     if (action.dataset.action === 'popoverCopy') {

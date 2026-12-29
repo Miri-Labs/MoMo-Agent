@@ -128,13 +128,61 @@ public struct ChatReplyReference: Codable, Sendable, Equatable {
     }
 }
 
+public struct ChatWorkReference: Codable, Sendable, Equatable {
+    public let id: String
+    public let ticketID: String
+    public let title: String
+    public let status: String
+    public let stepCount: Int
+    public let durationSeconds: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case ticketID = "ticket_id"
+        case title
+        case status
+        case stepCount = "step_count"
+        case durationSeconds = "duration_s"
+    }
+
+    public init(
+        id: String,
+        ticketID: String = "",
+        title: String,
+        status: String = "completed",
+        stepCount: Int = 0,
+        durationSeconds: Int? = nil
+    ) {
+        self.id = id
+        self.ticketID = ticketID
+        self.title = title
+        self.status = status
+        self.stepCount = stepCount
+        self.durationSeconds = durationSeconds
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        ticketID = try c.opt(.ticketID, "")
+        title = try c.opt(.title, "")
+        status = try c.opt(.status, "completed")
+        stepCount = try c.opt(.stepCount, 0)
+        durationSeconds = try c.decodeIfPresent(Int.self, forKey: .durationSeconds)
+    }
+
+    public var isValid: Bool {
+        !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+}
+
 public struct ConversationMessage: Codable, Sendable, Equatable, Identifiable {
     public let id: String, seq: Int, role: String, content: String, createdAt: Double, operationID: UUID?, runID: String?
     var sourceKey: String? = nil
-    public var sourceSession: String? = nil, deliveryState: String? = nil, attachments: [AgentAttachment]? = nil, replyTo: ChatReplyReference? = nil
+    public var sourceSession: String? = nil, deliveryState: String? = nil, attachments: [AgentAttachment]? = nil, replyTo: ChatReplyReference? = nil, workRef: ChatWorkReference? = nil
     enum CodingKeys: String, CodingKey {
         case id, seq, role, content, createdAt = "created_at", operationID = "operation_id", runID = "run_id"
-        case sourceSession = "source_session", sourceKey = "source_key", deliveryState = "delivery_state", attachments, replyTo = "reply_to"
+        case sourceSession = "source_session", sourceKey = "source_key", deliveryState = "delivery_state", attachments, replyTo = "reply_to", workRef = "work_ref"
     }
 }
 
@@ -316,6 +364,12 @@ public struct ConversationWork: Codable, Sendable, Identifiable, Equatable {
     public var waitReason: String? = nil, blockingWorkID: String? = nil, reportRetryAvailable: Bool? = nil
     public var createdAt: Double? = nil, updatedAt: Double? = nil, sourceRecordedAt: Double? = nil, originKind: String? = nil, originLabel: String? = nil, summary: String? = nil
     public var isPending: Bool { reportState != "reported" }
+    public init(id: String, state: String, reportState: String, title: String? = nil) {
+        self.id = id
+        self.state = state
+        self.reportState = reportState
+        self.title = title
+    }
     enum CodingKeys: String, CodingKey {
         case id, state, reportState = "report_state", kind, title, workID = "work_id", originRunID = "origin_run_id"
         case executionGeneration = "execution_generation", nativeState = "native_state", cancellable, cancelRequested = "cancel_requested"
@@ -340,14 +394,14 @@ public struct ConversationWorkDetail: Codable, Sendable, Equatable, Identifiable
     public struct ActivityItem: Codable, Sendable, Equatable, Identifiable { public let id: String, kind: String, title: String, detail: String?, status: String, timestamp: Double? }
     public let id: String, ticketID: String?, title: String, status: String, statusLabel: String, originKind: String, originLabel: String
     public let createdAt: Double?, updatedAt: Double?, endedAt: Double?, sourceID: String?, sourceTitle: String?, sourceRecordedAt: Double?
-    public let triggerPreview: String?, scope: String?, matchedRules: [String], summary: String?, attentionQuestion: String?, workspacePath: String?
+    public let triggerPreview: String?, scope: String?, matchedRules: [String], summary: String?, fullReport: String?, attentionQuestion: String?, workspacePath: String?
     public let cancellable: Bool, turnCount: Int, stepCount: Int, todos: [TodoItem], activities: [ActivityItem], attachments: [AgentAttachment]
     public var isActive: Bool { ["queued", "running", "waiting_for_input", "finalizing"].contains(status) }
     enum CodingKeys: String, CodingKey {
         case id, title, status, scope, summary, cancellable, todos, activities, attachments, ticketID = "ticket_id", statusLabel = "status_label"
         case originKind = "origin_kind", originLabel = "origin_label", createdAt = "created_at", updatedAt = "updated_at", endedAt = "ended_at"
         case sourceID = "source_id", sourceTitle = "source_title", sourceRecordedAt = "source_recorded_at", triggerPreview = "trigger_preview"
-        case matchedRules = "matched_rules", attentionQuestion = "attention_question", workspacePath = "workspace_path", turnCount = "turn_count", stepCount = "step_count"
+        case matchedRules = "matched_rules", fullReport = "full_report", attentionQuestion = "attention_question", workspacePath = "workspace_path", turnCount = "turn_count", stepCount = "step_count"
     }
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -359,7 +413,8 @@ public struct ConversationWorkDetail: Codable, Sendable, Equatable, Identifiable
         sourceID = try c.decodeIfPresent(String.self, forKey: .sourceID); sourceTitle = try c.decodeIfPresent(String.self, forKey: .sourceTitle)
         sourceRecordedAt = try c.decodeIfPresent(Double.self, forKey: .sourceRecordedAt); triggerPreview = try c.decodeIfPresent(String.self, forKey: .triggerPreview)
         scope = try c.decodeIfPresent(String.self, forKey: .scope); matchedRules = try c.opt(.matchedRules, [])
-        summary = try c.decodeIfPresent(String.self, forKey: .summary); attentionQuestion = try c.decodeIfPresent(String.self, forKey: .attentionQuestion)
+        summary = try c.decodeIfPresent(String.self, forKey: .summary); fullReport = try c.decodeIfPresent(String.self, forKey: .fullReport)
+        attentionQuestion = try c.decodeIfPresent(String.self, forKey: .attentionQuestion)
         workspacePath = try c.decodeIfPresent(String.self, forKey: .workspacePath); cancellable = try c.decode(Bool.self, forKey: .cancellable)
         turnCount = try c.opt(.turnCount, 0); stepCount = try c.opt(.stepCount, 0)
         todos = try c.opt(.todos, []); activities = try c.opt(.activities, []); attachments = try c.opt(.attachments, [])

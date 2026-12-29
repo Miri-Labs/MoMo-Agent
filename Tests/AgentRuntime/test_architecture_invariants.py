@@ -1172,7 +1172,7 @@ jobs:
 
         m3c = pol_src.replace(
             '"momo_manage_worker",\n})',
-            '"momo_manage_worker",\n    "momo_submit_reply",\n})',
+            '"momo_manage_worker",\n    "momo_complete_task",\n})',
             1,
         )
         v3c = INV._find_agy_chat_router_isolation_violations(gw_src, m3c, mcp_src)
@@ -1180,7 +1180,7 @@ jobs:
 
         m3d = pol_src.replace(
             '"momo_pim_write",\n})',
-            '"momo_pim_write",\n    "momo_submit_reply",\n})',
+            '"momo_pim_write",\n    "momo_complete_task",\n})',
             1,
         )
         v3d = INV._find_agy_chat_router_isolation_violations(gw_src, m3d, mcp_src)
@@ -1195,15 +1195,20 @@ jobs:
         v4b = INV._find_agy_chat_router_isolation_violations(m4b, pol_src, mcp_src)
         self.assertTrue(any("_mcp_attach_chat_worker" in v and "acknowledgement" in v for v in v4b), v4b)
 
-        # Mutation 5: passing delivery_cwd inside _run_chat_worker breaks worktree scoping and fails.
+        # Mutation 5: passing delivery_cwd inside _process_worker_handoff or dropping DenyAllPolicy fails.
         m5 = gw_src.replace(
-            'result_outcome="completed",\n                        channel={\n                            "id": str(target["thread_id"]),\n                            "address": {"messageId": str(target["message_id"])},\n                        },\n                        direct_run_id=target_run_id,',
-            'result_outcome="completed",\n                        channel={\n                            "id": str(target["thread_id"]),\n                            "address": {"messageId": str(target["message_id"])},\n                        },\n                        delivery_cwd=worktree_dir,\n                        direct_run_id=target_run_id,',
+            'precollected_attachments=attachments,\n                    work_ref=work_ref,',
+            'delivery_cwd=self.dsh_work_dir,\n                    precollected_attachments=attachments,\n                    work_ref=work_ref,',
             1,
         )
-        self.assertNotEqual(m5, gw_src, "Mutation 5 target must match _run_chat_worker")
+        self.assertNotEqual(m5, gw_src, "Mutation 5 target must match _process_worker_handoff")
         v5 = INV._find_agy_chat_router_isolation_violations(m5, pol_src, mcp_src)
         self.assertTrue(any("delivery_cwd" in v for v in v5), v5)
+
+        m5b = gw_src.replace("policy=DenyAllPolicy(),", "policy=AllowAllPolicy(),", 1)
+        self.assertNotEqual(m5b, gw_src, "Mutation 5b target must match _process_worker_handoff")
+        v5b = INV._find_agy_chat_router_isolation_violations(m5b, pol_src, mcp_src)
+        self.assertTrue(any("_process_worker_handoff" in v for v in v5b), v5b)
 
         # Mutation 6: removing `if router_only:` conditional scoping in handle_mcp_jsonrpc fails.
         m6 = mcp_src.replace(
@@ -2883,12 +2888,12 @@ def main() -> int:
             gateway_src,
             agy_src.replace(
                 "        for ev in list(self._active_stops.values()):\n            ev.set()\n"
-                "        tracked = list(self._chat_tasks | self._proactive_tasks | self._worker_tasks)\n",
+                "        tracked = list(self._chat_tasks | self._handoff_tasks | self._proactive_tasks | self._worker_tasks)\n",
                 "        tracked = []\n",
                 1,
             ),
         )
-        for missing in ("_active_stops", "_chat_tasks", "_proactive_tasks", "_worker_tasks"):
+        for missing in ("_active_stops", "_chat_tasks", "_handoff_tasks", "_proactive_tasks", "_worker_tasks"):
             self.assertTrue(any(missing in v for v in v2), (missing, v2))
 
         # Mutation 3 (PR #317 ca4cc212 & lock/ordering bugs): single positive control + derived bad mutations.

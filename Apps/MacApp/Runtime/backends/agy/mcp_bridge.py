@@ -302,28 +302,48 @@ CHAT_ROUTER_MCP_TOOL_SPECS: list[dict[str, Any]] = [
     ),
 ]
 
-# Delivery-only MCP tool scoped strictly to active background Worker sessions.
+# Completion-only MCP tool scoped strictly to active background Worker sessions.
 WORKER_MCP_TOOL_SPECS: list[dict[str, Any]] = [
     _spec(
-        "momo_submit_reply",
+        "momo_complete_task",
         (
-            "Submit the final user-facing MoMo reply (or silent proactive outcome) for this background Worker task "
-            "once all tool calls, subagent reviews, verification, and file writes are complete."
+            "Submit the structured completion package (or silent proactive outcome) for this background Worker task "
+            "once all tool calls, subagent reviews, verification, and file writes are complete. "
+            "The Main Agent will craft the concise user-facing reply from your summary while the host attaches "
+            "deliverables, choices, and full_report deterministically."
         ),
         {
-            "reply_text": _p(
-                "string",
-                description="Final concise user-facing reply in MoMo's voice (may include 附件 links and a ```momo-choices block). Omit when status is 'deposited' or 'dropped'.",
-            ),
             "status": _p(
                 "string",
-                enum=["completed", "deposited", "dropped"],
+                enum=["completed", "deposited", "dropped", "blocked"],
                 default="completed",
-                description="Use 'completed' to deliver reply_text; for proactive tasks only, use 'deposited' or 'dropped' to end silently.",
+                description=(
+                    "Use 'completed' when done, 'blocked' when awaiting user decision/permission; "
+                    "for proactive tasks only, use 'deposited' or 'dropped' to settle silently without waking the Main Agent."
+                ),
             ),
             "summary": _p(
                 "string",
-                description="Optional short internal summary for silent 'deposited'/'dropped' outcomes.",
+                description=(
+                    "Concise factual summary (<= 1200 chars) for the Main Agent: key conclusions, numbers, "
+                    "and exact titles/parameters of any user-visible changes executed. Required for 'completed'/'blocked'."
+                ),
+            ),
+            "full_report": _p(
+                "string",
+                description=(
+                    "Optional detailed Markdown report displayed in the sub-thread detail view "
+                    "(root cause, comparisons, batch details, verification evidence). Defaults to summary if omitted."
+                ),
+            ),
+            "deliverables": _p(
+                "array",
+                items=_p("string"),
+                description="Optional relative file paths created in this task worktree (e.g. ['报告.md', '原型.html']) to attach to the chat bubble.",
+            ),
+            "choices": _p(
+                "object",
+                description="Optional structured momo-choices interactive card object (host validates and attaches deterministically).",
             ),
         },
     ),
@@ -513,15 +533,17 @@ async def _execute_mcp_tool(
         char_limit = max(500, min(int(args.get("char_limit") or 6000), 24000))
         return await asyncio.to_thread(momo_cli.run_host_web_extract, gateway.data, urls, char_limit)
 
-    if name == "momo_submit_reply":
+    if name == "momo_complete_task":
         channels = getattr(gateway, "_worker_reply_channels", None)
         channel = channels.get(worker_ticket_id) if isinstance(channels, dict) and worker_ticket_id else None
         if channel is None:
-            raise PermissionError("No active worker reply channel for this session")
+            raise PermissionError("No active worker completion channel for this session")
         return channel.submit(
-            reply_text=args.get("reply_text", ""),
             status=args.get("status", "completed"),
             summary=args.get("summary", ""),
+            full_report=args.get("full_report", ""),
+            deliverables=args.get("deliverables"),
+            choices=args.get("choices"),
         )
 
     raise ValueError(f"Unknown MoMo MCP tool: {name}")
@@ -592,7 +614,7 @@ async def handle_mcp_jsonrpc(
       scoped to `CHAT_ROUTER_MCP_TOOLS` (`momo_dispatch_worker`, `momo_attach_worker`,
       `momo_manage_worker`); all execution, PIM, memory, and web tools are omitted and rejected.
     - On non-router tokens (`ro` and `rw`), `CHAT_ROUTER_MCP_TOOLS` are never exposed or callable.
-    - `momo_submit_reply` (`WORKER_MCP_TOOLS`) is ONLY exposed/callable on RW tokens bound to an
+    - `momo_complete_task` (`WORKER_MCP_TOOLS`) is ONLY exposed/callable on RW tokens bound to an
       active `worker_ticket_id` (`X-MoMo-Worker-Ticket`); otherwise omitted and rejected with `-32003`.
     - `momo_read_daily_evidence` is ONLY exposed/callable when `session_id.startswith("momo-review-")`
       (on both RO and RW tokens); otherwise omitted from `tools/list` and rejected with `-32003`.

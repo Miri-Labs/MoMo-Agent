@@ -94,11 +94,11 @@ CHAT_ROUTER_MCP_TOOLS: frozenset[str] = frozenset({
     "momo_manage_worker",
 })
 
-# Strictly scoped delivery tool exposed ONLY to active background Worker sessions
+# Strictly scoped completion tool exposed ONLY to active background Worker sessions
 # authenticated with an active `X-MoMo-Worker-Ticket` header (never to Chat Router,
 # read-only triage, Dream, or unscoped RW sessions).
 WORKER_MCP_TOOLS: frozenset[str] = frozenset({
-    "momo_submit_reply",
+    "momo_complete_task",
 })
 
 _MCP_TOOL_NAMES = frozenset({"call_mcp_tool", "mcp_tool", "use_mcp_tool"})
@@ -353,6 +353,7 @@ __all__ = [
     "MOMO_MCP_NETWORK_READ_TOOLS",
     "MOMO_MCP_READONLY_TOOLS",
     "MOMO_MCP_WRITE_TOOLS",
+    "WORKER_MCP_TOOLS",
     "AllowAllPolicy",
     "DenyAllPolicy",
     "ImageGeneratorOnlyPolicy",

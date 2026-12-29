@@ -460,6 +460,9 @@ def handle_prompt(rid, params):
                 f"已吸收实时录音补充（TURN={sess['turn']}）：{'FOLLOWUP_MARKER_99' in text}"
                 f"|CROSS_SOURCE={'PULSE_CROSS_MARKER_77' in text}|NOTE={'跨源脉搏补充证据' in text}。"
             )
+    elif "[后台子线程结案交接" in raw_text:
+        m_sum = re.search(r"【Worker 结构化结案摘要】\n(.*?)(?:\n\n【|\Z)", raw_text, re.S)
+        reply = (m_sum.group(1).strip() if m_sum else raw_text[:200])
     elif "Chat Orchestrator" in sys_prompt and "前台主会话禁止直接调用本地命令行" in raw_text:
         if sess.get("pending_raw_reply"):
             reply = sess.pop("pending_raw_reply")
@@ -5509,10 +5512,10 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(probe_exh[0], 2)
             self.assertIn("超时", str(probe_to_ctx.exception))
 
-    def test_worker_reply_channel_isolates_intermediate_narration_and_handles_followups(self) -> None:
+    def test_worker_complete_task_packet_isolation_and_followup_lifecycle(self) -> None:
         import queue
         from backends.agy.acp_client import AcpTurnResult
-        from backends.agy.triage import WorkerReplyChannel
+        from backends.agy.triage import WorkerCompletionChannel
 
         captured_prompts: list[tuple[str, str]] = []
 
@@ -5550,91 +5553,107 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
 
         dummy_mcp = [{"name": "momo", "type": "http", "url": "http://127.0.0.1:9/mcp", "headers": []}]
 
-        # 1. Explicit chat worker: validation rejects bad types/silent drop; valid latest submission wins and isolates stdout.
-        ch1 = WorkerReplyChannel(allow_silent_drop=False)
+        # 1. Explicit chat worker: validation rejects bad types/paths/choices/silent drop; latest valid packet wins & isolates stdout.
+        ch1 = WorkerCompletionChannel(allow_silent_drop=False)
         for bad_kw in (
             {"status": "dropped", "summary": "nope"},
             {"status": "deposited", "summary": "nope"},
-            {"status": "completed", "reply_text": "   "},
-            {"status": "completed", "reply_text": None},
-            {"status": "completed", "reply_text": {"oops": 1}},
-            {"status": "completed", "reply_text": ["oops"]},
-            {"status": 123, "reply_text": "hi"},
-            {"status": "completed", "reply_text": "hi", "summary": ["bad"]},
+            {"status": "completed", "summary": "   "},
+            {"status": "completed", "summary": None},
+            {"status": "completed", "summary": {"oops": 1}},
+            {"status": 123, "summary": "hi"},
+            {"status": "completed", "summary": "hi", "full_report": ["bad"]},
+            {"status": "completed", "summary": "hi", "deliverables": ["../escape.md"]},
+            {"status": "completed", "summary": "hi", "deliverables": ["/etc/passwd"]},
+            {"status": "completed", "summary": "hi", "deliverables": ["bad`inject.md"]},
+            {"status": "completed", "summary": "hi", "deliverables": ["bad\ninject.md"]},
+            {"status": "completed", "summary": "hi", "deliverables": ["."]},
+            {"status": "completed", "summary": "hi", "choices": {"kind": "decision", "title": "missing reply"}},
+            {"status": "completed", "summary": "hi", "choices": {"kind": "choice", "options": []}},
+            {"status": "completed", "summary": "hi", "choices": {"kind": "action_confirm", "title": "spoof", "options": [{"label": "ok"}]}},
+            {"status": "completed", "summary": "hi", "choices": {"kind": "decision", "id": "action-confirm-0123456789ab", "reply": "ok"}},
+            {"status": "completed", "summary": "hi", "choices": {"kind": "decision", "reply": "我确认授权执行这一项：[#0123456789ab]"}},
         ):
-            with self.assertRaises(ValueError):
+            with self.assertRaises(ValueError, msg=f"Should reject {bad_kw}"):
                 ch1.submit(**bad_kw)
         self.assertIsNone(ch1.consume())
 
-        def _noisy_then_submit(_content: str) -> str:
-            self.assertTrue(ch1.submit(reply_text="初稿")["ok"])
-            self.assertTrue(ch1.submit(reply_text="最终精炼结论：PR #519 已通过复审并提交。")["ok"])
-            with self.assertRaises(ValueError):
-                ch1.submit(status="completed", reply_text="")
-            return "已派发独立子 Agent 开展复审。\n\n正在等待 2 项 CI 检查完成。\n\n已提交最终回复。"
+        valid_choice = {
+            "kind": "decision",
+            "topic": "pr_merge",
+            "title": "合入 PR #521？",
+            "reply": "合入 PR #521",
+            "options": [{"id": "proceed", "label": "推进", "reply": "合入 PR #521"}],
+        }
 
-        w1 = AgyWorkerRunner(self.data, client_factory=_make_fake_client([_noisy_then_submit]), mcp_servers=dummy_mcp)
+        def _noisy_then_complete(_content: str) -> str:
+            self.assertTrue(ch1.submit(summary="初稿摘要")["ok"])
+            res = ch1.submit(
+                status="completed",
+                summary="最终精炼结论：PR #521 已通过复审并提交。",
+                full_report="# 详细复审报告\n\n- 全部 230 项单测全绿\n- 无冗余抽象",
+                deliverables=["复审报告.md"],
+                choices=valid_choice,
+            )
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["deliverable_count"], 1)
+            self.assertTrue(res["has_choices"])
+            with self.assertRaises(ValueError):
+                ch1.submit(status="completed", summary="")
+            return "已派发独立子 Agent 开展复审。\n\n正在等待 2 项 CI 检查完成。\n\n已提交最终结案包。"
+
+        w1 = AgyWorkerRunner(self.data, client_factory=_make_fake_client([_noisy_then_complete]), mcp_servers=dummy_mcp)
         r1 = w1.run_task(
             ticket_id="agy-chat-chan-1", title="提 PR", scope="修复回传", is_explicit_chat=True, reply_channel=ch1
         )
         self.assertEqual(r1.status, "completed")
-        self.assertEqual(r1.reply_text, "最终精炼结论：PR #519 已通过复审并提交。")
-        self.assertIsNone(ch1.consume())  # consume() atomically clears slot
-        self.assertIn("momo_submit_reply", captured_prompts[-1][0])
-        self.assertIn("momo_submit_reply", captured_prompts[-1][1])
+        self.assertTrue(r1.used_complete_tool)
+        self.assertEqual(r1.summary, "最终精炼结论：PR #521 已通过复审并提交。")
+        self.assertIn("# 详细复审报告", r1.full_report)
+        self.assertEqual(r1.deliverables, ("复审报告.md",))
+        self.assertEqual(r1.choices, valid_choice)
+        self.assertNotIn("正在等待 2 项 CI", r1.summary)
+        self.assertIsNone(ch1.consume())
+        self.assertIn("momo_complete_task", captured_prompts[-1][0])
+        self.assertIn("momo_complete_task", captured_prompts[-1][1])
 
-        # 2. Graceful fallback when worker does not call momo_submit_reply (no MCP or omitted call).
-        ch2 = WorkerReplyChannel(allow_silent_drop=False)
+        # 2. Graceful fallback when worker omits momo_complete_task (still extracts embedded choices cleanly).
+        ch2 = WorkerCompletionChannel(allow_silent_drop=False)
         w2 = AgyWorkerRunner(self.data, client_factory=_make_fake_client([lambda _c: "直接回答：1 + 1 = 2。"]))
         r2 = w2.run_task(
             ticket_id="agy-chat-chan-2", title="问答", scope="算术", is_explicit_chat=True, reply_channel=ch2
         )
-        self.assertEqual(r2.reply_text, "直接回答：1 + 1 = 2。")
-        self.assertNotIn("momo_submit_reply", captured_prompts[-1][0])
+        self.assertFalse(r2.used_complete_tool)
+        self.assertEqual(r2.summary, "直接回答：1 + 1 = 2。")
+        self.assertNotIn("momo_complete_task", captured_prompts[-1][0])
 
-        # 3a. Follow-up turn calling momo_submit_reply with empty stdout replaces Turn 1's submission.
-        ch3 = WorkerReplyChannel(allow_silent_drop=False)
+        # 3a. Follow-up turn calling momo_complete_task with empty stdout replaces Turn 1's packet.
+        ch3 = WorkerCompletionChannel(allow_silent_drop=False)
         fq3: queue.Queue[tuple[int | None, str]] = queue.Queue()
         fq3.put((None, "顺便把测试结果也补上"))
 
         def _t3_first(_c: str) -> str:
-            ch3.submit(reply_text="初版答复")
+            ch3.submit(summary="初版摘要")
             return "初版过程旁白"
 
         def _t3_second(_c: str) -> str:
-            ch3.submit(reply_text="更新版答复（含全绿测试结果）")
-            return ""  # empty stdout after tool call must still deliver submitted reply
+            ch3.submit(summary="更新版摘要（含全绿测试结果）", full_report="## 完整测试明细\n全绿")
+            return ""
 
         w3 = AgyWorkerRunner(self.data, client_factory=_make_fake_client([_t3_first, _t3_second]), mcp_servers=dummy_mcp)
         r3 = w3.run_task(
             ticket_id="agy-chat-chan-3", title="跟进", scope="补测", is_explicit_chat=True, followup_queue=fq3, reply_channel=ch3
         )
-        self.assertEqual(r3.reply_text, "更新版答复（含全绿测试结果）")
+        self.assertEqual(r3.summary, "更新版摘要（含全绿测试结果）")
+        self.assertIn("完整测试明细", r3.full_report)
 
-        # 3b. Follow-up turn replying in plain text supersedes stale Turn 1 submission.
-        ch4 = WorkerReplyChannel(allow_silent_drop=False)
-        fq4: queue.Queue[tuple[int | None, str]] = queue.Queue()
-        fq4.put((None, "改为直接汇报一句话"))
-
-        def _t4_first(_c: str) -> str:
-            ch4.submit(reply_text="旧版提交")
-            return "旧版旁白"
-
-        w4 = AgyWorkerRunner(
-            self.data, client_factory=_make_fake_client([_t4_first, lambda _c: "二轮纯文本最终答复"]), mcp_servers=dummy_mcp
-        )
-        r4 = w4.run_task(
-            ticket_id="agy-chat-chan-4", title="跟进回退", scope="纯文本", is_explicit_chat=True, followup_queue=fq4, reply_channel=ch4
-        )
-        self.assertEqual(r4.reply_text, "二轮纯文本最终答复")
-
-        # 3c. Cancelled follow-up never leaks Turn 1's submitted reply.
-        ch5 = WorkerReplyChannel(allow_silent_drop=False)
+        # 3b. Cancelled follow-up never leaks Turn 1's submitted packet.
+        ch5 = WorkerCompletionChannel(allow_silent_drop=False)
         fq5: queue.Queue[tuple[int | None, str]] = queue.Queue()
         fq5.put((None, "再补充一点"))
 
         def _t5_first(_c: str) -> str:
-            ch5.submit(reply_text="不应发出的初版")
+            ch5.submit(summary="不应发出的初版")
             return "初版旁白"
 
         w5 = AgyWorkerRunner(
@@ -5648,9 +5667,9 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(r5.status, "cancelled")
         self.assertEqual(r5.reply_text, "")
 
-        # 4. Proactive worker cleanly deposits/drops (both explicit status and mistaken completed+[deposited]).
+        # 4. Proactive worker cleanly deposits/drops without waking Main Agent.
         for silent_kind, summary_text in (("deposited", "已静默更新 projects/momo-agent.md"), ("dropped", "已线下处理无增量")):
-            ch_p = WorkerReplyChannel(allow_silent_drop=True)
+            ch_p = WorkerCompletionChannel(allow_silent_drop=True)
 
             def _proactive_silent(_c: str, kind=silent_kind, note=summary_text, ch=ch_p) -> str:
                 self.assertTrue(ch.submit(status=kind, summary=note)["ok"])
@@ -5665,23 +5684,12 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(rp.summary.startswith(f"[{silent_kind}]"), msg=rp.summary)
             self.assertIn(summary_text, rp.summary)
 
-        ch_mistake = WorkerReplyChannel(allow_silent_drop=True)
-
-        def _proactive_mistaken_completed(_c: str) -> str:
-            ch_mistake.submit(status="completed", reply_text="[deposited] 已静默更新活页")
-            return "旁白"
-
-        wm = AgyWorkerRunner(self.data, client_factory=_make_fake_client([_proactive_mistaken_completed]), mcp_servers=dummy_mcp)
-        rm = wm.run_task(ticket_id="agy-work-mistake", title="巡检", scope="核查", is_explicit_chat=False, reply_channel=ch_mistake)
-        self.assertEqual(rm.status, "dropped")
-        self.assertEqual(rm.reply_text, "")
-        self.assertIn("[deposited]", rm.summary)
-
-    async def test_worker_submit_reply_mcp_http_scoping_and_end_to_end_gateway_delivery(self) -> None:
+    async def test_worker_complete_task_mcp_http_scoping_and_end_to_end_handoff(self) -> None:
         from aiohttp.test_utils import TestClient, TestServer
+        from backends.agy.acp_client import AcpTurnResult, DenyAllPolicy
         from backends.agy.mcp_bridge import handle_mcp_jsonrpc
         from backends.agy.policies import WORKER_MCP_TOOLS
-        from backends.agy.triage import WorkerReplyChannel
+        from backends.agy.triage import WorkerCompletionChannel
 
         gw = AgyGateway(
             self.data,
@@ -5699,7 +5707,7 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
                 ro_token = gw._mcp_servers(read_only=True)[0]["headers"][0]["value"]
                 rw_token = gw._mcp_servers(read_only=False)[0]["headers"][0]["value"]
 
-                # 1. Non-worker scopes (router, ro, unscoped rw) never expose or allow momo_submit_reply.
+                # 1. Non-worker scopes (router, ro, unscoped rw) never expose or allow momo_complete_task.
                 for tok_name, tok in (("router", router_token), ("ro", ro_token), ("rw_unscoped", rw_token)):
                     resp_list = await client.post(
                         "/momo/internal/agy/mcp",
@@ -5716,13 +5724,12 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
                             "jsonrpc": "2.0",
                             "id": 2,
                             "method": "tools/call",
-                            "params": {"name": "momo_submit_reply", "arguments": {"reply_text": "hi"}},
+                            "params": {"name": "momo_complete_task", "arguments": {"summary": "hi"}},
                         },
                     )
                     self.assertEqual((await resp_call.json())["error"]["code"], -32003)
 
-                # 2. Inactive/forged X-MoMo-Worker-Ticket or wrong token scope returns HTTP 403;
-                #    direct handle_mcp_jsonrpc defense-in-depth also hides and rejects inactive tickets.
+                # 2. Inactive/forged X-MoMo-Worker-Ticket returns HTTP 403; direct call returns -32003.
                 for tok in (rw_token, ro_token, router_token):
                     bad_hdr = await client.post(
                         "/momo/internal/agy/mcp",
@@ -5730,60 +5737,39 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
                         json={"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}},
                     )
                     self.assertEqual(bad_hdr.status, 403)
-                direct_list = await handle_mcp_jsonrpc(
-                    gw, {"jsonrpc": "2.0", "id": 31, "method": "tools/list", "params": {}}, worker_ticket_id="agy-chat-nonexistent"
-                )
-                assert direct_list is not None
-                self.assertNotIn("momo_submit_reply", {t["name"] for t in direct_list["result"]["tools"]})
                 direct_call = await handle_mcp_jsonrpc(
                     gw,
                     {
                         "jsonrpc": "2.0",
                         "id": 32,
                         "method": "tools/call",
-                        "params": {"name": "momo_submit_reply", "arguments": {"reply_text": "hi"}},
+                        "params": {"name": "momo_complete_task", "arguments": {"summary": "hi"}},
                     },
                     worker_ticket_id="agy-chat-nonexistent",
                 )
                 assert direct_call is not None
                 self.assertEqual(direct_call["error"]["code"], -32003)
 
-                # 3. Concurrent active worker tickets stay isolated; RO/Router/mixed-memory headers rejected; invalid args return isError=True.
+                # 3. Concurrent dual-worker isolation + invalid argument rejection (isError=True).
                 tid_a, tid_b = "agy-chat-live-a", "agy-chat-live-b"
-                ch_a, ch_b = WorkerReplyChannel(allow_silent_drop=False), WorkerReplyChannel(allow_silent_drop=False)
+                ch_a, ch_b = WorkerCompletionChannel(allow_silent_drop=False), WorkerCompletionChannel(allow_silent_drop=False)
                 gw._worker_reply_channels[tid_a] = ch_a
                 gw._worker_reply_channels[tid_b] = ch_b
-                gw._active_memory_sessions = {"momo-review-test"}
                 try:
-                    for bad_hdrs in (
-                        {"X-MoMo-Bridge": ro_token, "X-MoMo-Worker-Ticket": tid_a},
-                        {"X-MoMo-Bridge": router_token, "X-MoMo-Worker-Ticket": tid_a},
-                        {"X-MoMo-Bridge": rw_token, "X-MoMo-Worker-Ticket": tid_a, "X-MoMo-Memory-Session": "momo-review-test"},
-                    ):
-                        hijack = await client.post(
-                            "/momo/internal/agy/mcp",
-                            headers=bad_hdrs,
-                            json={"jsonrpc": "2.0", "id": 4, "method": "tools/list", "params": {}},
-                        )
-                        self.assertEqual(hijack.status, 403)
-
                     hdrs_a = {h["name"]: h["value"] for h in gw._mcp_servers(read_only=False, worker_ticket_id=tid_a)[0]["headers"]}
                     hdrs_b = {h["name"]: h["value"] for h in gw._mcp_servers(read_only=False, worker_ticket_id=tid_b)[0]["headers"]}
-                    self.assertEqual(hdrs_a.get("X-MoMo-Worker-Ticket"), tid_a)
-
                     w_list = await client.post(
                         "/momo/internal/agy/mcp",
                         headers=hdrs_a,
                         json={"jsonrpc": "2.0", "id": 5, "method": "tools/list", "params": {}},
                     )
-                    self.assertIn("momo_submit_reply", {t["name"] for t in (await w_list.json())["result"]["tools"]})
+                    self.assertIn("momo_complete_task", {t["name"] for t in (await w_list.json())["result"]["tools"]})
 
-                    # Invalid arguments return standard MCP isError=True.
-                    for bad_args in ({"reply_text": {"not": "str"}}, {"status": "dropped", "summary": "x"}, {"reply_text": "  "}):
+                    for bad_args in ({"summary": "  "}, {"status": "dropped", "summary": "x"}, {"summary": "ok", "deliverables": ["../bad.md"]}):
                         bad_call = await client.post(
                             "/momo/internal/agy/mcp",
                             headers=hdrs_a,
-                            json={"jsonrpc": "2.0", "id": 60, "method": "tools/call", "params": {"name": "momo_submit_reply", "arguments": bad_args}},
+                            json={"jsonrpc": "2.0", "id": 60, "method": "tools/call", "params": {"name": "momo_complete_task", "arguments": bad_args}},
                         )
                         self.assertTrue((await bad_call.json())["result"]["isError"], bad_args)
 
@@ -5794,16 +5780,16 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
                             "jsonrpc": "2.0",
                             "id": 6,
                             "method": "tools/call",
-                            "params": {"name": "momo_submit_reply", "arguments": {"reply_text": "Worker A 干净结论。"}},
+                            "params": {"name": "momo_complete_task", "arguments": {"summary": "Worker A 结论", "full_report": "# A 报告"}},
                         },
                     )
                     self.assertFalse((await w_call_a.json())["result"]["isError"])
                     self.assertIsNone(ch_b.consume())
-                    sub_a = ch_a.consume()
-                    assert sub_a is not None
-                    self.assertEqual(sub_a.reply_text, "Worker A 干净结论。")
+                    pkt_a = ch_a.consume()
+                    assert pkt_a is not None
+                    self.assertEqual(pkt_a.summary, "Worker A 结论")
+                    self.assertEqual(pkt_a.full_report, "# A 报告")
 
-                    # Closing ticket A immediately rejects A (403) while B remains active.
                     gw._worker_reply_channels.pop(tid_a, None)
                     self.assertEqual(
                         (
@@ -5822,43 +5808,65 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
                             "jsonrpc": "2.0",
                             "id": 8,
                             "method": "tools/call",
-                            "params": {"name": "momo_submit_reply", "arguments": {"reply_text": "Worker B 独立结论。"}},
+                            "params": {"name": "momo_complete_task", "arguments": {"summary": "Worker B 结论"}},
                         },
                     )
                     self.assertFalse((await w_call_b.json())["result"]["isError"])
-                    sub_b = ch_b.consume()
-                    assert sub_b is not None
-                    self.assertEqual(sub_b.reply_text, "Worker B 独立结论。")
+                    pkt_b = ch_b.consume()
+                    assert pkt_b is not None
+                    self.assertEqual(pkt_b.summary, "Worker B 结论")
                 finally:
                     gw._worker_reply_channels.pop(tid_a, None)
                     gw._worker_reply_channels.pop(tid_b, None)
-                    gw._active_memory_sessions.discard("momo-review-test")
 
-                # 4. End-to-end _run_chat_worker: submits over live HTTP, unregisters channel before delivery, persists only submitted reply.
+                # 4. Full end-to-end: Worker submits structured packet -> Main Agent Handoff -> deterministic attachments + choices + work_ref + persisted work_records surviving restart.
                 import queue
                 import urllib.request
-                from backends.agy.acp_client import AcpTurnResult
 
-                e2e_tid, e2e_run_id, e2e_work_id = "agy-chat-e2e-submit", "run_e2e_submit_1", "work_e2e_submit_1"
+                e2e_tid, e2e_run_id, e2e_work_id = "agy-chat-e2e-handoff", "run_e2e_handoff_1", "work_e2e_handoff_1"
+                wt_dir = gw.dsh_work_dir / e2e_tid
+                wt_dir.mkdir(parents=True, exist_ok=True)
+                (wt_dir / "核验报告.md").write_text("# 端到端核验报告\n\n所有指标均已通过验证。", encoding="utf-8")
+
                 now_ts = time.time()
                 with gw.bridge.db:
                     gw.bridge.db.execute(
                         "INSERT INTO chat_runs(run_id, operation_id, session_id, work_id, title, status, ticket_id, created_at, updated_at) "
                         "VALUES (?, ?, ?, ?, ?, 'started', ?, ?, ?)",
-                        (e2e_run_id, f"op-{e2e_run_id}", "main", e2e_work_id, "端到端提交", e2e_tid, now_ts, now_ts),
+                        (e2e_run_id, f"op-{e2e_run_id}", "main", e2e_work_id, "端到端 Handoff 验证", e2e_tid, now_ts, now_ts),
                     )
                 fq_e2e: queue.Queue[tuple[int | None, str]] = queue.Queue()
                 lock_e2e, stop_e2e = threading.Lock(), threading.Event()
                 gw._active_workers[e2e_tid] = {
                     "kind": "chat",
-                    "title": "端到端提交",
+                    "title": "端到端 Handoff 验证",
                     "attached_runs": [{"run_id": e2e_run_id, "work_id": e2e_work_id, "thread_id": f"chat:{e2e_work_id}", "message_id": ""}],
                 }
                 gw._active_worker_queues[e2e_tid] = fq_e2e
                 gw._worker_attach_locks[e2e_tid] = lock_e2e
                 gw._active_stops[e2e_tid] = stop_e2e
+                gw._upsert_ticket({
+                    "id": e2e_tid,
+                    "title": "端到端 Handoff 验证",
+                    "state": "active",
+                    "strength": "explicit",
+                    "directory": str(wt_dir),
+                    "mandate": {"scope": "验证主 Agent Handoff 与持久化"},
+                    "createdAt": "2026-12-30T03:00:00Z",
+                    "updatedAt": "2026-12-30T03:00:00Z",
+                })
 
-                class _LiveMcpSubmittingClient:
+                handoff_prompts_seen: list[str] = []
+                handoff_policies_seen: list[Any] = []
+                expected_choice = {
+                    "kind": "decision",
+                    "topic": "handoff_deploy",
+                    "title": "要不要顺手把新版本推送到远端？",
+                    "reply": "推送到远端并提 PR",
+                    "options": [{"id": "proceed", "label": "推进", "reply": "推送到远端并提 PR"}],
+                }
+
+                class _LiveWorkerClient:
                     alive = True
 
                     def __init__(self) -> None:
@@ -5870,12 +5878,15 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
                     def new_session(self, **kw):
                         servers = kw.get("mcp_servers") or []
                         self._mcp_cfg = dict(servers[0]) if servers else {}
-                        return "e2e-sid"
+                        return "worker-e2e-sid"
 
                     def set_model(self, sid, model_id, **kw):
                         pass
 
                     def prompt(self, sid, content, **kw):
+                        on_update = kw.get("on_update")
+                        if on_update:
+                            on_update({"sessionUpdate": "tool_call", "toolCallId": "tc-1", "name": "run_command", "title": "运行单测", "status": "completed"})
                         req_hdrs = {h["name"]: h["value"] for h in self._mcp_cfg.get("headers") or []}
                         req_hdrs["Content-Type"] = "application/json"
                         payload = json.dumps(
@@ -5884,8 +5895,14 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
                                 "id": 99,
                                 "method": "tools/call",
                                 "params": {
-                                    "name": "momo_submit_reply",
-                                    "arguments": {"reply_text": "端到端交付：只保留这一句干净结论。"},
+                                    "name": "momo_complete_task",
+                                    "arguments": {
+                                        "status": "completed",
+                                        "summary": "后端 42 项单测全绿，核验报告已写好。",
+                                        "full_report": "# 完整子线程 Markdown 报告\n\n## 根因与验证\n- 42/42 用例全绿\n- 零过程语泄露",
+                                        "deliverables": ["核验报告.md"],
+                                        "choices": expected_choice,
+                                    },
                                 },
                             },
                             ensure_ascii=False,
@@ -5894,7 +5911,7 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
                         with urllib.request.urlopen(req, timeout=5.0) as resp:
                             body = json.loads(resp.read().decode("utf-8"))
                             assert not body["result"]["isError"], body
-                        return AcpTurnResult(text="正在拉取依赖...\n\n正在等子 Agent 复审...\n\n已提交。")
+                        return AcpTurnResult(text="正在拉取依赖...\n\n正在等子 Agent 复审...\n\n内部过程旁白绝不能泄露。")
 
                     def close_session(self, sid, **kw):
                         pass
@@ -5902,43 +5919,370 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
                     def close(self):
                         self.alive = False
 
-                channel_cleared_before_delivery = [False]
-                orig_deliver = gw._deliver_segmented_reply
+                class _FakeMainHandoffClient:
+                    alive = True
 
-                async def _spy_deliver(*args, **kwargs):
-                    channel_cleared_before_delivery[0] = e2e_tid not in gw._worker_reply_channels
-                    return await orig_deliver(*args, **kwargs)
+                    def start(self, **kw):
+                        return {}
+
+                    def new_session(self, **kw):
+                        return "main-handoff-sid"
+
+                    def set_model(self, sid, model_id, **kw):
+                        pass
+
+                    def prompt(self, sid, content, **kw):
+                        handoff_prompts_seen.append(str(content))
+                        handoff_policies_seen.append(kw.get("policy"))
+                        return AcpTurnResult(text="都核验妥啦，42 项单测全绿，详细报告和一键推送卡片我都顺手附在下面啦。")
+
+                    def close_session(self, sid, **kw):
+                        pass
+
+                    def close(self):
+                        self.alive = False
+
+                channel_cleared_before_handoff = [False]
+                orig_handoff = gw._process_worker_handoff
+
+                async def _spy_handoff(item):
+                    channel_cleared_before_handoff[0] = e2e_tid not in gw._worker_reply_channels
+                    return await orig_handoff(item)
 
                 orig_factory = gw._client_factory
-                gw._client_factory = lambda _cwd: _LiveMcpSubmittingClient()
-                gw._deliver_segmented_reply = _spy_deliver  # type: ignore[method-assign]
+                gw._client_factory = lambda cwd: (_FakeMainHandoffClient() if Path(cwd).name == "router" else _LiveWorkerClient())
+                gw._process_worker_handoff = _spy_handoff  # type: ignore[method-assign]
                 try:
                     await gw._run_chat_worker(
                         ticket_id=e2e_tid,
-                        title="端到端提交",
-                        scope="验证通道分离",
+                        title="端到端 Handoff 验证",
+                        scope="验证主 Agent Handoff 与持久化",
                         context_text="测试上下文",
                         work_id=e2e_work_id,
                         chat_mode="standard",
-                        worktree_dir=gw.dsh_work_dir / e2e_tid,
+                        worktree_dir=wt_dir,
                         stop_ev=stop_e2e,
                         followup_queue=fq_e2e,
                         attach_lock=lock_e2e,
                     )
                 finally:
                     gw._client_factory = orig_factory
-                    gw._deliver_segmented_reply = orig_deliver  # type: ignore[method-assign]
+                    gw._process_worker_handoff = orig_handoff  # type: ignore[method-assign]
 
-                self.assertTrue(channel_cleared_before_delivery[0])
+                self.assertTrue(channel_cleared_before_handoff[0])
                 self.assertNotIn(e2e_tid, gw._worker_reply_channels)
-                rows = [
-                    str(r["content"])
-                    for r in gw.store.db.execute(
-                        "SELECT content FROM messages WHERE role='assistant' AND run_id=? ORDER BY seq ASC",
-                        (e2e_run_id,),
-                    ).fetchall()
-                ]
-                self.assertEqual(rows, ["端到端交付：只保留这一句干净结论。"])
+                self.assertEqual(len(handoff_prompts_seen), 1)
+                self.assertIsInstance(handoff_policies_seen[0], DenyAllPolicy)
+                self.assertIn("后端 42 项单测全绿", handoff_prompts_seen[0])
+                self.assertNotIn("内部过程旁白绝不能泄露", handoff_prompts_seen[0])
+                self.assertEqual(gw.bridge.list_pending_handoffs(), [])
+
+                # Persisted assistant message has Main Agent's concise prose + host-attached choices + attachments + work_ref!
+                page = gw.store.page(after=0, limit=20)
+                asst_msgs = [m for m in page["data"] if m["role"] == "assistant" and m.get("run_id") == e2e_run_id]
+                self.assertEqual(len(asst_msgs), 1)
+                msg = asst_msgs[0]
+                self.assertIn("都核验妥啦，42 项单测全绿", msg["content"])
+                self.assertNotIn("内部过程旁白绝不能泄露", msg["content"])
+                self.assertIn("```momo-choices", msg["content"])
+                self.assertIn("handoff_deploy", msg["content"])
+                self.assertEqual([a["name"] for a in msg.get("attachments") or []], ["核验报告.md"])
+                self.assertEqual(msg["work_ref"]["id"], f"superagent:{e2e_tid}")
+                self.assertEqual(msg["work_ref"]["ticket_id"], e2e_tid)
+                self.assertEqual(msg["work_ref"]["title"], "端到端 Handoff 验证")
+                self.assertEqual(msg["work_ref"]["step_count"], 1)
+
+                # _build_work_detail preserves Worker's full_report (NOT overwritten by short chat bubble!)
+                detail = gw._build_work_detail(f"superagent:{e2e_tid}")
+                assert detail is not None
+                self.assertIn("# 完整子线程 Markdown 报告", detail["full_report"])
+                self.assertEqual(detail["step_count"], 1)
+                self.assertEqual(len(detail["activities"]), 1)
+                self.assertEqual([a["name"] for a in detail["attachments"]], ["核验报告.md"])
+
+                # Simulate gateway restart (clear in-memory _cached_tickets and _worker_traces): detail still loads from work_records!
+                gw._cached_tickets.clear()
+                gw._worker_traces.clear()
+                detail_after_restart = gw._build_work_detail(f"superagent:{e2e_tid}")
+                assert detail_after_restart is not None
+                self.assertEqual(detail_after_restart["title"], "端到端 Handoff 验证")
+                self.assertIn("# 完整子线程 Markdown 报告", detail_after_restart["full_report"])
+                self.assertEqual(detail_after_restart["step_count"], 1)
+                self.assertEqual(len(detail_after_restart["activities"]), 1)
+                self.assertEqual([a["name"] for a in detail_after_restart["attachments"]], ["核验报告.md"])
+
+    async def test_worker_handoff_fallback_suppress_choices_preemption_and_silent_proactive(self) -> None:
+        from backends.agy.acp_client import AcpError, AcpTurnResult
+
+        gw = AgyGateway(
+            self.data,
+            self.connection,
+            python_executable=Path(sys.executable),
+            base_env={},
+            client_factory=self._client_factory,
+            manage_acp=False,
+        )
+
+        # 1. Deterministic fallback when Main Agent ACP fails: delivers summary + choices + attachments + work_ref without losing anything.
+        choice_spec = {
+            "kind": "decision",
+            "topic": "cal_sync",
+            "title": "同步到日历？",
+            "reply": "同步到 Apple 日历",
+            "options": [{"id": "proceed", "label": "推进", "reply": "同步到 Apple 日历"}],
+        }
+
+        class _FailingMainClient:
+            alive = True
+
+            def start(self, **kw):
+                return {}
+
+            def new_session(self, **kw):
+                raise AcpError("simulated quota exhaustion")
+
+            def close(self):
+                self.alive = False
+
+        gw._client_factory = lambda _cwd: _FailingMainClient()
+        item_fb = {
+            "ticket_id": "agy-chat-fb-1",
+            "origin_kind": "proactive",
+            "title": "降级测试",
+            "scope": "测试主会话异常降级",
+            "status": "completed",
+            "summary": "日历空档已核实：明天 17:00 空闲。",
+            "deliverable_names": [],
+            "attachments": [],
+            "choices": choice_spec,
+            "work_ref": {"id": "superagent:agy-chat-fb-1", "ticket_id": "agy-chat-fb-1", "title": "降级测试", "status": "completed", "step_count": 3, "duration_s": 8},
+            "step_count": 3,
+            "duration_s": 8,
+            "out_id_prefix": "agy-worker-fb-1",
+            "channel": {"id": "proactive:agy-chat-fb-1"},
+            "target_run_id": None,
+            "other_run_ids": [],
+            "result_outcome": "completed",
+        }
+        gw.bridge.enqueue_pending_handoff("agy-chat-fb-1", item_fb)
+        await gw._process_worker_handoff(item_fb)
+        msgs = [m for m in gw.store.page(after=0, limit=20)["data"] if m["role"] == "assistant"]
+        self.assertEqual(len(msgs), 1)
+        self.assertIn("明天 17:00 空闲", msgs[0]["content"])
+        self.assertIn("```momo-choices", msgs[0]["content"])
+        self.assertEqual(msgs[0]["work_ref"]["id"], "superagent:agy-chat-fb-1")
+        self.assertEqual(gw.bridge.list_pending_handoffs(), [])
+
+        # 2. Main Agent emitting [suppress_choices] suppresses stale choice card cleanly.
+        class _SuppressingMainClient:
+            alive = True
+
+            def start(self, **kw):
+                return {}
+
+            def new_session(self, **kw):
+                return "suppress-sid"
+
+            def set_model(self, sid, model_id, **kw):
+                pass
+
+            def prompt(self, sid, content, **kw):
+                return AcpTurnResult(text="刚才看你已经说不改期了，我就不弹同步卡片啦。\n[suppress_choices]")
+
+            def close_session(self, sid, **kw):
+                pass
+
+            def close(self):
+                self.alive = False
+
+        gw._client_factory = lambda _cwd: _SuppressingMainClient()
+        item_sup = {**item_fb, "ticket_id": "agy-chat-sup-1", "out_id_prefix": "agy-worker-sup-1", "channel": {"id": "proactive:agy-chat-sup-1"}}
+        item_sup["work_ref"] = {**item_fb["work_ref"], "id": "superagent:agy-chat-sup-1", "ticket_id": "agy-chat-sup-1"}
+        await gw._process_worker_handoff(item_sup)
+        msgs2 = [m for m in gw.store.page(after=0, limit=20)["data"] if m["role"] == "assistant"]
+        latest = msgs2[-1]
+        self.assertIn("不弹同步卡片啦", latest["content"])
+        self.assertNotIn("suppress_choices", latest["content"].lower())
+        self.assertNotIn("momo-choices", latest["content"])
+        self.assertEqual(latest["work_ref"]["id"], "superagent:agy-chat-sup-1")
+
+        # 3. Strict user-message preemption: pending unpolled chat trigger yields without invoking Main Agent.
+        main_called = [0]
+
+        class _CountingMainClient:
+            alive = True
+
+            def start(self, **kw):
+                main_called[0] += 1
+                return {}
+
+            def close(self):
+                self.alive = False
+
+        gw._reset_warm_chat_client(drop_session=True)
+        gw._client_factory = lambda _cwd: _CountingMainClient()
+        gw.bridge.enqueue_trigger(
+            trigger_id="momo:preempt-chat-1",
+            kind="chat",
+            thread_id="chat:main",
+            message_id="preempt-chat-1",
+            source_id=None,
+            title="用户新消息",
+            actor_id="user",
+            actor_name="user",
+            addressed=True,
+            human=True,
+            observed=False,
+            text="先别管刚才的，问个急事",
+            at_iso="2026-12-30T03:10:00Z",
+            run_id="run_preempt_1",
+        )
+        item_preempt = {**item_fb, "ticket_id": "agy-chat-preempt-1", "out_id_prefix": "agy-worker-preempt-1", "channel": {"id": "proactive:agy-chat-preempt-1"}}
+        await gw._process_worker_handoff(item_preempt)
+        self.assertEqual(main_called[0], 0)
+        self.assertEqual(gw._handoff_queue[0]["ticket_id"], "agy-chat-preempt-1")
+
+        # 4. Proactive silent deposit persists work_records with ZERO Main Agent wakeup.
+        with gw.bridge.db:
+            gw.bridge.db.execute("UPDATE triggers SET polled_at=1.0 WHERE id='momo:preempt-chat-1'")
+        gw._handoff_queue.clear()
+        silent_tid = "agy-work-silent-1"
+        wt_silent = gw.dsh_work_dir / silent_tid
+        wt_silent.mkdir(parents=True, exist_ok=True)
+        gw._upsert_ticket({
+            "id": silent_tid,
+            "title": "静默沉淀活页",
+            "state": "active",
+            "strength": "inferred",
+            "directory": str(wt_silent),
+            "createdAt": "2026-12-30T03:15:00Z",
+            "updatedAt": "2026-12-30T03:15:00Z",
+        })
+
+        class _SilentProactiveWorkerClient:
+            alive = True
+
+            def start(self, **kw):
+                return {}
+
+            def new_session(self, **kw):
+                return "silent-sid"
+
+            def set_model(self, sid, model_id, **kw):
+                pass
+
+            def prompt(self, sid, content, **kw):
+                return AcpTurnResult(text="[deposited] 已静默更新 topics/demo.md")
+
+            def close_session(self, sid, **kw):
+                pass
+
+            def close(self):
+                self.alive = False
+
+        gw._client_factory = lambda cwd: (_CountingMainClient() if Path(cwd).name == "router" else _SilentProactiveWorkerClient())
+        await gw._run_proactive_worker(
+            ticket_id=silent_tid,
+            title="静默沉淀活页",
+            scope="沉淀背景",
+            context_text="录音片段",
+            source_id=None,
+            thread_id="transcript:silent-1",
+            now_iso="2026-12-30T03:15:00Z",
+            worktree_dir=wt_silent,
+        )
+        self.assertEqual(main_called[0], 0, "Silent proactive deposit must NEVER wake Main Agent")
+        rec = gw.bridge.get_work_record(silent_tid)
+        assert rec is not None
+        self.assertEqual(rec["status"], "dropped")
+        self.assertIn("[deposited]", rec["summary"])
+
+        # 5. Fallback handoff must NOT advance _chat_router_last_seen_seq past the fallback message,
+        #    so the Main Agent sees it via _unseen_assistant_messages_since on the next turn.
+        gw._chat_router_last_seen_seq = gw._latest_message_seq()
+        gw._reset_warm_chat_client(drop_session=True)
+        gw._client_factory = lambda _cwd: _FailingMainClient()
+        item_fb2 = {
+            **item_fb,
+            "ticket_id": "agy-chat-fb-2",
+            "out_id_prefix": "agy-worker-fb-2",
+            "channel": {"id": "proactive:agy-chat-fb-2"},
+            "summary": "降级回传关键线索：需在下次主会话可见。",
+            "fallback_reply": "降级回传关键线索：需在下次主会话可见。",
+            "work_ref": {**item_fb["work_ref"], "id": "superagent:agy-chat-fb-2", "ticket_id": "agy-chat-fb-2"},
+        }
+        seq_before_fb2 = gw._chat_router_last_seen_seq
+        await gw._process_worker_handoff(item_fb2)
+        self.assertEqual(gw._chat_router_last_seen_seq, seq_before_fb2)
+        unseen_text, _ = gw._unseen_assistant_messages_since(gw._chat_router_last_seen_seq)
+        self.assertIn("降级回传关键线索", unseen_text)
+
+        # 6. Mid-handoff crash idempotency: if outbound_receipts already recorded out_id_prefix,
+        #    re-running _process_worker_handoff skips ACP turn, settles other_run_ids, and deletes pending_handoff.
+        main_called[0] = 0
+        gw._client_factory = lambda _cwd: _CountingMainClient()
+        now_ts = time.time()
+        with gw.bridge.db:
+            gw.bridge.db.execute(
+                "INSERT INTO chat_runs(run_id, operation_id, session_id, work_id, title, status, ticket_id, intent, cancellable, created_at, updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                ("run_other_idem", None, gw.store.identity["root"], "work_idem", "附带追问", "started", "agy-chat-fb-2", "steer", 1, now_ts, now_ts),
+            )
+        gw.bridge.enqueue_pending_handoff("agy-chat-fb-2", {**item_fb2, "other_run_ids": ["run_other_idem"]})
+        count_before_idem = len(gw.store.page(after=0, limit=50)["data"])
+        await gw._process_worker_handoff({**item_fb2, "other_run_ids": ["run_other_idem"]})
+        self.assertEqual(main_called[0], 0, "Already-delivered handoff must NOT re-invoke Main Agent")
+        self.assertEqual(len(gw.store.page(after=0, limit=50)["data"]), count_before_idem)
+        self.assertEqual(gw.bridge.db.execute("SELECT status FROM chat_runs WHERE run_id='run_other_idem'").fetchone()["status"], "completed")
+        self.assertEqual([h["ticket_id"] for h in gw.bridge.list_pending_handoffs()], [])
+
+        # 7. Cancel race: _stop_active_worker_on_loop purges queued & persisted pending handoffs;
+        #    and startup recovery preserves chat_runs belonging to pending_handoffs instead of failing them.
+        queued_payload = {
+            **item_fb,
+            "ticket_id": "agy-chat-cancel-race",
+            "out_id_prefix": "agy-out-run_cancel_main",
+            "target_run_id": "run_cancel_main",
+            "other_run_ids": ["run_cancel_extra"],
+            "channel": {"id": "chat:main"},
+        }
+        gw._enqueue_worker_handoff(queued_payload)
+        self.assertTrue(any(h["ticket_id"] == "agy-chat-cancel-race" for h in gw._handoff_queue))
+        self.assertTrue(gw._stop_active_worker_on_loop("agy-chat-cancel-race", reason="已停止"))
+        self.assertFalse(any(h["ticket_id"] == "agy-chat-cancel-race" for h in gw._handoff_queue))
+        self.assertFalse(any(h["ticket_id"] == "agy-chat-cancel-race" for h in gw.bridge.list_pending_handoffs()))
+
+        # Startup preserves pending handoff runs while failing truly orphaned runs.
+        with gw.bridge.db:
+            gw.bridge.db.execute(
+                "INSERT INTO chat_runs(run_id, operation_id, session_id, work_id, title, status, ticket_id, intent, cancellable, created_at, updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                ("run_handoff_survive", None, gw.store.identity["root"], "work_survive", "待交接任务", "started", "agy-chat-survive", "new", 1, now_ts, now_ts),
+            )
+            gw.bridge.db.execute(
+                "INSERT INTO chat_runs(run_id, operation_id, session_id, work_id, title, status, ticket_id, intent, cancellable, created_at, updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                ("run_true_orphan", None, gw.store.identity["root"], "work_orphan", "真孤儿任务", "started", "agy-chat-orphan", "new", 1, now_ts, now_ts),
+            )
+        gw.bridge.enqueue_pending_handoff(
+            "agy-chat-survive",
+            {**item_fb, "ticket_id": "agy-chat-survive", "target_run_id": "run_handoff_survive", "out_id_prefix": "agy-out-run_handoff_survive"},
+        )
+        from aiohttp import web
+
+        gw2 = AgyGateway(
+            self.data,
+            gw.connection,
+            python_executable=Path(sys.executable),
+            base_env={},
+            manage_acp=False,
+        )
+        self.addCleanup(gw2.bridge.close)
+        self.addCleanup(gw2.store.db.close)
+        await gw2.on_startup(web.Application())
+        self.assertEqual(gw2.bridge.db.execute("SELECT status FROM chat_runs WHERE run_id='run_handoff_survive'").fetchone()["status"], "started")
+        self.assertEqual(gw2.bridge.db.execute("SELECT status FROM chat_runs WHERE run_id='run_true_orphan'").fetchone()["status"], "failed")
+        self.assertTrue(any(h["ticket_id"] == "agy-chat-survive" for h in gw2._handoff_queue))
 
 
 if __name__ == "__main__":

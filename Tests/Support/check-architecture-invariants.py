@@ -2031,13 +2031,26 @@ def _find_agy_chat_router_isolation_violations(
             "backends/agy/gateway.py: _mcp_attach_chat_worker must immediately deliver 'acknowledgement' via _deliver_outbound"
         )
 
-    # 5. gateway.py: _run_chat_worker must use dedicated _chat_worker_sem and worktree-scoped deliverable resolution.
+    # 5. gateway.py: _run_chat_worker must use dedicated _chat_worker_sem, route completions through Main Agent Handoff
+    #    (_process_worker_handoff under _main_session_lock with DenyAllPolicy), and preserve isolated worktree scoping.
     fn_chat_worker = _find_func_ast(gw_ast, "_run_chat_worker", class_name="AgyGateway")
+    fn_handoff = _find_func_ast(gw_ast, "_process_worker_handoff", class_name="AgyGateway")
     fn_deliver_segmented = _find_func_ast(gw_ast, "_deliver_segmented_reply", class_name="AgyGateway")
+    has_handoff_delivery = bool(
+        fn_handoff is not None
+        and _ast_references_ident(fn_handoff, "_main_session_lock")
+        and _ast_has_call(fn_handoff, "DenyAllPolicy")
+        and _ast_has_call(fn_handoff, "_deliver_segmented_reply", attr_only=True)
+        and not _ast_has_call(fn_handoff, "_deliver_segmented_reply", required_kw_names={"delivery_cwd"}, attr_only=True)
+        and fn_deliver_segmented is not None
+        and _ast_has_call(fn_deliver_segmented, "_deliver_outbound", attr_only=True)
+    )
     has_chat_worker_delivery = bool(
         fn_chat_worker is not None
         and (
             _ast_has_call(fn_chat_worker, "_deliver_outbound", attr_only=True)
+            or _ast_has_call(fn_chat_worker, "_enqueue_worker_handoff", attr_only=True)
+            or _ast_has_call(fn_chat_worker, "_process_worker_handoff", attr_only=True)
             or (
                 _ast_has_call(fn_chat_worker, "_deliver_segmented_reply", attr_only=True)
                 and fn_deliver_segmented is not None
@@ -2049,11 +2062,12 @@ def _find_agy_chat_router_isolation_violations(
         fn_chat_worker is None
         or not _ast_references_ident(fn_chat_worker, "_chat_worker_sem")
         or not has_chat_worker_delivery
+        or not has_handoff_delivery
         or _ast_has_call(fn_chat_worker, "_deliver_outbound", required_kw_names={"delivery_cwd"}, attr_only=True)
         or _ast_has_call(fn_chat_worker, "_deliver_segmented_reply", required_kw_names={"delivery_cwd"}, attr_only=True)
     ):
         violations.append(
-            "backends/agy/gateway.py: _run_chat_worker must guard concurrency with _chat_worker_sem and call _deliver_outbound/_deliver_segmented_reply without delivery_cwd (preserving isolated worktree scoping)"
+            "backends/agy/gateway.py: _run_chat_worker must guard concurrency with _chat_worker_sem, route completions through _process_worker_handoff (under _main_session_lock + DenyAllPolicy), and preserve isolated worktree scoping without delivery_cwd"
         )
 
     # 6. mcp_bridge.py: handle_mcp_jsonrpc must conditionally gate CHAT_ROUTER_MCP_TOOLS and router dispatch behind `if router_only:`.
@@ -6683,6 +6697,16 @@ def main() -> int:
                     or (
                         _ast_has_call(gw_run_worker, "_deliver_segmented_reply", attr_only=True)
                         and not _ast_has_call(gw_run_worker, "_deliver_segmented_reply", required_kw_names={"delivery_cwd"}, attr_only=True)
+                        and gw_deliver_segmented is not None
+                        and _ast_has_call(gw_deliver_segmented, "_deliver_outbound", attr_only=True)
+                    )
+                    or (
+                        (
+                            _ast_has_call(gw_run_worker, "_enqueue_worker_handoff", attr_only=True)
+                            or _ast_has_call(gw_run_worker, "_process_worker_handoff", attr_only=True)
+                        )
+                        and _ast_has_call(gw_run_worker, "_materialize_worker_deliverables", attr_only=True)
+                        and not _ast_has_call(gw_run_worker, "_deliver_outbound", required_kw_names={"delivery_cwd"}, attr_only=True)
                         and gw_deliver_segmented is not None
                         and _ast_has_call(gw_deliver_segmented, "_deliver_outbound", attr_only=True)
                     )

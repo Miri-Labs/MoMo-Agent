@@ -1744,7 +1744,7 @@ public final class RemoteTaskStore {
             }, onConnectionStateChanged: { [weak self] _ in self?.notifyForegroundChatSyncChangedIfNeeded() })
     }
 
-    private func mergeConversationMessages(_ incoming: [ConversationMessage], fromHistory: Bool) throws {
+    func mergeConversationMessages(_ incoming: [ConversationMessage], fromHistory: Bool) throws {
         guard !incoming.isEmpty else { return }
         let idxByID = Dictionary(messages.enumerated().map { ($0.element.id, $0.offset) }, uniquingKeysWith: { a, _ in a })
         let seqs = Set(messages.lazy.map(\.seq))
@@ -1757,8 +1757,12 @@ public final class RemoteTaskStore {
                           s.createdAt == m.createdAt, s.runID == nil, m.runID == nil, s.operationID == nil, m.operationID == nil else { throw StoreError.invalidResponse }
                     if fromHistory { messages[i] = m }; continue
                 }
-                if s.runID != m.runID || s.operationID != m.operationID || (m.deliveryState != nil && s.deliveryState != m.deliveryState) || (m.attachments != nil && s.attachments != m.attachments) {
-                    var u = m; u.deliveryState = m.deliveryState ?? s.deliveryState; messages[i] = u
+                if s.runID != m.runID || s.operationID != m.operationID || (m.deliveryState != nil && s.deliveryState != m.deliveryState) || (m.attachments != nil && s.attachments != m.attachments) || (m.workRef != nil && s.workRef != m.workRef) {
+                    var u = m
+                    u.deliveryState = m.deliveryState ?? s.deliveryState
+                    u.attachments = m.attachments ?? s.attachments
+                    u.workRef = m.workRef ?? s.workRef
+                    messages[i] = u
                 }
             } else { guard !seqs.contains(m.seq) else { throw StoreError.invalidResponse } }
         }

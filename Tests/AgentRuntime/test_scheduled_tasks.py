@@ -366,12 +366,27 @@ class ScheduledTasksTests(unittest.IsolatedAsyncioTestCase):
             gw.bridge.db.close()
 
     async def test_agy_gateway_dispatches_real_worker_and_settles_outcomes(self) -> None:
+        from backends.agy.acp_client import AcpError
+
+        class _FallbackMainClient:
+            alive = True
+
+            def start(self, **kw):
+                return {}
+
+            def new_session(self, **kw):
+                raise AcpError("hermetic test fallback")
+
+            def close(self):
+                self.alive = False
+
         with patch("superagent_gateway._allocate_loopback_port", return_value=19897):
             gw = AgyGateway(
                 self.data,
                 self.conn,
                 python_executable=Path(sys.executable),
                 base_env=dict(os.environ),
+                client_factory=lambda _cwd: _FallbackMainClient(),
                 manage_acp=False,
             )
         self.addCleanup(gw._close_acp_resources)

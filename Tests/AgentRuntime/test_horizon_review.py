@@ -58,11 +58,26 @@ class MindStateAndHorizonReviewTests(unittest.IsolatedAsyncioTestCase):
 
     def _make_gateway(self, *, agy: bool = False):
         if agy:
+            from backends.agy.acp_client import AcpError
+
+            class _FallbackMainClient:
+                alive = True
+
+                def start(self, **kw):
+                    return {}
+
+                def new_session(self, **kw):
+                    raise AcpError("hermetic test fallback")
+
+                def close(self):
+                    self.alive = False
+
             return AgyGateway(
                 self.data,
                 self._make_connection(),
                 python_executable=Path(sys.executable),
                 base_env=dict(os.environ),
+                client_factory=lambda _cwd: _FallbackMainClient(),
                 manage_acp=False,
             )
         return superagent_gateway.SuperAgentGateway(

@@ -394,6 +394,32 @@ class BridgeStore:
                 created_at REAL NOT NULL,
                 updated_at REAL NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS work_records(
+                ticket_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                status TEXT NOT NULL,
+                origin_kind TEXT NOT NULL DEFAULT 'chat',
+                origin_label TEXT NOT NULL DEFAULT '对话派发',
+                scope TEXT,
+                summary TEXT,
+                full_report_md TEXT,
+                activities_json TEXT NOT NULL DEFAULT '[]',
+                todos_json TEXT NOT NULL DEFAULT '[]',
+                attachments_json TEXT NOT NULL DEFAULT '[]',
+                step_count INTEGER NOT NULL DEFAULT 0,
+                turn_count INTEGER NOT NULL DEFAULT 0,
+                workspace_path TEXT,
+                source_id TEXT,
+                created_at REAL,
+                ended_at REAL,
+                updated_at REAL NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS work_records_updated ON work_records(updated_at DESC);
+            CREATE TABLE IF NOT EXISTS pending_handoffs(
+                ticket_id TEXT PRIMARY KEY,
+                payload_json TEXT NOT NULL,
+                created_at REAL NOT NULL
+            );
             """
         )
         for table, col, ddl in (
@@ -417,6 +443,113 @@ class BridgeStore:
 
     def close(self) -> None:
         self.db.close()
+
+    def upsert_work_record(self, record: dict) -> None:
+        tid = str(record.get("ticket_id") or "").strip()
+        if not tid:
+            return
+        now = float(record.get("updated_at") or time.time())
+        activities = record.get("activities") if isinstance(record.get("activities"), list) else []
+        todos = record.get("todos") if isinstance(record.get("todos"), list) else []
+        attachments = record.get("attachments") if isinstance(record.get("attachments"), list) else []
+        with self.db:
+            self.db.execute(
+                """INSERT INTO work_records(
+                       ticket_id, title, status, origin_kind, origin_label, scope, summary, full_report_md,
+                       activities_json, todos_json, attachments_json, step_count, turn_count,
+                       workspace_path, source_id, created_at, ended_at, updated_at
+                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                   ON CONFLICT(ticket_id) DO UPDATE SET
+                       title=excluded.title,
+                       status=excluded.status,
+                       origin_kind=excluded.origin_kind,
+                       origin_label=excluded.origin_label,
+                       scope=COALESCE(excluded.scope, work_records.scope),
+                       summary=excluded.summary,
+                       full_report_md=COALESCE(excluded.full_report_md, work_records.full_report_md),
+                       activities_json=excluded.activities_json,
+                       todos_json=excluded.todos_json,
+                       attachments_json=excluded.attachments_json,
+                       step_count=excluded.step_count,
+                       turn_count=excluded.turn_count,
+                       workspace_path=COALESCE(excluded.workspace_path, work_records.workspace_path),
+                       source_id=COALESCE(excluded.source_id, work_records.source_id),
+                       created_at=COALESCE(work_records.created_at, excluded.created_at),
+                       ended_at=COALESCE(excluded.ended_at, work_records.ended_at),
+                       updated_at=excluded.updated_at""",
+                (
+                    tid,
+                    str(record.get("title") or tid)[:120],
+                    str(record.get("status") or "completed"),
+                    str(record.get("origin_kind") or "chat"),
+                    str(record.get("origin_label") or "对话派发"),
+                    record.get("scope"),
+                    record.get("summary"),
+                    record.get("full_report_md"),
+                    json.dumps(activities[-40:], ensure_ascii=False),
+                    json.dumps(todos[:40], ensure_ascii=False),
+                    json.dumps(attachments, ensure_ascii=False),
+                    int(record.get("step_count") or 0),
+                    int(record.get("turn_count") or 0),
+                    record.get("workspace_path"),
+                    record.get("source_id"),
+                    record.get("created_at"),
+                    record.get("ended_at"),
+                    now,
+                ),
+            )
+            self.db.execute(
+                """DELETE FROM work_records WHERE ticket_id IN (
+                       SELECT ticket_id FROM work_records ORDER BY updated_at DESC LIMIT -1 OFFSET 200
+                   )"""
+            )
+
+    def get_work_record(self, ticket_id: str) -> dict | None:
+        tid = str(ticket_id or "").strip()
+        if not tid:
+            return None
+        row = self.db.execute("SELECT * FROM work_records WHERE ticket_id=?", (tid,)).fetchone()
+        if row is None:
+            return None
+        item = dict(row)
+        for src, dst in (("activities_json", "activities"), ("todos_json", "todos"), ("attachments_json", "attachments")):
+            raw = item.pop(src, "[]")
+            try:
+                parsed = json.loads(raw) if raw else []
+                item[dst] = parsed if isinstance(parsed, list) else []
+            except (ValueError, TypeError):
+                item[dst] = []
+        return item
+
+    def enqueue_pending_handoff(self, ticket_id: str, payload: dict) -> None:
+        tid = str(ticket_id or "").strip()
+        if not tid:
+            return
+        with self.db:
+            self.db.execute(
+                "INSERT OR REPLACE INTO pending_handoffs(ticket_id, payload_json, created_at) VALUES(?,?,?)",
+                (tid, json.dumps(payload, ensure_ascii=False), time.time()),
+            )
+
+    def delete_pending_handoff(self, ticket_id: str) -> None:
+        tid = str(ticket_id or "").strip()
+        if not tid:
+            return
+        with self.db:
+            self.db.execute("DELETE FROM pending_handoffs WHERE ticket_id=?", (tid,))
+
+    def list_pending_handoffs(self) -> list[dict]:
+        rows = self.db.execute("SELECT ticket_id, payload_json FROM pending_handoffs ORDER BY created_at ASC").fetchall()
+        out: list[dict] = []
+        for row in rows:
+            try:
+                parsed = json.loads(row["payload_json"])
+                if isinstance(parsed, dict):
+                    parsed.setdefault("ticket_id", str(row["ticket_id"]))
+                    out.append(parsed)
+            except (ValueError, TypeError):
+                continue
+        return out
 
     def enqueue_trigger(self, **trigger) -> dict:
         with self.db:
@@ -5649,7 +5782,8 @@ class SuperAgentGateway:
                         detail_ticket = fetched
             if detail_ticket is None:
                 detail_ticket = next((t for t in self._cached_tickets if isinstance(t, dict) and str(t.get("id")) == ticket_id), None)
-        if detail_ticket is None and run_row is None:
+        work_record = self.bridge.get_work_record(ticket_id) if ticket_id else None
+        if detail_ticket is None and run_row is None and work_record is None:
             return None
 
         msg_row = None
@@ -5663,6 +5797,21 @@ class SuperAgentGateway:
             if not outbound or outbound["kind"] != "reply":
                 msg_row = None
         committed = self.store._format_message(msg_row) if msg_row else None
+
+        from life_pulse import is_deposited_summary
+
+        def _work_status_label(st: str, *, deposited: bool, attention_q: str | None = None) -> str:
+            return {
+                "queued": "排队等待执行",
+                "running": "正在等待你的确认" if attention_q else "正在执行",
+                "waiting_for_input": "等待你的确认",
+                "finalizing": "正在整理交付结果",
+                "blocked": "等待你的确认",
+                "completed": "静默沉淀进记忆" if deposited else "已完成",
+                "dropped": "静默沉淀进记忆" if deposited else "核查后静默跳过",
+                "cancelled": "已停止",
+                "failed": "无法完成",
+            }.get(st, st)
 
         if detail_ticket is not None:
             tid = str(detail_ticket.get("id") or ticket_id or "")
@@ -5680,39 +5829,80 @@ class SuperAgentGateway:
                 scope = next((inp["note"].strip() for inp in reversed(inputs_list) if isinstance(inp, dict) and isinstance(inp.get("note"), str) and inp["note"].strip()), None)
             if not scope and isinstance(decision.get("direction"), dict) and isinstance(ev := decision["direction"].get("evidence"), str) and ev.strip():
                 scope = ev.strip()
-            scope = scope or self._format_dsh_reason(decision.get("reason"))
+            scope = scope or self._format_dsh_reason(decision.get("reason")) or (work_record.get("scope") if work_record else None)
             matched_rules = list(dict.fromkeys(str(r.get("name") or r.get("id") or "").strip() for r in (decision.get("rules") if isinstance(decision.get("rules"), list) else ()) if isinstance(r, dict) and r.get("matched") and str(r.get("name") or r.get("id") or "").strip()))
             summary = self._ticket_summary_text(detail_ticket) or None
             attention = detail_ticket.get("attention")
             attention_question = (str(attention.get("question") or "").strip() or None) if isinstance(attention, dict) else None
             turn_count, step_count, session_cwd, todos, activities = self._parse_worker_session(tid, is_active=is_active)
-            from life_pulse import is_deposited_summary
+            if work_record is not None:
+                if not activities and work_record.get("activities"):
+                    activities = work_record["activities"]
+                if not todos and work_record.get("todos"):
+                    todos = work_record["todos"]
+                turn_count = max(turn_count, int(work_record.get("turn_count") or 0))
+                step_count = max(step_count, int(work_record.get("step_count") or 0))
+                session_cwd = session_cwd or work_record.get("workspace_path")
+                if not created_at and work_record.get("created_at"):
+                    created_at = work_record["created_at"]
+                if not ended_at and work_record.get("ended_at"):
+                    ended_at = work_record["ended_at"]
             deposited_done = is_deposited_summary(summary)
-            if committed is not None:
+            full_report: str | None = None
+            if work_record is not None:
+                wr_report = str(work_record.get("full_report_md") or "").strip()
+                wr_summary = str(work_record.get("summary") or "").strip()
+                full_report = wr_report or wr_summary or None
+                if wr_summary:
+                    summary = wr_summary
+                deliverables = work_record.get("attachments") or (committed.get("attachments") if committed else None) or []
+            elif committed is not None:
                 deliverables, summary = committed.get("attachments"), committed["content"]
+                full_report = summary
             else:
                 delivery_errors: list[str] = []
                 deliverables = self._collect_ticket_attachments(ticket_id=tid, ticket=detail_ticket, text=summary, extra_cwd=session_cwd, source_key=f"work-detail:{tid}", delivery_errors=delivery_errors)
                 summary = "\n\n".join(filter(None, [strip_delivery_directives(summary or ""), *delivery_errors])) or None
-            status_labels = {
-                "queued": "排队等待执行", "running": "正在等待你的确认" if attention_question else "正在执行",
-                "waiting_for_input": "等待你的确认", "finalizing": "正在整理交付结果",
-                "completed": "静默沉淀进记忆" if deposited_done else "已完成",
-                "dropped": "静默沉淀进记忆" if deposited_done else "核查后静默跳过",
-                "cancelled": "已停止", "failed": "无法完成",
-            }
+                full_report = summary
             return {
                 "id": f"superagent:{tid}", "ticket_id": tid,
-                "title": str(detail_ticket.get("title") or (run_row["title"] if run_row else tid))[:120],
-                "status": status, "status_label": status_labels.get(status, status),
+                "title": str(detail_ticket.get("title") or (work_record.get("title") if work_record else None) or (run_row["title"] if run_row else tid))[:120],
+                "status": status, "status_label": _work_status_label(status, deposited=deposited_done, attention_q=attention_question),
                 "origin_kind": origin_kind, "origin_label": origin_label,
                 "created_at": created_at, "updated_at": updated_at, "ended_at": ended_at,
                 "source_id": source_id, "source_title": source_title, "source_recorded_at": source_recorded_at,
                 "trigger_preview": trigger_preview, "scope": scope, "matched_rules": matched_rules,
-                "summary": summary, "attention_question": attention_question,
+                "summary": summary, "full_report": full_report, "attention_question": attention_question,
                 "workspace_path": str(detail_ticket.get("directory") or session_cwd or "").strip() or None,
                 "cancellable": cancellable, "turn_count": turn_count, "step_count": step_count,
                 "todos": todos, "activities": activities, "attachments": deliverables or [],
+            }
+
+        if work_record is not None:
+            tid = str(work_record["ticket_id"])
+            st = str(work_record.get("status") or "completed")
+            deposited_done = is_deposited_summary(work_record.get("summary"))
+            wr_summary = str(work_record.get("summary") or "").strip() or None
+            wr_report = str(work_record.get("full_report_md") or "").strip() or wr_summary
+            return {
+                "id": f"superagent:{tid}", "ticket_id": tid,
+                "title": str(work_record.get("title") or tid)[:120],
+                "status": st, "status_label": _work_status_label(st, deposited=deposited_done),
+                "origin_kind": str(work_record.get("origin_kind") or "chat"),
+                "origin_label": str(work_record.get("origin_label") or "对话派发"),
+                "created_at": work_record.get("created_at"),
+                "updated_at": work_record.get("updated_at"),
+                "ended_at": work_record.get("ended_at"),
+                "source_id": work_record.get("source_id"), "source_title": None, "source_recorded_at": None,
+                "trigger_preview": None, "scope": work_record.get("scope"), "matched_rules": [],
+                "summary": wr_summary, "full_report": wr_report,
+                "attention_question": None, "workspace_path": work_record.get("workspace_path"),
+                "cancellable": False,
+                "turn_count": int(work_record.get("turn_count") or 0),
+                "step_count": int(work_record.get("step_count") or 0),
+                "todos": work_record.get("todos") or [],
+                "activities": work_record.get("activities") or [],
+                "attachments": work_record.get("attachments") or (committed.get("attachments", []) if committed else []),
             }
 
         assert run_row is not None
@@ -5730,6 +5920,7 @@ class SuperAgentGateway:
             "source_id": None, "source_title": None, "source_recorded_at": None,
             "trigger_preview": trig_preview, "scope": None, "matched_rules": [],
             "summary": str(msg_row["content"])[:400] if msg_row else None,
+            "full_report": str(msg_row["content"]) if msg_row else None,
             "attention_question": None, "workspace_path": None, "cancellable": bool(proj["cancellable"]),
             "turn_count": 0, "step_count": 0, "todos": [], "activities": [], "attachments": committed.get("attachments", []) if committed else [],
         }
@@ -7343,15 +7534,22 @@ class SuperAgentGateway:
         terminal_status = result_outcome if result_outcome in ("completed", "failed", "cancelled") else ("failed" if isinstance(ended, dict) and ended.get("outcome") == "failed" else "completed")
         deliverables = None
         if not is_ack and not is_question:
-            delivery_errors: list[str] = []
-            raw_legacy = body.get("allow_legacy_attachment_scan")
-            deliverables = self._collect_ticket_attachments(
-                ticket_id=ticket_id, text=text, source_key=f"superagent:{out_id}", delivery_errors=delivery_errors,
-                delivery_cwd=delivery_cwd, legacy_since_ns=legacy_since_ns, allow_legacy_scan=(not intermediate) if raw_legacy is None else bool(raw_legacy),
-            )
-            text = "\n\n".join(filter(None, [self._clean_outbound_reply_text(strip_delivery_directives(text), deliverables), *delivery_errors])) or "附件见下方。"
+            precollected = body.get("precollected_attachments")
+            if isinstance(precollected, list):
+                deliverables = [dict(a) for a in precollected if isinstance(a, dict)] or None
+                text = self._clean_outbound_reply_text(strip_delivery_directives(text), deliverables) or ("附件见下方。" if deliverables else "已完成。")
+            else:
+                delivery_errors: list[str] = []
+                raw_legacy = body.get("allow_legacy_attachment_scan")
+                deliverables = self._collect_ticket_attachments(
+                    ticket_id=ticket_id, text=text, source_key=f"superagent:{out_id}", delivery_errors=delivery_errors,
+                    delivery_cwd=delivery_cwd, legacy_since_ns=legacy_since_ns, allow_legacy_scan=(not intermediate) if raw_legacy is None else bool(raw_legacy),
+                )
+                text = "\n\n".join(filter(None, [self._clean_outbound_reply_text(strip_delivery_directives(text), deliverables), *delivery_errors])) or "附件见下方。"
 
-        msg_id = self.store.append_assistant(f"superagent:{out_id}", text, now, run_id=run_id, attachments=deliverables, confirmation=confirmation)
+        raw_work_ref = body.get("work_ref")
+        work_ref = dict(raw_work_ref) if (not is_ack and not is_question and not intermediate and isinstance(raw_work_ref, dict) and raw_work_ref.get("id")) else None
+        msg_id = self.store.append_assistant(f"superagent:{out_id}", text, now, run_id=run_id, attachments=deliverables, confirmation=confirmation, work_ref=work_ref)
         msg_row = self.store.db.execute("SELECT * FROM messages WHERE id=?", (msg_id,)).fetchone()
         if is_question:
             with self.bridge.db:
