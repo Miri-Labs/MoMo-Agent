@@ -20,6 +20,7 @@ from pathlib import Path
 import re
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -269,6 +270,26 @@ class _AcpLogProgressTracker:
         return found
 
 
+def _collect_descendants(
+    children_by_ppid: dict[int, list[tuple[int, str, str]]],
+    root_pid: int,
+) -> tuple[tuple[int, str], ...]:
+    descendants: list[tuple[int, str]] = []
+    visited: set[int] = {root_pid}
+    queue: deque[int] = deque([root_pid])
+    while queue:
+        cur = queue.popleft()
+        for child_pid, stat, cputime in children_by_ppid.get(cur, ()):
+            if child_pid in visited:
+                continue
+            visited.add(child_pid)
+            queue.append(child_pid)
+            if not stat.startswith(("Z", "X")):
+                descendants.append((child_pid, cputime))
+    descendants.sort()
+    return tuple(descendants)
+
+
 def _parse_ps_descendants(ps_output: str, root_pid: int) -> tuple[tuple[int, str], ...]:
     """Parse `ps -axo pid=,ppid=,stat=,time=` into sorted `(pid, cputime)` for non-zombie descendants."""
     if root_pid <= 0:
@@ -284,26 +305,60 @@ def _parse_ps_descendants(ps_output: str, root_pid: int) -> tuple[tuple[int, str
         except ValueError:
             continue
         children_by_ppid.setdefault(ppid, []).append((pid, parts[2], parts[3].strip()))
-    descendants: list[tuple[int, str]] = []
-    visited: set[int] = {root_pid}
-    queue: deque[int] = deque([root_pid])
-    while queue:
-        cur = queue.popleft()
-        for child_pid, stat, cputime in children_by_ppid.get(cur, ()):
-            if child_pid in visited:
-                continue
-            visited.add(child_pid)
-            queue.append(child_pid)
-            if not stat.startswith("Z"):
-                descendants.append((child_pid, cputime))
-    descendants.sort()
-    return tuple(descendants)
+    return _collect_descendants(children_by_ppid, root_pid)
+
+
+def _parse_proc_stat_entry(raw: str) -> tuple[int, int, str, str] | None:
+    """Parse one Linux `/proc/<pid>/stat` line into `(pid, ppid, state, cpu_ticks)`."""
+    lparen = raw.find("(")
+    rparen = raw.rfind(")")
+    if lparen <= 0 or rparen <= lparen:
+        return None
+    fields = raw[rparen + 1 :].split()
+    if len(fields) < 13:
+        return None
+    try:
+        pid = int(raw[:lparen].strip())
+        state = fields[0]
+        ppid = int(fields[1])
+        cpu_ticks = int(fields[11]) + int(fields[12])
+    except ValueError:
+        return None
+    return (pid, ppid, state, str(cpu_ticks))
+
+
+def _snapshot_proc_descendants(
+    root_pid: int,
+    proc_root: Path = Path("/proc"),
+) -> tuple[tuple[int, str], ...] | None:
+    """Read Linux `/proc/<pid>/stat` for clock-tick (sub-second) descendant CPU accounting."""
+    if root_pid <= 0:
+        return ()
+    children_by_ppid: dict[int, list[tuple[int, str, str]]] = {}
+    try:
+        with os.scandir(proc_root) as entries:
+            for entry in entries:
+                if not entry.name.isdigit():
+                    continue
+                try:
+                    with open(os.path.join(entry.path, "stat"), "r", encoding="ascii", errors="replace") as fh:
+                        parsed = _parse_proc_stat_entry(fh.read())
+                except OSError:
+                    continue
+                if parsed is not None:
+                    pid, ppid, state, cpu_ticks = parsed
+                    children_by_ppid.setdefault(ppid, []).append((pid, state, cpu_ticks))
+    except OSError:
+        return None
+    return _collect_descendants(children_by_ppid, root_pid)
 
 
 def _snapshot_descendant_processes(root_pid: int) -> tuple[tuple[int, str], ...] | None:
-    """Return sorted `(pid, cputime)` of non-zombie descendants, or `None` if `ps` failed."""
+    """Return sorted `(pid, cputime)` of non-zombie descendants, or `None` on probe failure."""
     if root_pid <= 0:
         return ()
+    if sys.platform.startswith("linux"):
+        return _snapshot_proc_descendants(root_pid)
     try:
         res = subprocess.run(
             ["ps", "-axo", "pid=,ppid=,stat=,time="],
@@ -923,7 +978,8 @@ class AgyAcpClient:
                     with contextlib.suppress(Exception):
                         self.cancel(cancel_session_id)
                     cancel_deadline = min(now + 5.0, hard_deadline) if hard_deadline is not None else now + 5.0
-                    continue
+                    if cancel_deadline > now:
+                        continue
                 with self._state_lock:
                     self._pending.pop(rid, None)
                 raise AcpTimeoutError(f"ACP {method} cancelled", reason="cancelled")

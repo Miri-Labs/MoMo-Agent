@@ -1155,6 +1155,32 @@ class AgyAcpClientTests(unittest.TestCase):
         self.assertEqual(_parse_ps_descendants(ps_sample, 500), ((501, "0:00.01"),))
         self.assertEqual(_parse_ps_descendants(ps_sample, 99999), ())
 
+        # 1c. Linux /proc/<pid>/stat parser handles spaces/parens in comm, excludes zombies/dead, and sums utime+stime ticks.
+        from backends.agy.acp_client import _parse_proc_stat_entry, _snapshot_proc_descendants
+
+        fake_proc = self.root / "fake_proc"
+        fake_proc.mkdir()
+        proc_entries = {
+            "100": "100 (agy acp) S 1 100 100 0 -1 4194304 0 0 0 0 10 2 0 0 20 0 1 0 100",
+            "200": "200 (python3 (worker)) R 100 200 200 0 -1 4194304 0 0 0 0 15 4 0 0 20 0 1 0 200",
+            "201": "201 (zombie proc) Z 100 201 201 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 201",
+            "202": "202 (dead proc) X 100 202 202 0 -1 4194304 0 0 0 0 1 0 0 0 20 0 1 0 202",
+            "300": "300 (swift build) R 200 300 300 0 -1 4194304 0 0 0 0 42 8 0 0 20 0 1 0 300",
+            "400": "400 (unrelated) S 999 400 400 0 -1 4194304 0 0 0 0 99 1 0 0 20 0 1 0 400",
+        }
+        for pid_str, content in proc_entries.items():
+            pdir = fake_proc / pid_str
+            pdir.mkdir()
+            (pdir / "stat").write_text(content, encoding="ascii")
+        (fake_proc / "203").mkdir()  # vanished PID mid-scan (missing stat file)
+        (fake_proc / "cpuinfo").write_text("processor : 0\n", encoding="ascii")
+        self.assertIsNone(_parse_proc_stat_entry("malformed line"))
+        self.assertEqual(
+            _snapshot_proc_descendants(100, proc_root=fake_proc),
+            ((200, "19"), (300, "50")),
+        )
+        self.assertIsNone(_snapshot_proc_descendants(100, proc_root=self.root / "missing_proc"))
+
         # 2. End-to-end with fake ACP server:
         acp_log = self.root / "worker-acp.log"
         client = AgyAcpClient(
@@ -1193,10 +1219,10 @@ class AgyAcpClientTests(unittest.TestCase):
             sid_child = client.new_session(cwd=self.worktree)
             turn_child = client.prompt(
                 sid_child,
-                "SILENT_CHILD_ACTIVE:480",
+                "SILENT_CHILD_ACTIVE:560",
                 policy=DenyAllPolicy(),
                 timeout=None,
-                idle_timeout=0.26,
+                idle_timeout=0.32,
             )
             self.assertEqual(turn_child.stop_reason, "end_turn")
             self.assertEqual(turn_child.text, "CHILD_ACTIVE_DONE")
