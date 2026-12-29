@@ -1375,11 +1375,49 @@ private struct ActiveTaskItemRow: View {
     }
 }
 
-private struct AgentTaskDetailView: View {
+enum AgentWorkLinkResolver {
+    static func isWorkURL(_ url: URL) -> Bool {
+        url.scheme?.lowercased() == "momoagent" && url.host?.lowercased() == "work"
+    }
+
+    static func workID(from url: URL) -> String? {
+        guard isWorkURL(url) else { return nil }
+        let rawPath = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let decoded = (rawPath.removingPercentEncoding ?? rawPath).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !decoded.isEmpty,
+              decoded.count <= 200,
+              !decoded.contains("/"),
+              !decoded.contains("\\"),
+              !decoded.contains(".."),
+              decoded.unicodeScalars.allSatisfy({ $0.value >= 0x20 && $0.value != 0x7F }) else {
+            return nil
+        }
+        return decoded
+    }
+}
+
+struct PresentedWorkDetail: Identifiable, Equatable {
+    let id: String
+    var title: String? = nil
+    var status: String? = nil
+
+    @MainActor
+    static func resolve(_ workID: String, in store: RemoteTaskStore?) -> PresentedWorkDetail {
+        if let ref = store?.displayMessages.last(where: { $0.workRef?.id == workID })?.workRef {
+            return PresentedWorkDetail(id: workID, title: ref.title, status: ref.status)
+        }
+        if let work = store?.backgroundWork.first(where: { $0.id == workID }) {
+            return PresentedWorkDetail(id: workID, title: work.title, status: work.state)
+        }
+        return PresentedWorkDetail(id: workID)
+    }
+}
+
+struct AgentTaskDetailView: View {
     let store: RemoteTaskStore?
     let initialWork: ConversationWork
     let isPopover: Bool
-    let onBack: () -> Void
+    let onBack: (() -> Void)?
     let onDismissSheet: () -> Void
 
     @State private var detail: ConversationWorkDetail?
@@ -1387,6 +1425,44 @@ private struct AgentTaskDetailView: View {
     @State private var loadError: String?
     @State private var stopping = false
     @State private var previewAttachment: AgentAttachment?
+    @State private var isActivitiesExpanded = false
+
+    init(
+        store: RemoteTaskStore?,
+        initialWork: ConversationWork,
+        isPopover: Bool = false,
+        onBack: (() -> Void)? = nil,
+        onDismissSheet: @escaping () -> Void
+    ) {
+        self.store = store
+        self.initialWork = initialWork
+        self.isPopover = isPopover
+        self.onBack = onBack
+        self.onDismissSheet = onDismissSheet
+    }
+
+    init(
+        store: RemoteTaskStore?,
+        workID: String,
+        title: String? = nil,
+        status: String? = nil,
+        isPopover: Bool = false,
+        onDismissSheet: @escaping () -> Void
+    ) {
+        var placeholder = ConversationWork(
+            id: workID,
+            state: status ?? "completed",
+            reportState: "reported"
+        )
+        placeholder.title = title
+        self.init(
+            store: store,
+            initialWork: placeholder,
+            isPopover: isPopover,
+            onBack: nil,
+            onDismissSheet: onDismissSheet
+        )
+    }
 
     private var effectiveTitle: String {
         detail?.title ?? initialWork.title ?? String(localized: "后台任务")
@@ -1424,6 +1500,13 @@ private struct AgentTaskDetailView: View {
         detail?.activities.last(where: { $0.status == "running" })
     }
 
+    private var resolvedDetailedReport: String? {
+        let full = detail?.fullReport?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !full.isEmpty { return full }
+        let summary = (detail?.summary ?? initialWork.summary)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return summary.isEmpty ? nil : summary
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
@@ -1442,13 +1525,12 @@ private struct AgentTaskDetailView: View {
                     liveStepBanner
                 }
 
-                if let summary = detail?.summary ?? initialWork.summary, !summary.isEmpty {
-                    detailSectionCard(title: "处理结论", icon: "checkmark.seal", tint: MoMoPalette.ink) {
-                        Text(summary)
-                            .font(.system(size: 13))
-                            .foregroundStyle(MoMoPalette.ink)
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                if let reportMarkdown = resolvedDetailedReport, !reportMarkdown.isEmpty {
+                    detailSectionCard(title: "详细结果", icon: "checkmark.seal", tint: MoMoPalette.ink) {
+                        MarkdownReadingView(
+                            markdown: reportMarkdown,
+                            accessibilityID: "activeTasks.detail.report"
+                        )
                         if let ws = detail?.workspacePath, !ws.isEmpty {
                             Text("工作目录：\(ws)")
                                 .font(.system(size: 11, design: .monospaced))
@@ -1490,6 +1572,7 @@ private struct AgentTaskDetailView: View {
             return try await store.resolveAttachment(item)
         }
         .task(id: initialWork.id) {
+            isActivitiesExpanded = false
             await fetchDetail()
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(2))
@@ -1521,19 +1604,25 @@ private struct AgentTaskDetailView: View {
 
     private var detailHeaderBar: some View {
         HStack(spacing: 10) {
-            Button(action: onBack) {
-                HStack(spacing: 4) {
-                    Image(systemName: "chevron.left")
-                        .font(.system(size: 13, weight: .semibold))
-                    Text("返回")
-                        .font(.system(size: 14, weight: .medium))
+            if let onBack {
+                Button(action: onBack) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 13, weight: .semibold))
+                        Text("返回")
+                            .font(.system(size: 14, weight: .medium))
+                    }
+                    .foregroundStyle(MoMoPalette.ink)
+                    .padding(.vertical, 4)
+                    .contentShape(Rectangle())
                 }
-                .foregroundStyle(MoMoPalette.ink)
-                .padding(.vertical, 4)
-                .contentShape(Rectangle())
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("activeTasks.detail.back")
+            } else {
+                Text("子任务详情")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(MoMoPalette.ink)
             }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("activeTasks.detail.back")
 
             Spacer()
 
@@ -1796,6 +1885,8 @@ private struct AgentTaskDetailView: View {
 
     private var activitiesCard: some View {
         let activities = detail?.activities ?? []
+        let totalSteps = max(detail?.stepCount ?? 0, activities.count)
+        let expanded = isActive || isActivitiesExpanded
         return detailSectionCard(
             title: activities.isEmpty ? "执行动态" : "执行动态（\(activities.count)）",
             icon: "waveform.path.ecg",
@@ -1815,13 +1906,39 @@ private struct AgentTaskDetailView: View {
                     .foregroundStyle(MoMoPalette.muted)
                     .padding(.vertical, 4)
             } else {
-                VStack(alignment: .leading, spacing: 10) {
-                    ForEach(Array(activities.enumerated().reversed()), id: \.element.id) { index, act in
-                        activityRow(index: index + 1, item: act)
-                        if index > 0 {
-                            Divider().overlay(MoMoPalette.line.opacity(0.6))
+                if !isActive {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            isActivitiesExpanded.toggle()
+                        }
+                    } label: {
+                        HStack(spacing: 8) {
+                            Text(expanded ? "已执行 \(totalSteps) 步 · 收起过程" : "已执行 \(totalSteps) 步 · 点击展开过程")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(MoMoPalette.ink)
+                            Spacer(minLength: 4)
+                            Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(MoMoPalette.muted)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .background(MoMoPalette.ink.opacity(0.045), in: RoundedRectangle(cornerRadius: 9))
+                        .contentShape(RoundedRectangle(cornerRadius: 9))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("activeTasks.detail.activitiesToggle")
+                }
+                if expanded {
+                    VStack(alignment: .leading, spacing: 10) {
+                        ForEach(Array(activities.enumerated().reversed()), id: \.element.id) { index, act in
+                            activityRow(index: index + 1, item: act)
+                            if index > 0 {
+                                Divider().overlay(MoMoPalette.line.opacity(0.6))
+                            }
                         }
                     }
+                    .padding(.top, isActive ? 0 : 4)
                 }
             }
         }

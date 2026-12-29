@@ -18,6 +18,7 @@ struct DesktopRoot: View {
     @State private var chatNoteID: String?
     @State private var notebookTarget: String?
     @State private var previewingMemoryNote: ContextMemory?
+    @State private var inspectingWorkDetail: PresentedWorkDetail?
     @State private var speechBannerDismissed = false
     @Environment(\.openWindow) private var openWindow
 
@@ -149,6 +150,9 @@ struct DesktopRoot: View {
                                     noteID: $chatNoteID,
                                     openNotebook: { id in notebookTarget = id; model.selection = "memory" },
                                     onOpenSettings: { openWindow(id: MoMoAgentMacApp.settingsID) },
+                                    onOpenWorkDetail: { workID in
+                                        inspectingWorkDetail = .resolve(workID, in: model.taskStore)
+                                    },
                                     detailOpen: $chatDetailOpen,
                                     inspectorWidth: $inspectorWidth
                                 )
@@ -265,6 +269,10 @@ struct DesktopRoot: View {
         .ignoresSafeArea(.container)
         .environment(\.openURL, OpenURLAction { url in
             guard url.scheme?.lowercased() == "momoagent" else { return .systemAction }
+            if let workID = AgentWorkLinkResolver.workID(from: url) {
+                inspectingWorkDetail = .resolve(workID, in: model.taskStore)
+                return .handled
+            }
             if DreamMemoryLinkResolver.isMemoryURL(url) {
                 if let matched = DreamMemoryLinkResolver.resolve(url: url, in: model.vaultSnapshot.activeMemories) {
                     openNote(matched)
@@ -293,6 +301,16 @@ struct DesktopRoot: View {
                 allMemories: model.vaultSnapshot.activeMemories,
                 onOpenFullNotebook: { id in notebookTarget = id; model.selection = "memory" }
             )
+        }
+        .sheet(item: $inspectingWorkDetail) { item in
+            AgentTaskDetailView(
+                store: model.taskStore,
+                workID: item.id,
+                title: item.title,
+                status: item.status,
+                onDismissSheet: { inspectingWorkDetail = nil }
+            )
+            .frame(minWidth: 520, idealWidth: 580, minHeight: 540, idealHeight: 660)
         }
         .alert(
             model.taskStore?.activeProviderNotice?.title ?? "",
@@ -1938,6 +1956,7 @@ struct DesktopChat: View {
     @Binding var noteID: String?
     let openNotebook: (String) -> Void
     let onOpenSettings: () -> Void
+    var onOpenWorkDetail: ((String) -> Void)? = nil
     @Binding var detailOpen: Bool
     @Binding var inspectorWidth: CGFloat
     @State private var composerScroll = ComposerScroll()
@@ -2000,6 +2019,7 @@ struct DesktopChat: View {
                                 model.failure = nil
                                 model.selection = "sources"
                             },
+                            onOpenWorkDetail: onOpenWorkDetail,
                             onError: { model.failure = $0 }
                         )
                     }
@@ -2351,6 +2371,7 @@ private struct DesktopChatTranscriptStage: View {
     let onReadingPosition: (ChatReadingPosition) -> Void
     let onPreviewAttachment: (AgentAttachment, ChatAttachmentAction) -> Void
     let onNavigateSources: () -> Void
+    var onOpenWorkDetail: ((String) -> Void)? = nil
     let onError: (String) -> Void
 
     var body: some View {
@@ -2404,6 +2425,7 @@ private struct DesktopChatTranscriptStage: View {
             onReplyToMessage: { reference, focusComposer in
                 store.beginReply(to: reference, focusComposer: focusComposer)
             },
+            onOpenWorkDetail: onOpenWorkDetail,
             onLoadOlder: {
                 Task { await store.loadOlderPage() }
             }

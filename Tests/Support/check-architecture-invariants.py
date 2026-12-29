@@ -2369,7 +2369,7 @@ def _find_agy_chat_router_isolation_violations(
     except SyntaxError as exc:
         return [f"AGY chat router isolation syntax error: {exc}"]
 
-    # 1. policies.py: CHAT_ROUTER_MCP_TOOLS and every non-router capability set must be explicitly
+    # 1. policies.py: CHAT_ROUTER_MCP_TOOLS, WORKER_MCP_TOOLS, and every non-router capability set must be explicitly
     #    parsed as non-empty string sets (never silently defaulted to `set()`) and stay strictly disjoint.
     _non_router_sets = {
         "MOMO_MCP_WRITE_TOOLS",
@@ -2377,19 +2377,26 @@ def _find_agy_chat_router_isolation_violations(
         "MOMO_MCP_NETWORK_READ_TOOLS",
         "DREAM_MCP_READ_TOOLS",
     }
-    extracted_sets = _ast_extract_module_string_sets(pol_ast, {"CHAT_ROUTER_MCP_TOOLS"} | _non_router_sets)
+    extracted_sets = _ast_extract_module_string_sets(
+        pol_ast, {"CHAT_ROUTER_MCP_TOOLS", "WORKER_MCP_TOOLS"} | _non_router_sets
+    )
     router_tools_val = extracted_sets["CHAT_ROUTER_MCP_TOOLS"]
+    worker_tools_val = extracted_sets["WORKER_MCP_TOOLS"]
     missing_non_router = sorted(name for name in _non_router_sets if not extracted_sets.get(name))
     if not router_tools_val or not {"momo_dispatch_worker", "momo_attach_worker", "momo_manage_worker"}.issubset(router_tools_val):
         violations.append("backends/agy/policies.py: CHAT_ROUTER_MCP_TOOLS must declare momo_dispatch_worker, momo_attach_worker, and momo_manage_worker")
+    if not worker_tools_val or "momo_complete_task" not in worker_tools_val:
+        violations.append("backends/agy/policies.py: WORKER_MCP_TOOLS must declare momo_complete_task as a non-empty literal string set")
     if missing_non_router:
         violations.append(
             f"backends/agy/policies.py: non-router capability tool sets must be declared as non-empty literal string sets (missing/empty: {missing_non_router})"
         )
-    elif router_tools_val:
+    else:
         non_router_tools_val: set[str] = set().union(*(extracted_sets[name] or set() for name in _non_router_sets))
-        if router_tools_val & non_router_tools_val:
-            violations.append("backends/agy/policies.py: CHAT_ROUTER_MCP_TOOLS must remain strictly disjoint from read/write/network/Dream tools")
+        if router_tools_val and (router_tools_val & (non_router_tools_val | (worker_tools_val or set()))):
+            violations.append("backends/agy/policies.py: CHAT_ROUTER_MCP_TOOLS must remain strictly disjoint from read/write/network/Dream/worker tools")
+        if worker_tools_val and (worker_tools_val & non_router_tools_val):
+            violations.append("backends/agy/policies.py: WORKER_MCP_TOOLS must remain strictly disjoint from generic read/write/network/Dream tools")
 
     # 2. gateway.py: warm Chat Router client must disable --dangerously-skip-permissions.
     fn_warm_chat = _find_func_ast(gw_ast, "_ensure_warm_chat_client", class_name="AgyGateway")
@@ -2453,13 +2460,26 @@ def _find_agy_chat_router_isolation_violations(
             "backends/agy/gateway.py: _mcp_attach_chat_worker must immediately deliver 'acknowledgement' via _deliver_outbound"
         )
 
-    # 5. gateway.py: _run_chat_worker must use dedicated _chat_worker_sem and worktree-scoped deliverable resolution.
+    # 5. gateway.py: _run_chat_worker must use dedicated _chat_worker_sem, route completions through Main Agent Handoff
+    #    (_process_worker_handoff under _main_session_lock with DenyAllPolicy), and preserve isolated worktree scoping.
     fn_chat_worker = _find_func_ast(gw_ast, "_run_chat_worker", class_name="AgyGateway")
+    fn_handoff = _find_func_ast(gw_ast, "_process_worker_handoff", class_name="AgyGateway")
     fn_deliver_segmented = _find_func_ast(gw_ast, "_deliver_segmented_reply", class_name="AgyGateway")
+    has_handoff_delivery = bool(
+        fn_handoff is not None
+        and _ast_references_ident(fn_handoff, "_main_session_lock")
+        and _ast_has_call(fn_handoff, "DenyAllPolicy")
+        and _ast_has_call(fn_handoff, "_deliver_segmented_reply", attr_only=True)
+        and not _ast_has_call(fn_handoff, "_deliver_segmented_reply", required_kw_names={"delivery_cwd"}, attr_only=True)
+        and fn_deliver_segmented is not None
+        and _ast_has_call(fn_deliver_segmented, "_deliver_outbound", attr_only=True)
+    )
     has_chat_worker_delivery = bool(
         fn_chat_worker is not None
         and (
             _ast_has_call(fn_chat_worker, "_deliver_outbound", attr_only=True)
+            or _ast_has_call(fn_chat_worker, "_enqueue_worker_handoff", attr_only=True)
+            or _ast_has_call(fn_chat_worker, "_process_worker_handoff", attr_only=True)
             or (
                 _ast_has_call(fn_chat_worker, "_deliver_segmented_reply", attr_only=True)
                 and fn_deliver_segmented is not None
@@ -2471,11 +2491,12 @@ def _find_agy_chat_router_isolation_violations(
         fn_chat_worker is None
         or not _ast_references_ident(fn_chat_worker, "_chat_worker_sem")
         or not has_chat_worker_delivery
+        or not has_handoff_delivery
         or _ast_has_call(fn_chat_worker, "_deliver_outbound", required_kw_names={"delivery_cwd"}, attr_only=True)
         or _ast_has_call(fn_chat_worker, "_deliver_segmented_reply", required_kw_names={"delivery_cwd"}, attr_only=True)
     ):
         violations.append(
-            "backends/agy/gateway.py: _run_chat_worker must guard concurrency with _chat_worker_sem and call _deliver_outbound/_deliver_segmented_reply without delivery_cwd (preserving isolated worktree scoping)"
+            "backends/agy/gateway.py: _run_chat_worker must guard concurrency with _chat_worker_sem, route completions through _process_worker_handoff (under _main_session_lock + DenyAllPolicy), and preserve isolated worktree scoping without delivery_cwd"
         )
 
     # 6. mcp_bridge.py: handle_mcp_jsonrpc must conditionally gate CHAT_ROUTER_MCP_TOOLS and router dispatch behind `if router_only:`.
@@ -7105,6 +7126,16 @@ def main() -> int:
                     or (
                         _ast_has_call(gw_run_worker, "_deliver_segmented_reply", attr_only=True)
                         and not _ast_has_call(gw_run_worker, "_deliver_segmented_reply", required_kw_names={"delivery_cwd"}, attr_only=True)
+                        and gw_deliver_segmented is not None
+                        and _ast_has_call(gw_deliver_segmented, "_deliver_outbound", attr_only=True)
+                    )
+                    or (
+                        (
+                            _ast_has_call(gw_run_worker, "_enqueue_worker_handoff", attr_only=True)
+                            or _ast_has_call(gw_run_worker, "_process_worker_handoff", attr_only=True)
+                        )
+                        and _ast_has_call(gw_run_worker, "_materialize_worker_deliverables", attr_only=True)
+                        and not _ast_has_call(gw_run_worker, "_deliver_outbound", required_kw_names={"delivery_cwd"}, attr_only=True)
                         and gw_deliver_segmented is not None
                         and _ast_has_call(gw_deliver_segmented, "_deliver_outbound", attr_only=True)
                     )

@@ -59,6 +59,7 @@ enum NativeChatItem: Equatable, Sendable {
     case assistantProcess(ProcessPartRow)
     case assistantBubble(AssistantBubbleRow)
     case assistantAttachment(AssistantAttachmentRow)
+    case workRef(WorkRefRow)
     case choiceCard(ChoiceCardRow)
     case typing(TypingRow)
 
@@ -70,6 +71,7 @@ enum NativeChatItem: Equatable, Sendable {
         case .assistantProcess(let r): r.id
         case .assistantBubble(let r): r.id
         case .assistantAttachment(let r): r.id
+        case .workRef(let r): r.id
         case .choiceCard(let r): r.id
         case .typing: "__typing__"
         }
@@ -89,6 +91,7 @@ enum NativeChatItem: Equatable, Sendable {
         case .userTurn(let r): r.canonicalMessageID == r.messageID ? [r.messageID] : [r.messageID, r.canonicalMessageID]
         case .assistantBubble(let r): r.canonicalMessageID == r.messageID ? [r.messageID] : [r.messageID, r.canonicalMessageID]
         case .assistantAttachment(let r): r.messageIDs
+        case .workRef(let r): [r.messageID]
         case .choiceCard(let r): [r.messageID]
         case .assistantProcess(let r): r.messageIDs
         case .systemNotice(_, let mid, _): [mid]
@@ -165,6 +168,11 @@ enum NativeChatItem: Equatable, Sendable {
         let item: AttachmentItem
         var spinePosition: NativeBubblePosition = .single
         var continuesToNext = false
+    }
+
+    struct WorkRefRow: Equatable, Sendable {
+        let id, messageID: String
+        let workRef: ChatWorkReference
     }
 
     struct ChoiceCardRow: Equatable, Sendable {
@@ -398,6 +406,10 @@ enum NativeChatModel {
                     for att in msgAttachments where seenAttachmentIDs.insert(att.id).inserted {
                         items.append(.assistantAttachment(.init(id: "att:\(msg.turnID):\(att.id)", messageIDs: [m.id], item: att)))
                     }
+                }
+                if let ref = m.workRef, ref.isValid, m.state != "streaming" {
+                    flushProcess()
+                    items.append(.workRef(.init(id: "workref:\(m.id):\(ref.id)", messageID: m.id, workRef: ref)))
                 }
             }
             flushProcess()

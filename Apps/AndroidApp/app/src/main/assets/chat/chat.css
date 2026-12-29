@@ -1598,6 +1598,62 @@ input[type=checkbox] { accent-color: var(--ink); }
   background: var(--surface);
   border-color: var(--line-strong);
 }
+
+/* Sub-thread work reference chip beneath assistant bubbles */
+.work-ref-row {
+  margin-top: 6px;
+  display: flex;
+  align-items: center;
+}
+.work-ref-chip {
+  appearance: none;
+  -webkit-appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: min(86%, 460px);
+  padding: 5px 11px;
+  border-radius: 999px;
+  border: 0.5px solid var(--line);
+  background: var(--surface);
+  color: var(--muted);
+  font-family: var(--ui);
+  font-size: calc(var(--chat-font-size) * 0.8);
+  line-height: 1.35;
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+.work-ref-chip:hover {
+  background: var(--elevated);
+  border-color: var(--line-strong);
+  color: var(--ink);
+}
+.work-ref-chip:active {
+  transform: scale(0.985);
+}
+.work-ref-mark {
+  flex: none;
+  font-size: 0.9em;
+  opacity: 0.78;
+}
+.work-ref-title {
+  color: var(--ink);
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.work-ref-meta {
+  flex: none;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.work-ref-chevron {
+  flex: none;
+  font-size: 1.1em;
+  line-height: 1;
+  opacity: 0.7;
+}
 .momo-choice-box,
 .momo-choice-radio {
   flex: 0 0 18px;

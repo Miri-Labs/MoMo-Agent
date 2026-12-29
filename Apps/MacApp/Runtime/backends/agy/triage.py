@@ -230,16 +230,176 @@ class WorkerTrace:
             return True
 
 
+def _validate_choices_object(raw: Any) -> dict[str, Any] | None:
+    """Validate a structured `momo-choices` object using `momo_choices_parser` as single source of truth."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("choices must be a JSON object or null.")
+    from momo_choices_parser import (
+        is_action_confirm_card_key,
+        normalize_choice_spec,
+        value_contains_action_confirm,
+    )
+
+    kind = str(raw.get("kind") or "choice").strip().lower()
+    if kind not in ("decision", "choice"):
+        raise ValueError(f"choices.kind must be 'decision' or 'choice', got {kind!r}.")
+    explicit_id = str(raw.get("id") or raw.get("card_id") or raw.get("cardID") or "").strip()
+    if is_action_confirm_card_key(explicit_id) or value_contains_action_confirm(raw, include_redacted=True):
+        raise ValueError("choices cannot use host-reserved action_confirm card IDs or grant tokens.")
+    try:
+        encoded = json.dumps(raw, ensure_ascii=False, allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"choices must be valid JSON: {exc}") from exc
+    if normalize_choice_spec(encoded) is None:
+        raise ValueError(
+            "choices with kind='decision' requires a non-empty 'reply' (or option reply), "
+            "and kind='choice' requires at least one valid option with a label."
+        )
+    return dict(raw)
+
+
+def _validate_deliverables(raw: Any) -> tuple[str, ...]:
+    """Validate relative deliverable file paths within the worker worktree."""
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise ValueError("deliverables must be an array of relative file paths.")
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str):
+            raise ValueError("Each deliverables entry must be a string relative path.")
+        rel = item.strip()
+        if not rel:
+            continue
+        p = Path(rel)
+        if (
+            p.is_absolute()
+            or ".." in p.parts
+            or rel in (".", "./")
+            or rel.startswith(("~", "$"))
+            or any(ch in rel for ch in ("\x00", "\n", "\r", "`"))
+        ):
+            raise ValueError(f"Invalid deliverable path {rel!r}: must be a safe relative path inside the task worktree.")
+        if rel not in seen:
+            seen.add(rel)
+            cleaned.append(rel)
+        if len(cleaned) > 9:
+            raise ValueError("deliverables cannot exceed 9 files per message.")
+    return tuple(cleaned)
+
+
+@dataclass(frozen=True)
+class WorkerCompletionPacket:
+    """Structured completion package submitted via `momo_complete_task`."""
+
+    status: str  # "completed" | "deposited" | "dropped" | "blocked"
+    summary: str = ""
+    full_report: str = ""
+    deliverables: tuple[str, ...] = ()
+    choices: dict[str, Any] | None = None
+
+
+class WorkerCompletionChannel:
+    """Thread-safe per-turn structured completion slot for a background AGY Worker."""
+
+    def __init__(self, *, allow_silent_drop: bool) -> None:
+        self.allow_silent_drop = bool(allow_silent_drop)
+        self._lock = threading.Lock()
+        self._packet: WorkerCompletionPacket | None = None
+
+    def reset(self) -> None:
+        with self._lock:
+            self._packet = None
+
+    def submit(
+        self,
+        *,
+        status: Any = "completed",
+        summary: Any = "",
+        full_report: Any = "",
+        deliverables: Any = None,
+        choices: Any = None,
+    ) -> dict[str, Any]:
+        if status is not None and not isinstance(status, str):
+            raise ValueError("status must be a string ('completed', 'deposited', 'dropped', or 'blocked').")
+        norm_status = (status or "completed").strip().lower()
+        if norm_status not in ("completed", "deposited", "dropped", "blocked"):
+            raise ValueError(
+                f"Invalid status {status!r}; expected 'completed', 'deposited', 'dropped', or 'blocked'."
+            )
+        if summary is not None and not isinstance(summary, str):
+            raise ValueError("summary must be a string.")
+        if full_report is not None and not isinstance(full_report, str):
+            raise ValueError("full_report must be a string.")
+        clean_summary = (summary or "").strip()
+        clean_report = (full_report or "").strip()
+        clean_deliverables = _validate_deliverables(deliverables)
+        clean_choices = _validate_choices_object(choices)
+        if norm_status in ("deposited", "dropped"):
+            if not self.allow_silent_drop:
+                raise ValueError(
+                    "Explicit user chat tasks cannot be silently dropped or deposited; "
+                    "pass status='completed' or 'blocked' with a non-empty summary."
+                )
+            pkt = WorkerCompletionPacket(
+                status=norm_status,
+                summary=clean_summary,
+                full_report=clean_report or clean_summary,
+            )
+            with self._lock:
+                self._packet = pkt
+            return {
+                "ok": True,
+                "status": norm_status,
+                "instruction": "Silent outcome recorded. End your turn briefly without waking the Main Agent.",
+            }
+        if not clean_summary:
+            raise ValueError("summary is required when status is 'completed' or 'blocked'.")
+        pkt = WorkerCompletionPacket(
+            status=norm_status,
+            summary=clean_summary,
+            full_report=clean_report or clean_summary,
+            deliverables=clean_deliverables,
+            choices=clean_choices,
+        )
+        with self._lock:
+            self._packet = pkt
+        return {
+            "ok": True,
+            "status": norm_status,
+            "summary_chars": len(clean_summary),
+            "full_report_chars": len(pkt.full_report),
+            "deliverable_count": len(clean_deliverables),
+            "has_choices": clean_choices is not None,
+            "instruction": (
+                "Completion package recorded for Main Agent handoff. "
+                "End your turn briefly without repeating the summary."
+            ),
+        }
+
+    def consume(self) -> WorkerCompletionPacket | None:
+        with self._lock:
+            pkt, self._packet = self._packet, None
+            return pkt
+
+
 @dataclass
 class WorkerResult:
     """Outcome of an isolated AGY worktree worker run."""
 
     ticket_id: str
-    status: str  # "completed" | "dropped" | "cancelled" | "failed"
+    status: str  # "completed" | "dropped" | "blocked" | "cancelled" | "failed"
     summary: str
     reply_text: str
     worktree_path: Path
     trace: WorkerTrace | None = None
+    full_report: str = ""
+    deliverables: tuple[str, ...] = ()
+    choices: dict[str, Any] | None = None
+    used_complete_tool: bool = False
 
 
 def _format_proactive_rules_section() -> str:
@@ -673,7 +833,9 @@ class AgyWorkerRunner:
         seal_followup: Callable[[], list[str]] | None = None,
         on_closing: Callable[[], None] | None = None,
         max_followup_turns: int = 3,
+        reply_channel: WorkerCompletionChannel | None = None,
     ) -> WorkerResult:
+        from momo_choices_parser import extract_momo_choices_blocks, strip_momo_choices_blocks
         from superagent_runtime import MOMO_PROMPT_CONFIG
 
         tid = ticket_id or f"agy-{uuid.uuid4().hex[:12]}"
@@ -681,9 +843,11 @@ class AgyWorkerRunner:
         worktree_root = self._worktrees_root / tid
         worktree_root.mkdir(parents=True, exist_ok=True, mode=0o700)
         trace = WorkerTrace(ticket_id=tid, worktree_path=str(worktree_root))
+        has_complete_tool = bool(reply_channel is not None and self._mcp_servers)
 
         cli_str = str(self.momo_cli_path) if self.momo_cli_path else ""
         if self._mcp_servers:
+            complete_tool_item = "、`momo_complete_task`" if has_complete_tool else ""
             tool_note = (
                 "你已接入完整的 MoMo Host MCP 工具（`momo_situation`、`momo_list_recordings`、`momo_read_recording`、"
                 "`momo_search_recordings`、`momo_search_memory`、`momo_read_memory_evidence`、`momo_list_notebooks`、"
@@ -691,36 +855,55 @@ class AgyWorkerRunner:
                 "`momo_update_core_memory`、`momo_relabel_speakers`、`momo_list_connector_activity`、"
                 "`momo_list_people_roster`、`momo_session_search`、`momo_phone_context`、`momo_recording_reference`、"
                 "`momo_list_today_todos`、`momo_manage_today_todo`、`momo_list_scheduled_tasks`、`momo_manage_scheduled_task`、"
-                "`momo_pim_read`、`momo_pim_write`、`momo_web_search`、`momo_web_extract`），以及完整的本机命令行能力（`gh`、`lark-cli`、`git`、"
+                f"`momo_pim_read`、`momo_pim_write`、`momo_web_search`、`momo_web_extract`{complete_tool_item}），以及完整的本机命令行能力（`gh`、`lark-cli`、`git`、"
                 f"`python3`、`pytest`、`rg`、`{cli_str or 'momo-cli'}` 等）。\n"
             )
         else:
             tool_note = f"可通过 MoMo CLI：`{cli_str or 'momo-cli'}`（环境变量 `$DSH_SUPERAGENT_MOMO_CLI`，含 `pim` 子命令）与本机命令行操作。\n"
 
         if is_explicit_chat:
+            delivery_rule = (
+                "- **结构化结案交接（`momo_complete_task`）**：你的普通输出不会直接发给主人，主 Agent 会基于你的结案包用 Momo 口吻统一回复。\n"
+                "  全部查证、子 Agent 复审、测试与文件落盘完成后，调用 `momo_complete_task` 提交结案包：\n"
+                "  - `status`：完成填 `'completed'`，需要主人补充信息/授权才卡住时填 `'blocked'`（显式对话任务禁止 `'deposited'`/`'dropped'`）；\n"
+                "  - `summary`（必填，<= 1200 字）：写清核心结论、关键数字、以及每一项已执行可见变更的对象完整标题与关键参数，供主 Agent 提炼 2–4 句回复；\n"
+                "  - `full_report`（可选）：完整 Markdown 详尽报告（根因、方案对比、批量明细、验证证据），将在子线程详情页独立展示；\n"
+                "  - `deliverables`（可选）：当前工作区需随气泡附带的相对文件路径数组（如 `[\"核验报告.md\"]`），宿主会自动校验并挂载，无需在 `summary` 里手写 `附件：` 行；\n"
+                "  - `choices`（可选）：结构化 `momo-choices` JSON 对象，宿主会自动校验并挂载，无需在 `summary` 里贴 JSON 代码块。\n"
+                "  提交后简短结束本轮，勿重复输出全文。\n"
+                if has_complete_tool
+                else "- 执行工具或等待后台任务期间勿输出过程播报，全部查实后再一次性输出清晰可核查的结论。\n"
+            )
             role_section = (
                 f"# 角色：MoMo 后台执行 Worker（显式对话任务）· 当前隔离工作区：`{worktree_root}`\n"
                 f"{tool_note}"
-                "- 这是主人刚刚在对话里明确交办的任务，前台主会话已经先给主人发过一句受理回执，现在由你独立把查证、操作与产物彻底做扎实，然后给出清晰、温暖、真实的最终回复。\n"
+                "- 这是主人刚刚在对话里明确交办的任务，前台主会话已经先给主人发过一句受理回执，现在由你专注把查证、执行、测试与产物彻底做扎实，再通过结构化结案包交还主 Agent 统一汇报。\n"
                 "- 读写个人录音、录音引用（`momo_recording_reference`）、记忆活页、今日待办、定时任务与 Apple 日历/提醒/备忘录时优先直接调用上述原生 MCP 工具；"
                 "本地查询、读文件、检索仓库、查 PR（`gh`）、查飞书日历/消息（`lark-cli`）与运行本地测试/分析脚本请直接动手执行，不必先请示。\n"
                 "- 多个互不依赖的只读查证尽量在同一轮并行发起多个工具调用，减少不必要的串行往返。\n"
                 "- 更新 `memories/` 活页前先用 `momo_read_notebook` 读取现有内容再精准合并，避免覆盖旧细节。\n"
-                "- **行动知会与附件交付**：严格遵循上方分流契约——1–2 项可见状态变更（待办、提醒/日历/备忘录、定时任务、本地分支/代码或记忆规则）在 2–4 句正文写全「具体操作 + 对象完整标题/名称 + 关键参数」；≥3 项批量明细或长排障/方案对比写入当前工作区 `<清晰中文标题>.md`，并在同气泡末尾单独一行附相对路径 `附件：[标题](<文件名.md>)`（不留悬空冒号，不贴本机绝对路径）。\n"
-                "- 仅当涉及真正不可逆或对外产生外部影响的操作（如替主人发送飞书/邮件、`git push`、修改生产配置或删除重要数据）前，先核实前提，再用 ```momo-choices 卡片或在回复中征得主人确认。\n"
-                "- 交付文件（`.md` / `.html` / `.pdf` 等）只交付当前工作区内已核实的文件，每行一个，如 `附件：[查看明细](<清理核验清单.md>)`；无法交付时直接说明。\n"
-                "- **严禁静默丢单**：这是主人显式发起的对话请求，禁止输出 `[deposited]` 或 `[dropped]` 静默跳过，务必给出诚实、有用的最终回复。"
+                "- 仅当涉及真正不可逆或对外产生外部影响的操作（如替主人发送飞书/邮件、`git push`、修改生产配置或删除重要数据）前，先核实前提，再在 `choices` 中提交一键确认卡。\n"
+                "- 交付文件（`.md` / `.html` / `.pdf` 等）直接写入当前工作区并在 `deliverables` 列出相对路径。\n"
+                f"{delivery_rule}"
+                "- **严禁静默丢单**：这是主人显式发起的对话请求，禁止传 `status='deposited'/'dropped'` 静默跳过，务必给出诚实、有用的结案结果。"
             )
         else:
+            proactive_delivery_rule = (
+                "- **结构化结案交接（`momo_complete_task`）**：你的普通输出不会直接发给主人。\n"
+                "  全部查实完成后：需通知主人时调用 `momo_complete_task(status='completed', summary=..., full_report=..., deliverables=..., choices=...)` 交还主 Agent 统一自然汇报；"
+                "若未做任何用户可见状态变更且无需打扰，调用 `momo_complete_task(status='deposited'|'dropped', summary=...)` 安静结案（零唤醒主 Agent）后简短结束本轮。"
+                if has_complete_tool
+                else "- 仅当本轮未执行任何用户可见状态变更、且查实后确认无需打扰主人时：若静默更新了 `memories/` 活页则在回复开头标注 `[deposited]`，若确认已解决/无实质增量则在回复开头标注 `[dropped]` 安静结案。"
+            )
             role_section = (
                 f"# 当前隔离任务工作区（worktree）：`{worktree_root}`\n"
                 f"{tool_note}"
                 "- 你拥有本机只读查证、沙盒/隔离副本测试验证、编写可交互单文件 `.html` 原型、落地今日待办/Apple 提醒与记忆沉淀的完整能力，请直接动手把查证做实、拿真证据。\n"
                 "- 多个互不依赖的只读查证（例如同时查看多个 GitHub PR、同时读取相关活页与飞书记录、同时检索本地代码与记忆）尽量在同一轮并行发起多个工具调用，减少不必要的串行往返。\n"
                 "- 更新 `memories/` 活页前先用 `momo_read_notebook` 读取现有内容再精准合并，避免覆盖旧细节。\n"
-                "- 严禁擅自执行对外发消息/发邮件、`git push`、改生产配置或直接修改用户主仓库分支；此类需要主人拍板的下一步，先查清前提，再用 ```momo-choices 卡片请主人一键确认。\n"
-                "- 交付交互 `.html` 原型或长明细/深度分析 `.md` 文档时，直接将文件写到当前 worktree 目录下，聊天正文保持 2–4 句摘要与决策点，并在摘要末尾单独一行用工作区相对路径附上链接（与正文同气泡），例如：`附件：[打开标注台](<欧莱雅标注台.html>)`。\n"
-                "- 仅当本轮未执行任何用户可见状态变更、且查实后确认无需打扰主人时：若静默更新了 `memories/` 活页则在回复开头标注 `[deposited]`，若确认已解决/无实质增量则在回复开头标注 `[dropped]` 安静结案。"
+                "- 严禁擅自执行对外发消息/发邮件、`git push`、改生产配置或直接修改用户主仓库分支；此类需要主人拍板的下一步，先查清前提，再通过 `choices` 提交一键确认卡。\n"
+                "- 交付交互 `.html` 原型或长明细/深度分析 `.md` 文档时，直接将文件写到当前 worktree 目录下并在 `deliverables` 列出相对路径，完整分析写入 `full_report`。\n"
+                f"{proactive_delivery_rule}"
             )
 
         sys_parts = [
@@ -784,13 +967,18 @@ class AgyWorkerRunner:
         except Exception as ego_exc:
             log.warning("agy.worker_ego_graph_skipped ticket_id=%s err=%s", tid, ego_exc)
 
+        deliver_clause = (
+            "全部完成后调用 `momo_complete_task` 提交结构化结案包（`summary`、可选 `full_report` / `deliverables` / `choices`）"
+            if has_complete_tool
+            else "并给出真实可核查的完整结论"
+        )
         prompt = (
             f"任务标题：{title}\n"
             f"执行范围：{scope}\n"
             + (f"关联录音 source_id：{source_id}\n" if source_id else "")
             + (f"\n触发上下文：\n{context_text}\n" if context_text.strip() else "")
             + (f"\n{ego_graph_section}\n" if ego_graph_section else "")
-            + "\n请直接动手推进核实，并给出自然精炼、真实可核查的 Momo 管家汇报（如有值得主人一键拍板的下一步，附 `momo-choices` 卡片）。"
+            + f"\n请直接动手推进核实，{deliver_clause}。"
         )
         desired_model = self._resolve_model()
         try:
@@ -827,7 +1015,10 @@ class AgyWorkerRunner:
                 if trace.record_acp_update(su, cli_path=cli_str) and on_trace is not None:
                     on_trace(trace)
 
+            latest_packet: WorkerCompletionPacket | None = None
             try:
+                if reply_channel is not None:
+                    reply_channel.reset()
                 turn: AcpTurnResult = client.prompt(
                     sid,
                     prompt,
@@ -837,6 +1028,8 @@ class AgyWorkerRunner:
                     stop=stop,
                     on_update=_on_update,
                 )
+                if reply_channel is not None:
+                    latest_packet = reply_channel.consume()
                 followup_turns = 0
                 while (
                     (followup_queue is not None or seal_followup is not None)
@@ -885,19 +1078,25 @@ class AgyWorkerRunner:
                     except Exception as ego_exc:
                         log.warning("agy.worker_followup_ego_skipped ticket_id=%s err=%s", tid, ego_exc)
                     ego_suffix = f"\n\n{followup_ego}" if followup_ego else ""
+                    followup_submit = "完成后再次调用 `momo_complete_task` 提交更新后的结案包" if has_complete_tool else "输出更新后的完整结论"
                     if is_explicit_chat:
                         followup_prompt = (
-                            "[主人刚刚补充/纠偏的新消息]\n"
-                            f"{merged_chunks}{ego_suffix}\n\n"
-                            "请结合刚才已核实的进展与主人的最新补充/修正继续完善处理，输出更新后的完整 Momo 管家答复。"
+                            f"[主人刚刚补充/纠偏的新消息]\n{merged_chunks}{ego_suffix}\n\n"
+                            f"请结合刚才已核实的进展与主人的最新补充/修正继续完善处理，{followup_submit}。"
                         )
                     else:
-                        followup_prompt = (
-                            "[新到达的关联补充上下文]\n"
-                            f"{merged_chunks}{ego_suffix}\n\n"
-                            "请结合刚才已核实的结论与这段新上下文继续补充或纠偏，输出更新后的最终 Momo 管家汇报；"
-                            "若新片段显示事项已当场解决或无需打扰主人，且未做可见状态变更，可在开头标注 `[deposited]` 或 `[dropped]` 安静结案。"
+                        silent_hint = (
+                            "传 `status='deposited'` 或 `status='dropped'` 安静结案"
+                            if has_complete_tool
+                            else "可在开头标注 `[deposited]` 或 `[dropped]` 安静结案"
                         )
+                        followup_prompt = (
+                            f"[新到达的关联补充上下文]\n{merged_chunks}{ego_suffix}\n\n"
+                            f"请结合刚才已核实的结论与这段新上下文继续补充或纠偏，{followup_submit}；"
+                            f"若新片段显示事项已当场解决或无需打扰主人且未做可见状态变更，{silent_hint}。"
+                        )
+                    if reply_channel is not None:
+                        reply_channel.reset()
                     followup_turn = client.prompt(
                         sid,
                         followup_prompt,
@@ -910,7 +1109,12 @@ class AgyWorkerRunner:
                     if followup_turn.stop_reason == "cancelled" or (stop is not None and stop.is_set()):
                         turn = followup_turn
                         break
-                    if followup_turn.text.strip():
+                    followup_pkt = reply_channel.consume() if reply_channel is not None else None
+                    if followup_pkt is not None:
+                        latest_packet = followup_pkt
+                        turn = followup_turn
+                    elif followup_turn.text.strip():
+                        latest_packet = None
                         turn = followup_turn
             finally:
                 if on_closing is not None:
@@ -929,20 +1133,77 @@ class AgyWorkerRunner:
                     trace=trace,
                 )
 
-            reply = turn.text.strip()
-            lower_reply = reply.lower()
+            if (
+                latest_packet is not None
+                and latest_packet.status in ("deposited", "dropped")
+                and not is_explicit_chat
+            ):
+                tag = f"[{latest_packet.status}]"
+                note = latest_packet.summary or f"已静默结案：{title}"
+                clean_note = note if note.lower().startswith(tag) else f"{tag} {note}"
+                return WorkerResult(
+                    ticket_id=tid,
+                    status="dropped",
+                    summary=sanitize_message_breaks(clean_note, replacement=" ")[:600],
+                    reply_text="",
+                    worktree_path=worktree_root,
+                    trace=trace,
+                    full_report=latest_packet.full_report or clean_note,
+                    used_complete_tool=True,
+                )
+
+            if latest_packet is not None and latest_packet.summary:
+                clean_summary = sanitize_message_breaks(latest_packet.summary, replacement=" ").strip()
+                clean_full_report = (latest_packet.full_report or latest_packet.summary).strip()
+                return WorkerResult(
+                    ticket_id=tid,
+                    status=latest_packet.status,
+                    summary=clean_summary[:1200] or f"已完成：{title}",
+                    reply_text=clean_summary,
+                    worktree_path=worktree_root,
+                    trace=trace,
+                    full_report=clean_full_report,
+                    deliverables=latest_packet.deliverables,
+                    choices=latest_packet.choices,
+                    used_complete_tool=True,
+                )
+
+            raw_turn_text = turn.text.strip()
+            lower_reply = raw_turn_text.lower()
             is_silent_drop = (
                 not is_explicit_chat
                 and ("[deposited]" in lower_reply or lower_reply.startswith("[dropped]"))
             )
-            status = "dropped" if is_silent_drop else "completed"
+            if is_silent_drop:
+                return WorkerResult(
+                    ticket_id=tid,
+                    status="dropped",
+                    summary=sanitize_message_breaks(raw_turn_text, replacement=" ")[:600] or f"[dropped] {title}",
+                    reply_text="",
+                    worktree_path=worktree_root,
+                    trace=trace,
+                    full_report=raw_turn_text,
+                    used_complete_tool=False,
+                )
+            extracted_choices: dict[str, Any] | None = None
+            for spec in extract_momo_choices_blocks(raw_turn_text):
+                with contextlib.suppress(ValueError):
+                    extracted_choices = _validate_choices_object(spec)
+                    if extracted_choices is not None:
+                        break
+            prose_without_choices = strip_momo_choices_blocks(raw_turn_text).strip()
+            fallback_summary = sanitize_message_breaks(prose_without_choices or raw_turn_text, replacement=" ").strip()
             return WorkerResult(
                 ticket_id=tid,
-                status=status,
-                summary=sanitize_message_breaks(reply, replacement=" ")[:600] or f"已完成：{title}",
-                reply_text="" if is_silent_drop else reply,
+                status="completed",
+                summary=fallback_summary[:1200] or f"已完成：{title}",
+                reply_text=raw_turn_text,
                 worktree_path=worktree_root,
                 trace=trace,
+                full_report=prose_without_choices or raw_turn_text,
+                deliverables=(),
+                choices=extracted_choices,
+                used_complete_tool=False,
             )
         finally:
             client.close()
@@ -959,6 +1220,8 @@ __all__ = [
     "AgyTriageRunner",
     "AgyWorkerRunner",
     "TriageDecision",
+    "WorkerCompletionChannel",
+    "WorkerCompletionPacket",
     "WorkerResult",
     "WorkerTrace",
     "_build_triage_system_prompt",

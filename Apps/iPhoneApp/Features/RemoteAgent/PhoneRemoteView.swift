@@ -221,6 +221,7 @@ private struct RemoteConversationView: View {
     @State private var previewAttachmentAction: ChatAttachmentAction = .preview
     @State private var dismissedBriefingCardIDs: Set<String> = DreamDismissedCardsStore.load()
     @State private var previewingMemoryNote: ContextMemory?
+    @State private var inspectingWorkDetail: PresentedWorkDetail?
     @State private var reportingTarget: ContentReportTarget?
     @State private var safetyBlockAlert: String?
 
@@ -306,6 +307,9 @@ private struct RemoteConversationView: View {
                             onPreviewAttachment: { item, action in
                                 previewAttachmentAction = action
                                 previewAttachment = item
+                            },
+                            onOpenWorkDetail: { workID in
+                                inspectingWorkDetail = .resolve(workID, in: store)
                             },
                             onDismissKeyboard: { composerController.dismissFromTranscriptDrag() },
                             onJumpStateChange: { composerBridge.updateJumpState($0) },
@@ -419,6 +423,17 @@ private struct RemoteConversationView: View {
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
         }
+        .sheet(item: $inspectingWorkDetail) { item in
+            AgentTaskDetailView(
+                store: store,
+                workID: item.id,
+                title: item.title,
+                status: item.status,
+                onDismissSheet: { inspectingWorkDetail = nil }
+            )
+            .presentationDetents([.large])
+            .presentationDragIndicator(.visible)
+        }
         .sheet(item: $reportingTarget) { target in
             ContentReportSheet(target: target)
         }
@@ -434,6 +449,10 @@ private struct RemoteConversationView: View {
             Text(safetyBlockAlert ?? "")
         }
         .environment(\.openURL, OpenURLAction { url in
+            if let workID = AgentWorkLinkResolver.workID(from: url) {
+                inspectingWorkDetail = .resolve(workID, in: store)
+                return .handled
+            }
             guard DreamMemoryLinkResolver.isMemoryURL(url) else {
                 parentOpenURL(url)
                 return .handled
@@ -553,6 +572,7 @@ private struct PhoneTranscriptHost: View {
     let bottomInset: CGFloat
     let openLibrary: () -> Void
     let onPreviewAttachment: (AgentAttachment?, ChatAttachmentAction) -> Void
+    var onOpenWorkDetail: ((String) -> Void)? = nil
     let onDismissKeyboard: () -> Void
     let onJumpStateChange: (ChatJumpButtonState) -> Void
     let onSentQuickReply: () -> Void
@@ -617,6 +637,7 @@ private struct PhoneTranscriptHost: View {
             onReplyToMessage: { reference, focusComposer in
                 store.beginReply(to: reference, focusComposer: focusComposer)
             },
+            onOpenWorkDetail: onOpenWorkDetail,
             onRequestComposerFocus: {
                 store.requestComposerFocus()
             },

@@ -733,6 +733,11 @@ enum NativeHostedRows {
                 NativeAttachmentCardRowView(row: row, scale: scale) { id, action in coordinator.performAttachmentAction(id: id, action: action) }
             }.margins(.all, 0)
 
+        case .workRef(let row):
+            return UIHostingConfiguration {
+                NativeWorkRefRowView(row: row, scale: scale) { workID in coordinator.openWorkDetail(workID) }
+            }.margins(.all, 0)
+
         case .choiceCard(let row):
             return UIHostingConfiguration {
                 NativeChoiceCardRowView(row: row, scale: scale, uiState: coordinator.uiState,
@@ -925,7 +930,68 @@ private struct NativeAttachmentCardRowView: View {
     }
 }
 
-// MARK: - Process, Choice Card & Typing SwiftUI Views
+// MARK: - Process, WorkRef, Choice Card & Typing SwiftUI Views
+
+private struct NativeWorkRefRowView: View {
+    let row: NativeChatItem.WorkRefRow
+    let scale: CGFloat
+    let onOpen: (String) -> Void
+
+    private var ref: ChatWorkReference { row.workRef }
+
+    private var displayTitle: String {
+        let t = ref.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        return t.isEmpty ? VL("子任务详情") : t
+    }
+
+    private var metaText: String {
+        if ref.stepCount > 0 {
+            let steps = VL("{0} 步").replacingOccurrences(of: "{0}", with: "\(ref.stepCount)")
+            return "\(steps) · \(VL("查看详情"))"
+        }
+        return VL("查看详情")
+    }
+
+    var body: some View {
+        Button {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            onOpen(ref.id)
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "sparkles")
+                    .font(.system(size: 11 * scale, weight: .semibold))
+                    .foregroundStyle(MoMoPalette.muted)
+                Text(displayTitle)
+                    .font(.system(size: 12.5 * scale, weight: .medium))
+                    .foregroundStyle(MoMoPalette.ink)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Text("·")
+                    .font(.system(size: 12 * scale))
+                    .foregroundStyle(MoMoPalette.muted.opacity(0.65))
+                Text(metaText)
+                    .font(.system(size: 12 * scale))
+                    .foregroundStyle(MoMoPalette.muted)
+                    .fixedSize(horizontal: true, vertical: false)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10 * scale, weight: .semibold))
+                    .foregroundStyle(MoMoPalette.muted.opacity(0.75))
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 6)
+            .background(MoMoPalette.surface, in: Capsule())
+            .overlay(Capsule().stroke(MoMoPalette.line, lineWidth: 0.5))
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 20)
+        .padding(.top, 2)
+        .padding(.bottom, 10)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("assistant.workRef.\(ref.id)")
+    }
+}
 
 private struct NativeProcessRowView: View {
     let row: NativeChatItem.ProcessPartRow

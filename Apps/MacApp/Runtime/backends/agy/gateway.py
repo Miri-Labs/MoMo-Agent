@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Callable
 from contextlib import suppress
 import hashlib
@@ -24,6 +24,7 @@ from aiohttp import web
 
 from backends.registry import read_configured_model
 from conversation_store import strip_delivery_directives
+from momo_choices_parser import strip_momo_choices_blocks
 from runtime_engine import PROACTIVE_MODES, read_engine_config, write_engine_config
 from runtime_logging import build_startup_banner, configure_runtime_logging
 from superagent_gateway import SuperAgentGateway
@@ -35,6 +36,7 @@ from .acp_client import (
     AcpRpcError,
     AcpTimeoutError,
     AgyAcpClient,
+    DenyAllPolicy,
     McpOnlyPolicy,
     _extract_session_model_id,
     call_with_optional_stop,
@@ -69,6 +71,8 @@ from .triage import (
     AgyTriageRunner,
     AgyWorkerRunner,
     TriageDecision,
+    WorkerCompletionChannel,
+    WorkerResult,
     WorkerTrace,
     build_proactive_orchestrator_system_prompt,
     build_proactive_trigger_prompt,
@@ -79,6 +83,7 @@ log = logging.getLogger("momo.agy_gateway")
 DEFAULT_AGY_CHAT_MODEL = "gemini-4-neon-high"
 DEFAULT_CHAT_TOTAL_TIMEOUT: float | None = None
 DEFAULT_CHAT_IDLE_TIMEOUT = 600.0
+DEFAULT_HANDOFF_TIMEOUT = 45.0
 MAX_CHAT_ROUTER_SESSION_TURNS = 32
 MAX_CONCURRENT_CHAT_WORKERS = 3
 MAX_PROACTIVE_SESSION_TURNS = 24
@@ -216,12 +221,16 @@ class AgyGateway(SuperAgentGateway):
         self._active_stops: dict[str, threading.Event] = {}
         self._active_work_turns: dict[str, tuple[str, threading.Event, asyncio.Task[Any]]] = {}
         self._chat_tasks: set[asyncio.Task[Any]] = set()
+        self._handoff_tasks: set[asyncio.Task[Any]] = set()
         self._proactive_tasks: set[asyncio.Task[Any]] = set()
         self._worker_tasks: set[asyncio.Task[Any]] = set()
+        self._handoff_queue: deque[dict[str, Any]] = deque()
+        self._handoff_timeout: float = DEFAULT_HANDOFF_TIMEOUT
         self._worker_sem = asyncio.Semaphore(MAX_CONCURRENT_PROACTIVE_WORKERS)
         self._chat_worker_sem = asyncio.Semaphore(MAX_CONCURRENT_CHAT_WORKERS)
         self._active_workers: dict[str, dict[str, Any]] = {}
         self._active_worker_queues: dict[str, queue.Queue[tuple[int | None, str]]] = {}
+        self._worker_reply_channels: dict[str, WorkerCompletionChannel] = {}
         self._worker_attach_locks: dict[str, threading.Lock] = {}
         self._worker_closing: set[str] = set()
         self._worker_traces: OrderedDict[str, WorkerTrace] = OrderedDict()
@@ -304,10 +313,31 @@ class AgyGateway(SuperAgentGateway):
                         return web.json_response(_mcp_tool_result_reply(body.get("id"), {"error": reason}, is_error=True))
             if refresh_hb and (hb := getattr(self, "_memory_review_heartbeats", {}).get(mem_sid)):
                 hb()
-        reply = await handle_mcp_jsonrpc(self, body, read_only=read_only, router_only=router_only, session_id=mem_sid)
+        raw_worker_ticket = request.headers.get("X-MoMo-Worker-Ticket", "").strip()
+        worker_ticket_id = ""
+        if raw_worker_ticket:
+            active_channels = getattr(self, "_worker_reply_channels", {})
+            if read_only or router_only or raw_worker_ticket not in active_channels:
+                return web.json_response({"error": "forbidden"}, status=403)
+            worker_ticket_id = raw_worker_ticket
+        reply = await handle_mcp_jsonrpc(
+            self,
+            body,
+            read_only=read_only,
+            router_only=router_only,
+            session_id=mem_sid,
+            worker_ticket_id=worker_ticket_id,
+        )
         return web.Response(status=202) if reply is None else web.json_response(reply)
 
-    def _mcp_servers(self, *, read_only: bool = False, router_only: bool = False, memory_session_id: str = "") -> list[dict[str, Any]]:
+    def _mcp_servers(
+        self,
+        *,
+        read_only: bool = False,
+        router_only: bool = False,
+        memory_session_id: str = "",
+        worker_ticket_id: str = "",
+    ) -> list[dict[str, Any]]:
         port = self.connection.get("port")
         token = self._mcp_router_token if router_only else (self._mcp_ro_token if read_only else self._mcp_rw_token)
         if not port or not token:
@@ -315,6 +345,8 @@ class AgyGateway(SuperAgentGateway):
         headers = [{"name": "X-MoMo-Bridge", "value": token}]
         if memory_session_id and not router_only:
             headers.append({"name": "X-MoMo-Memory-Session", "value": memory_session_id})
+        if worker_ticket_id and not read_only and not router_only:
+            headers.append({"name": "X-MoMo-Worker-Ticket", "value": worker_ticket_id})
         return [{"name": "momo", "type": "http", "url": f"http://127.0.0.1:{int(port)}/momo/internal/agy/mcp", "headers": headers}]
 
     # ── Environment, Memory Snapshots & Warm ACP Processes ─────────────────────
@@ -629,7 +661,7 @@ class AgyGateway(SuperAgentGateway):
         now = time.monotonic()
         detached: list[AgyAcpClient] = []
         slots = (
-            (self._warm_chat_idle_timeout, "_chat_client", "_chat_client_model", "_chat_client_last_used_at", self._chat_client_guard, self._main_session_lock, lambda: self._active_router_turn is None and not any(not t.done() for t in self._chat_tasks)),
+            (self._warm_chat_idle_timeout, "_chat_client", "_chat_client_model", "_chat_client_last_used_at", self._chat_client_guard, self._main_session_lock, lambda: self._active_router_turn is None and not any(not t.done() for t in self._chat_tasks) and not any(not t.done() for t in self._handoff_tasks)),
             (self._warm_proactive_idle_timeout, "_proactive_client", "_proactive_client_model", "_proactive_client_last_used_at", self._proactive_client_guard, self._proactive_session_lock, lambda: not any(not t.done() for t in self._proactive_tasks)),
         )
         for timeout, c_attr, m_attr, used_attr, guard, lock, is_idle in slots:
@@ -689,17 +721,30 @@ class AgyGateway(SuperAgentGateway):
         await super().on_startup(app)
         now = time.time()
 
+        pending_handoffs = self.bridge.list_pending_handoffs()
+        handoff_run_ids: set[str] = set()
+        for pending in pending_handoffs:
+            if trid := str(pending.get("target_run_id") or "").strip():
+                handoff_run_ids.add(trid)
+            for orid in (pending.get("other_run_ids") or ()):
+                if s_orid := str(orid or "").strip():
+                    handoff_run_ids.add(s_orid)
+
         orphans = self.bridge.db.execute("SELECT * FROM chat_runs WHERE status IN ('queued', 'started', 'waiting_for_input')").fetchall()
+        orphan_settled: list[Any] = []
         if orphans:
             with self.bridge.db:
                 for row in orphans:
+                    if row["trigger_id"]:
+                        self.bridge.db.execute("UPDATE triggers SET polled_at=COALESCE(polled_at, ?) WHERE id=?", (now, row["trigger_id"]))
+                    if str(row["run_id"] or "") in handoff_run_ids:
+                        continue
                     self.bridge.db.execute(
                         "UPDATE chat_runs SET status='failed', error='gateway_restarted', wait_reason=NULL, cancellable=0, updated_at=? WHERE run_id=?",
                         (now, row["run_id"]),
                     )
-                    if row["trigger_id"]:
-                        self.bridge.db.execute("UPDATE triggers SET polled_at=COALESCE(polled_at, ?) WHERE id=?", (now, row["trigger_id"]))
-            for row in orphans:
+                    orphan_settled.append(row)
+            for row in orphan_settled:
                 self._settle_steer(row, "not_applied")
 
         if not self._get_meta_on_loop("agy_trigger_initialized"):
@@ -740,13 +785,16 @@ class AgyGateway(SuperAgentGateway):
                 if isinstance(loaded_d, list):
                     self._cached_decisions = [d for d in loaded_d[:60] if isinstance(d, dict)]
 
+        for pending in pending_handoffs:
+            self._handoff_queue.append(pending)
+
         if self._manage_acp:
             self._tasks.append(asyncio.create_task(self._agy_dispatch_loop()))
 
     async def on_cleanup(self, app: web.Application) -> None:
         for ev in list(self._active_stops.values()):
             ev.set()
-        tracked = list(self._chat_tasks | self._proactive_tasks | self._worker_tasks)
+        tracked = list(self._chat_tasks | self._handoff_tasks | self._proactive_tasks | self._worker_tasks)
         for t in tracked:
             t.cancel()
         if tracked:
@@ -904,10 +952,17 @@ class AgyGateway(SuperAgentGateway):
         if ev := self._active_stops.get(tid):
             ev.set()
             stopped_any = True
+        if hev := self._active_stops.get(f"handoff:{tid}"):
+            hev.set()
+            stopped_any = True
+        if any(item.get("ticket_id") == tid for item in self._handoff_queue):
+            self._handoff_queue = deque(item for item in self._handoff_queue if item.get("ticket_id") != tid)
+            stopped_any = True
+        self.bridge.delete_pending_handoff(tid)
         info = self._active_workers.get(tid)
         if info is not None:
             stopped_any = True
-        run_ids = [str(e.get("run_id") or "").strip() for e in (info.get("attached_runs") or ()) if isinstance(info, dict)]
+        run_ids = [str(e.get("run_id") or "").strip() for e in (info.get("attached_runs") or ())] if isinstance(info, dict) else []
         run_ids.extend(
             str(r["run_id"] or "").strip()
             for r in self.bridge.db.execute("SELECT run_id FROM chat_runs WHERE ticket_id=? AND status IN ('queued','started','waiting_for_input')", (tid,)).fetchall()
@@ -1488,6 +1543,21 @@ class AgyGateway(SuperAgentGateway):
                     except Exception as exc:
                         log.exception("AGY failed scheduling chat trigger seq=%s: %s", item.get("seq"), exc)
 
+            if (
+                not chat_rows
+                and self._handoff_queue
+                and not self._main_session_lock.locked()
+                and not any(not t.done() for t in self._chat_tasks)
+                and not any(not t.done() for t in self._handoff_tasks)
+            ):
+                handoff_item = self._handoff_queue.popleft()
+                try:
+                    htask = self._track_task(self._handoff_tasks, self._process_worker_handoff(handoff_item))
+                    htask.add_done_callback(lambda _: self._trigger_wakeup.set())
+                    did_work = True
+                except Exception as exc:
+                    log.exception("AGY failed scheduling worker handoff ticket=%s: %s", handoff_item.get("ticket_id"), exc)
+
             if proactive_rows:
                 proactive_busy = any(not t.done() for t in self._proactive_tasks) or self._proactive_session_lock.locked()
                 attached_items: list[tuple[dict[str, Any], str, dict[str, Any]]] = []
@@ -1570,6 +1640,7 @@ class AgyGateway(SuperAgentGateway):
             self._chat_tasks,
             self._dispatch_chat_trigger(trig, dict(run_row), stop_ev=stop_ev, wait_for_prior=prior_task, steer_target_ticket_id=steer_target_ticket_id),
         )
+        task.add_done_callback(lambda _: self._trigger_wakeup.set())
         if not steer_target_ticket_id:
             self._active_work_turns[work_id] = (run_id, stop_ev, task)
 
@@ -1616,6 +1687,8 @@ class AgyGateway(SuperAgentGateway):
         delivery_cwd: Path | None = None,
         legacy_since_ns: int | None = None,
         stop_ev: threading.Event | None = None,
+        precollected_attachments: list[dict[str, Any]] | None = None,
+        work_ref: dict[str, Any] | None = None,
     ) -> int:
         raw_text = str(text or "").strip()
         if not raw_text:
@@ -1627,6 +1700,10 @@ class AgyGateway(SuperAgentGateway):
             body: dict[str, Any] = {"id": out_id_prefix, "kind": "reply", "text": bubbles[0], "ticket_id": ticket_id, "channel": channel}
             if result_outcome is not None:
                 body["result_outcome"] = result_outcome
+            if precollected_attachments is not None:
+                body["precollected_attachments"] = precollected_attachments
+            if work_ref is not None:
+                body["work_ref"] = work_ref
             self._deliver_outbound(body, delivery_cwd=delivery_cwd, direct_run_id=direct_run_id, legacy_since_ns=legacy_since_ns)
             return 1
 
@@ -1672,6 +1749,10 @@ class AgyGateway(SuperAgentGateway):
                 seg_body["outcome_summary"] = full_outcome_summary
             if result_outcome is not None and is_final:
                 seg_body["result_outcome"] = result_outcome
+            if precollected_attachments is not None:
+                seg_body["precollected_attachments"] = precollected_attachments if is_final else []
+            if work_ref is not None and is_final:
+                seg_body["work_ref"] = work_ref
             self._deliver_outbound(seg_body, delivery_cwd=delivery_cwd, direct_run_id=direct_run_id, legacy_since_ns=legacy_since_ns)
             if not delivered_any_attachment:
                 att_row = self.store.db.execute("SELECT attachments_json FROM messages WHERE source_key=?", (f"superagent:{seg_out_id}",)).fetchone()
@@ -2162,6 +2243,436 @@ class AgyGateway(SuperAgentGateway):
                 if (cur := self._active_work_turns.get(work_id)) is not None and cur[0] == run_id and cur[1] is stop_ev:
                     self._active_work_turns.pop(work_id, None)
 
+    # ── Worker Completion Persistence & Main Agent Handoff ─────────────────────
+
+    def _materialize_worker_deliverables(
+        self,
+        *,
+        ticket_id: str,
+        deliverables: tuple[str, ...],
+        fallback_text: str,
+        used_complete_tool: bool,
+    ) -> tuple[list[dict[str, Any]], list[str]]:
+        collected: list[dict[str, Any]] | None = None
+        delivery_errors: list[str] = []
+        if deliverables:
+            directive_text = "\n".join(f"附件：`{rel}`" for rel in deliverables)
+            collected = self._collect_ticket_attachments(
+                ticket_id=ticket_id,
+                text=directive_text,
+                source_key=f"handoff:{ticket_id}",
+                delivery_errors=delivery_errors,
+                allow_legacy_scan=False,
+            )
+        elif not used_complete_tool:
+            collected = self._collect_ticket_attachments(
+                ticket_id=ticket_id,
+                text=fallback_text,
+                source_key=f"handoff:{ticket_id}",
+                delivery_errors=delivery_errors,
+                allow_legacy_scan=True,
+            )
+        elif fallback_text and strip_delivery_directives(fallback_text).strip() != fallback_text.strip():
+            collected = self._collect_ticket_attachments(
+                ticket_id=ticket_id,
+                text=fallback_text,
+                source_key=f"handoff:{ticket_id}",
+                delivery_errors=delivery_errors,
+                allow_legacy_scan=False,
+            )
+        if not collected:
+            return [], delivery_errors
+        prepared = self.store._prepare_message_attachments(collected)
+        return [dict(a) for a in (prepared or []) if isinstance(a, dict)], delivery_errors
+
+    def _persist_worker_record(
+        self,
+        *,
+        ticket_id: str,
+        title: str,
+        status: str,
+        origin_kind: str,
+        scope: str,
+        summary: str,
+        full_report_md: str,
+        trace: WorkerTrace | None,
+        attachments: list[dict[str, Any]],
+        worktree_dir: Path,
+        source_id: str | None,
+        created_at: float,
+        ended_at: float,
+        duration_s: int,
+    ) -> dict[str, Any]:
+        origin_labels = {"chat": "对话派发", "scheduled": "定时任务", "proactive": "主动跟进"}
+        turns, steps, trace_cwd, todos, activities = (
+            trace.snapshot(is_active=False) if trace is not None else (0, 0, str(worktree_dir), [], [])
+        )
+        self.bridge.upsert_work_record(
+            {
+                "ticket_id": ticket_id,
+                "title": title[:120],
+                "status": status,
+                "origin_kind": origin_kind,
+                "origin_label": origin_labels.get(origin_kind, "后台任务"),
+                "scope": scope[:2000] if scope else None,
+                "summary": summary[:1200] if summary else None,
+                "full_report_md": (full_report_md or summary or "")[:48000] or None,
+                "activities": activities,
+                "todos": todos,
+                "attachments": attachments,
+                "step_count": steps,
+                "turn_count": turns,
+                "workspace_path": str(trace_cwd or worktree_dir),
+                "source_id": source_id,
+                "created_at": created_at,
+                "ended_at": ended_at,
+                "updated_at": ended_at,
+            }
+        )
+        return {
+            "id": f"superagent:{ticket_id}",
+            "ticket_id": ticket_id,
+            "title": title[:80],
+            "status": status,
+            "step_count": steps,
+            "duration_s": max(0, int(duration_s)),
+        }
+
+    def _build_handoff_payload(
+        self,
+        *,
+        ticket_id: str,
+        origin_kind: str,
+        title: str,
+        scope: str,
+        status: str,
+        summary: str,
+        fallback_reply: str,
+        attachments: list[dict[str, Any]],
+        delivery_errors: list[str],
+        choices: dict[str, Any] | None,
+        work_ref: dict[str, Any],
+        duration_s: int,
+        out_id_prefix: str,
+        channel: dict[str, Any],
+        target_run_id: str | None = None,
+        other_run_ids: list[str] | None = None,
+        result_outcome: str = "completed",
+    ) -> dict[str, Any]:
+        return {
+            "ticket_id": ticket_id,
+            "origin_kind": origin_kind,
+            "title": title,
+            "scope": scope[:800],
+            "status": status,
+            "summary": summary[:1200],
+            "fallback_reply": fallback_reply[:1200],
+            "deliverable_names": [str(a.get("name") or "") for a in attachments if a.get("name")],
+            "attachments": attachments,
+            "delivery_errors": delivery_errors,
+            "choices": choices,
+            "work_ref": work_ref,
+            "step_count": work_ref["step_count"],
+            "duration_s": duration_s,
+            "out_id_prefix": out_id_prefix,
+            "channel": channel,
+            "target_run_id": target_run_id,
+            "other_run_ids": list(other_run_ids or ()),
+            "result_outcome": result_outcome,
+        }
+
+    def _settle_chat_runs(
+        self,
+        run_ids: list[str],
+        *,
+        status: str,
+        exclude_run_id: str = "",
+        error: str | None = None,
+    ) -> None:
+        now_ts = time.time()
+        for rid in run_ids:
+            if not rid or rid == exclude_run_id:
+                continue
+            with self.bridge.db:
+                self.bridge.db.execute(
+                    "UPDATE chat_runs SET status=?, error=COALESCE(?, error), wait_reason=NULL, cancellable=0, updated_at=? "
+                    "WHERE run_id=? AND status IN ('queued','started','waiting_for_input')",
+                    (status, error, now_ts, rid),
+                )
+            self._finish_run_stream(rid, status)
+
+    def _handoff_already_delivered(self, out_id_prefix: str) -> bool:
+        if not out_id_prefix:
+            return False
+        row = self.bridge.db.execute(
+            "SELECT 1 FROM outbound_receipts WHERE id=? OR id LIKE ? LIMIT 1",
+            (out_id_prefix, f"{out_id_prefix}-seg-%"),
+        ).fetchone()
+        return row is not None
+
+    def _handoff_is_cancelled(self, *, ticket_id: str, target_run_id: str | None, stop_ev: threading.Event | None = None) -> bool:
+        if stop_ev is not None and stop_ev.is_set():
+            return True
+        if target_run_id:
+            cur_row = self.bridge.db.execute(
+                "SELECT status, cancel_requested FROM chat_runs WHERE run_id=?",
+                (target_run_id,),
+            ).fetchone()
+            return cur_row is None or bool(cur_row["cancel_requested"]) or cur_row["status"] == "cancelled"
+        ticket = next((t for t in self._cached_tickets if t.get("id") == ticket_id), None)
+        if isinstance(ticket, dict) and isinstance(ended := ticket.get("ended"), dict) and ended.get("outcome") == "stopped":
+            return True
+        return False
+
+    def _enqueue_worker_handoff(self, payload: dict[str, Any]) -> None:
+        tid = str(payload.get("ticket_id") or "").strip()
+        if not tid:
+            return
+        self.bridge.enqueue_pending_handoff(tid, payload)
+        self._handoff_queue = deque(item for item in self._handoff_queue if item.get("ticket_id") != tid)
+        self._handoff_queue.append(payload)
+        self._trigger_wakeup.set()
+
+    def _has_pending_chat_triggers(self) -> bool:
+        try:
+            row = self.bridge.db.execute(
+                "SELECT 1 FROM triggers WHERE polled_at IS NULL AND kind='chat' LIMIT 1"
+            ).fetchone()
+            return row is not None
+        except Exception:
+            return False
+
+    @staticmethod
+    def _build_handoff_prompt(item: dict[str, Any]) -> str:
+        origin_names = {"chat": "主人交办的后台任务", "scheduled": "定时任务", "proactive": "主动发现的后台查证"}
+        origin_desc = origin_names.get(str(item.get("origin_kind") or "chat"), "后台任务")
+        title = str(item.get("title") or "后台任务").strip()
+        status = str(item.get("status") or "completed").strip()
+        steps = int(item.get("step_count") or 0)
+        duration_s = int(item.get("duration_s") or 0)
+        summary = str(item.get("summary") or "").strip()[:1200]
+        deliverable_names = [str(n).strip() for n in (item.get("deliverable_names") or []) if str(n).strip()]
+        choices = item.get("choices") if isinstance(item.get("choices"), dict) else None
+
+        lines = [
+            f"[后台子线程结案交接 · {origin_desc}]",
+            f"任务标题：{title}",
+            f"执行状态：{status}（{steps} 步，耗时 {duration_s} 秒）",
+            "",
+            "【Worker 结构化结案摘要】",
+            summary or f"已完成：{title}",
+        ]
+        if deliverable_names:
+            lines.extend([
+                "",
+                "【宿主将自动附带的交付附件（你无需手写 `附件：` 行或路径）】",
+                "、".join(deliverable_names[:9]),
+            ])
+        if choices is not None:
+            c_title = str(choices.get("title") or choices.get("question") or "").strip()
+            c_opts = [
+                str(o.get("label") if isinstance(o, dict) else o).strip()
+                for o in (choices.get("options") or [])
+                if (isinstance(o, dict) and o.get("label")) or (isinstance(o, str) and o.strip())
+            ]
+            preview = f"标题：{c_title}" + (f"；选项：{' / '.join(c_opts[:6])}" if c_opts else "")
+            lines.extend([
+                "",
+                "【宿主将自动附带的确认卡片（你无需手抄 JSON 代码块）】",
+                preview or "交互确认卡片",
+                "提示：如果主人在刚才的对话里已经明确否决或改主意、该卡片已过时，请在回复最后单独加一行 `[suppress_choices]` 通知宿主撤下卡片；否则直接顺着卡片自然收尾即可。",
+            ])
+        lines.extend([
+            "",
+            "【主 Agent 统一回复要求】",
+            "- 请直接以温暖、干脆、自然的 Momo 管家口吻回复主人（2–4 句，约 60–160 字；1–2 项已执行的真实可见变更须保留对象完整标题与关键参数）。",
+            "- 完整报告、步骤和交付物已保存在子线程详情页供主人点开查看，聊天正文只给结论、关键数字和需拍板点，不要复制长报告，也不要暴露 `ticket_id`/内部术语。",
+            "- 若为主动发现或定时任务，第一句轻巧带入半句语境再给结论。",
+            "- 本轮只生成回复文本，禁止调用任何工具。",
+        ])
+        return "\n".join(lines)
+
+    @staticmethod
+    def _compose_handoff_reply_text(main_text: str, item: dict[str, Any]) -> str:
+        raw = str(main_text or "").strip()
+        suppress_choices = "[suppress_choices]" in raw.lower()
+        if suppress_choices:
+            raw = re.sub(r"\[suppress_choices\]", "", raw, flags=re.IGNORECASE).strip()
+        choices = None if suppress_choices else (item.get("choices") if isinstance(item.get("choices"), dict) else None)
+        if choices is not None:
+            raw = strip_momo_choices_blocks(raw).strip()
+        if item.get("attachments"):
+            raw = strip_delivery_directives(raw).strip()
+        if not raw:
+            fallback_src = str(item.get("fallback_reply") or item.get("summary") or "")
+            fallback = strip_momo_choices_blocks(fallback_src).strip()
+            raw = strip_delivery_directives(fallback).strip()[:600] or f"已完成：{item.get('title') or '后台任务'}"
+        delivery_errors = [str(e).strip() for e in (item.get("delivery_errors") or []) if str(e).strip()]
+        if delivery_errors:
+            missing_errs = [e for e in delivery_errors if e not in raw]
+            if missing_errs:
+                raw = "\n\n".join([raw, *missing_errs])
+        if choices is not None:
+            raw = f"{raw}\n\n```momo-choices\n{json.dumps(choices, ensure_ascii=False)}\n```"
+        return raw
+
+    async def _process_worker_handoff(self, item: dict[str, Any]) -> None:
+        ticket_id = str(item.get("ticket_id") or "").strip()
+        target_run_id = str(item.get("target_run_id") or "").strip() or None
+        other_run_ids = [str(r).strip() for r in (item.get("other_run_ids") or []) if str(r).strip()]
+        out_id_prefix = str(item.get("out_id_prefix") or f"agy-handoff-{ticket_id}")
+        if not ticket_id:
+            return
+
+        async with self._main_session_lock:
+            if self._stopping:
+                return
+            # Strict priority: yield immediately if a fresh user chat message is waiting.
+            if self._has_pending_chat_triggers() or any(not t.done() for t in self._chat_tasks):
+                self._handoff_queue.appendleft(item)
+                self._trigger_wakeup.set()
+                return
+
+            if self._handoff_already_delivered(out_id_prefix):
+                self._settle_chat_runs(other_run_ids, status="completed", exclude_run_id=target_run_id or "")
+                self.bridge.delete_pending_handoff(ticket_id)
+                return
+
+            if self._handoff_is_cancelled(ticket_id=ticket_id, target_run_id=target_run_id):
+                self._settle_chat_runs(other_run_ids, status="cancelled", exclude_run_id=target_run_id or "")
+                self.bridge.delete_pending_handoff(ticket_id)
+                return
+
+            await self._abort_active_segmented_pacer()
+            handoff_prompt = self._build_handoff_prompt(item)
+            polished_text = ""
+            handoff_succeeded = False
+            stop_ev = threading.Event()
+            self._active_stops[f"handoff:{ticket_id}"] = stop_ev
+            try:
+                try:
+                    mem_parts = self._read_memory_snapshot_parts()
+                    mem_snapshot, mem_fp = mem_parts["full_snapshot"], mem_parts["core_fp"]
+                    prompt_hash = self._chat_router_prompt_hash(chat_mode="standard")
+                    rollover = bool(
+                        self._main_chat_session_id
+                        and (self._chat_turns_in_session >= MAX_CHAT_ROUTER_SESSION_TURNS or self._chat_prompt_hash != prompt_hash)
+                    )
+                    target_sid = "" if rollover else self._main_chat_session_id
+                    router_dir = self.data / "agy/router"
+                    router_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+                    from app_language import resolve_app_language, session_language_switch_note
+
+                    current_chat_lang = resolve_app_language(data_dir=self.data)
+                    prefixes: list[str] = []
+                    if not target_sid:
+                        if recent_conv := self._recent_conversation_excerpt(limit=6):
+                            prefixes.append(f"[近期聊天上下文回顾（供自然承接）]\n{recent_conv}")
+                    else:
+                        if resumed_mem := self._build_resumed_memory_refresh(mem_parts):
+                            prefixes.append(f"[系统提示：个人长期记忆与互动偏好已更新]\n{resumed_mem}")
+                        if self._main_chat_language and current_chat_lang != self._main_chat_language:
+                            prefixes.append(session_language_switch_note(current_chat_lang))
+                    full_prompt = ("\n\n".join(prefixes) + "\n\n" + handoff_prompt) if prefixes else handoff_prompt
+                    system_prompt = self._build_main_chat_system_prompt(
+                        memory_snapshot=mem_snapshot,
+                        chat_mode=self._main_chat_mode,
+                        language=current_chat_lang,
+                    )
+                    mcp_servers = self._mcp_servers(router_only=True)
+                    desired_model = self.model_name
+                    handoff_timeout = float(self._handoff_timeout)
+
+                    def _run_handoff_turn() -> tuple[str, bool, str]:
+                        rollover_closed = [False]
+                        client, active_sid, reused = self._open_or_resume_acp_session(
+                            ensure_client=self._ensure_warm_chat_client,
+                            model_attr="_chat_client_model",
+                            cwd=router_dir,
+                            target_sid=target_sid,
+                            rollover_sid=self._main_chat_session_id if rollover else "",
+                            rollover_closed=rollover_closed,
+                            system_prompt=system_prompt,
+                            desired_model=desired_model,
+                            mcp_servers=mcp_servers,
+                            stop=stop_ev,
+                            label="chat handoff",
+                        )
+                        turn = client.prompt(
+                            active_sid,
+                            full_prompt,
+                            policy=DenyAllPolicy(),
+                            timeout=handoff_timeout,
+                            idle_timeout=handoff_timeout,
+                            stop=stop_ev,
+                        )
+                        return active_sid, reused, turn.text.strip()
+
+                    t_handoff = time.monotonic()
+                    active_sid, reused_session, polished_text = await asyncio.to_thread(_run_handoff_turn)
+                    handoff_succeeded = bool(polished_text)
+                    if active_sid:
+                        self._main_chat_session_id = active_sid
+                        self._main_chat_language = current_chat_lang
+                        self._chat_prompt_hash = prompt_hash
+                        self._chat_turns_in_session = (self._chat_turns_in_session + 1) if reused_session else 1
+                    if mem_fp or self._main_mem_fingerprint:
+                        self._main_mem_fingerprint, self._main_mem_section_fps = mem_fp, dict(mem_parts["section_fps"])
+                    if mem_parts["index_fp"]:
+                        self._main_mem_index_fingerprint = mem_parts["index_fp"]
+                    log.info(
+                        "agy.handoff_done ticket_id=%s origin=%s elapsed_ms=%d reply_chars=%d",
+                        ticket_id,
+                        item.get("origin_kind") or "chat",
+                        int((time.monotonic() - t_handoff) * 1000),
+                        len(polished_text),
+                    )
+                except Exception as exc:
+                    log.warning(
+                        "agy.handoff_fallback ticket_id=%s error_type=%s detail=%s",
+                        ticket_id,
+                        type(exc).__name__,
+                        exc,
+                    )
+                    if isinstance(exc, (AcpError, TimeoutError)):
+                        with suppress(Exception):
+                            await asyncio.to_thread(self._reset_warm_chat_client, drop_session=False)
+                    polished_text = ""
+                    handoff_succeeded = False
+                finally:
+                    self._chat_client_last_used_at = time.monotonic()
+
+                if self._stopping:
+                    return
+                if self._handoff_is_cancelled(ticket_id=ticket_id, target_run_id=target_run_id, stop_ev=stop_ev):
+                    self._settle_chat_runs(other_run_ids, status="cancelled", exclude_run_id=target_run_id or "")
+                    self.bridge.delete_pending_handoff(ticket_id)
+                    return
+
+                final_text = self._compose_handoff_reply_text(polished_text, item)
+                attachments = item.get("attachments") if isinstance(item.get("attachments"), list) else []
+                work_ref = item.get("work_ref") if isinstance(item.get("work_ref"), dict) else None
+                await self._deliver_segmented_reply(
+                    out_id_prefix=out_id_prefix,
+                    text=final_text,
+                    ticket_id=ticket_id,
+                    result_outcome=item.get("result_outcome"),
+                    channel=item.get("channel") if isinstance(item.get("channel"), dict) else {"id": f"proactive:{ticket_id}"},
+                    direct_run_id=target_run_id,
+                    precollected_attachments=attachments,
+                    work_ref=work_ref,
+                    stop_ev=stop_ev,
+                )
+                self._settle_chat_runs(other_run_ids, status="completed", exclude_run_id=target_run_id or "")
+                self.bridge.delete_pending_handoff(ticket_id)
+                if handoff_succeeded:
+                    self._chat_router_last_seen_seq = max(self._chat_router_last_seen_seq, self._latest_message_seq())
+                self._persist_chat_sessions_on_loop()
+                self.publish_live_state()
+            finally:
+                if self._active_stops.get(f"handoff:{ticket_id}") is stop_ev:
+                    self._active_stops.pop(f"handoff:{ticket_id}", None)
+
     async def _run_chat_worker(
         self,
         *,
@@ -2177,6 +2688,8 @@ class AgyGateway(SuperAgentGateway):
         attach_lock: threading.Lock,
     ) -> None:
         loop, last_trace_publish = asyncio.get_running_loop(), [0.0]
+        created_at = time.time()
+        t_worker = time.monotonic()
 
         def _get_attached_runs() -> list[dict[str, str]]:
             with attach_lock:
@@ -2184,17 +2697,12 @@ class AgyGateway(SuperAgentGateway):
                 return list(info.get("attached_runs") or ()) if isinstance(info, dict) else []
 
         def _settle_other_runs(primary_run_id: str, status: str, *, error: str | None = None) -> None:
-            now_ts = time.time()
-            for entry in _get_attached_runs():
-                rid = str(entry.get("run_id") or "").strip()
-                if not rid or rid == primary_run_id:
-                    continue
-                with self.bridge.db:
-                    self.bridge.db.execute(
-                        "UPDATE chat_runs SET status=?, error=COALESCE(?, error), wait_reason=NULL, cancellable=0, updated_at=? WHERE run_id=? AND status IN ('queued','started','waiting_for_input')",
-                        (status, error, now_ts, rid),
-                    )
-                self._finish_run_stream(rid, status)
+            self._settle_chat_runs(
+                [str(e.get("run_id") or "").strip() for e in _get_attached_runs()],
+                status=status,
+                exclude_run_id=primary_run_id,
+                error=error,
+            )
 
         def _mark_closing() -> None:
             with attach_lock:
@@ -2222,36 +2730,44 @@ class AgyGateway(SuperAgentGateway):
                     self._stop_active_worker_on_loop(ticket_id, reason="已停止")
                     return
                 mem_snapshot, _ = self._read_memory_snapshot()
-                worker = AgyWorkerRunner(
-                    self.data, momo_cli_path=self._momo_cli_path, client_factory=self._client_factory,
-                    env=self._acp_env(), add_dirs=(), mcp_servers=self._mcp_servers(read_only=False),
-                    worktrees_root=self.dsh_work_dir, model=self.model_name,
-                    timeout=self._chat_total_timeout, idle_timeout=self._chat_idle_timeout,
-                    segmented_reply=self._segmented_active,
-                )
+                completion_channel = WorkerCompletionChannel(allow_silent_drop=False)
+                self._worker_reply_channels[ticket_id] = completion_channel
+                try:
+                    worker = AgyWorkerRunner(
+                        self.data, momo_cli_path=self._momo_cli_path, client_factory=self._client_factory,
+                        env=self._acp_env(), add_dirs=(), mcp_servers=self._mcp_servers(read_only=False, worker_ticket_id=ticket_id),
+                        worktrees_root=self.dsh_work_dir, model=self.model_name,
+                        timeout=self._chat_total_timeout, idle_timeout=self._chat_idle_timeout,
+                        segmented_reply=self._segmented_active,
+                    )
 
-                def _publish_if_running() -> None:
-                    if not self._stopping:
-                        with suppress(Exception):
-                            self.publish_live_state()
+                    def _publish_if_running() -> None:
+                        if not self._stopping:
+                            with suppress(Exception):
+                                self.publish_live_state()
 
-                def _on_trace(tr: WorkerTrace) -> None:
-                    self._record_worker_trace(ticket_id, tr)
-                    if not self._stopping and (now_m := time.monotonic()) - last_trace_publish[0] >= 0.8:
-                        last_trace_publish[0] = now_m
-                        with suppress(RuntimeError):
-                            loop.call_soon_threadsafe(_publish_if_running)
+                    def _on_trace(tr: WorkerTrace) -> None:
+                        self._record_worker_trace(ticket_id, tr)
+                        if not self._stopping and (now_m := time.monotonic()) - last_trace_publish[0] >= 0.8:
+                            last_trace_publish[0] = now_m
+                            with suppress(RuntimeError):
+                                loop.call_soon_threadsafe(_publish_if_running)
 
-                t_worker = time.monotonic()
-                log.info("agy.chat_worker_start ticket_id=%s work_id=%s model=%s", ticket_id, work_id, self.model_name)
-                res = await asyncio.to_thread(
-                    worker.run_task,
-                    ticket_id=ticket_id, title=title, scope=scope, context_text=context_text,
-                    memory_snapshot=mem_snapshot, is_explicit_chat=True, chat_mode=chat_mode,
-                    stop=stop_ev, on_trace=_on_trace, followup_queue=followup_queue,
-                    seal_followup=_seal_followup, on_closing=_mark_closing, max_followup_turns=6,
-                )
+                    t_worker = time.monotonic()
+                    log.info("agy.chat_worker_start ticket_id=%s work_id=%s model=%s", ticket_id, work_id, self.model_name)
+                    res = await asyncio.to_thread(
+                        worker.run_task,
+                        ticket_id=ticket_id, title=title, scope=scope, context_text=context_text,
+                        memory_snapshot=mem_snapshot, is_explicit_chat=True, chat_mode=chat_mode,
+                        stop=stop_ev, on_trace=_on_trace, followup_queue=followup_queue,
+                        seal_followup=_seal_followup, on_closing=_mark_closing, max_followup_turns=6,
+                        reply_channel=completion_channel,
+                    )
+                finally:
+                    self._worker_reply_channels.pop(ticket_id, None)
                 _mark_closing()
+                ended_at = time.time()
+                duration_s = int(max(0, round(time.monotonic() - t_worker)))
                 worker_ms = int((time.monotonic() - t_worker) * 1000)
                 if res.trace is not None:
                     self._record_worker_trace(ticket_id, res.trace)
@@ -2259,13 +2775,38 @@ class AgyGateway(SuperAgentGateway):
                 if res.status == "cancelled" or stop_ev.is_set():
                     log.info("agy.chat_worker_cancelled ticket_id=%s elapsed_ms=%d", ticket_id, worker_ms)
                     existing_t = next((t for t in self._cached_tickets if t.get("id") == ticket_id), None)
-                    self._record_chat_worker_outcome(ticket_id=ticket_id, title=title, outcome="stopped", summary=str((existing_t or {}).get("summary") or "已停止"), worktree_path=worktree_dir)
+                    cancel_summary = str((existing_t or {}).get("summary") or "已停止")
+                    self._persist_worker_record(
+                        ticket_id=ticket_id, title=title, status="cancelled", origin_kind="chat",
+                        scope=scope, summary=cancel_summary, full_report_md=cancel_summary,
+                        trace=res.trace, attachments=[], worktree_dir=worktree_dir,
+                        source_id=None, created_at=created_at, ended_at=ended_at, duration_s=duration_s,
+                    )
+                    self._record_chat_worker_outcome(ticket_id=ticket_id, title=title, outcome="stopped", summary=cancel_summary, worktree_path=worktree_dir)
                     self._stop_active_worker_on_loop(ticket_id, reason="已停止")
                     return
 
-                reply_text = (res.reply_text or "").strip() or "任务已处理完毕，但未生成具体回复内容。"
-                clean_summary = sanitize_message_breaks(reply_text, replacement=" ").strip()
-                log.info("agy.chat_worker_done ticket_id=%s elapsed_ms=%d turns=%d reply_chars=%d", ticket_id, worker_ms, res.trace.turn_count if res.trace is not None else 0, len(reply_text))
+                clean_summary = sanitize_message_breaks((res.summary or res.reply_text or "").strip(), replacement=" ").strip() or "任务已处理完毕，但未生成具体结论。"
+                full_report_md = (res.full_report or clean_summary).strip()
+                worker_status = "blocked" if res.status == "blocked" else "completed"
+                attachments, delivery_errors = self._materialize_worker_deliverables(
+                    ticket_id=ticket_id,
+                    deliverables=res.deliverables,
+                    fallback_text=res.reply_text or full_report_md,
+                    used_complete_tool=res.used_complete_tool,
+                )
+                work_ref = self._persist_worker_record(
+                    ticket_id=ticket_id, title=title, status=worker_status, origin_kind="chat",
+                    scope=scope, summary=clean_summary, full_report_md=full_report_md,
+                    trace=res.trace, attachments=attachments, worktree_dir=worktree_dir,
+                    source_id=None, created_at=created_at, ended_at=ended_at, duration_s=duration_s,
+                )
+                log.info(
+                    "agy.chat_worker_done ticket_id=%s status=%s elapsed_ms=%d turns=%d steps=%d attachments=%d",
+                    ticket_id, worker_status, worker_ms,
+                    res.trace.turn_count if res.trace is not None else 0,
+                    work_ref["step_count"], len(attachments),
+                )
                 self._upsert_ticket_state(ticket_id, state="ended", outcome="completed", summary=clean_summary[:400])
                 self._record_chat_worker_outcome(ticket_id=ticket_id, title=title, outcome="completed", summary=clean_summary[:320], worktree_path=worktree_dir)
                 self._persist_proactive_state_on_loop()
@@ -2273,19 +2814,34 @@ class AgyGateway(SuperAgentGateway):
                 attached = _get_attached_runs()
                 if (target := self._select_active_attached_run(attached)) is not None:
                     target_run_id = str(target["run_id"])
-                    await self._deliver_segmented_reply(
-                        out_id_prefix=f"agy-out-{target_run_id}",
-                        text=reply_text,
+                    other_run_ids = [
+                        str(e.get("run_id") or "").strip()
+                        for e in attached
+                        if str(e.get("run_id") or "").strip() and str(e.get("run_id") or "").strip() != target_run_id
+                    ]
+                    handoff_payload = self._build_handoff_payload(
                         ticket_id=ticket_id,
-                        result_outcome="completed",
-                        channel={
-                            "id": str(target["thread_id"]),
-                            "address": {"messageId": str(target["message_id"])},
-                        },
-                        direct_run_id=target_run_id,
-                        stop_ev=stop_ev,
+                        origin_kind="chat",
+                        title=title,
+                        scope=scope,
+                        status=worker_status,
+                        summary=clean_summary,
+                        fallback_reply=(res.reply_text or clean_summary).strip(),
+                        attachments=attachments,
+                        delivery_errors=delivery_errors,
+                        choices=res.choices,
+                        work_ref=work_ref,
+                        duration_s=duration_s,
+                        out_id_prefix=f"agy-out-{target_run_id}",
+                        channel={"id": str(target["thread_id"]), "address": {"messageId": str(target["message_id"])}},
+                        target_run_id=target_run_id,
+                        other_run_ids=other_run_ids,
                     )
-                    _settle_other_runs(target_run_id, "completed")
+                    if self._manage_acp:
+                        self._enqueue_worker_handoff(handoff_payload)
+                    else:
+                        self.bridge.enqueue_pending_handoff(ticket_id, handoff_payload)
+                        await self._process_worker_handoff(handoff_payload)
                 self.publish_live_state()
         except asyncio.CancelledError:
             _mark_closing()
@@ -2305,6 +2861,13 @@ class AgyGateway(SuperAgentGateway):
             if stop_ev.is_set():
                 self._stop_active_worker_on_loop(ticket_id, reason="已停止")
                 return
+            fail_work_ref = self._persist_worker_record(
+                ticket_id=ticket_id, title=title, status="failed", origin_kind="chat",
+                scope=scope, summary=err_msg, full_report_md=err_msg,
+                trace=self._get_worker_trace(ticket_id), attachments=[], worktree_dir=worktree_dir,
+                source_id=None, created_at=created_at, ended_at=time.time(),
+                duration_s=int(max(0, round(time.monotonic() - t_worker))),
+            )
             self._upsert_ticket_state(ticket_id, state="ended", outcome="failed", summary=err_msg)
             self._record_chat_worker_outcome(ticket_id=ticket_id, title=title, outcome="failed", summary=err_msg, worktree_path=worktree_dir)
             self._persist_proactive_state_on_loop()
@@ -2315,6 +2878,7 @@ class AgyGateway(SuperAgentGateway):
                         "id": f"agy-fail-{target_run_id}", "kind": "reply",
                         "text": f"抱歉，刚才交办的任务执行中断了：{err_msg}",
                         "ticket_id": ticket_id, "result_outcome": "failed",
+                        "work_ref": fail_work_ref,
                         "channel": {"id": str(target["thread_id"]), "address": {"messageId": str(target["message_id"])}},
                     },
                     direct_run_id=target_run_id,
@@ -2672,6 +3236,9 @@ class AgyGateway(SuperAgentGateway):
     ) -> None:
         stop_ev = threading.Event()
         self._active_stops[ticket_id] = stop_ev
+        created_at = time.time()
+        t_worker = time.monotonic()
+        origin_kind = "scheduled" if str(channel_id or thread_id or "").startswith("scheduled:") else "proactive"
 
         def _finish(outcome: str, summary: str) -> None:
             self._upsert_ticket_state(ticket_id, state="ended", outcome=outcome, summary=summary)
@@ -2686,26 +3253,77 @@ class AgyGateway(SuperAgentGateway):
                     self.publish_live_state()
                     return
                 mem_snapshot, _ = self._read_memory_snapshot()
-                worker = AgyWorkerRunner(
-                    self.data, momo_cli_path=self._momo_cli_path, client_factory=self._client_factory,
-                    env=self._acp_env(), add_dirs=(), mcp_servers=self._mcp_servers(read_only=False),
-                    worktrees_root=self.dsh_work_dir, model=self.model_name, segmented_reply=self._segmented_active,
-                )
-                t_worker = time.monotonic()
-                log.info("agy.worker_start ticket_id=%s model=%s", ticket_id, self.model_name)
-                res = await asyncio.to_thread(
-                    worker.run_task,
-                    ticket_id=ticket_id, title=title, scope=scope, context_text=context_text,
-                    source_id=source_id, memory_snapshot=mem_snapshot, stop=stop_ev,
-                    on_trace=lambda tr: self._record_worker_trace(ticket_id, tr), followup_queue=followup_queue,
-                )
+                completion_channel = WorkerCompletionChannel(allow_silent_drop=True)
+                self._worker_reply_channels[ticket_id] = completion_channel
+                try:
+                    worker = AgyWorkerRunner(
+                        self.data, momo_cli_path=self._momo_cli_path, client_factory=self._client_factory,
+                        env=self._acp_env(), add_dirs=(), mcp_servers=self._mcp_servers(read_only=False, worker_ticket_id=ticket_id),
+                        worktrees_root=self.dsh_work_dir, model=self.model_name, segmented_reply=self._segmented_active,
+                    )
+                    t_worker = time.monotonic()
+                    log.info("agy.worker_start ticket_id=%s model=%s", ticket_id, self.model_name)
+                    res = await asyncio.to_thread(
+                        worker.run_task,
+                        ticket_id=ticket_id, title=title, scope=scope, context_text=context_text,
+                        source_id=source_id, memory_snapshot=mem_snapshot, stop=stop_ev,
+                        on_trace=lambda tr: self._record_worker_trace(ticket_id, tr), followup_queue=followup_queue,
+                        reply_channel=completion_channel,
+                    )
+                finally:
+                    self._worker_reply_channels.pop(ticket_id, None)
+                ended_at = time.time()
+                duration_s = int(max(0, round(time.monotonic() - t_worker)))
                 if res.trace is not None:
                     self._record_worker_trace(ticket_id, res.trace)
-                outcome = "dropped" if (res.status == "completed" and not (res.reply_text or "").strip()) else ("completed" if res.status == "completed" else ("stopped" if res.status == "cancelled" else res.status))
-                log.info("agy.worker_done ticket_id=%s outcome=%s elapsed_ms=%d turns=%d reply_chars=%d", ticket_id, outcome, int((time.monotonic() - t_worker) * 1000), res.trace.turn_count if res.trace is not None else 0, len(res.reply_text or ""))
+                needs_notify = res.status in ("completed", "blocked") and bool((res.reply_text or "").strip())
+                outcome = "dropped" if (res.status == "completed" and not needs_notify) else ("completed" if res.status in ("completed", "blocked") else ("stopped" if res.status == "cancelled" else res.status))
+                record_status = "cancelled" if outcome == "stopped" else ("blocked" if res.status == "blocked" else outcome)
+                attachments, delivery_errors = (
+                    self._materialize_worker_deliverables(
+                        ticket_id=ticket_id,
+                        deliverables=res.deliverables,
+                        fallback_text=res.reply_text or res.full_report,
+                        used_complete_tool=res.used_complete_tool,
+                    )
+                    if needs_notify
+                    else ([], [])
+                )
+                work_ref = self._persist_worker_record(
+                    ticket_id=ticket_id, title=title, status=record_status, origin_kind=origin_kind,
+                    scope=scope, summary=res.summary, full_report_md=res.full_report or res.summary,
+                    trace=res.trace, attachments=attachments, worktree_dir=worktree_dir,
+                    source_id=source_id, created_at=created_at, ended_at=ended_at, duration_s=duration_s,
+                )
+                log.info(
+                    "agy.worker_done ticket_id=%s outcome=%s elapsed_ms=%d turns=%d steps=%d notify=%s",
+                    ticket_id, outcome, int((time.monotonic() - t_worker) * 1000),
+                    res.trace.turn_count if res.trace is not None else 0,
+                    work_ref["step_count"], needs_notify,
+                )
                 _finish(outcome, res.summary)
-                if res.status == "completed" and res.reply_text:
-                    await self._deliver_segmented_reply(out_id_prefix=f"agy-worker-{ticket_id}", text=res.reply_text, ticket_id=ticket_id, channel={"id": channel_id or f"proactive:{ticket_id}"}, stop_ev=stop_ev)
+                if needs_notify:
+                    handoff_payload = self._build_handoff_payload(
+                        ticket_id=ticket_id,
+                        origin_kind=origin_kind,
+                        title=title,
+                        scope=scope,
+                        status=record_status,
+                        summary=(res.summary or res.reply_text or "").strip(),
+                        fallback_reply=(res.reply_text or res.summary or "").strip(),
+                        attachments=attachments,
+                        delivery_errors=delivery_errors,
+                        choices=res.choices,
+                        work_ref=work_ref,
+                        duration_s=duration_s,
+                        out_id_prefix=f"agy-worker-{ticket_id}",
+                        channel={"id": channel_id or f"proactive:{ticket_id}"},
+                    )
+                    if self._manage_acp:
+                        self._enqueue_worker_handoff(handoff_payload)
+                    else:
+                        self.bridge.enqueue_pending_handoff(ticket_id, handoff_payload)
+                        await self._process_worker_handoff(handoff_payload)
                 else:
                     self.publish_live_state()
         except asyncio.CancelledError:
@@ -2717,7 +3335,15 @@ class AgyGateway(SuperAgentGateway):
         except Exception as exc:
             log.warning("AGY proactive worker failed (%s): %s", ticket_id, exc)
             self._record_provider_issue(exc, provider="agy")
-            _finish("failed", str(exc)[:200])
+            err_summary = str(exc)[:200]
+            self._persist_worker_record(
+                ticket_id=ticket_id, title=title, status="failed", origin_kind=origin_kind,
+                scope=scope, summary=err_summary, full_report_md=err_summary,
+                trace=self._get_worker_trace(ticket_id), attachments=[], worktree_dir=worktree_dir,
+                source_id=source_id, created_at=created_at, ended_at=time.time(),
+                duration_s=int(max(0, round(time.monotonic() - t_worker))),
+            )
+            _finish("failed", err_summary)
             self.publish_live_state()
         finally:
             self._active_stops.pop(ticket_id, None)

@@ -48,6 +48,7 @@ struct NativeChatSurface: UIViewRepresentable {
     let messageFeedback: (String, String?) -> Void
     let choiceDecision: (ChatChoiceDecisionRequest) -> Void
     var onReplyToMessage: ((ChatReplyReference, Bool) -> Void)? = nil
+    var onOpenWorkDetail: ((String) -> Void)? = nil
     var onRequestComposerFocus: (() -> Void)? = nil
     var hiddenMessageIDs: Set<String> = []
     var onReportMessage: ((String) -> Void)? = nil
@@ -510,9 +511,14 @@ final class NativeChatCoordinator: NSObject, UICollectionViewDelegate, UIGesture
     func openURL(_ url: URL) {
         switch url.scheme?.lowercased() {
         case "https", "http": if url.host != nil { surface?.open(url) }
-        case "momoagent": if url.host == "source" || url.host == "memory" { surface?.open(url) }
+        case "momoagent": if url.host == "source" || url.host == "memory" || url.host == "work" { surface?.open(url) }
         default: break
         }
+    }
+    func openWorkDetail(_ workID: String) {
+        let trimmed = workID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        surface?.onOpenWorkDetail?(trimmed)
     }
     func regenerate(messageID: String) {
         guard let s = lastSnapshot, !s.busy, s.messages.contains(where: { $0.id == messageID && $0.role == "assistant" && $0.state != "streaming" }) else { return }

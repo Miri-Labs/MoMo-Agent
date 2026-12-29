@@ -73,6 +73,7 @@ struct ChatRendererView: View {
     var onMessageFeedback: (String, String?) -> Void = { _, _ in }
     var onChoiceDecision: (ChatChoiceDecisionRequest) -> Void = { _ in }
     var onReplyToMessage: ((ChatReplyReference, Bool) -> Void)? = nil
+    var onOpenWorkDetail: ((String) -> Void)? = nil
     var onRequestComposerFocus: (() -> Void)? = nil
     var hiddenMessageIDs: Set<String> = []
     var onReportMessage: ((String) -> Void)? = nil
@@ -114,6 +115,7 @@ struct ChatRendererView: View {
             messageFeedback: onMessageFeedback,
             choiceDecision: onChoiceDecision,
             onReplyToMessage: onReplyToMessage,
+            onOpenWorkDetail: onOpenWorkDetail,
             onRequestComposerFocus: onRequestComposerFocus,
             hiddenMessageIDs: hiddenMessageIDs,
             onReportMessage: onReportMessage,
@@ -154,6 +156,7 @@ struct ChatRendererView: View {
                         quickReply: onQuickReply, messageFeedback: onMessageFeedback,
                         choiceDecision: onChoiceDecision,
                         onReplyToMessage: onReplyToMessage,
+                        onOpenWorkDetail: onOpenWorkDetail,
                         loadOlder: onLoadOlder
                     )
                     .opacity(rendererReady ? 1 : 0)
@@ -265,11 +268,31 @@ struct ChatRendererView: View {
                                         Text(text).font(.footnote).foregroundStyle(.secondary)
                                             .padding(.leading, 10).padding(.vertical, 4)
                                     } else {
-                                        Text(text)
-                                            .font(.system(size: bubbleFontSize * typeScale))
-                                            .padding(.horizontal, 16).padding(.vertical, 10)
-                                            .background(MoMoPalette.surface, in: .rect(cornerRadius: 21))
-                                            .frame(maxWidth: max(0, geometry.size.width - 40) * 0.85, alignment: .leading)
+                                        VStack(alignment: .leading, spacing: 6) {
+                                            Text(text)
+                                                .font(.system(size: bubbleFontSize * typeScale))
+                                                .padding(.horizontal, 16).padding(.vertical, 10)
+                                                .background(MoMoPalette.surface, in: .rect(cornerRadius: 21))
+                                                .frame(maxWidth: max(0, geometry.size.width - 40) * 0.85, alignment: .leading)
+                                            if let ref = message.workRef, ref.isValid, let onOpenWorkDetail {
+                                                Button { onOpenWorkDetail(ref.id) } label: {
+                                                    HStack(spacing: 5) {
+                                                        Image(systemName: "sparkles").font(.system(size: 10.5))
+                                                        Text(ref.title.isEmpty ? String(localized: "子任务详情", bundle: AppLanguage.resourceBundle) : ref.title).lineLimit(1)
+                                                        if ref.stepCount > 0 {
+                                                            Text("· " + String(localized: "{0} 步", bundle: AppLanguage.resourceBundle).replacingOccurrences(of: "{0}", with: "\(ref.stepCount)"))
+                                                        }
+                                                        Text("· " + String(localized: "查看详情", bundle: AppLanguage.resourceBundle))
+                                                        Image(systemName: "chevron.right").font(.system(size: 9.5, weight: .semibold))
+                                                    }
+                                                    .font(.system(size: 12 * typeScale))
+                                                    .foregroundStyle(MoMoPalette.muted)
+                                                    .padding(.horizontal, 10).padding(.vertical, 5)
+                                                    .background(MoMoPalette.surface, in: Capsule())
+                                                }
+                                                .buttonStyle(.plain)
+                                            }
+                                        }
                                     }
                                 }.id(message.id)
                             }
@@ -412,6 +435,7 @@ private struct ChatWebSurface: NSViewRepresentable {
     let messageFeedback: (String, String?) -> Void
     let choiceDecision: (ChatChoiceDecisionRequest) -> Void
     let onReplyToMessage: ((ChatReplyReference, Bool) -> Void)?
+    let onOpenWorkDetail: ((String) -> Void)?
     let loadOlder: (() -> Void)?
 
     private func syncCallbacks(_ coordinator: ChatWebCoordinator) {
@@ -429,6 +453,7 @@ private struct ChatWebSurface: NSViewRepresentable {
         coordinator.onMessageFeedback = messageFeedback
         coordinator.onChoiceDecision = choiceDecision
         coordinator.onReplyToMessage = onReplyToMessage
+        coordinator.onOpenWorkDetail = onOpenWorkDetail
         coordinator.onLoadOlder = loadOlder
         coordinator.setBaseBottomInset(baseBottomInset)
         if let composerScroll {
@@ -551,6 +576,7 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
     var onMessageFeedback: (String, String?) -> Void = { _, _ in }
     var onChoiceDecision: (ChatChoiceDecisionRequest) -> Void = { _ in }
     var onReplyToMessage: ((ChatReplyReference, Bool) -> Void)? = nil
+    var onOpenWorkDetail: ((String) -> Void)? = nil
     var onLoadOlder: (() -> Void)? = nil
     var rendered: () -> Void = {}
     var recovering: () -> Void = {}
@@ -923,6 +949,16 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
                     updateReason: (value["updateReason"] as? Bool) ?? false
                 ))
             }
+        case "openWorkDetail":
+            if let value = body["value"] as? [String: Any],
+               let sessionID = value["sessionID"] as? String,
+               let workID = (value["workID"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !workID.isEmpty,
+               let snapshot = pending?.snapshot ?? sent?.snapshot,
+               sessionID == snapshot.sessionID,
+               snapshot.messages.contains(where: { $0.workRef?.id == workID }) {
+                onOpenWorkDetail?(workID)
+            }
         case "loadOlder":
             if let value = body["value"] as? [String: Any],
                let snapshot = pending?.snapshot ?? sent?.snapshot,
@@ -933,7 +969,7 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
             if let text = body["value"] as? String, let url = URL(string: text) {
                 switch url.scheme?.lowercased() {
                 case "https", "http": if url.host != nil { open(url) }
-                case "momoagent": if url.host == "source" || url.host == "memory" { open(url) }
+                case "momoagent": if url.host == "source" || url.host == "memory" || url.host == "work" { open(url) }
                 default: break
                 }
             }

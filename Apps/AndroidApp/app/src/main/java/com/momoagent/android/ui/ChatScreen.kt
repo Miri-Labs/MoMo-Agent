@@ -585,6 +585,13 @@ fun ChatScreen(
                         store.setReplyTo(ChatReplyReference(messageID = messageID, role = role, excerpt = excerpt))
                     }
                 }
+                "openWorkDetail" -> {
+                    val sid = value.optString("sessionID")
+                    val workID = value.optString("workID").trim()
+                    if ((sid.isBlank() || sid == store.connection.assistantID) && workID.isNotEmpty()) {
+                        store.openWorkDetail(workID)
+                    }
+                }
             }
         }
     }

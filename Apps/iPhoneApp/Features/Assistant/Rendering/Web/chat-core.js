@@ -272,11 +272,12 @@
         || turn.role !== 'assistant'
         || turn.turnID !== message.turnID
         || turn.attachments.length > 0
+        || Boolean(turn.workRef)
       ) {
         // A task may speak again after other tasks. Its run ID is not a unique UI row.
         turn = { id: message.role !== 'assistant' ? message.id : `${message.id}:reply`,
           turnID: message.turnID, role: message.role, state: message.state, sentAtMs: null,
-          parts: [], text: '', attachments: [], messageIDs: [] };
+          parts: [], text: '', attachments: [], messageIDs: [], workRef: null };
         result.push(turn);
       }
       if (message.role !== 'system' && turn.sentAtMs == null && Number.isFinite(message.sentAtMs)) {
@@ -289,6 +290,7 @@
       turn.state = message.state; turn.messageID = message.id;
       turn.canonicalMessageID = message.canonicalMessageID || message.id;
       turn.replyTo = message.replyTo || null;
+      if (message.workRef && message.workRef.id) turn.workRef = message.workRef;
       turn.reaction = message.reaction || null;
       turn.delivery = message.delivery; turn.deliveryError = message.deliveryError; turn.deliveryAction = message.deliveryAction;
       let messageText = '';

@@ -87,6 +87,7 @@ struct ChatRenderSnapshot: Encodable, Equatable, Sendable {
         let blocks: [Block]
         var canonicalMessageID: String? = nil
         var replyTo: ChatReplyReference? = nil
+        var workRef: ChatWorkReference? = nil
         var sentAtMs: Double? = nil
         var delivery: String? = nil
         var deliveryError: String? = nil
@@ -413,6 +414,7 @@ struct ChatRenderSnapshot: Encodable, Equatable, Sendable {
                     role: row.role, state: "complete", blocks: blocks,
                     canonicalMessageID: row.id,
                     replyTo: resolvedReplyTo,
+                    workRef: row.role == "assistant" ? row.workRef : nil,
                     sentAtMs: rowSentAtMs,
                     delivery: row.role == "user" ? receipt(runID: row.runID, operationID: row.operationID,
                         messageState: row.deliveryState, serverConfirmed: true) : nil))

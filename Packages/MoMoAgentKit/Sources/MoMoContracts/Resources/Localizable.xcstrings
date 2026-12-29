@@ -2920,6 +2920,68 @@
         }
       }
     },
+    "{0} 步": {
+      "comment": "Chat renderer UI. Keep {0}, {1} and other numbered arguments unchanged.",
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "{0} steps"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "{0} ステップ"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "{0}단계"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "{0} 步"
+          }
+        }
+      }
+    },
+    "子任务详情": {
+      "comment": "Chat renderer UI. Keep {0}, {1} and other numbered arguments unchanged.",
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Subtask details"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "サブタスクの詳細"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "하위 작업 세부정보"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "子任务详情"
+          }
+        }
+      }
+    },
     "留意": {
       "extractionState": "manual",
       "generatesSymbol": false,
@@ -105296,18 +105358,14 @@
       }
     },
     "查看详情": {
+      "comment": "Chat renderer UI. Keep {0}, {1} and other numbered arguments unchanged.",
+      "extractionState": "manual",
       "generatesSymbol": false,
       "localizations": {
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "查看详情"
-          }
-        },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "View Details"
+            "value": "View details"
           }
         },
         "ja": {
@@ -105320,6 +105378,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "자세히 보기"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "查看详情"
           }
         }
       }
