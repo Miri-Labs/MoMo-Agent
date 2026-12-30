@@ -178,15 +178,16 @@ html {
   overflow-anchor: none;
 }
 body { margin: 0; padding: calc(18px + var(--header-inset, 0px)) 28px 0; font-family: var(--ui); }
-/* Zero-blur GPU-friendly top edge fade (avoids expensive per-frame backdrop-filter + mask rasterization). */
+/* Subtle top edge feathering so messages scroll cleanly past both sides of the centered floating badge
+   without a full-width opaque banner occluding the top row. */
 :root[data-desktop-edge] body::before {
   content: "";
   position: fixed;
   inset: 0 0 auto;
-  height: calc(var(--header-inset) + 18px);
+  height: 20px;
   z-index: 3;
   pointer-events: none;
-  background: linear-gradient(to bottom, var(--paper) 0%, var(--paper) 30%, transparent 100%);
+  background: linear-gradient(to bottom, var(--paper) 0%, transparent 100%);
 }
 ::selection { background: rgba(30, 134, 252, 0.24); }
 .user-bubble::selection, .user-bubble *::selection { background: rgba(64, 156, 255, 0.48); color: #ffffff; }

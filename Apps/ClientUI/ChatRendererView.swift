@@ -307,7 +307,7 @@ struct ChatRendererView: View {
                     if !renderingFailed, headerInset > 0 {
                         LinearGradient(colors: [MoMoPalette.pane, MoMoPalette.pane.opacity(0)],
                                        startPoint: .top, endPoint: .bottom)
-                            .frame(height: headerInset + 16)
+                            .frame(height: 20)
                             .allowsHitTesting(false)
                             .accessibilityHidden(true)
                     }
