@@ -476,12 +476,22 @@ final class EmbeddedTailnet {
         try Task.checkCancellation()
     }
 
-    /// A raw TCP connection to a peer. The caller owns the descriptor.
+    /// A raw TCP connection to a peer. The caller owns the descriptor. A dial that stalls, usually because the
+    /// app was suspended or changed networks, gets company after `wakeHedgeThreshold` on renewed links.
     func dial(host: String, port: UInt16) async throws -> Int32 {
         guard TailnetEndpoint.isAddress(host) else { throw TailnetError.invalidEndpoint }
-        let node = try await ensureReadyNode(peer: host)
-        do { return try await node.dial("\(host):\(port)") }
-        catch { throw Self.mapError(error) }
+        if pendingPathResetOnResume { pendingPathResetOnResume = false; await recoverTransport(peer: host) }
+        try await awaitActiveWakeIfNeeded()
+        let race = TailnetDialRace(address: "\(host):\(port)")
+        defer { race.close() }
+        race.enter(try await ensureReadyNode(peer: host))
+        if let winner = await race.result(within: wakeHedgeThreshold) { return try winner.mapError(Self.mapError).get() }
+        try Task.checkCancellation()
+        diagnostics.recordLink("wakeHedge", "stalled-dial")
+        if lastBreakDERPAt.map({ $0.duration(to: .now) >= idleHedgeThreshold }) ?? true { await recoverTransport(peer: host) }
+        if !race.connected { race.enter(try await ensureReadyNode(peer: host)) }
+        guard let winner = await race.result(within: nil) else { throw CancellationError() }
+        return try winner.mapError(Self.mapError).get()
     }
 
     private func finishActiveWakeWaiters() { let w = activeWakeWaiters; activeWakeWaiters.removeAll(); for (_, c) in w { c.resume() } }
@@ -587,6 +597,50 @@ final class EmbeddedTailnet {
         await recoverTransport(peer: observedTargetPeer)
         return true
     }
+}
+
+/// The first dial to connect wins. A dial cannot be cancelled, so one that connects later is closed.
+@MainActor private final class TailnetDialRace {
+    private let address: String
+    private var running = 0
+    private var outcome: Result<Int32, any Error>?
+    private var closed = false
+    private var waiter: CheckedContinuation<Void, Never>?
+    var connected: Bool { (try? outcome?.get()) != nil }
+
+    init(address: String) { self.address = address }
+
+    func enter(_ node: TailscaleNode) {
+        running += 1; outcome = nil
+        Task {
+            let result = await Task { try await node.dial(address) }.result
+            running -= 1
+            if closed || connected {
+                if case .success(let late) = result { Darwin.close(late) }
+            } else if (try? result.get()) != nil || running == 0 {
+                outcome = result; wake()
+            }
+        }
+    }
+
+    /// Nil when no dial has decided it within the limit or the caller was cancelled.
+    func result(within limit: Duration?) async -> Result<Int32, any Error>? {
+        let timer = limit.map { limit in Task { if (try? await Task.sleep(for: limit)) != nil { wake() } } }
+        defer { timer?.cancel() }
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { if outcome != nil || Task.isCancelled { $0.resume() } else { waiter = $0 } }
+        } onCancel: { Task { @MainActor in self.wake() } }
+        defer { outcome = nil }
+        return outcome
+    }
+
+    /// Nobody asks any more: whatever is connected or still connects is closed.
+    func close() {
+        if case .success(let unused) = outcome { Darwin.close(unused) }
+        outcome = nil; closed = true
+    }
+
+    private func wake() { waiter?.resume(); waiter = nil }
 }
 
 struct NetworkPathChangeEvaluator: Sendable {

@@ -26,6 +26,14 @@ final class EarphoneCaptureRuntime {
     /// A switch can fail once while the earphone is still changing profile, for example when playback
     /// starts right after HFP comes up. Only repeated failures are shown as an error.
     private static let failuresBeforeError = 3
+    /// While no audio runs at all, iOS suspends the app within about half a minute, so waiting longer
+    /// between attempts would waste what is left of it.
+    private static let longestSilentDelay: TimeInterval = 2
+    private static let microphoneAttempts = 3
+    private static let microphoneAttemptGap: Duration = .milliseconds(300)
+    private static let microphoneRetryDelay: TimeInterval = 5
+    /// A poll this late means iOS had suspended the app, which breaks its network connections.
+    private static let suspendedPoll: TimeInterval = 5
     /// The voice desk greets the wearer itself; the chime only covers a desk that takes longer than this.
     private static let greetingPatience: Duration = .milliseconds(1_500)
 
@@ -60,6 +68,9 @@ final class EarphoneCaptureRuntime {
     /// copied into the data container.
     @ObservationIgnored var dialVoiceDesk: VoiceLinkCall.Dial?
     @ObservationIgnored var onVoiceCallEnded: (@MainActor () -> Void)?
+    /// Runs after each check of the way to the voice desk, except during a conversation.
+    @ObservationIgnored var onVoiceDeskChecked: (@MainActor () -> Void)?
+    @ObservationIgnored private var deskReadiness: VoiceLinkReadiness?
     @ObservationIgnored private var voiceLink: VoiceLinkConfiguration?
     @ObservationIgnored private var voiceCall: Task<Void, Never>?
     @ObservationIgnored private var closingChime: WakeWordChime?
@@ -85,6 +96,9 @@ final class EarphoneCaptureRuntime {
     @ObservationIgnored private var poll: Timer?
     @ObservationIgnored private var retryAfter: TimeInterval = 0
     @ObservationIgnored private var consecutiveFailures = 0
+    /// Neither a microphone nor silence has run since an interruption or a failed switch.
+    @ObservationIgnored private var audioLost = false
+    @ObservationIgnored private var microphoneRetryAfter: TimeInterval = 0
     @ObservationIgnored private let log: EarphoneCaptureLog
     @ObservationIgnored private var lastOtherAudio: TimeInterval = -.infinity
     @ObservationIgnored private var otherAudioSeen = false
@@ -203,11 +217,6 @@ final class EarphoneCaptureRuntime {
         guard settings.device == .earphone, !settings.earphoneStoppedByUser else { return }
         if sessionID == nil { await begin() }
         else {
-            // An interruption is not guaranteed to deliver its end; returning to the app retries.
-            if route.gate.interruptionActive {
-                route.resetInterruption()
-                target = nil
-            }
             retryAfter = 0
             evaluate(trigger: "foreground")
         }
@@ -259,17 +268,32 @@ final class EarphoneCaptureRuntime {
             return
         }
         sealedSeconds = 0; savedSeconds = 0; target = nil; retryAfter = 0; consecutiveFailures = 0
-        lastPoll = nil; otherAudioSeen = false
+        lastPoll = nil; otherAudioSeen = false; audioLost = false
         log.record("start", ["route": route.routeDescription])
         poll = Timer.scheduledTimer(withTimeInterval: Self.pollInterval, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.evaluate() }
         }
         evaluate(trigger: "start")
+        keepVoiceDeskReady()
+    }
+
+    /// A wake must find the network up. Starting it takes many seconds after the app was opened, so it
+    /// is started here and checked for as long as the app listens.
+    private func keepVoiceDeskReady() {
+        guard let voiceLink, let dialVoiceDesk else { return }
+        let readiness = deskReadiness ?? VoiceLinkReadiness(configuration: voiceLink, dial: dialVoiceDesk) { [weak self] check in
+            guard let self else { return }
+            log.record("voicelink.check", ["reached": "\(check.reached)", "ms": "\(Int(check.seconds * 1_000))"])
+            if voiceCall == nil { onVoiceDeskChecked?() }
+        }
+        deskReadiness = readiness
+        readiness.start()
     }
 
     private func end() async {
         guard let sessionID else { return }
         poll?.invalidate(); poll = nil
+        deskReadiness?.stop()
         log.record("stop")
         await perform(waiting: { [self] in
             await finishEpoch(reason: .stopped)
@@ -356,6 +380,7 @@ final class EarphoneCaptureRuntime {
         if trigger == "poll" {
             if let lastPoll, now - lastPoll > Self.latePoll {
                 log.record("poll.late", ["gapMs": "\(Int((now - lastPoll) * 1000))"])
+                if now - lastPoll > Self.suspendedPoll { deskReadiness?.checkNow() }
             }
             lastPoll = now
         }
@@ -369,10 +394,11 @@ final class EarphoneCaptureRuntime {
         guard !yielded, pendingOperations == 0 else { return }
         if route.gate.interruptionActive {
             status = .interrupted
-            return
+            // `handle` still has to stop what the interruption cut off.
+            if target != nil { return }
         }
         headsetName = route.connectedHeadsetName
-        if target != nil, engine?.isRunning != true, silence?.isRunning != true {
+        if target != nil, !audioRunning {
             // A route or configuration change stopped the engine without ending the stream.
             log.record("engine.stopped", ["route": route.routeDescription])
             perform { [self] in
@@ -380,6 +406,10 @@ final class EarphoneCaptureRuntime {
                 stopEngine()
                 target = nil
             }
+            return
+        }
+        if silence != nil, now >= microphoneRetryAfter {
+            perform { [self] in retryMicrophone() }
             return
         }
         guard now >= retryAfter else { return }
@@ -427,7 +457,7 @@ final class EarphoneCaptureRuntime {
         // Standby, or a failed headset switch: keep an unsaved input alive so the app is not suspended.
         do {
             try await route.configure(.standby)
-            try startKeepAlive()
+            try await startKeepAlive()
             target = .standby(standbyStatus)
             status = standbyStatus
             switched(to: .standby(standbyStatus), since: began)
@@ -436,24 +466,36 @@ final class EarphoneCaptureRuntime {
         } catch {
             await ending?.value
             stopEngine()
-            scheduleRetry(after: error, to: .standby(standbyStatus))
+            audioLost = true
+            scheduleRetry(after: error, to: .standby(standbyStatus), atMost: Self.longestSilentDelay)
             status = failureStatus(error, pending: standbyStatus)
         }
     }
 
     /// Keeps showing the state being switched to until the failure has repeated.
     private func failureStatus(_ error: any Error, pending: EarphoneCaptureStatus) -> EarphoneCaptureStatus {
-        consecutiveFailures < Self.failuresBeforeError ? pending : .failed(Self.describe(error))
+        if route.gate.interruptionActive { return .interrupted }
+        return consecutiveFailures < Self.failuresBeforeError ? pending : .failed(Self.describe(error))
     }
 
     private func switched(to target: Target, since began: TimeInterval) {
         endRecoveryTask()
+        if audioLost {
+            // The failures so far say nothing about the headset now that audio runs again.
+            audioLost = false
+            retrySoon(after: Self.retryDelays[0])
+        }
         let elapsed = Int((ProcessInfo.processInfo.systemUptime - began) * 1000)
         log.record("switch.done", ["to": "\(target)", "ms": "\(elapsed)", "route": route.routeDescription])
     }
 
-    private func scheduleRetry(after error: any Error, to target: Target) {
-        let delay = Self.retryDelays[min(consecutiveFailures, Self.retryDelays.count - 1)]
+    private func retrySoon(after delay: TimeInterval) {
+        consecutiveFailures = 0
+        retryAfter = min(retryAfter, ProcessInfo.processInfo.systemUptime + delay)
+    }
+
+    private func scheduleRetry(after error: any Error, to target: Target, atMost longest: TimeInterval = .infinity) {
+        let delay = min(longest, Self.retryDelays[min(consecutiveFailures, Self.retryDelays.count - 1)])
         consecutiveFailures += 1
         retryAfter = ProcessInfo.processInfo.systemUptime + delay
         log.record("switch.failed", ["to": "\(target)", "error": EarphoneCaptureLog.describe(error),
@@ -476,19 +518,25 @@ final class EarphoneCaptureRuntime {
         recoveryTask = .invalid
     }
 
+    /// Recovery never waits for iOS to announce the end of an interruption, because that notice can stay
+    /// away for good. The poll keeps trying, and the notice only makes the next attempt come sooner.
     private func handle(_ event: EarphoneRouteEvent) {
         guard sessionID != nil else { return }
         log.record("audio.event", ["kind": "\(event)"])
-        switch event {
-        case .interruptionBegan: status = .interrupted
-        case .interruptionEnded, .mediaServicesReset: break
-        }
+        // Hurrying after this advice would keep hammering a session that iOS refuses.
+        if event == .resumptionRecommended(shouldResume: false) { return }
+        if !yielded { beginRecoveryTask() }
         perform { [self] in
+            // A notice can arrive in the middle of a switch that then succeeds; that audio is good.
+            guard route.gate.interruptionActive || !audioRunning else { return endRecoveryTask() }
             await finishEpoch(reason: .interrupted)
             stopEngine()
             target = nil
-            if case .interruptionEnded = event {
-                evaluate(trigger: "interruptionEnded")
+            audioLost = true
+            if event == .interruptionBegan {
+                retryAfter = ProcessInfo.processInfo.systemUptime + Self.retryDelays[0]
+            } else {
+                retrySoon(after: Self.pollInterval)
             }
         }
     }
@@ -607,23 +655,45 @@ final class EarphoneCaptureRuntime {
         requestDelivery()
     }
 
+    private var audioRunning: Bool { engine?.isRunning == true || silence?.isRunning == true }
+
     /// The built-in microphone cannot always start in the background, for example while another app is
-    /// recording. Silence then keeps the app alive until the next switch.
-    private func startKeepAlive() throws {
-        let engine = AudioCaptureEngine()
-        let input: AudioCaptureInput
-        do { input = try engine.start() }
-        catch {
-            let silence = SilentPlayback()
-            do { try silence.start() }
-            catch let silenceError {
-                log.record("keepAlive.silenceFailed", ["error": EarphoneCaptureLog.describe(silenceError)])
-                throw error
+    /// recording. Silence then keeps the app alive. iOS refuses the microphone for good once it has been
+    /// off for a while in the background, so it gets several attempts first.
+    private func startKeepAlive() async throws {
+        for attempt in 1...Self.microphoneAttempts {
+            do { return try startUnsavedMicrophone() }
+            catch {
+                if attempt < Self.microphoneAttempts {
+                    try await Task.sleep(for: Self.microphoneAttemptGap)
+                    continue
+                }
+                let silence = SilentPlayback()
+                do { try silence.start() }
+                catch let silenceError {
+                    log.record("keepAlive.silenceFailed", ["error": EarphoneCaptureLog.describe(silenceError)])
+                    throw error
+                }
+                self.silence = silence
+                microphoneRetryAfter = ProcessInfo.processInfo.systemUptime + Self.microphoneRetryDelay
+                log.record("keepAlive.silence", ["error": EarphoneCaptureLog.describe(error)])
             }
-            self.silence = silence
-            log.record("keepAlive.silence", ["error": EarphoneCaptureLog.describe(error)])
-            return
         }
+    }
+
+    /// Runs next to the silence, which stops only once the microphone is back.
+    private func retryMicrophone() {
+        microphoneRetryAfter = ProcessInfo.processInfo.systemUptime + Self.microphoneRetryDelay
+        guard let silence, (try? startUnsavedMicrophone()) != nil else { return }
+        silence.stop()
+        self.silence = nil
+        log.record("keepAlive.microphone")
+        retrySoon(after: 0)
+    }
+
+    private func startUnsavedMicrophone() throws {
+        let engine = AudioCaptureEngine()
+        let input = try engine.start()
         self.engine = engine
         // Samples are discarded by design. If the engine stops, the poll sees it and switches again.
         keepAliveDrain = Task.detached {

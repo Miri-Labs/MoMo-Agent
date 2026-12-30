@@ -34,6 +34,8 @@ public enum Probe {
     nonisolated(unsafe) private static var directFailError: Error = URLError(.timedOut)
     nonisolated(unsafe) private static var directStallNext = 0
     nonisolated(unsafe) private static var directStallDuration: Duration = .seconds(5)
+    nonisolated(unsafe) private static var dialAnswers: [(delay: Duration, connects: Bool)] = []
+    nonisolated(unsafe) private static var dialed: [Int32] = []
     nonisolated(unsafe) private static var configuredCrashLogPaths: [String] = []
     nonisolated(unsafe) private static var healthLines: [String] = []
 
@@ -52,6 +54,12 @@ public enum Probe {
             return (nil, nil)
         }
     }
+    public static func answerDials(_ answers: [(delay: Duration, connects: Bool)]) { lock.withLock { dialAnswers = answers; dialed = [] } }
+    /// Descriptors handed out by dials, in the order they connected.
+    public static var descriptors: [Int32] { lock.withLock { dialed } }
+    public static var dialsLeft: Int { lock.withLock { dialAnswers.count } }
+    static func nextDial() -> (delay: Duration, connects: Bool) { lock.withLock { dialAnswers.removeFirst() } }
+    static func connected() -> Int32 { lock.withLock { dialed.append(open("/dev/null", O_RDONLY)); return dialed.last! } }
     public static var wakes: [Bool] { lock.withLock { wakeHistory } }
     public static func resetWakes() { lock.withLock { wakeHistory.removeAll() } }
     public static func setWakeDelay(_ delay: Duration?) { lock.withLock { wakeDelay = delay } }
@@ -99,6 +107,12 @@ public actor TailscaleNode {
         if let d = Probe.currentWakeDelay { try? await Task.sleep(for: d) }
         Probe.recordWake(breakDERP)
     }
+    public func dial(_ address: String) async throws -> Int32 {
+        let answer = Probe.nextDial()
+        try? await Task.sleep(for: answer.delay)
+        guard answer.connects else { throw TailscaleError.connectionClosed }
+        return Probe.connected()
+    }
     public func startLoginInteractiveInMemory() async throws { Probe.requestLogin() }
     public struct DirectHTTPMetadata: Decodable, Sendable {
         public let status: Int; public let contentType: String?; public let retryAfter: String?; public let proto: String?
@@ -134,6 +148,7 @@ import MoMoAgentClient
     @MainActor static func main() async throws {
         try await verifyWarmResumeZeroBreakDERP()
         try await verifyWakeAndIdleHedgeCoalescing()
+        try await verifyDialHedge()
         try await verifyControlPlaneHealthRecovery()
         try await verifyTransportPriorityGateIntegration()
         try await verifyLoginProxyAndCoalescedPolling()
@@ -190,6 +205,53 @@ import MoMoAgentClient
         precondition(Probe.wakes.filter { $0 }.count == 1, "Idle NAT stall must trigger 1 coalesced breakDERP; wakes=\(Probe.wakes)")
         Probe.setWakeDelay(nil); await net.close()
         print("PASS: Unified wake + idle NAT hedge coalesces concurrent stalls cleanly")
+    }
+
+    @MainActor private static func verifyDialHedge() async throws {
+        let dir = try tempDir(); defer { try? FileManager.default.removeItem(at: dir) }
+        let desk = "100.118.16.18"
+        Probe.configureState("Running", peers: [desk])
+        let net = EmbeddedTailnet(directory: dir, device: "dial-hedge")
+        net.wakeHedgeThreshold = .milliseconds(100); net.idleHedgeThreshold = .zero
+        try await net.start(); Probe.resetWakes()
+        func isOpen(_ descriptor: Int32) -> Bool { fcntl(descriptor, F_GETFD) != -1 }
+
+        Probe.answerDials([(.zero, true)])
+        let quick = try await net.dial(host: desk, port: 1)
+        precondition(isOpen(quick) && Probe.wakes.isEmpty, "A dial that connects at once must leave the links alone")
+        close(quick)
+
+        // The first dial hangs, the second wins on renewed links, and the late first connection is closed.
+        Probe.answerDials([(.milliseconds(400), true), (.zero, true)])
+        let hedged = try await net.dial(host: desk, port: 1)
+        precondition(Probe.wakes == [true] && Probe.descriptors == [hedged] && isOpen(hedged))
+        try await Task.sleep(for: .milliseconds(500))
+        precondition(Probe.descriptors.count == 2 && !isOpen(Probe.descriptors[1]) && isOpen(hedged))
+        close(hedged)
+
+        // Renewing the links kills the first dial; that must not fail the call.
+        Probe.setWakeDelay(.milliseconds(100)); Probe.answerDials([(.milliseconds(150), false), (.zero, true)])
+        let second = try await net.dial(host: desk, port: 1)
+        precondition(isOpen(second)); close(second)
+
+        // It connects after all while the links are being renewed, so no second dial is needed.
+        Probe.answerDials([(.milliseconds(150), true), (.zero, true)])
+        let first = try await net.dial(host: desk, port: 1)
+        precondition(isOpen(first) && Probe.dialsLeft == 1); close(first)
+        Probe.setWakeDelay(nil)
+
+        Probe.answerDials([(.zero, false)])
+        do { _ = try await net.dial(host: desk, port: 1); preconditionFailure("A refused dial must fail") } catch {}
+
+        // Nobody waits for the connection any more.
+        Probe.answerDials([(.milliseconds(200), true), (.milliseconds(200), true)])
+        let abandoned = Task { try await net.dial(host: desk, port: 1) }
+        try await Task.sleep(for: .milliseconds(50)); abandoned.cancel()
+        do { _ = try await abandoned.value; preconditionFailure("A cancelled dial must fail") } catch {}
+        try await Task.sleep(for: .milliseconds(400))
+        precondition(!Probe.descriptors.isEmpty && Probe.descriptors.allSatisfy { !isOpen($0) })
+        await net.close()
+        print("PASS: A stalled dial gets company on renewed links and leaves no connection open")
     }
 
     @MainActor private static func verifyControlPlaneHealthRecovery() async throws {

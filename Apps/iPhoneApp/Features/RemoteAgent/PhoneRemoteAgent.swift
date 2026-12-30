@@ -786,8 +786,8 @@ final class PhoneRemoteAgent {
         return refreshed
     }
 
-    /// A voice conversation in the background may have woken the tailnet node.
-    func voiceCallEnded() { suspendTransportIfIdle() }
+    /// Reaching the voice desk in the background may have woken the tailnet node.
+    func voiceDeskReleased() { suspendTransportIfIdle() }
 
     private func suspendTransportIfIdle() {
         let opening = rt.notificationOpeningUntil.map { .now < $0 } ?? false

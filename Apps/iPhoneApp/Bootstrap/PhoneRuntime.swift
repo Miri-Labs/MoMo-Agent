@@ -225,10 +225,11 @@ final class PhoneRuntime {
             for chunkID in chunkIDs { self.audioReceived(chunkID) }
             await self.archiveChanged()
         }
+        earphone?.onVoiceDeskChecked = { [weak self] in self?.remoteAgent.voiceDeskReleased() }
         earphone?.onVoiceCallEnded = { [weak self] in
             guard let self else { return }
             self.deliverAudio()
-            self.remoteAgent.voiceCallEnded()
+            self.remoteAgent.voiceDeskReleased()
         }
         receiver.onStatusFailure = { [weak self] message in self?.setStatusFailure(message) }
         receiver.onStatusChanged = { [weak self] in

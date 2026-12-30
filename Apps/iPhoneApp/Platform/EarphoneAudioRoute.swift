@@ -21,6 +21,8 @@ enum EarphoneRouteError: LocalizedError, Equatable {
 
 enum EarphoneRouteEvent: Equatable, Sendable {
     case interruptionBegan, interruptionEnded(shouldResume: Bool), mediaServicesReset
+    /// iOS 27 posts this even when the end of an interruption is never announced.
+    case resumptionRecommended(shouldResume: Bool)
 }
 
 /// The audio tap reads this fixed-size gate, never AVAudioSession. Route notifications close it
@@ -28,13 +30,19 @@ enum EarphoneRouteEvent: Equatable, Sendable {
 final class EarphoneInputGate: @unchecked Sendable {
     private let lock = NSLock()
     private var headset = false
-    private var interrupted = false
+    private var losses = 0
+    private var recoveredLosses = 0
 
-    func allowsInput() -> Bool { lock.withLock { headset && !interrupted } }
-    var interruptionActive: Bool { lock.withLock { interrupted } }
+    func allowsInput() -> Bool { lock.withLock { headset && losses == recoveredLosses } }
+    /// iOS took the session away and it has not been activated since. Only a new activation ends this:
+    /// iOS does not always announce the end of an interruption.
+    var interruptionActive: Bool { lock.withLock { losses != recoveredLosses } }
 
-    fileprivate func setHeadsetSelected(_ selected: Bool) { lock.withLock { headset = selected } }
-    fileprivate func setInterrupted(_ value: Bool) { lock.withLock { interrupted = value } }
+    func setHeadsetSelected(_ selected: Bool) { lock.withLock { headset = selected } }
+    func sessionLost() { lock.withLock { losses += 1 } }
+    /// Read before activating, so an interruption that arrives during the activation still counts.
+    var lossCount: Int { lock.withLock { losses } }
+    func activated(after count: Int) { lock.withLock { recoveredLosses = count } }
 }
 
 /// Owns the shared AVAudioSession while earphone capture runs. Every switch deactivates the session
@@ -62,14 +70,19 @@ final class EarphoneAudioRoute {
             let options = notification.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
             let event: EarphoneRouteEvent = type == .began ? .interruptionBegan
                 : .interruptionEnded(shouldResume: AVAudioSession.InterruptionOptions(rawValue: options).contains(.shouldResume))
-            if type == .began { gate.setInterrupted(true) }
-            Task { @MainActor [weak self] in
-                if case .interruptionEnded = event { gate.setInterrupted(false) }
-                self?.handle(event)
-            }
+            if type == .began { gate.sessionLost() }
+            Task { @MainActor [weak self] in self?.handle(event) }
         })
+        if #available(iOS 27, *) {
+            observers.append(center.addObserver(forName: AVAudioSession.resumptionRecommendationNotification, object: nil, queue: nil) { [weak self] notification in
+                let context = notification.userInfo?[AVAudioSession.resumptionContextKey] as? AVAudioSession.ResumptionContext
+                let event = EarphoneRouteEvent.resumptionRecommended(shouldResume: context?.recommendation == .shouldResume)
+                Task { @MainActor [weak self] in self?.handle(event) }
+            })
+        }
         observers.append(center.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: nil) { [weak self] _ in
             gate.setHeadsetSelected(false)
+            gate.sessionLost()
             Task { @MainActor [weak self] in self?.handle(.mediaServicesReset) }
         })
         observers.append(center.addObserver(forName: AVAudioSession.silenceSecondaryAudioHintNotification, object: nil, queue: nil) { [weak self] _ in
@@ -79,7 +92,8 @@ final class EarphoneAudioRoute {
 
     private func handle(_ event: EarphoneRouteEvent) {
         // An interruption or reset leaves the session inactive; the next switch must reactivate it.
-        mode = nil
+        // A late notice can arrive after that already happened.
+        if gate.interruptionActive { mode = nil }
         onEvent?(event)
     }
 
@@ -96,9 +110,6 @@ final class EarphoneAudioRoute {
         if let input = session.availableInputs?.first(where: { $0.portType == .bluetoothHFP }) { return input.portName }
         return session.currentRoute.outputs.first { bluetooth.contains($0.portType) }?.portName
     }
-
-    /// A new user-visible attempt; a later interruption still closes the gate again.
-    func resetInterruption() { gate.setInterrupted(false) }
 
     func requestPermission() async throws {
         guard await AVAudioApplication.requestRecordPermission() else { throw EarphoneRouteError.permissionDenied }
@@ -118,7 +129,9 @@ final class EarphoneAudioRoute {
                     options.insert(next == .headset ? .allowBluetoothHFP : .allowBluetoothA2DP)
                     if wasActive { try session.setActive(false, options: .notifyOthersOnDeactivation) }
                     try session.setCategory(.playAndRecord, mode: .default, options: options)
+                    let losses = gate.lossCount
                     try session.setActive(true)
+                    gate.activated(after: losses)
                     let wanted: AVAudioSession.Port = next == .headset ? .bluetoothHFP : .builtInMic
                     // The HFP input appears, and becomes the route, only after the earphone's voice link
                     // is up, which can lag activation by several hundred milliseconds.

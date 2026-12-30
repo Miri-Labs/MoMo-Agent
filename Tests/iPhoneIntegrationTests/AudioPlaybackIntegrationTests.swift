@@ -9,6 +9,22 @@ import MoMoRecording
 
 @MainActor
 final class AudioPlaybackIntegrationTests: XCTestCase {
+    func testEarphoneGateReopensOnActivationEvenIfTheInterruptionNeverEnds() {
+        let gate = EarphoneInputGate()
+        gate.setHeadsetSelected(true)
+        XCTAssertTrue(gate.allowsInput())
+        gate.sessionLost()
+        XCTAssertFalse(gate.allowsInput())
+        gate.activated(after: gate.lossCount)
+        XCTAssertTrue(gate.allowsInput())
+        // An interruption that arrives while the session is being activated still counts.
+        let losses = gate.lossCount
+        gate.sessionLost()
+        gate.activated(after: losses)
+        XCTAssertTrue(gate.interruptionActive)
+        XCTAssertFalse(gate.allowsInput())
+    }
+
     func testSelectingPositionBeforePlayValidatesAudioWithoutStartingSound() async throws {
         let fixture = try await makeRecording()
         let probe = PlaybackSessionProbe()

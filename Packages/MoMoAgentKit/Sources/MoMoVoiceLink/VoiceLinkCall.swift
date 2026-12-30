@@ -120,25 +120,32 @@ public enum VoiceLinkError: Error, Equatable {
         }
     }
 
-    /// The dial itself has no time limit; a connection that comes too late is closed.
     private func connect() async throws -> VoiceLinkConnection {
-        let dialing = Task { [dial, configuration] in try await dial(configuration.host, configuration.port) }
+        guard let descriptor = await Self.descriptor(from: dial, to: configuration, within: limits.answer) else {
+            throw VoiceLinkError.unreachable
+        }
+        return VoiceLinkConnection(descriptor: descriptor)
+    }
+
+    /// The dial itself has no time limit; a connection that comes too late is closed.
+    static func descriptor(from dial: @escaping Dial, to configuration: VoiceLinkConfiguration,
+                           within limit: Duration) async -> Int32? {
+        let dialing = Task { try await dial(configuration.host, configuration.port) }
         let pair = AsyncStream<Int32?>.makeStream()
         Task {
             let descriptor = try? await dialing.value
             if case .terminated = pair.continuation.yield(descriptor), let descriptor { Darwin.close(descriptor) }
         }
-        let timeout = Task { [limits] in
-            try await Task.sleep(for: limits.answer)
+        let timeout = Task {
+            try await Task.sleep(for: limit)
             pair.continuation.finish()
         }
         defer { timeout.cancel() }
         for await descriptor in pair.stream {
             pair.continuation.finish()
-            guard let descriptor else { break }
-            return VoiceLinkConnection(descriptor: descriptor)
+            return descriptor
         }
-        throw VoiceLinkError.unreachable
+        return nil
     }
 
     nonisolated static func pcm(_ samples: [Float]) -> Data {
