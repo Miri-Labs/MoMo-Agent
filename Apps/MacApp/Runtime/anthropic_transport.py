@@ -34,10 +34,14 @@ import urllib.request
 from codex_transport import get_proxy_for_base_url, normalize_proxy_env_vars
 
 CLAUDE_MODELS: tuple[str, ...] = (
-    "claude-fable-5.1",
+    "claude-fable-5-2",
+    "claude-fable-5-1",
     "claude-fable-5",
+    "claude-opus-5-6",
     "claude-opus-5-5",
     "claude-opus-5",
+    "claude-sonnet-5-6",
+    "claude-sonnet-5-5",
     "claude-sonnet-5",
     "claude-opus-4-8",
     "claude-opus-4-7",
@@ -47,6 +51,7 @@ CLAUDE_MODELS: tuple[str, ...] = (
     "claude-sonnet-4-5-20250929",
     "claude-opus-4-20250514",
     "claude-sonnet-4-20250514",
+    "claude-haiku-5-5",
     "claude-haiku-4-5-20251001",
 )
 
@@ -99,7 +104,15 @@ _LEGACY_MANUAL_THINKING_CLAUDE = (
     "claude-haiku-4-5",
     "claude-haiku-4.5",
 )
-_MANDATORY_THINKING_CLAUDE = ("claude-fable", "claude-opus-5-5", "claude-opus-5.5")
+_MANDATORY_THINKING_CLAUDE = (
+    "claude-fable",
+    "claude-opus-5-5",
+    "claude-opus-5.5",
+    "claude-opus-5-6",
+    "claude-opus-5.6",
+    "claude-sonnet-5-6",
+    "claude-sonnet-5.6",
+)
 _BETWEEN_TOOLS_OFF_CLAUDE = ("claude-sonnet-5-5", "claude-sonnet-5.5")
 _ADAPTIVE_THINKING_MIN_REQUEST_TOKENS = 1_024
 _ADAPTIVE_THINKING_MAX_HEADROOM_TOKENS = 4_096
