@@ -54,6 +54,21 @@ only plays its chime on the wake word; with it, the chime sounds only when the M
 The Mac has to be awake and online: when it cannot be reached, the phone plays the failure tone within
 8 seconds. The messages are described at the top of `phone.py`.
 
+### Only your own voice
+
+The phone can check that the wake word came from you. It does so only when a folder
+`EarphoneCapture/WakeVoiceprint/` in the App's container holds both files:
+
+- `eres2netv2.onnx`, the speaker model from `Models/Speech/Speakers/`.
+- `voiceprint.json`, which describes your voice. It is as private as a recording, so keep it out of any repository:
+
+      {"mode": "observe", "threshold": 0.35, "model_sha256": "<of the model file>", "voiceprint": [<192 numbers>]}
+
+`voiceprint` is the average of the model's normalised vectors for about 30 of your own wakes, each the
+1.6 s up to the wake, recorded through the same earphone. `observe` only writes the score to
+`events.jsonl`, `enforce` ignores a wake in another voice (no chime, no call), and `off` is the same as
+no file. Open the App again after changing it. A wake that cannot be scored within 0.8 s gets through.
+
 ## Turn-taking
 
 - **Hello and goodbye.** After the wake word and 0.3 s of quiet it greets the user, in words that suit the time of day. Whoever talks straight on is not greeted, only answered. After 10 s without a word it says that it is off, waits another 1.5 s and hangs up. Both can be cut off like an answer, and the dialogue model is told what was said.

@@ -9,7 +9,8 @@ public final class WakeWordListener: Sendable {
     public enum Event: Sendable {
         case ready
         /// Stage 1 passed. `clip` names the file in the clips directory when this score saved one.
-        case candidate(WakeWordScore, clip: String?)
+        /// `wakeAudio` is what stage 2 heard, on a wake only.
+        case candidate(WakeWordScore, clip: String?, wakeAudio: [Float]?)
         case failed(any Error)
     }
 
@@ -44,7 +45,7 @@ public final class WakeWordListener: Sendable {
                             lastClip = frame.uptime
                         }
                     }
-                    onEvent(.candidate(score, clip: clip))
+                    onEvent(.candidate(score, clip: clip, wakeAudio: score.wake ? detector.recentAudio : nil))
                 }
             } catch { onEvent(.failed(error)) }
         }

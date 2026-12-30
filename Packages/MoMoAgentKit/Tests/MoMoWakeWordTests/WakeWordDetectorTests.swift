@@ -145,7 +145,7 @@ struct WakeWordDetectorTests {
         let hub = LiveAudioHub()
         let wakes = AsyncStream<String?>.makeStream()
         let listener = WakeWordListener(hub: hub, model: package.url, clips: clips) { event in
-            if case .candidate(let score, let clip) = event, score.wake { wakes.continuation.yield(clip) }
+            if case .candidate(let score, let clip, let audio) = event, score.wake, audio?.count == 25_600 { wakes.continuation.yield(clip) }
         }
         while hub.snapshot.subscribers == 0 { try await Task.sleep(for: .milliseconds(5)) }
         // The listener starts every clip from silence, unlike the reference vectors.

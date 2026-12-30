@@ -85,6 +85,7 @@
 		3E110BB3EC71DCF3215DE2FC /* EmbeddedAccessHealth.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5197C5C89197D1D6A84856C5 /* EmbeddedAccessHealth.swift */; };
 		3EBA953B1A6E04A4F2CAC65F /* BrandAssets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 0E312367766F383027CB5062 /* BrandAssets.xcassets */; };
 		3EF6C7EF8AB36F9E4606C83F /* EarphoneLocalDeliveryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8091B31BE421511B1D741407 /* EarphoneLocalDeliveryTests.swift */; };
+		5D1A7C3E90B24F6881C2E4A7 /* EarphoneWakeVoiceprintTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A6F03B9D2C7E4518B3D9F1E2 /* EarphoneWakeVoiceprintTests.swift */; };
 		3F02E1702A48E050661CF0FF /* MarkdownDocument.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2FE06418D3C569AF302F4591 /* MarkdownDocument.swift */; };
 		3F7D7495785A758EE44C4D17 /* TailnetDiagnostics.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3ECB088E088AB48305371C6C /* TailnetDiagnostics.swift */; };
 		3FF09A1F68C52E38EF36870F /* NativeChatModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = E78E6FF11D7F426CBEA8BB1C /* NativeChatModel.swift */; };
@@ -615,6 +616,7 @@
 		7EC39AAC1FA034201A2A72F8 /* MoMoAgentWatch.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = MoMoAgentWatch.entitlements; sourceTree = "<group>"; };
 		7FD73C755F828AF1C356309E /* PhoneRuntime.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneRuntime.swift; sourceTree = "<group>"; };
 		8091B31BE421511B1D741407 /* EarphoneLocalDeliveryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EarphoneLocalDeliveryTests.swift; sourceTree = "<group>"; };
+		A6F03B9D2C7E4518B3D9F1E2 /* EarphoneWakeVoiceprintTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EarphoneWakeVoiceprintTests.swift; sourceTree = "<group>"; };
 		80E7F776DC70947B86852909 /* ChatReadingPosition.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatReadingPosition.swift; sourceTree = "<group>"; };
 		8182F971EC3B75825A38F8E3 /* MoMoAgentWatchWidget.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = MoMoAgentWatchWidget.entitlements; sourceTree = "<group>"; };
 		818A82A1F1A1A248813EC174 /* DesktopAudioPlayer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopAudioPlayer.swift; sourceTree = "<group>"; };
@@ -1204,6 +1206,7 @@
 				591E8C361804EFE98A3F7889 /* ChatRendererTests.swift */,
 				386E0940DA9A674988AD5B4B /* ChatVoiceInputTests.swift */,
 				8091B31BE421511B1D741407 /* EarphoneLocalDeliveryTests.swift */,
+				A6F03B9D2C7E4518B3D9F1E2 /* EarphoneWakeVoiceprintTests.swift */,
 				E110FC6970DFCA934FC1B784 /* HistoryDrawerInteractionTests.swift */,
 				0CE0900B893E02D6715A0EF7 /* LibraryPaginationIntegrationTests.swift */,
 				AFDE13770A80BC06CE96F5A9 /* LifeIllustrationJourneyLayoutTests.swift */,
@@ -2247,6 +2250,7 @@
 				011A96E1CF0C15DBA88B1BE7 /* ChatRendererTests.swift in Sources */,
 				662E5824D72E1C95A5F134CA /* ChatVoiceInputTests.swift in Sources */,
 				3EF6C7EF8AB36F9E4606C83F /* EarphoneLocalDeliveryTests.swift in Sources */,
+				5D1A7C3E90B24F6881C2E4A7 /* EarphoneWakeVoiceprintTests.swift in Sources */,
 				E28627D5C3B62392A5F235E0 /* HistoryDrawerInteractionTests.swift in Sources */,
 				B79CE18075004B6A6AD95346 /* LibraryPaginationIntegrationTests.swift in Sources */,
 				48834D3F740FF473645DC8E0 /* LifeIllustrationJourneyLayoutTests.swift in Sources */,
