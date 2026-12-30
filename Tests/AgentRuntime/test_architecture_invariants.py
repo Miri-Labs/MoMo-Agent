@@ -218,6 +218,81 @@ def _inspect_main_inline_invariants(
     return raw_substring_checks, total_check_refs, non_helper_failure_lines
 
 
+_EMPTY_COLLECTION_CALLS = frozenset({"list", "set", "frozenset", "dict", "tuple"})
+
+
+def _is_empty_container_expr(expr: ast.AST) -> bool:
+    if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+        return not expr.elts
+    if isinstance(expr, ast.Dict):
+        return not expr.keys
+    if isinstance(expr, ast.Constant):
+        return expr.value == "" or isinstance(expr.value, bool) or expr.value == 0
+    if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name):
+        return expr.func.id in _EMPTY_COLLECTION_CALLS and not expr.args and not expr.keywords
+    return False
+
+
+def _is_fail_closed_return_value(expr: ast.AST | None) -> bool:
+    if expr is None:
+        return False
+    if isinstance(expr, ast.Constant) and expr.value is None:
+        return True
+    if isinstance(expr, ast.JoinedStr) or (
+        isinstance(expr, ast.Constant) and isinstance(expr.value, str) and bool(expr.value)
+    ):
+        return True
+    if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+        return bool(expr.elts) and any(
+            not isinstance(elt, ast.Starred) and not _is_empty_container_expr(elt)
+            for elt in expr.elts
+        )
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
+        return _is_fail_closed_return_value(expr.left) or _is_fail_closed_return_value(expr.right)
+    return False
+
+
+def _catches_syntax_error(handler: ast.ExceptHandler) -> bool:
+    t = handler.type
+    if isinstance(t, ast.Name):
+        return t.id == "SyntaxError"
+    if isinstance(t, ast.Tuple):
+        return any(isinstance(elt, ast.Name) and elt.id == "SyntaxError" for elt in t.elts)
+    return False
+
+
+def _find_silent_syntax_swallow_lines(tree: ast.Module) -> list[int]:
+    """Return line numbers of `except SyntaxError` handlers that skip or return empty without failing closed."""
+    bad_lines: list[int] = []
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.ExceptHandler) and _catches_syntax_error(node)):
+            continue
+        fail_closed = False
+        for stmt in node.body:
+            for sub in ast.walk(stmt):
+                if isinstance(sub, ast.Raise):
+                    fail_closed = True
+                    break
+                if isinstance(sub, ast.Return) and _is_fail_closed_return_value(sub.value):
+                    fail_closed = True
+                    break
+                if (
+                    isinstance(sub, ast.Call)
+                    and isinstance(sub.func, ast.Attribute)
+                    and sub.func.attr in {"append", "extend"}
+                ):
+                    fail_closed = True
+                    break
+                if isinstance(sub, ast.AugAssign) and isinstance(sub.op, ast.Add):
+                    fail_closed = True
+                    break
+            if fail_closed:
+                break
+        if not fail_closed:
+            bad_lines.append(node.lineno)
+    return sorted(bad_lines)
+
+
 class TestArchitectureInvariantHelpers(unittest.TestCase):
     def test_extract_python_function_survives_reordering_and_nested_helpers(self) -> None:
         source = """
@@ -438,6 +513,11 @@ final class Bridge {
             self.assertEqual(len(violations_after), 1)
             self.assertIn("bad_direct.py", violations_after[0])
 
+            # SyntaxError in scanned file must fail closed instead of silently skipping.
+            (ctx / "broken_syntax.py").write_text("def broken(:\n", encoding="utf-8")
+            v_syntax = INV._find_uncached_per_request_sqlite_ddl_violations(macapp)
+            self.assertTrue(any("broken_syntax.py" in v and "syntax error" in v for v in v_syntax), v_syntax)
+
     def test_runtime_momo_choices_flat_regex_guard_catches_backtick_and_tilde_regexes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             rt = Path(tmp)
@@ -456,6 +536,10 @@ final class Bridge {
             violations = INV._find_runtime_momo_choices_flat_regex_violations(rt)
             self.assertEqual(len(violations), 2, violations)
             self.assertTrue(all("bad_regex.py" in v for v in violations))
+
+            (rt / "broken_syntax.py").write_text("def broken(:\n", encoding="utf-8")
+            v_syntax = INV._find_runtime_momo_choices_flat_regex_violations(rt)
+            self.assertTrue(any("broken_syntax.py" in v and "syntax error" in v for v in v_syntax), v_syntax)
 
     def test_phone_notifications_open_restores_final_target_falsifiable(self) -> None:
         buggy = """
@@ -564,9 +648,10 @@ def build(self, workspace):
         self.assertEqual(INV._find_unsafe_add_dir_violations(clean, "backends/agy/x.py"), [])
 
     def test_chat_feedback_ast_and_js_invariants_are_falsifiable(self) -> None:
-        # 1. Hot-injected Python assignment check rejects comments and requires actual literal membership.
+        # 1. Hot-injected Python assignment check rejects comments, returns None on SyntaxError, and requires literal membership.
         comment_only = '# hot_injected = {"USER.md", "MEMORY.md", "PROACTIVE_PREFERENCES.md", "LEARNINGS.md"}\nhot_injected = {"USER.md"}\n'
         self.assertEqual(INV._ast_extract_assigned_string_set(comment_only, "hot_injected"), {"USER.md"})
+        self.assertIsNone(INV._ast_extract_assigned_string_set("def broken(:\n", "hot_injected"))
         valid_py = 'hot_injected = {"USER.md", "MEMORY.md", "PROACTIVE_PREFERENCES.md", "LEARNINGS.md"}\n'
         self.assertEqual(
             INV._ast_extract_assigned_string_set(valid_py, "hot_injected"),
@@ -1436,16 +1521,18 @@ def load_brief(prefs_file):
                 ("Apps/MacApp/Runtime/bad_hermes.py", "from hermes_cli.auth import resolve_codex_runtime_credentials\n"),
                 ("Services/Worker/bad_gateway.py", "import gateway.status\n"),
                 ("Scripts/bad_agent.py", "from agent.anthropic_adapter import build_anthropic_client\n"),
+                ("Apps/MacApp/Runtime/broken_syntax.py", "def broken(:\n"),
             ):
                 p = fake_root / rel
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_text(body, encoding="utf-8")
             violations = INV._find_retired_hermes_import_violations(fake_root)
-        self.assertEqual(len(violations), 3, violations)
+        self.assertEqual(len(violations), 4, violations)
         joined = "\n".join(violations)
         self.assertIn("bad_hermes.py", joined)
         self.assertIn("bad_gateway.py", joined)
         self.assertIn("bad_agent.py", joined)
+        self.assertIn("broken_syntax.py", joined)
         self.assertNotIn("ignored.py", joined)
         self.assertNotIn("clean.py", joined)
 
@@ -2541,6 +2628,63 @@ class ProductStore:
             "appending directly to FAILURES inside main().",
         )
 
+        # Invariant AST scanners must fail closed on SyntaxError (never silent continue/pass/return set()).
+        silent_syntax_lines = _find_silent_syntax_swallow_lines(tree)
+        self.assertEqual(
+            silent_syntax_lines,
+            [],
+            f"check-architecture-invariants.py has silent fail-open `except SyntaxError` handler(s) at line(s) "
+            f"{silent_syntax_lines}; record a violation or return `None` instead of skipping/returning empty "
+            "(CODING_STANDARDS.md §6).",
+        )
+
+    def test_silent_syntax_swallow_meta_guard_is_falsifiable(self) -> None:
+        compliant = """
+def extractor(src):
+    try:
+        return ast.parse(src)
+    except SyntaxError:
+        return None
+
+def scanner(files):
+    violations = []
+    for f in files:
+        try:
+            ast.parse(f)
+        except (OSError, SyntaxError) as exc:
+            violations.append(f"syntax: {exc}")
+            continue
+    return violations
+
+def single(src):
+    try:
+        ast.parse(src)
+    except SyntaxError as exc:
+        return [f"syntax: {exc}"]
+    return []
+
+def combo(src, violations):
+    try:
+        ast.parse(src)
+    except SyntaxError as exc:
+        return [*violations, f"syntax: {exc}"]
+    return violations
+"""
+        self.assertEqual(_find_silent_syntax_swallow_lines(ast.parse(compliant)), [])
+
+        for label, snippet in (
+            ("continue", "for p in xs:\n    try:\n        ast.parse(p)\n    except SyntaxError:\n        continue\n"),
+            ("tuple continue", "for p in xs:\n    try:\n        ast.parse(p)\n    except (OSError, SyntaxError):\n        continue\n"),
+            ("pass", "try:\n    ast.parse(s)\nexcept SyntaxError:\n    pass\n"),
+            ("bare return", "def f(s):\n    try:\n        ast.parse(s)\n    except SyntaxError:\n        return\n"),
+            ("empty list", "def f(s):\n    try:\n        ast.parse(s)\n    except SyntaxError:\n        return []\n"),
+            ("empty set", "def f(s):\n    try:\n        ast.parse(s)\n    except SyntaxError:\n        return set()\n"),
+            ("empty tuple pair", "def f(s):\n    try:\n        ast.parse(s)\n    except SyntaxError:\n        return (set(), set())\n"),
+            ("unmodified var", "def f(s):\n    violations = []\n    try:\n        ast.parse(s)\n    except SyntaxError:\n        return violations\n"),
+        ):
+            lines = _find_silent_syntax_swallow_lines(ast.parse(snippet))
+            self.assertEqual(len(lines), 1, f"Meta-guard failed to flag {label}: {lines}")
+
     def test_main_inline_invariant_ratchet_is_falsifiable(self) -> None:
         compliant = """
 def main() -> int:
@@ -3175,6 +3319,9 @@ def nested_def_ok(conn, key, lock):
                 violations = _check(code)
                 self.assertTrue(any(expected in v for v in violations), (expected, violations))
 
+            v_syntax = _check("def broken(:\n")
+            self.assertTrue(any("probe_store.py" in v and "syntax error" in v for v in v_syntax), v_syntax)
+
     def test_python_module_all_export_checker_is_falsifiable(self) -> None:
         self.assertEqual(INV._find_python_module_all_export_violations(ROOT / "Apps/MacApp"), [])
 
@@ -3224,6 +3371,10 @@ def nested_def_ok(conn, key, lock):
             (pkg_dir / "policies.py").write_text('A = 1\nB = 2\n__all__ = ["A", "B", "A"]\n', encoding="utf-8")
             v_dup = INV._find_python_module_all_export_violations(macapp)
             self.assertTrue(any("duplicate" in v and "A" in v for v in v_dup), v_dup)
+
+            (pkg_dir / "broken_syntax.py").write_text("def broken(:\n", encoding="utf-8")
+            v_syntax = INV._find_python_module_all_export_violations(macapp)
+            self.assertTrue(any("broken_syntax.py" in v and "syntax error" in v for v in v_syntax), v_syntax)
 
     def test_superagent_upstream_manifest_checker_is_falsifiable(self) -> None:
         real_manifest = (ROOT / "Vendor/SuperAgent.UPSTREAM.json").read_text(encoding="utf-8")
