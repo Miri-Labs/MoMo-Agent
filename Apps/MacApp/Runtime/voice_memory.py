@@ -13,12 +13,14 @@ out of MoMo's "recently updated" lists.
 """
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
+import contextlib
 from datetime import datetime, timedelta
 import json
 import logging
 import os
 from pathlib import Path
+import signal
 import subprocess
 import threading
 from typing import Any
@@ -49,26 +51,37 @@ class MomoUnavailable(RuntimeError):
         self.answer = dict(answer or {})
 
 
+def run_command(command: Sequence[str], *, stdin: str = "", timeout_s: float) -> tuple[int, str]:
+    """(exit code, output). After a timeout nothing the command had started is left running."""
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          text=True, encoding="utf-8", start_new_session=True) as process:
+        try:
+            output, _ = process.communicate(stdin, timeout=timeout_s)
+        except BaseException:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+            raise
+    return process.returncode, output
+
+
 class MomoCli:
     """Runs `momo_cli.py` subcommands. `command` is everything before the subcommand."""
 
-    def __init__(self, command: Sequence[str], *, run: Callable[..., Any] = subprocess.run) -> None:
+    def __init__(self, command: Sequence[str]) -> None:
         self._command = [*command, "--compact"]
-        self._run = run
 
     def call(self, *arguments: str, stdin: str | None = None, timeout_s: float = CLI_TIMEOUT_S) -> dict[str, Any]:
         try:
-            done = self._run([*self._command, *arguments], input=stdin or "", capture_output=True, text=True,
-                             encoding="utf-8", timeout=timeout_s)
+            code, output = run_command([*self._command, *arguments], stdin=stdin or "", timeout_s=timeout_s)
         except subprocess.TimeoutExpired as error:
             raise MomoUnavailable(f"{arguments[0]} timed out", timed_out=True) from error
         except OSError as error:
             raise MomoUnavailable(f"{arguments[0]} could not run: {type(error).__name__}") from error
         try:
-            answer = json.loads(done.stdout)
+            answer = json.loads(output)
         except json.JSONDecodeError:
             answer = {}
-        if done.returncode or not isinstance(answer, dict) or not answer or answer.get("success", answer.get("ok", True)) is False:
+        if code or not isinstance(answer, dict) or not answer or answer.get("success", answer.get("ok", True)) is False:
             raise MomoUnavailable(f"{arguments[0]} failed", answer=answer if isinstance(answer, dict) else None)
         return answer
 

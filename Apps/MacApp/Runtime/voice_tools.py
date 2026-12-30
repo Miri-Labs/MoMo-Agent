@@ -23,6 +23,7 @@ from voice_memory import MomoCli, MomoUnavailable, Outbox
 
 SERVER_NAME = "momo"
 TOOL_TIMEOUT_S = 6.0
+REMINDERS_TIMEOUT_S = 1.5  # macOS may be asking for permission on a screen nobody looks at
 READ_MAX_CHARS = 3000
 READ_BEFORE_CHARS = 800  # a found passage is read again with this much of what comes before it
 NO_ANSWER = "没有反应，这次没有结果。"
@@ -65,16 +66,17 @@ class ToolFailed(RuntimeError):
     """The tool did not do what was asked; the message is what the model is told."""
 
 
-class MemoryTools:
-    """The tools by name. Each takes the model's arguments and returns the text for the model."""
+class Toolbox:
+    """Tools by name: `_NAME` takes the model's arguments and returns the text for the model."""
 
-    def __init__(self, cli: MomoCli, outbox: Outbox) -> None:
-        self._cli = cli
-        self._outbox = outbox
+    tools: Sequence[Mapping[str, Any]] = ()
+
+    def cancel(self) -> None:
+        """The answer the running tools were for has been cut off."""
 
     def call(self, name: str, arguments: Mapping[str, Any]) -> tuple[str, bool]:
         """The text for the model, and whether the tool did its work."""
-        tool: Callable[..., str] | None = getattr(self, f"_{name}", None) if name in {tool["name"] for tool in TOOLS} else None
+        tool: Callable[..., str] | None = getattr(self, f"_{name}", None) if name in {tool["name"] for tool in self.tools} else None
         if tool is None:
             return "没有这个工具。", False
         try:
@@ -85,6 +87,15 @@ class MemoryTools:
             return "参数不对。", False
         except MomoUnavailable:
             return NO_ANSWER, False
+
+
+class MemoryTools(Toolbox):
+    tools = TOOLS
+
+    def __init__(self, cli: MomoCli, outbox: Outbox) -> None:
+        self._cli = cli
+        self._outbox = outbox
+        self._reminders_hang = False
 
     def _remember(self, text: str, about: str = "memory", replaces: str = "") -> str:
         target = ("remember", "--target", "user" if about == "user" else "memory")
@@ -137,8 +148,14 @@ class MemoryTools:
             return [" ".join(str(item[key]) for key in ("title", "detail", "due") if item.get(key)) for item in answer.get("todos") or []]
 
         def reminders() -> list[str]:
-            answer = self._cli.call("pim", "search_reminders", "--args-json",
-                                    '{"query":"","status":"incomplete","limit":30}', timeout_s=TOOL_TIMEOUT_S)
+            if self._reminders_hang:
+                raise MomoUnavailable("reminders are not asked again in this call")
+            try:
+                answer = self._cli.call("pim", "search_reminders", "--args-json",
+                                        '{"query":"","status":"incomplete","limit":30}', timeout_s=REMINDERS_TIMEOUT_S)
+            except MomoUnavailable as error:
+                self._reminders_hang = error.timed_out
+                raise
             return [" ".join(str(item[key]) for key in ("title", "due") if item.get(key)) for item in answer.get("items") or []]
 
         with ThreadPoolExecutor(2) as pool:
@@ -154,7 +171,7 @@ class MemoryTools:
         return "\n".join(parts)
 
 
-def serve(tools: MemoryTools, lines: TextIO, out: TextIO) -> None:
+def serve(tools: Toolbox, lines: TextIO, out: TextIO) -> None:
     """Answer requests until the other side closes the pipe. Tool calls may run at the same time."""
     lock = threading.Lock()
 
@@ -175,13 +192,15 @@ def serve(tools: MemoryTools, lines: TextIO, out: TextIO) -> None:
                 continue
             method, request_id = message.get("method"), message.get("id")
             params = message.get("params") or {}
-            if request_id is None:
-                continue  # a notification
+            if request_id is None:  # a notification
+                if method == "notifications/cancelled":
+                    tools.cancel()
+                continue
             if method == "initialize":
                 reply(request_id, result={"protocolVersion": params.get("protocolVersion", "2025-06-18"),
-                                          "capabilities": {"tools": {}}, "serverInfo": {"name": SERVER_NAME, "version": "1"}})
+                                          "capabilities": {"tools": {}}, "serverInfo": {"name": "momo-voice", "version": "1"}})
             elif method == "tools/list":
-                reply(request_id, result={"tools": list(TOOLS)})
+                reply(request_id, result={"tools": list(tools.tools)})
             elif method == "tools/call":
                 pool.submit(run, request_id, params)
             elif method == "ping":

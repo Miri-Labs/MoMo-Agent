@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -71,6 +72,18 @@ class ToolTests(unittest.TestCase):
         self.assertTrue(done)
         self.assertIn("买牛奶", text)
         self.assertIn("买灯泡", text)
+
+    def test_reminders_that_hang_are_left_out_and_not_asked_again(self) -> None:
+        (self.momo / "asking").touch()
+        with mock.patch.object(voice_tools, "REMINDERS_TIMEOUT_S", 1.0):
+            started = time.monotonic()
+            for _ in range(2):
+                text, done = self.tools.call("today_todos", {})
+                self.assertTrue(done)
+                self.assertIn("买牛奶", text)
+                self.assertIn("提醒事项：这次没读到", text)
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertEqual((self.momo / "asked.jsonl").read_text(encoding="utf-8").count("search_reminders"), 1)
 
     def test_a_momo_that_hangs_gives_a_plain_answer(self) -> None:
         (self.momo / "slow").touch()

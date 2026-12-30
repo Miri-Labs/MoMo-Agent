@@ -1,10 +1,12 @@
 """Stands in for `momo_cli.py` in the voice tests: same arguments and answers, a folder instead of MoMo.
 
 `python fake_momo_cli.py FOLDER --compact SUBCOMMAND ...`. Files in FOLDER steer it:
-`down` (the App is not running), `slow` (it hangs), `half` (it does the work, then hangs).
+`down` (the App is not running), `slow` (it hangs), `half` (it does the work, then hangs),
+`asking` (macOS is asking whether it may read the reminders).
 """
 import json
 from pathlib import Path
+import subprocess
 import sys
 import time
 
@@ -75,5 +77,7 @@ elif command == "read-memory-evidence":
 elif command == "today-todos":
     answer({"ok": True, "day": "2026-01-05", "todos": [{"id": 1, "title": "买牛奶", "detail": "", "due": "", "status": "confirmed"}]})
 elif command == "pim":
+    if (folder / "asking").exists():
+        subprocess.run(["sleep", "30"])
     answer({"ok": True, "items": [{"id": "x", "title": "买灯泡", "completed": False}], "count": 1})
 answer({"error": f"unknown {command}"}, 2)

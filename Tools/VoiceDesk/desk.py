@@ -885,8 +885,14 @@ class Desk:
                 previous.join(timeout=10)  # an answer cut only now has to end before the next one begins
             session_ready.wait(timeout=90)
             finished = None
+            running: list[tuple[str, float]] = []  # tools without an answer yet
             for item in reply.run(text, heard_text=heard):
                 since = round(time.monotonic() - state["endpoint_at"], 2)
+                if isinstance(item, vd.ToolFinished):
+                    name = item.name.rpartition("__")[2]
+                    running = [tool for tool in running if tool[0] != name]
+                    self.emit("tool_done", name=name, ms=round(item.seconds * 1000), ok=not item.is_error)
+                    continue
                 if state["interrupted"] and not isinstance(item, vt.ReplyFinished):
                     continue  # nothing after a barge-in reaches the user
                 if isinstance(item, vd.Clause):
@@ -897,14 +903,13 @@ class Desk:
                 elif isinstance(item, vd.ToolStarted):
                     name = item.name.rpartition("__")[2]
                     self.emit("tool", name=name, at_s=since)
+                    running.append((name, since))
                     if name not in LOOKUP_TOOLS:
                         if name not in QUICK_TOOLS:
                             cover_wait("wait")
                     elif not state["searching"]:
                         state["searching"] = True
                         threading.Thread(target=cover_search, name="voice-desk-search-wait", daemon=True).start()
-                elif isinstance(item, vd.ToolFinished):
-                    self.emit("tool_done", name=item.name.rpartition("__")[2], ms=round(item.seconds * 1000), ok=not item.is_error)
                 elif isinstance(item, vt.AudioChunk):
                     speaker.write(item.pcm, gain)
                     if state["first_audio"] is None:
@@ -913,6 +918,8 @@ class Desk:
                         self.source.notify("reply_audio")
                 else:
                     finished = item
+            for name, since in running:
+                self.emit("tool_done", name=name, ms=round((time.monotonic() - state["endpoint_at"] - since) * 1000), ok=False, cut_off=True)
             timer.cancel()
             state["finished"] = True
             while (state["held"] or speaker.pending_s() > 0.02) and not state["interrupted"]:
