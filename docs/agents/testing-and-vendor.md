@@ -45,6 +45,7 @@ python3 -B Tests/Support/sync-chat-localization.py
    ```sh
    pnpm --dir Vendor/SuperAgent install --frozen-lockfile --offline
    ```
+   - If the local pnpm store lags behind `pnpm-lock.yaml` (`ERR_PNPM_NO_OFFLINE_TARBALL`), retry with `--prefer-offline` (fetching only the missing tarball when online), or remove the partial `Vendor/SuperAgent/node_modules` and inspect `Vendor/SuperAgent/lib/index.js` directly for read-only verification when running strictly offline.
 2. **Run full checks and rebuild `lib/`**:
    ```sh
    pnpm --dir Vendor/SuperAgent check

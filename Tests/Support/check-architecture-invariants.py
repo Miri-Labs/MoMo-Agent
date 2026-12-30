@@ -1250,7 +1250,9 @@ _FENCE_TOKEN_IN_REGEX_RE = re.compile(r"(?:```|`\{3|~\{3|\[`~\]|\[~`\])")
 _MULTILINE_BODY_IN_REGEX_RE = re.compile(r"(?:\\s\\S|\[\\s\\S\]|\.\*\?|\.\+\?|\[\^`\]|\\1)")
 
 
-def _iter_macapp_python_asts(macapp_root: Path):
+def _parse_macapp_python_asts(macapp_root: Path) -> tuple[list[tuple[Path, ast.Module]], list[str]]:
+    parsed: list[tuple[Path, ast.Module]] = []
+    errors: list[str] = []
     for sub in ("Context", "Runtime", "Access"):
         sub_dir = macapp_root / sub
         if not sub_dir.is_dir():
@@ -1258,11 +1260,14 @@ def _iter_macapp_python_asts(macapp_root: Path):
         for path in sorted(sub_dir.rglob("*.py")):
             if "__pycache__" in path.parts or path.name.startswith("test_"):
                 continue
+            rel = str(path.relative_to(macapp_root))
             try:
                 tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-            except SyntaxError:
+            except SyntaxError as exc:
+                errors.append(f"{rel}: syntax error ({exc})")
                 continue
-            yield path, tree
+            parsed.append((path, tree))
+    return parsed, errors
 
 
 def _is_type_checking_guard(test: ast.AST) -> bool:
@@ -1373,8 +1378,8 @@ def _find_sqlite_cached_per_connection_pragma_violations(macapp_root: Path) -> l
     connection and silently revert to defaults on cached 2nd+ connections when placed inside
     `*_SCHEMA_READY*` guards or schema-init helpers.
     """
-    violations: list[str] = []
-    for path, tree in _iter_macapp_python_asts(macapp_root):
+    parsed, violations = _parse_macapp_python_asts(macapp_root)
+    for path, tree in parsed:
         rel = str(path.relative_to(macapp_root))
         reported: set[tuple[int, str]] = set()
 
@@ -1433,10 +1438,9 @@ def _find_sqlite_cached_per_connection_pragma_violations(macapp_root: Path) -> l
 
 def _find_python_module_all_export_violations(macapp_root: Path) -> list[str]:
     """Verify Python `__all__` integrity and relative re-export <-> submodule `__all__` symmetry."""
-    parsed = list(_iter_macapp_python_asts(macapp_root))
+    parsed, violations = _parse_macapp_python_asts(macapp_root)
     mod_all_sets: dict[Path, set[str]] = {}
     mod_records: list[tuple[Path, ast.Module, str, set[str], list[str], bool, list[tuple[int, str | None]]]] = []
-    violations: list[str] = []
 
     def _resolve_relative_import(path: Path, level: int, module: str | None) -> Path | None:
         if level < 1 or level > len(path.parents):
@@ -1642,7 +1646,7 @@ def _ast_call_name(call: ast.Call) -> tuple[str | None, str | None]:
 
 def _find_uncached_per_request_sqlite_ddl_violations(macapp_root: Path) -> list[str]:
     """Flag non-`__init__` Python helpers that open `sqlite3.connect` and run DDL without a schema cache."""
-    parsed = list(_iter_macapp_python_asts(macapp_root))
+    parsed, violations = _parse_macapp_python_asts(macapp_root)
     cached_schema_helpers: set[str] = set()
     for _path, tree in parsed:
         for node in ast.walk(tree):
@@ -1653,7 +1657,6 @@ def _find_uncached_per_request_sqlite_ddl_violations(macapp_root: Path) -> list[
             ):
                 cached_schema_helpers.add(node.name)
 
-    violations: list[str] = []
     for path, tree in parsed:
         rel = str(path.relative_to(macapp_root))
         for node in ast.walk(tree):
@@ -1691,11 +1694,12 @@ def _find_runtime_momo_choices_flat_regex_violations(runtime_root: Path) -> list
     for path in sorted(runtime_root.rglob("*.py")):
         if "__pycache__" in path.parts or path.name.startswith("test_"):
             continue
+        rel = str(path.relative_to(runtime_root))
         try:
             tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        except SyntaxError:
+        except SyntaxError as exc:
+            violations.append(f"{rel}: syntax error ({exc})")
             continue
-        rel = str(path.relative_to(runtime_root))
         for node in ast.walk(tree):
             if not isinstance(node, ast.Call):
                 continue
@@ -1758,12 +1762,12 @@ def _ast_extract_assigned_string_set(
     var_name: str,
     *,
     func_name: str | None = None,
-) -> set[str]:
-    """Extract string literals assigned to `var_name` (supports sets/lists/tuples and tuple-of-tuples)."""
+) -> set[str] | None:
+    """Extract string literals assigned to `var_name`, returning `None` on syntax error or missing symbol."""
     try:
         tree = ast.parse(source)
     except SyntaxError:
-        return set()
+        return None
     scopes: list[ast.AST] = []
     if func_name is not None:
         for node in ast.walk(tree):
@@ -1788,16 +1792,19 @@ def _ast_extract_assigned_string_set(
                 found.update(_collect(expr.args[0]))
         return found
 
+    found_assignment = False
     result: set[str] = set()
     for scope in scopes:
         for node in ast.walk(scope):
             if isinstance(node, ast.Assign):
                 if any(isinstance(t, ast.Name) and t.id == var_name for t in node.targets):
+                    found_assignment = True
                     result.update(_collect(node.value))
             elif isinstance(node, ast.AnnAssign):
                 if isinstance(node.target, ast.Name) and node.target.id == var_name and node.value is not None:
+                    found_assignment = True
                     result.update(_collect(node.value))
-    return result
+    return result if found_assignment else None
 
 
 def _extract_js_momo_memory_hot_files(source: str) -> tuple[set[str], set[str]]:
@@ -3194,7 +3201,8 @@ def _find_retired_hermes_import_violations(root: Path) -> list[str]:
             rel = rel_path.as_posix()
             try:
                 tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=rel)
-            except (OSError, SyntaxError):
+            except (OSError, SyntaxError) as exc:
+                violations.append(f"{rel}: failed to parse ({exc})")
                 continue
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
@@ -7875,7 +7883,10 @@ def main() -> int:
     sa_ts_read, sa_ts_excl = _extract_js_momo_memory_hot_files(sa_sessions_ts)
     sa_js_read, sa_js_excl = _extract_js_momo_memory_hot_files(sa_index_js)
     check(
-        hot_files.issubset(life_hot)
+        life_hot is not None
+        and agy_core_specs is not None
+        and agy_ordered_names is not None
+        and hot_files.issubset(life_hot)
         and hot_files.issubset(agy_core_specs)
         and hot_files.issubset(agy_ordered_names)
         and hot_files.issubset(sa_ts_read)
