@@ -69,6 +69,23 @@ The phone can check that the wake word came from you. It does so only when a fol
 `events.jsonl`, `enforce` ignores a wake in another voice (no chime, no call), and `off` is the same as
 no file. Open the App again after changing it. A wake that cannot be scored within 0.8 s gets through.
 
+## MoMo's memory
+
+Without these options a conversation knows nothing about the user.
+
+- `--memory-dir DIR` reads MoMo's own notes (`USER.md`, `MEMORY.md`, `MIND.md`) from
+  `~/Library/Application Support/MoMoAgent/Agent/memories` afresh for every conversation, and the text of
+  the calls of the last two days. `--project-directory FILE` adds a text about the user's projects.
+- `--momo-cli COMMAND` hands every finished call to MoMo in the background, through the `momo_cli.py` inside
+  the App. `COMMAND` is the whole command line without a subcommand, quoted where a path has spaces:
+
+      --momo-cli '"/Applications/MoMo Agent.app/Contents/Resources/AgentRuntime/python/bin/python3.14" -I -B "/Applications/MoMo Agent.app/Contents/Resources/AgentRuntime/Apps/MacApp/Runtime/momo_cli.py"'
+
+The calls of a week become one note, `voice-calls/YYYY-Www.md`. MoMo's note search finds it and its daily
+review sees it; it starts no answer and no notification. The text of each call also stays in `calls/` under
+`--data-dir`, and one that could not be handed over is tried again after the next call. `events.jsonl` says
+how many characters were read, never what they said.
+
 ## Turn-taking
 
 - **Hello and goodbye.** After the wake word and 0.3 s of quiet it greets the user, in words that suit the time of day. Whoever talks straight on is not greeted, only answered. After 10 s without a word it says that it is off, waits another 1.5 s and hangs up. Both can be cut off like an answer, and the dialogue model is told what was said.
@@ -82,7 +99,7 @@ Everything the bench hears is written under `--data-dir`, one folder per run: th
 every trial and turn, the recognised text, and the results. Keep that folder outside any
 repository. The page is served on 127.0.0.1 only; with `--phone`, one more port listens on the address in
 `CONFIG` and refuses any connection without its token. The only data that leaves the machine is
-the recognised text sent to the dialogue model, and web searches the model makes.
+the recognised text and what was read from memory, sent to the dialogue model, and web searches the model makes.
 
 ## Files
 
@@ -92,6 +109,7 @@ the recognised text sent to the dialogue model, and web searches the model makes
 | `models.py` | The wake word detector (a Python port of the reference streaming detector, "and" rule only), Silero voice activity, X-ASR, TurnSense. |
 | `audio.py` | Microphone, speaker with volume / pause / cut, and `ScriptSource`, a stand-in microphone that plays wav files on cue. |
 | `phone.py` | The phone as microphone and speaker: `PhoneSource`, `PhoneSpeaker`. The other end is `MoMoVoiceLink` in `Packages/MoMoAgentKit`. Unit tests: `Tests/AgentRuntime/test_voice_desk_phone.py`. |
+| `voice_memory.py` (in `Apps/MacApp/Runtime`) | Reading MoMo's memory and handing over finished calls. Unit tests: `Tests/AgentRuntime/test_voice_memory.py`. |
 | `desk.py` | State machine, web server, results. |
 | `plan.json` | The phrases and steps shown on the page. |
 | `page.html` | The page. |

@@ -29,6 +29,7 @@ import math
 import os
 from pathlib import Path
 import queue
+import shlex
 import shutil
 import statistics
 import sys
@@ -49,6 +50,7 @@ import models
 import phone
 import rules
 import voice_dialogue as vd
+import voice_memory as vm
 import voice_tts as vt
 
 LOGGER = logging.getLogger("voice_desk")
@@ -147,6 +149,14 @@ class Desk:
         self.said: str | None = None          # the last of those, until the dialogue model has been told
         self.deaf_until = 0                   # frame until which sound is our own "你说"
         self.stopping = False
+        self.calls: vm.CallLog | None = None
+        self.hand_over: vm.HandOver | None = None
+        if args.memory_dir or args.momo_cli:
+            self.calls = vm.CallLog(args.data_dir.expanduser() / "calls")
+        if args.momo_cli:
+            self.hand_over = vm.HandOver(vm.MomoCli(shlex.split(args.momo_cli)), self.calls,
+                                         vm.Outbox(args.data_dir.expanduser() / "outbox"))
+            self.hand_over_calls()
 
     # ---- output to the page and to disk -------------------------------------------------
 
@@ -544,13 +554,19 @@ class Desk:
 
     def on_wake(self, how: str, score: dict | None) -> None:
         self.conv_count += 1
-        self.conv = {"id": self.conv_count, "turn": 0, "started": time.monotonic(), "warm_s": None}
+        self.conv = {"id": self.conv_count, "turn": 0, "started": time.monotonic(), "warm_s": None,
+                     "at": datetime.now().astimezone(), "lines": []}
+        started = time.monotonic()
+        cheat_sheet, sizes = vm.build_cheat_sheet(
+            memory_dir=self.args.memory_dir, calls=self.calls, project_directory=self.args.project_directory)
+        if sizes:
+            self.emit("memory_loaded", characters=sizes, ms=round((time.monotonic() - started) * 1000))
         config = vd.DialogueConfig(
             workspace=self.dir / "workspace",
             claude_bin=self.args.claude_bin,
             model=self.args.model,
             effort=self.args.effort,
-            system_prompt=vd.build_system_prompt(web_search=self.args.web_search),
+            system_prompt=vd.build_system_prompt(cheat_sheet=cheat_sheet, web_search=self.args.web_search),
             tools=("WebSearch",) if self.args.web_search else (),
             pre_approved_tools=("WebSearch",) if self.args.web_search else (),
         )
@@ -688,6 +704,7 @@ class Desk:
                                     "first_clause": None, "endpoint_at": time.monotonic(), "turn": turn,
                                     "phrase": None, "phrase_at": None, "phrase_s": 0.0,
                                     "phrase_ends": 0.0, "searching": False}
+        self.note_line("user", event.text)
         reply = self.reply = vt.SpokenReply(self.session, self.engine)
         self.monitor = rules.BargeInMonitor(self.asr.transcribe, lambda: (state["phrase"] or "") + state["text"], self.barge)
         self.speaker.begin()
@@ -767,6 +784,12 @@ class Desk:
         self.emit("conv_state", state="replying")
         self.source.notify("turn_done")
 
+    def note_line(self, role: str, text: str) -> None:
+        """One line of the call's text, for the next call and for MoMo."""
+        if self.conv is not None and text.strip():
+            self.conv["lines"].append({"at": datetime.now().astimezone().isoformat(timespec="seconds"),
+                                       "role": role, "text": text.strip()})
+
     def close_turn(self, state: dict, finished: vt.ReplyFinished | None, **extra: Any) -> dict:
         turn = {**state["turn"], "reply": state["text"], "first_clause_s": state["first_clause"],
                 "first_audio_s": state["first_audio"], "wait_phrase": state["phrase"],
@@ -777,6 +800,8 @@ class Desk:
             turn.update(audio_s=round(finished.audio_s, 2), speech_error=finished.speech_error,
                         dialogue_error=finished.turn.is_error)
         self.record(turn)
+        self.note_line("assistant", extra.get("heard_by_user", state["text"]))
+        state["noted"] = True
         return turn
 
     def on_reply_done(self, conversation: int, index: int, finished: vt.ReplyFinished | None, state: dict) -> None:
@@ -836,7 +861,33 @@ class Desk:
         if not self.say("goodbye", lambda: self.end_conversation(reason, chime=False), grace_s=GOODBYE_GRACE_S):
             self.end_conversation(reason)
 
+    def hand_over_calls(self) -> None:
+        """Give finished calls to MoMo in the background; what fails waits for the next time."""
+        hand_over = self.hand_over
+        assert hand_over is not None
+
+        def work() -> None:
+            started = time.monotonic()
+            counts = hand_over.flush()
+            if any(counts.values()):
+                self.emit("handed_over", **counts, ms=round((time.monotonic() - started) * 1000))
+
+        threading.Thread(target=work, name="voice-desk-hand-over", daemon=True).start()
+
+    def keep_call(self, conversation: dict) -> None:
+        if self.calls is None:
+            return
+        try:
+            saved = self.calls.save(conversation["at"], conversation["lines"])
+        except OSError as error:
+            LOGGER.warning("call text not saved: %s", type(error).__name__)
+            return
+        if saved is not None and self.hand_over is not None:
+            self.hand_over_calls()
+
     def end_conversation(self, reason: str, *, chime: bool = True) -> None:
+        if self.conv_state == "replying" and not self.reply_state.get("noted"):
+            self.note_line("assistant", self.reply_state["text"])  # hung up in the middle of an answer
         conversation, self.conv = self.conv, None
         session, self.session = self.session, None
         if self.speaker is not None and reason == "stopped":
@@ -851,6 +902,7 @@ class Desk:
         if conversation is not None:
             self.record({"type": "conversation", "conversation": conversation["id"], "turns": conversation["turn"],
                          "end": reason, "seconds": round(time.monotonic() - conversation["started"], 1)})
+            self.keep_call(conversation)
         self.conv_state = "waiting" if self.mode == "conv" else "off"
         self.emit("conversation_end", reason=reason)
         self.emit("conv_state", state=self.conv_state)
@@ -978,6 +1030,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--effort", default=vd.DEFAULT_EFFORT, help="how hard the model thinks: low, medium, high")
     parser.add_argument("--turn-model", type=Path, help="TurnSense folder (am.mvn, model_int8.onnx); without it only the words decide when a turn is over")
     parser.add_argument("--no-web-search", dest="web_search", action="store_false")
+    parser.add_argument("--memory-dir", type=Path, help="MoMo's memory folder (USER.md, MEMORY.md, MIND.md), read afresh for every conversation")
+    parser.add_argument("--project-directory", type=Path, metavar="FILE", help="text about the user's projects, read afresh for every conversation")
+    parser.add_argument("--momo-cli", metavar="COMMAND",
+                        help="command line of MoMo's momo_cli.py without a subcommand; finished calls are handed to MoMo through it")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--input-device", help="name or index; default is the system input")
     parser.add_argument("--output-device", help="name or index; 'none' plays nothing")
@@ -996,6 +1052,8 @@ def main(argv: list[str] | None = None) -> int:
     def as_device(value: str | None) -> str | int | None:
         return int(value) if value is not None and value.isdigit() else value
 
+    args.memory_dir = args.memory_dir and args.memory_dir.expanduser()
+    args.project_directory = args.project_directory and args.project_directory.expanduser()
     args.output_device = as_device(args.output_device)
     args.engine_pythons = {vt.DEFAULT_ENGINE: args.worker_python.expanduser()}
     for item in args.engine_python:
