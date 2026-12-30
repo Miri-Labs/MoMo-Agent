@@ -224,12 +224,22 @@ struct DesktopConnectorsView: View {
 
             Spacer(minLength: 12)
 
-            Toggle("仅看已连接", isOn: $connectedOnly)
-                .toggleStyle(.switch)
-                .controlSize(.small)
-                .font(.system(size: 12.5))
-                .foregroundStyle(.secondary)
-                .accessibilityIdentifier("connectors.filter.connectedOnly")
+            HStack(spacing: 8) {
+                Text("仅看已连接")
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(.secondary)
+                    .fixedSize()
+                    .accessibilityHidden(true)
+                    .onTapGesture { connectedOnly.toggle() }
+
+                // Inside `.formStyle(.grouped)`, a labeled `.switch` Toggle stretches across
+                // the row and separates its text from the switch; keep them compact together.
+                Toggle("仅看已连接", isOn: $connectedOnly)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .accessibilityIdentifier("connectors.filter.connectedOnly")
+            }
         }
         .padding(.vertical, 1)
     }

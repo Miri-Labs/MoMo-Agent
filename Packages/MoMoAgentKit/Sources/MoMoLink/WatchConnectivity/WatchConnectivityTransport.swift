@@ -33,7 +33,8 @@ private struct FileQueueDiagnostic: Encodable {
 
 @MainActor public final class WatchConnectivityTransport: NSObject, WCSessionDelegate {
     let session: WCSession
-    private var submissions = LinkSubmissionState(maximumOutstandingFiles: LinkSubmissionState.bulkMaximumOutstandingFiles)
+    private var submissions = LinkSubmissionState(maximumOutstandingFiles: LinkSubmissionState.fallbackMaximumOutstandingFiles)
+    public var hasPendingAudioBacklog = false
     private var controlSubmissions = LinkControlSubmissionState()
     private var interactiveControls = LinkControlSubmissionState(maximumOutstandingCount: 16)
     private var fileAttempts = FileAttemptLedger()
@@ -51,6 +52,8 @@ private struct FileQueueDiagnostic: Encodable {
     private var lastPublishedWatchStatus: WatchCaptureStatus?
     private var lastPublishedPhoneStatusMetadata: [String: Any]?
     private var lastPublishedPhoneStatusSignature: String?
+    private var reachabilityPhoneStatusTask: Task<Void, Never>?
+    private var reachabilityPhoneStatusTaskID: UUID?
     private let diagnosticsURL: URL?
     private let controlDiagnosticsURL: URL?
     private var controlDiagnostic = ControlTransferDiagnostic()
@@ -62,6 +65,7 @@ private struct FileQueueDiagnostic: Encodable {
     nonisolated let receiveAudioBlock: (@Sendable (AudioBlock) async throws -> AudioBlockReply)?
     private nonisolated let statusReplyProvider: (@Sendable (Bool) async throws -> StatusSnapshot)?
     private nonisolated let controlReplyProvider: (@Sendable (ControlMessage) async throws -> ControlMessage?)?
+    nonisolated let receiverIdentity: ReceiverIdentity?
     var audioBlockTask: Task<Void, Never>?
     var activeAudioBlockGate: AudioBlockReplyGate?
     var audioBlockChunkID: UUID?
@@ -83,7 +87,8 @@ private struct FileQueueDiagnostic: Encodable {
                 receiveAudioBlock: (@Sendable (AudioBlock) async throws -> AudioBlockReply)? = nil,
                 statusReplyProvider: (@Sendable (Bool) async throws -> StatusSnapshot)? = nil,
                 controlReplyProvider: (@Sendable (ControlMessage) async throws -> ControlMessage?)? = nil,
-                controlScopeID: UUID? = nil) throws {
+                controlScopeID: UUID? = nil,
+                receiverIdentity: ReceiverIdentity? = nil) throws {
         guard WCSession.isSupported() else { throw LinkError.unsupported }
         self.session = .default
         self.preserveFile = preserveFile
@@ -96,6 +101,7 @@ private struct FileQueueDiagnostic: Encodable {
         self.controlDiagnosticsURL = diagnosticsURL?.deletingLastPathComponent().appendingPathComponent("control-transfer-diagnostic.json")
         self.attemptsURL = diagnosticsURL?.deletingLastPathComponent().appendingPathComponent("file-transfer-attempts.json")
         self.controlScopeID = controlScopeID
+        self.receiverIdentity = receiverIdentity
         super.init()
         do { try restoreControlDiagnostic() }
         catch { logger.notice("Control diagnostic history unavailable: \(String(describing: error), privacy: .public)") }
@@ -151,9 +157,13 @@ private struct FileQueueDiagnostic: Encodable {
         _ = try refreshOutstanding()
     }
 
-    /// A user-confirmed receiver change invalidates old-peer custody, including late callbacks.
+    /// A receiver change invalidates old-peer custody, including late callbacks.
     public func resetPeerControlState() throws {
+        reachabilityPhoneStatusTask?.cancel()
+        reachabilityPhoneStatusTask = nil
+        reachabilityPhoneStatusTaskID = nil
         cancelAudioBlockTransfer()
+        allowAudioBlockReplay()
         resumableAudioBlockChunkID = nil
         try recoverAttemptsIfNeeded()
         var next = fileAttempts
@@ -218,73 +228,13 @@ private struct FileQueueDiagnostic: Encodable {
     /// A bounded ledger lookup can retire acknowledged copies retained across process death.
     public func outstandingFileEnvelopes() throws -> [ManifestEnvelope] {
         guard session.activationState == .activated else { throw LinkError.notActivated }
-        return Array(try refreshOutstanding().prefix(submissions.maximumOutstandingCount).map(\.1))
-    }
-
-    public func audioBlockRecoveryCandidates() throws -> [UUID] {
-        _ = try refreshOutstanding()
-        return fileAttempts.attempts.values.filter { fileAttempts.allowsAudioBlockRecovery(chunkID: $0.chunkID) }
-            .sorted { $0.lastProgressAt < $1.lastProgressAt }.prefix(4).map(\.chunkID)
-    }
-
-    func allowsAudioBlockRecovery(_ envelope: ManifestEnvelope) throws -> Bool {
-        _ = try refreshOutstanding()
-        guard let attempt = fileAttempts.attempts[envelope.manifest.chunkID] else { return false }
-        guard attempt.manifestSHA256 == envelope.manifestSHA256 else {
-            throw LinkError.conflictingTransfer(envelope.manifest.chunkID)
-        }
-        return fileAttempts.allowsAudioBlockRecovery(chunkID: envelope.manifest.chunkID)
+        return try refreshOutstanding().map(\.1)
     }
 
     func allowsInteractiveAudioBlockTransfer(_ envelope: ManifestEnvelope) throws -> Bool {
         _ = try refreshOutstanding()
         guard try fileAttempts.allowsInteractiveAudioBlock(for: envelope) else { return false }
         return try submissions.allowsInteractiveAudioBlock(envelope)
-    }
-
-    /// The recording owner validates each original before retiring its stalled system copy.
-    public func stalledFileAttempts(maximumValidationBytes: Int64,
-                                   allowAudioBlockRecovery: Bool = false,
-                                   allowInteractiveFastPath: Bool = false) throws -> [(FileTransferAttempt, ManifestEnvelope)] {
-        let transfers = try refreshOutstanding()
-        let now = Date()
-        let eligible = Set(transfers.filter { $0.1.manifest.byteCount <= maximumValidationBytes }.map { $0.1.manifest.chunkID })
-        let blockRecoveryReady = allowAudioBlockRecovery && session.isReachable && peerState == .available
-        let stallLease = blockRecoveryReady ? FileAttemptLedger.lease : FileAttemptLedger.backgroundLease
-        let queueMoving = fileAttempts.hasRecentProgress(within: FileAttemptLedger.interactiveStallLease, now: now)
-        let fastLease: TimeInterval? = (blockRecoveryReady && allowInteractiveFastPath && !queueMoving)
-            ? FileAttemptLedger.interactiveZeroProgressLease : nil
-        let interactiveLease: TimeInterval? = (blockRecoveryReady && allowInteractiveFastPath)
-            ? FileAttemptLedger.interactiveStallLease : nil
-        return fileAttempts.stalledCandidates(now: now, limit: LinkSubmissionState.maximumOutstandingFiles,
-            eligibleChunkIDs: eligible, stallLease: stallLease, interactiveZeroProgressLease: fastLease,
-            interactiveStallLease: interactiveLease).compactMap { candidate in
-                transfers.first(where: { $0.1.manifest.chunkID == candidate.chunkID }).map { (candidate, $0.1) }
-            }
-    }
-
-    public func retireStalledFileAttempt(_ candidate: FileTransferAttempt,
-                                         allowAudioBlockRecovery: Bool = false,
-                                         allowInteractiveFastPath: Bool = false) throws {
-        let transfers = try refreshOutstanding()
-        let now = Date()
-        let blockRecoveryReady = allowAudioBlockRecovery && session.isReachable && peerState == .available
-        let stallLease = blockRecoveryReady ? FileAttemptLedger.lease : FileAttemptLedger.backgroundLease
-        let queueMoving = fileAttempts.hasRecentProgress(within: FileAttemptLedger.interactiveStallLease, now: now)
-        let fastLease: TimeInterval? = (blockRecoveryReady && allowInteractiveFastPath && !queueMoving)
-            ? FileAttemptLedger.interactiveZeroProgressLease : nil
-        let interactiveLease: TimeInterval? = (blockRecoveryReady && allowInteractiveFastPath)
-            ? FileAttemptLedger.interactiveStallLease : nil
-        var next = fileAttempts
-        guard next.requestCancellation(candidate, now: now, stallLease: stallLease,
-                                       interactiveZeroProgressLease: fastLease,
-                                       interactiveStallLease: interactiveLease) else { return } // Progress may have advanced during validation.
-        try saveAttempts(next)
-        submissions.retireFileAttempt(chunkID: candidate.chunkID)
-        for (transfer, envelope) in transfers where envelope.manifest.chunkID == candidate.chunkID {
-            transfer.cancel()
-        }
-        logger.notice("Retired stalled SDK attempt; chunk=\(candidate.chunkID.uuidString, privacy: .public); original remains pending")
     }
 
     private nonisolated static let cancelQueue = DispatchQueue(label: "com.momoagent.link.wc-cancel", qos: .utility)
@@ -328,35 +278,49 @@ private struct FileQueueDiagnostic: Encodable {
         guard session.activationState == .activated else { throw LinkError.notActivated }
         try validateStatusRole(snapshot, fromPeer: false)
         let metadata = try LinkWireFormat.statusMetadata(snapshot)
-        guard peerState == .available else { return false }
+        guard canSendToPeer else { return false }
         var next = publishedStatuses
         guard try next.accept(snapshot) else { return false }
-        try session.updateApplicationContext(metadata)
-        var sendImmediately = true
         let now = ProcessInfo.processInfo.systemUptime
-        if case .watch(let report) = snapshot.payload {
-            sendImmediately = lastPublishedWatchStatus?.activity != report.activity
-                || lastPublishedWatchStatus?.sessionID != report.sessionID
-                || lastPublishedWatchStatus?.epochID != report.epochID
-                || report.pendingChunkCount > (lastPublishedWatchStatus?.pendingChunkCount ?? 0)
-            lastPublishedWatchStatus = report
-        } else if case .phone(let payload) = snapshot.payload {
-            let localSyncSig = payload.localSync.map { "\($0.baseURLs.joined(separator: ","))|\($0.bearerToken)" } ?? ""
-            let receiptBucket = StatusRequestBudget.pendingReceiptBucket(for: payload.pendingReceiptCount)
-            let signature = "\(payload.libraryInstanceID.uuidString)|\(payload.audioBlockVersion)|\(payload.binaryAudioBlocks ?? false)|\(receiptBucket)|\(localSyncSig)"
-            lastPublishedPhoneStatusMetadata = metadata
-            lastPublishedPhoneStatusSignature = signature
-            if session.isReachable {
-                sendImmediately = statusRequestBudget.shouldPushInteractivePhoneStatus(signature: signature, now: now)
-            } else {
-                sendImmediately = false
+        let sendImmediately: Bool
+        let commitState: () -> Void
+        switch snapshot.payload {
+        case .watch(let report):
+            sendImmediately = canSendInteractive && (
+                lastPublishedWatchStatus?.activity != report.activity
+                    || lastPublishedWatchStatus?.sessionID != report.sessionID
+                    || lastPublishedWatchStatus?.epochID != report.epochID
+                    || lastPublishedWatchStatus?.receiverLibraryInstanceID != report.receiverLibraryInstanceID
+                    || report.pendingChunkCount > (lastPublishedWatchStatus?.pendingChunkCount ?? 0)
+                    || (!canSendBackground && lastPublishedWatchStatus?.pendingChunkCount != report.pendingChunkCount)
+            )
+            commitState = { self.lastPublishedWatchStatus = report }
+        case .phone(let payload):
+            let signature = Self.phoneStatusSignature(for: payload)
+            sendImmediately = canSendInteractive
+                && statusRequestBudget.shouldPushInteractivePhoneStatus(signature: signature, now: now)
+            commitState = {
+                self.reachabilityPhoneStatusTask?.cancel()
+                self.reachabilityPhoneStatusTask = nil
+                self.reachabilityPhoneStatusTaskID = nil
+                self.lastPublishedPhoneStatusMetadata = metadata
+                self.lastPublishedPhoneStatusSignature = signature
             }
         }
-        if sendImmediately, session.isReachable {
+        guard canSendBackground || sendImmediately else { return false }
+        if canSendBackground { try session.updateApplicationContext(metadata) }
+        if sendImmediately {
             session.sendMessage(metadata, replyHandler: nil, errorHandler: { @Sendable _ in })
         }
+        commitState()
         publishedStatuses = next
         return true
+    }
+
+    private static func phoneStatusSignature(for payload: PhoneArchiveStatus) -> String {
+        let localSyncSig = payload.localSync.map { "\($0.baseURLs.joined(separator: ","))|\($0.bearerToken)" } ?? ""
+        let receiptBucket = StatusRequestBudget.pendingReceiptBucket(for: payload.pendingReceiptCount)
+        return "\(payload.libraryInstanceID.uuidString)|\(payload.audioBlockVersion ?? 0)|\(payload.binaryAudioBlocks ?? false)|\(receiptBucket)|\(localSyncSig)"
     }
 
     public var peerState: LinkPeerState {
@@ -368,12 +332,24 @@ private struct FileQueueDiagnostic: Encodable {
         #endif
     }
 
+    /// Background WatchConnectivity queues (`transferUserInfo`, `transferFile`, `updateApplicationContext`)
+    /// require Apple's paired companion-installed state.
+    public var canSendBackground: Bool {
+        session.activationState == .activated && peerState == .available
+    }
+
+    /// Interactive `sendMessage` exchanges only require an activated, currently reachable companion session.
+    public var canSendInteractive: Bool {
+        session.activationState == .activated && session.isReachable
+    }
+
+    public var canSendToPeer: Bool { canSendBackground || canSendInteractive }
+
     /// Refresh the source observation; replaying a cached context cannot establish live recording.
     public func requestPeerStatus(viewing: Bool = false, passive: Bool = false) {
         let now = ProcessInfo.processInfo.systemUptime
         let kind: StatusRequestBudget.RequestKind = viewing ? .viewing : (passive ? .passive : .activeBadge)
-        guard session.activationState == .activated, session.isReachable,
-              peerState == .available,
+        guard canSendInteractive,
               statusRequestBudget.shouldRequest(kind: kind, now: now) else { return }
         // A reply uses this request's live conversation; it does not require another reverse send.
         session.sendMessage(LinkWireFormat.statusRequestMetadata(viewing: viewing), replyHandler: { @Sendable [weak self] metadata in
@@ -431,8 +407,9 @@ private struct FileQueueDiagnostic: Encodable {
         refreshQueue: Bool = true,
         allowInteractive: Bool = true
     ) throws -> (background: ControlSubmissionResult, interactive: ControlSubmissionResult) {
-        guard peerState == .available else { return (.deferred, .deferred) }
-        guard session.activationState == .activated else { throw LinkError.notActivated }
+        let allowBackground = canSendBackground
+        let interactiveAllowed = allowInteractive && canSendInteractive
+        guard allowBackground || interactiveAllowed else { return (.deferred, .deferred) }
         try recoverAttemptsIfNeeded()
         if attemptJournalNeedsSave {
             try saveAttempts(fileAttempts, immediate: true) // Persist the peer epoch before reserving or enqueueing an attempt.
@@ -440,8 +417,9 @@ private struct FileQueueDiagnostic: Encodable {
         var metadata = try LinkWireFormat.controlMetadata(message)
         metadata["control_generation"] = controlGeneration.uuidString
         let routes = try reserveControlRoutes(message,
-            outstanding: refreshQueue ? validatedOutstandingControls() : nil,
-            isReachable: allowInteractive && session.isReachable)
+            outstanding: (allowBackground && refreshQueue) ? validatedOutstandingControls() : nil,
+            isReachable: interactiveAllowed,
+            allowBackground: allowBackground)
         let generation = controlGeneration
         if routes.background == .submitted { session.transferUserInfo(metadata) }
         if routes.interactive == .submitted {
@@ -453,7 +431,7 @@ private struct FileQueueDiagnostic: Encodable {
                 // so we fall back cleanly to transferUserInfo instead of firing directly into WCError 7007.
                 guard self.session.activationState == .activated, self.session.isReachable else {
                     _ = try? self.interactiveControls.didFinish(message, failed: true, channelFailure: true)
-                    if self.session.activationState == .activated, self.peerState == .available,
+                    if self.canSendBackground,
                        (try? self.controlSubmissions.reserve(message)) == .submitted {
                         self.session.transferUserInfo(metadata)
                     } else {
@@ -516,6 +494,7 @@ private struct FileQueueDiagnostic: Encodable {
     }
 
     func reserveControlRoutes(_ message: ControlMessage, outstanding: [ControlMessage]?, isReachable: Bool,
+        allowBackground: Bool = true,
         now: TimeInterval = ProcessInfo.processInfo.systemUptime) throws
         -> (background: ControlSubmissionResult, interactive: ControlSubmissionResult) {
         if let outstanding {
@@ -533,6 +512,7 @@ private struct FileQueueDiagnostic: Encodable {
         if isReachable, interactive != .retryLater, !interactiveControls.isRecoveringChannel {
             return (.deferred, interactive) // An occupied foreground window is not a failed attempt.
         }
+        guard allowBackground else { return (.deferred, interactive) }
         let background = try controlSubmissions.reserve(message, now: now)
         return (background, interactive)
     }
@@ -555,7 +535,7 @@ private struct FileQueueDiagnostic: Encodable {
         if let failure {
             logger.error("Immediate control \(Self.controlKind(message), privacy: .public): \(failure.domain, privacy: .public) / \(failure.code), underlying=\(failure.underlyingDomain ?? "none", privacy: .public) / \(failure.underlyingCode ?? 0), reachable=\(self.session.isReachable)")
         }
-        guard session.activationState == .activated, peerState == .available else {
+        guard canSendBackground else {
             if let failure { event(.controlTransportFinished(message: message, failure: failure)) }
             return
         }
@@ -585,8 +565,15 @@ private struct FileQueueDiagnostic: Encodable {
     public var hasRetryableFiles: Bool { submissions.hasRetryableFiles }
     public var hasDueFileRetries: Bool { submissions.hasDueFileRetries() }
     public var isFileChannelCoolingDown: Bool { submissions.isChannelCoolingDown() }
+    public func audioBlockRetryDelay(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> TimeInterval? {
+        guard audioBlockTask == nil, audioBlockRetryAt > now else { return nil }
+        return audioBlockRetryAt - now
+    }
+    public var hasAudioBlockRetryPending: Bool {
+        audioBlockRetryDelay() != nil
+    }
     public var outstandingFileCount: Int { session.outstandingFileTransfers.count }
-    public func hasStalledBackgroundFiles(olderThan threshold: TimeInterval = 30 * 60, now: Date = Date()) -> Bool {
+    public func hasStalledBackgroundFiles(olderThan threshold: TimeInterval = FileAttemptLedger.lease, now: Date = Date()) -> Bool {
         fileAttempts.hasStalledOutstanding(olderThan: threshold, now: now)
     }
     public var outstandingControlCount: Int { session.outstandingUserInfoTransfers.count }
@@ -597,8 +584,7 @@ private struct FileQueueDiagnostic: Encodable {
     }
 
     public func nextRetryDelay(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> TimeInterval? {
-        let blockDelay: TimeInterval? = (audioBlockTask == nil && audioBlockRetryAt > now && session.isReachable)
-            ? (audioBlockRetryAt - now) : nil
+        let blockDelay = session.isReachable ? audioBlockRetryDelay(now: now) : nil
         return [
             blockDelay,
             submissions.nextRetryDelay(now: now),
@@ -719,7 +705,7 @@ private struct FileQueueDiagnostic: Encodable {
             audioBlockRetryAfter: max(0, audioBlockRetryAt - now),
             audioBlockOffset: audioBlockOffset, audioBlockPhase: audioBlockPhase,
             audioBlockLastProgressAt: audioBlockLastProgressAt,
-            transfers: transfers.prefix(submissions.maximumOutstandingCount).map { transfer, envelope in
+            transfers: transfers.prefix(max(submissions.maximumOutstandingCount, LinkSubmissionState.bulkMaximumOutstandingFiles)).map { transfer, envelope in
                 let attempt = fileAttempts.attempts[envelope.manifest.chunkID]
                 return FileQueueDiagnostic.Transfer(chunkID: envelope.manifest.chunkID,
                     completedUnits: transfer.progress.completedUnitCount, totalUnits: transfer.progress.totalUnitCount,
@@ -832,15 +818,20 @@ private struct FileQueueDiagnostic: Encodable {
         let reachable = session.isReachable
         Task { @MainActor [weak self] in
             guard let self else { return }
-            guard reachable, self.session.isReachable,
-                  self.session.activationState == .activated,
-                  self.peerState == .available else {
+            guard reachable, self.canSendInteractive else {
                 if !reachable || !self.session.isReachable {
+                    let hadActiveBlock = self.audioBlockTask != nil
                     self.activeAudioBlockGate?.finish(.failure(LinkError.notReachable))
+                    if !hadActiveBlock && self.hasPendingAudioBacklog {
+                        self.event(.controlSubmissionChanged)
+                    }
                 }
                 return
             }
-            let hasPendingWork = self.hasRetryableControls || self.hasRetryableFiles || self.resumableAudioBlockChunkID != nil
+            let hasPendingWork = self.hasRetryableControls
+                || self.hasRetryableFiles
+                || self.resumableAudioBlockChunkID != nil
+                || self.hasPendingAudioBacklog
             if hasPendingWork {
                 self.interactiveControls.allowReplay()
                 self.allowAudioBlockReplay()
@@ -855,11 +846,54 @@ private struct FileQueueDiagnostic: Encodable {
                 now: now,
                 hasReceivedPeerStatus: self.hasReceivedPeerStatus,
                 phoneStatusSignature: phoneSignature,
-                hasPendingInteractiveWork: hasPendingWork
+                hasPendingInteractiveWork: hasPendingWork,
+                hasPendingAudioBacklog: self.hasPendingAudioBacklog
             )
             #if os(iOS)
-            if actions.pushPhoneStatus, let metadata = self.lastPublishedPhoneStatusMetadata {
-                self.session.sendMessage(metadata, replyHandler: nil, errorHandler: { @Sendable _ in })
+            if actions.pushPhoneStatus {
+                if let provider = self.statusReplyProvider {
+                    self.reachabilityPhoneStatusTask?.cancel()
+                    let taskID = UUID()
+                    self.reachabilityPhoneStatusTaskID = taskID
+                    self.reachabilityPhoneStatusTask = Task { @MainActor [weak self] in
+                        defer {
+                            if let self, self.reachabilityPhoneStatusTaskID == taskID {
+                                self.reachabilityPhoneStatusTask = nil
+                                self.reachabilityPhoneStatusTaskID = nil
+                            }
+                        }
+                        guard let self, !Task.isCancelled, self.canSendInteractive else { return }
+                        do {
+                            let snapshot = try await provider(false)
+                            guard !Task.isCancelled, self.canSendInteractive else { return }
+                            try self.validateStatusRole(snapshot, fromPeer: false)
+                            var next = self.publishedStatuses
+                            guard try next.accept(snapshot) else { return }
+                            let freshMetadata = try LinkWireFormat.statusMetadata(snapshot)
+                            if case .phone(let payload) = snapshot.payload {
+                                let freshSig = Self.phoneStatusSignature(for: payload)
+                                self.lastPublishedPhoneStatusMetadata = freshMetadata
+                                self.lastPublishedPhoneStatusSignature = freshSig
+                                self.statusRequestBudget.noteInteractivePhoneStatusPushed(
+                                    signature: freshSig,
+                                    now: ProcessInfo.processInfo.systemUptime
+                                )
+                            }
+                            self.publishedStatuses = next
+                            if self.canSendBackground {
+                                try? self.session.updateApplicationContext(freshMetadata)
+                            }
+                            self.session.sendMessage(freshMetadata, replyHandler: nil, errorHandler: { @Sendable _ in })
+                        } catch {
+                            guard !Task.isCancelled else { return }
+                            if let fallback = self.lastPublishedPhoneStatusMetadata, self.canSendInteractive {
+                                self.session.sendMessage(fallback, replyHandler: nil, errorHandler: { @Sendable _ in })
+                            }
+                        }
+                    }
+                } else if let metadata = self.lastPublishedPhoneStatusMetadata {
+                    self.session.sendMessage(metadata, replyHandler: nil, errorHandler: { @Sendable _ in })
+                }
             }
             #endif
             if actions.requestPeerStatus {
@@ -871,7 +905,7 @@ private struct FileQueueDiagnostic: Encodable {
                 })
             }
             if actions.notifySubmissionChanged {
-                self.event(.controlSubmissionChanged)
+                self.event(.reachabilityRestored)
             }
         }
     }
@@ -1155,6 +1189,9 @@ private struct FileQueueDiagnostic: Encodable {
     public nonisolated func sessionDidBecomeInactive(_ session: WCSession) {
         event(.selectedWatchChanged(captureSelection(session, activation: .inactive)))
         Task { @MainActor [weak self] in
+            self?.reachabilityPhoneStatusTask?.cancel()
+            self?.reachabilityPhoneStatusTask = nil
+            self?.reachabilityPhoneStatusTaskID = nil
             self?.activation = .inactive
             self?.hasReceivedPeerStatus = false
             self?.statusRequestBudget.resetPeer()

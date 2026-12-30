@@ -88,6 +88,11 @@ final class DesktopModel {
     var managingSpeech = false
     var managingDiagnostics = false
     var isPairingDevice = false
+    var isMigrating = false
+    var pausedForMigration = false
+    var mainMigrationSheet: DesktopMigrationSheet?
+    var settingsMigrationSheet: DesktopMigrationSheet?
+    @ObservationIgnored var activeMigrationProcessBox: DesktopMigrationProcessBox?
     var isPrepared: Bool { connection != nil }
     var hasBundledRuntime: Bool { FileManager.default.fileExists(atPath: repository.appendingPathComponent("runtime-manifest.json").path) }
     var hasBundledSuperAgent: Bool {
@@ -115,7 +120,6 @@ final class DesktopModel {
     @ObservationIgnored var readingPosition: ChatReadingPosition?
     private(set) var isAgentOnline = false
     var status: AccessStatus?
-    @ObservationIgnored private var lastTailnetGoodputAt: ContinuousClock.Instant?
     var busy: String?
     var preparationPhase: DesktopPreparationPhase?
     var preparationDownload: DesktopDownloadProgress?
@@ -204,6 +208,8 @@ final class DesktopModel {
                     case .memories:
                         self.learnedPreferencesRefreshToken &+= 1
                         await self.loadContext(silent: true)
+                    case .transcripts, .voiceprints:
+                        await self.loadContext(silent: true)
                     case .chatFeedback:
                         // Reaction/choice sync is handled incrementally inside RemoteTaskStore.
                         break
@@ -248,6 +254,8 @@ final class DesktopModel {
     @ObservationIgnored private var lastSourcesWatermark: String?
     @ObservationIgnored private var lastSourcesDayStartHour: Int?
     @ObservationIgnored private var transcriptSnapshotDayHour: Int?
+    @ObservationIgnored private var sourcesFetchSeq: UInt64 = 0
+    @ObservationIgnored private var lastAppliedSourcesFetchSeq: UInt64 = 0
     let repository: URL
     let dataDirectory: URL
     let isLivePreviewClient: Bool
@@ -276,7 +284,7 @@ final class DesktopModel {
     @ObservationIgnored private var lastAgentLaunchAttempt = Date.distantPast
     @ObservationIgnored private var cachedBaseClient: (url: URL, key: String, assistantID: UUID, client: AgentClient)?
     @ObservationIgnored private var cachedDataClient: (url: URL, key: String, assistantID: UUID, client: AgentClient)?
-    private var resumeKey: String { "agent.resume." + dataDirectory.path }
+    var resumeKey: String { "agent.resume." + dataDirectory.path }
     @ObservationIgnored private let controlSession = URLSession(configuration: .ephemeral)
 
     init() {
@@ -311,9 +319,6 @@ final class DesktopModel {
         lifeIllustrations = LifeIllustrationStore(directory: dataDirectory.appendingPathComponent("life-illustrations-cache"))
         interestReading = InterestReadingStore(directory: dataDirectory.appendingPathComponent("interest-reading-cache"))
         tailnet = EmbeddedTailnet(directory: dataDirectory.appendingPathComponent("tailscale"), device: "mac")
-        tailnet.recentInboundGoodputProvider = { [weak self] in
-            await self?.hasRecentInboundGoodput() ?? false
-        }
         if isLivePreviewClient {
             setupStep = .completed
         } else {
@@ -462,23 +467,7 @@ final class DesktopModel {
             }
         } else if FileManager.default.fileExists(atPath: dataDirectory.appendingPathComponent("connection.json").path) {
             do {
-                try await reclaimStaleRuntimeProcesses()
-                try loadConnection()
-                let pythonPath = runtimePython.path
-                let needsPythonPrep = !FileManager.default.isExecutableFile(atPath: pythonPath)
-                let needsSuperAgentPrep = activeModelProvider != .agy && !isSuperAgentPreparedAndCurrent()
-                if needsPythonPrep || needsSuperAgentPrep {
-                    try await prepareRuntime()
-                }
-                do { try startAccess() } catch { try await prepareRuntime(); try startAccess() }
-                for _ in 0..<12 {
-                    await refresh()
-                    if status != nil { break }
-                    try? await Task.sleep(for: .milliseconds(150))
-                }
-                if UserDefaults.standard.bool(forKey: resumeKey), status?.agentOnline != true {
-                    try launchAgent()
-                }
+                try await bootLocalRuntime(startAgent: UserDefaults.standard.bool(forKey: resumeKey))
             } catch { failure = error.localizedDescription }
         }
         if !isLivePreviewClient, backgroundActivity == nil {
@@ -498,11 +487,10 @@ final class DesktopModel {
                 forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
             ) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    guard let self, !self.shuttingDown else { return }
+                    guard let self, !self.shuttingDown, !self.isMigrating, !self.pausedForMigration else { return }
                     self.embeddedProbeFailures = 0
                     self.servedEmbeddedNode = nil
                     self.embeddedHealth = EmbeddedAccessHealth()
-                    self.lastTailnetGoodputAt = nil
                     self.tailnet.prepareForSystemWake()
                     self.relayCoordinator.wakeAll()
                     if self.status?.tunnel.mode == "relay" || self.status?.backupRelay != nil {
@@ -520,13 +508,42 @@ final class DesktopModel {
                 forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
             ) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    guard let self, !self.shuttingDown else { return }
+                    guard let self, !self.shuttingDown, !self.isMigrating, !self.pausedForMigration else { return }
                     if Date().timeIntervalSince(self.lastStatusRefreshAt) >= 1.5 {
                         await self.refresh()
                     }
                 }
             }
         }
+        startRefreshLoop()
+        if connection != nil {
+            Task { [weak self] in
+                await self?.loadContext(silent: true)
+            }
+        }
+    }
+
+    private func bootLocalRuntime(startAgent: Bool) async throws {
+        try await reclaimStaleRuntimeProcesses()
+        try loadConnection()
+        let needsPythonPrep = !FileManager.default.isExecutableFile(atPath: runtimePython.path)
+        let needsSuperAgentPrep = activeModelProvider != .agy && !isSuperAgentPreparedAndCurrent()
+        if needsPythonPrep || needsSuperAgentPrep {
+            try await prepareRuntime()
+        }
+        do { try startAccess() } catch { try await prepareRuntime(); try startAccess() }
+        for _ in 0..<12 {
+            await refresh()
+            if status != nil { break }
+            try? await Task.sleep(for: .milliseconds(150))
+        }
+        if startAgent, status?.agentOnline != true {
+            try launchAgent()
+        }
+    }
+
+    func startRefreshLoop() {
+        timer?.cancel()
         timer = Task { [weak self] in
             while !Task.isCancelled {
                 await self?.refresh()
@@ -543,11 +560,128 @@ final class DesktopModel {
                 do { try await Task.sleep(for: interval) } catch { break }
             }
         }
+    }
+
+    func stopServicesForMigration(clearResume: Bool, clearLoadedState: Bool) async {
+        if clearResume {
+            UserDefaults.standard.set(false, forKey: resumeKey)
+        }
+        timer?.cancel()
+        timer = nil
+        memoryGraphTask?.cancel()
+        memoryGraphTask = nil
+        modelAccountRefreshTask?.cancel()
+        modelAccountRefreshTask = nil
+        for task in relayReportTasks.values { task.cancel() }
+        relayReportTasks.removeAll()
+        pendingRelayReports.removeAll()
+        cancelModelConnection()
+        cancelModelQuotaRefresh()
+        taskStore?.background()
+        speechHost.stop()
+        desktopHost?.stop()
+        desktopHost = nil
+        servedEmbeddedNode = nil
+        embeddedHealth = EmbeddedAccessHealth()
+        if clearLoadedState {
+            lifeIllustrations.resetForMigration()
+            await interestReading.resetForMigration()
+        }
+        let tailnetRef = tailnet
+        let relayRef = relayCoordinator
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask { await tailnetRef.close() }
+            group.addTask { await relayRef.stopAll() }
+        }
+        let runningAgent = agentProcess
+        let runningAccess = accessProcess
+        runningAgent?.terminate()
+        runningAccess?.terminate()
+        for _ in 0..<80 where (runningAgent?.isRunning == true || runningAccess?.isRunning == true) {
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        if runningAgent?.isRunning == true, let pid = runningAgent?.processIdentifier {
+            kill(pid, SIGKILL)
+        }
+        if runningAccess?.isRunning == true, let pid = runningAccess?.processIdentifier {
+            kill(pid, SIGKILL)
+        }
+        for _ in 0..<40 where (runningAgent?.isRunning == true || runningAccess?.isRunning == true) {
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        agentProcess = nil
+        accessProcess = nil
+        try? await reclaimStaleRuntimeProcesses()
+        updateStatus(nil)
+        if clearLoadedState {
+            connection = nil
+            key = ""
+            taskStore = nil
+            cachedBaseClient = nil
+            cachedDataClient = nil
+            activeModel = nil
+            activeWorkspaceID = nil
+            sources = []
+            memories = []
+            dayContexts = [:]
+            vaultSnapshot = .empty
+            memoryGraph = nil
+            isRefreshingMemoryGraph = false
+            memoryGraphFailure = nil
+            memoryGraphGeneration = UUID()
+            transcriptSnapshot = .empty
+            transcriptSnapshotDayHour = nil
+            memoryError = nil
+            memoryReviewStatus = nil
+            transcriptMemoryNeedsReview = 0
+            notebookRevision = nil
+            lastMemoriesWatermark = nil
+            lastMemoryGraphWatermark = nil
+            lastSourcesWatermark = nil
+            lastSourcesDayStartHour = nil
+            sourcesFetchSeq &+= 1
+            lastAppliedSourcesFetchSeq = sourcesFetchSeq
+            lastContextRefreshAt = .distantPast
+            lastEmbeddedEndpoint = nil
+            embeddedProbeFailures = 0
+            tailnetAccessError = nil
+            proactiveSnapshot = nil
+            modelQuota = nil
+            modelQuotaError = nil
+            modelQuotaCheckedAt = nil
+            failure = nil
+        }
+    }
+
+    @discardableResult
+    func reloadAfterMigration(startAgent: Bool, dayStartHour restoredDayStartHour: Int?) async -> String? {
+        pausedForMigration = false
+        tailnet.reloadAfterMigration()
+        if let restoredDayStartHour, TranscriptReadingBoundary.hourRange.contains(restoredDayStartHour) {
+            UserDefaults.standard.set(restoredDayStartHour, forKey: TranscriptReadingBoundary.defaultsKey)
+            dayStartHour = restoredDayStartHour
+        }
+        var startupError: String?
+        do {
+            try await bootLocalRuntime(startAgent: startAgent)
+            loadLifePulseConfiguration()
+            loadCachedDayContexts()
+            if startAgent {
+                UserDefaults.standard.set(true, forKey: resumeKey)
+                advanceSetup(.completed)
+            }
+            failure = nil
+        } catch {
+            startupError = error.localizedDescription
+            failure = startupError
+        }
+        startRefreshLoop()
         if connection != nil {
             Task { [weak self] in
                 await self?.loadContext(silent: true)
             }
         }
+        return startupError
     }
 
     private static func openTaskStore(file: URL, connection: AgentConnection, client: AgentClient) throws -> RemoteTaskStore {
@@ -740,12 +874,14 @@ final class DesktopModel {
 
     func prepare() async {
         guard busy == nil else { return }
+        pausedForMigration = false
         busy = hasBundledRuntime ? String(localized: "正在准备 MoMo…") : String(localized: "正在下载运行组件…"); failure = nil; preparationPhase = hasBundledRuntime ? .ready : .python; preparationDownload = nil
         defer { busy = nil; preparationPhase = nil; preparationDownload = nil }
         do {
             try await prepareRuntime()
             try loadConnection()
             try startAccess()
+            if timer == nil { startRefreshLoop() }
             await refresh()
         } catch { failure = error.localizedDescription }
     }
@@ -782,12 +918,20 @@ final class DesktopModel {
     }
 
     func connectService() async {
-        do { try await prepareRuntime(); try loadConnection(); try startAccess(); failure = nil } catch { failure = error.localizedDescription }
+        pausedForMigration = false
+        do {
+            try await prepareRuntime()
+            try loadConnection()
+            try startAccess()
+            if timer == nil { startRefreshLoop() }
+            failure = nil
+        } catch { failure = error.localizedDescription }
         await refresh()
     }
 
     func startAgent() async {
         guard busy == nil else { return }
+        pausedForMigration = false
         let wasRunning = agentProcess?.isRunning == true || status?.agentOnline == true
         if wasRunning, !ownsAgent {
             failure = String(localized: "当前 MoMo 进程由外部启动，请先停止后再切换。")
@@ -849,9 +993,13 @@ final class DesktopModel {
             if activeModelProvider != .agy && !isSuperAgentPreparedAndCurrent() {
                 try await prepareRuntime()
             }
+            if desktopHost == nil, !isLivePreviewClient {
+                prepareDesktop()
+            }
             try startAccess()
             try launchAgent()
             UserDefaults.standard.set(true, forKey: resumeKey)
+            if timer == nil { startRefreshLoop() }
             await refresh()
             modelQuotaCheckedAt = nil
             Task { [weak self] in await self?.refreshModelQuota(force: true) }
@@ -1016,7 +1164,7 @@ final class DesktopModel {
             Task { @MainActor [weak self] in
                 guard let self, self.agentProcess === process else { return }
                 self.agentProcess = nil
-                if !self.shuttingDown, UserDefaults.standard.bool(forKey: self.resumeKey) {
+                if !self.shuttingDown, !self.isMigrating, UserDefaults.standard.bool(forKey: self.resumeKey) {
                     self.failure = String(localized: "MoMo 已停止，任务记录仍保留。请重新启动；运行详情见 desktop-momo_agent.log。")
                 }
                 await self.refresh()
@@ -1205,7 +1353,6 @@ final class DesktopModel {
         busy = String(localized: "正在更新连接…"); defer { busy = nil }
         do {
             let next = try await controlRequest(path, body: body)
-            recordTailnetGoodputAge(next.tailnetGoodputAgeSec)
             status = next
             let nextOnline = next.agentOnline
             if isAgentOnline != nextOnline { isAgentOnline = nextOnline }
@@ -1250,7 +1397,6 @@ final class DesktopModel {
     }
 
     private func updateStatus(_ next: AccessStatus?) {
-        recordTailnetGoodputAge(next?.tailnetGoodputAgeSec)
         let nextOnline = next?.agentOnline == true
         if isAgentOnline != nextOnline {
             isAgentOnline = nextOnline
@@ -1261,7 +1407,7 @@ final class DesktopModel {
     }
 
     func refresh() async {
-        guard connection != nil, !refreshing else { return }
+        guard connection != nil, !refreshing, !isMigrating, !pausedForMigration else { return }
         refreshing = true; defer { refreshing = false }
         lastStatusRefreshAt = Date()
         let wasAgentOnline = status?.agentOnline == true
@@ -1333,35 +1479,6 @@ final class DesktopModel {
 
     nonisolated private static func decodeAccessStatus(_ data: Data) throws -> AccessStatus {
         try JSONDecoder().decode(AccessStatus.self, from: data)
-    }
-
-    private func recordTailnetGoodputAge(_ ageSeconds: Double?) {
-        guard let ageSeconds, ageSeconds.isFinite, ageSeconds >= 0 else {
-            lastTailnetGoodputAt = nil
-            return
-        }
-        lastTailnetGoodputAt = ContinuousClock.now - .seconds(ageSeconds)
-    }
-
-    private func hasRecentInboundGoodput(within windowSeconds: TimeInterval = 45) async -> Bool {
-        if let observed = lastTailnetGoodputAt, observed.duration(to: .now) <= .seconds(windowSeconds) {
-            return true
-        }
-        guard let connection, let port = connection.baseURL.port, !key.isEmpty,
-              let url = URL(string: "http://127.0.0.1:\(port + 3)/status") else {
-            return false
-        }
-        var request = URLRequest(url: url)
-        request.timeoutInterval = 1.5
-        request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
-        guard let (data, response) = try? await controlSession.data(for: request, delegate: ControlNoRedirects.shared),
-              (response as? HTTPURLResponse)?.statusCode == 200,
-              let fresh = try? Self.decodeAccessStatus(data),
-              let age = fresh.tailnetGoodputAgeSec, age.isFinite, age >= 0 else {
-            return false
-        }
-        recordTailnetGoodputAge(age)
-        return age <= windowSeconds
     }
 
     private func controlRequest(_ path: String, body: [String: Any]? = nil) async throws -> AccessStatus {
@@ -1456,7 +1573,6 @@ final class DesktopModel {
         let knownEndpoint = lastEmbeddedEndpoint ?? status?.tunnel.endpoint ?? status?.tunnel.configuredEndpoint
         if lastEmbeddedEndpoint == nil, let knownEndpoint { lastEmbeddedEndpoint = knownEndpoint }
         var body: [String: Any] = ["state": "needs_setup", "error": String(localized: "请登录 Tailscale。")]
-        var probeSession: URLSession?
         var probe: (endpoint: URL, generation: UUID)?
         do {
             try await tailnet.start()
@@ -1481,34 +1597,19 @@ final class DesktopModel {
                 if !alreadyConnected || needsInteractiveCheck || embeddedHealth.needsProbe(url) {
                     var request = URLRequest(url: url.appendingPathComponent("pair/identity")); request.timeoutInterval = 5
                     probe = (url, currentGen)
-                    let response: (data: Data, status: Int, contentType: String?, retryAfter: String?)
-                    if tailnet.usesDirectInMemoryStream {
-                        let stream = try await tailnet.openDirectByteStream(
-                            request,
-                            lane: .interactive,
-                            freshProbe: true,
-                            timeoutMs: 5_000
-                        )
-                        defer { stream.cancel() }
-                        var collected = Data()
-                        for try await chunk in stream.chunks {
-                            if collected.count + chunk.count > 64 * 1024 { throw AgentClientError.responseTooLarge }
-                            collected.append(chunk)
-                        }
-                        response = (collected, stream.status, stream.contentType, stream.retryAfter)
-                    } else {
-                        do {
-                            let session = try await tailnet.connectedSession()
-                            probeSession = session
-                            response = try await TailnetChunkStream.read(request, session: session, network: tailnet, limit: 64 * 1024)
-                        } catch where AgentTransportFailure.isSocketOrLinkFailure(error) || AgentTransportFailure.isConfigurationFailure(error) {
-                            if let probeSession { tailnet.failedRequest(error, session: probeSession) }
-                            try await Task.sleep(for: .milliseconds(250))
-                            let retrySession = try await tailnet.connectedSession()
-                            probeSession = retrySession
-                            response = try await TailnetChunkStream.read(request, session: retrySession, network: tailnet, limit: 64 * 1024)
-                        }
+                    let stream = try await tailnet.openDirectByteStream(
+                        request,
+                        lane: .interactive,
+                        allowHedge: false,
+                        timeoutMs: 5_000
+                    )
+                    defer { stream.cancel() }
+                    var collected = Data()
+                    for try await chunk in stream.chunks {
+                        if collected.count + chunk.count > 64 * 1024 { throw AgentClientError.responseTooLarge }
+                        collected.append(chunk)
                     }
+                    let response = (data: collected, status: stream.status, contentType: stream.contentType, retryAfter: stream.retryAfter)
                     let instanceID = try await Task.detached(priority: .utility) {
                         (try? JSONSerialization.jsonObject(with: response.data) as? [String: String])?["instance_id"]
                     }.value
@@ -1545,9 +1646,7 @@ final class DesktopModel {
                 }
             }
         } catch let error where probe != nil && AgentTransportFailure.isConfigurationFailure(error) {
-            // Retire any poisoned probe session immediately so a transient SOCKS5 bypass never sticks.
             tailnet.diagnostics.recordLink("identityProbe", "configuration-rejected", error: error)
-            if let probeSession { tailnet.failedRequest(error, session: probeSession) }
             guard let probe, probe.generation == tailnet.generation,
                   servedEmbeddedNode?.generation == probe.generation else { return }
             let url = probe.endpoint
@@ -1560,7 +1659,7 @@ final class DesktopModel {
                     embeddedProbeFailures = 0
                     await tailnet.restartForRecovery()
                 } else {
-                    tailnet.prepareForForeground()
+                    await tailnet.recoverTransport()
                 }
                 if tailnetAccessError != nil { tailnetAccessError = nil }
                 body = ["state": "reconnecting", "endpoint": knownEndpoint, "error": String(localized: "正在恢复连接…")]
@@ -1573,14 +1672,13 @@ final class DesktopModel {
             if let probe, probe.generation != tailnet.generation { return }
             servedEmbeddedNode = nil
             embeddedHealth = EmbeddedAccessHealth()
-            if let probeSession { tailnet.failedRequest(error, session: probeSession) }
             if let knownEndpoint, !["NeedsLogin", "NeedsMachineAuth"].contains(tailnet.state) {
                 embeddedProbeFailures += 1
                 if embeddedProbeFailures >= 3 {
                     embeddedProbeFailures = 0
                     await tailnet.restartForRecovery()
                 } else {
-                    tailnet.prepareForForeground()
+                    await tailnet.recoverTransport()
                 }
                 if tailnetAccessError != nil { tailnetAccessError = nil }
                 body = ["state": "reconnecting", "endpoint": knownEndpoint, "error": String(localized: "正在恢复连接…")]
@@ -1674,6 +1772,7 @@ final class DesktopModel {
                 let workspace = connection.workspaceID
                 let fetchedMemories: (items: [ContextMemory]?, revision: Int64)?
                 let fetchedSources: [ContextSource]?
+                let sourcesFetchSeq = needSources ? nextSourcesFetchSeq() : 0
                 if needMemories && needSources {
                     async let memoriesTask = client.notebookChanges(workspace: workspace, cached: cachedNotes, since: cachedRevision, pageSize: 200)
                     async let sourcesTask = Self.fetchAllSources(client: client)
@@ -1718,21 +1817,7 @@ final class DesktopModel {
                     }
                 }
                 if let recordings = fetchedSources {
-                    lastSourcesWatermark = srcWatermark
-                    lastSourcesDayStartHour = currentStartHour
-                    let prevSources = sources
-                    let hourChanged = transcriptSnapshotDayHour != currentStartHour
-                    let candidateVer = transcriptVersionCounter &+ 1
-                    let builtTranscripts: DesktopTranscriptSnapshot? = await Task.detached(priority: .userInitiated) {
-                        guard hourChanged || prevSources != recordings else { return nil }
-                        return DesktopTranscriptSnapshot.build(sources: recordings, dayStartHour: currentStartHour, version: candidateVer)
-                    }.value
-                    if let builtTranscripts {
-                        transcriptVersionCounter = candidateVer
-                        sources = recordings
-                        transcriptSnapshot = builtTranscripts
-                        transcriptSnapshotDayHour = currentStartHour
-                    }
+                    await applySources(recordings, watermark: srcWatermark, dayStartHour: currentStartHour, fetchSeq: sourcesFetchSeq)
                 }
                 if let fetchedDayContexts = try? await client.timelineDayContexts(limit: 120) {
                     var nextMap: [String: TimelineDayContext] = [:]
@@ -1852,6 +1937,51 @@ final class DesktopModel {
         await loadContext()
     }
 
+    private func nextSourcesFetchSeq() -> UInt64 {
+        sourcesFetchSeq &+= 1
+        return sourcesFetchSeq
+    }
+
+    private func applySources(_ recordings: [ContextSource], watermark: String?, dayStartHour currentStartHour: Int, fetchSeq: UInt64) async {
+        while !Task.isCancelled && fetchSeq > lastAppliedSourcesFetchSeq {
+            let prevSources = sources
+            let prevVersion = transcriptSnapshot.version
+            let prevDayHour = transcriptSnapshotDayHour
+            let hourChanged = prevDayHour != currentStartHour
+            transcriptVersionCounter &+= 1
+            let candidateVer = transcriptVersionCounter
+            let builtTranscripts: DesktopTranscriptSnapshot? = await Task.detached(priority: .userInitiated) {
+                guard hourChanged || prevSources != recordings else { return nil }
+                return DesktopTranscriptSnapshot.build(sources: recordings, dayStartHour: currentStartHour, version: candidateVer)
+            }.value
+            guard !Task.isCancelled, fetchSeq > lastAppliedSourcesFetchSeq else { return }
+            if transcriptSnapshot.version != prevVersion || transcriptSnapshotDayHour != prevDayHour {
+                continue
+            }
+            lastAppliedSourcesFetchSeq = fetchSeq
+            if let watermark {
+                lastSourcesWatermark = watermark
+            }
+            lastSourcesDayStartHour = currentStartHour
+            if let builtTranscripts {
+                sources = recordings
+                transcriptSnapshot = builtTranscripts
+                transcriptSnapshotDayHour = currentStartHour
+            }
+            return
+        }
+    }
+
+    func fetchLatestSource(id sourceID: String) async throws -> (source: ContextSource?, apply: @MainActor () async -> Void) {
+        let client = try requireDataClient()
+        let seq = nextSourcesFetchSeq()
+        let recordings = try await Self.fetchAllSources(client: client)
+        return (recordings.first(where: { $0.id == sourceID }), { [weak self] in
+            guard let self else { return }
+            await self.applySources(recordings, watermark: nil, dayStartHour: self.dayStartHour, fetchSeq: seq)
+        })
+    }
+
     func readSource(_ source: ContextSource, offset: Int = 0, limit: Int? = nil) async throws -> SourceTextPage {
         guard let connection, let url = connection.dataURL else { throw DesktopError.message(String(localized: "Mac 尚未连接。")) }
         return try await dataClient(for: connection, url: url).sourceText(source, offset: offset, limit: limit)
@@ -1909,7 +2039,8 @@ final class DesktopModel {
         targetName: String? = nil,
         isOwner: Bool = false,
         enrollVoiceprint: Bool = true,
-        rematchHistory: Bool = true
+        rematchHistory: Bool = true,
+        asyncRematch: Bool = true
     ) async throws -> VoiceprintGuestClaimResponse {
         let res = try await requireDataClient().claimUnclaimedGuest(
             clusters: clusters,
@@ -1917,9 +2048,10 @@ final class DesktopModel {
             targetName: targetName,
             isOwner: isOwner,
             enrollVoiceprint: enrollVoiceprint,
-            rematchHistory: rematchHistory
+            rematchHistory: rematchHistory,
+            asyncRematch: asyncRematch && rematchHistory
         )
-        await loadContext(silent: true)
+        Task { [weak self] in await self?.loadContext(silent: true) }
         return res
     }
 
@@ -1965,6 +2097,7 @@ final class DesktopModel {
         isOwner: Bool,
         enrollVoiceprint: Bool,
         rematchHistory: Bool,
+        asyncRematch: Bool = true,
         scope: String
     ) async throws -> VoiceprintBindResponse {
         let res = try await requireDataClient().bindTranscriptSpeaker(
@@ -1976,9 +2109,10 @@ final class DesktopModel {
             isOwner: isOwner,
             enrollVoiceprint: enrollVoiceprint,
             rematchHistory: rematchHistory,
+            asyncRematch: asyncRematch && rematchHistory,
             scope: scope
         )
-        await loadContext(silent: true)
+        Task { [weak self] in await self?.loadContext(silent: true) }
         return res
     }
 
@@ -1996,7 +2130,7 @@ final class DesktopModel {
             spanIDs: spanIDs,
             clusterKey: clusterKey
         )
-        await loadContext(silent: true)
+        Task { [weak self] in await self?.loadContext(silent: true) }
         return res
     }
 
@@ -2095,6 +2229,7 @@ final class DesktopModel {
         }
         speechHost.stop()
         desktopHost?.stop(); desktopHost = nil
+        cancelActiveMigration()
         cancelModelConnection()
         timer?.cancel(); taskStore?.background(); accessProcess?.terminate(); agentProcess?.terminate()
         controlSession.finishTasksAndInvalidate()

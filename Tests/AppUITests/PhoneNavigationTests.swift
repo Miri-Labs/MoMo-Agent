@@ -136,8 +136,14 @@ final class PhoneNavigationTests: XCTestCase {
         app.launchArguments = ["-iphone.firstUse.completed", "NO"]
         app.launch()
         defer { app.terminate() }
-        // The automatic story can finish while XCTest synchronizes with launch.
-        XCTAssertTrue(app.buttons["welcome.start"].waitForExistence(timeout: 40))
+        let next = app.buttons["welcome.next"]
+        if next.waitForExistence(timeout: 15) {
+            for _ in 0..<3 {
+                XCTAssertTrue(next.waitForExistence(timeout: 5))
+                next.tap()
+            }
+        }
+        XCTAssertTrue(app.buttons["welcome.start"].waitForExistence(timeout: 10))
         XCTAssertFalse(app.tabBars.firstMatch.exists)
         XCTAssertFalse(app.buttons["welcome.replay"].exists)
         XCTAssertFalse(app.pageIndicators.firstMatch.exists)
@@ -168,12 +174,60 @@ final class PhoneNavigationTests: XCTestCase {
         app.launch()
         defer { app.terminate() }
         let skip = app.buttons["welcome.skip"]
-        if skip.waitForExistence(timeout: 5) { skip.tap() }
-        XCTAssertTrue(app.buttons["welcome.start"].waitForExistence(timeout: 40))
+        XCTAssertTrue(skip.waitForExistence(timeout: 15))
+        skip.tap()
+        XCTAssertTrue(app.buttons["welcome.start"].waitForExistence(timeout: 10))
         attach(app, name: "landing-skip-ready")
         XCTAssertTrue(app.buttons["welcome.start"].isHittable)
         XCTAssertFalse(app.buttons["welcome.skip"].exists)
         XCTAssertFalse(app.buttons["welcome.replay"].exists)
+    }
+
+    func testWelcomeInteractiveFourActsJourney() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchEnvironment["MOMO_UI_TEST_RUN_ID"] = UUID().uuidString
+        app.launchArguments = ["-iphone.firstUse.completed", "NO", "-AppleLanguages", "(zh-Hans)"]
+        app.launch()
+        defer { app.terminate() }
+
+        let next = app.buttons["welcome.next"]
+        let back = app.buttons["welcome.previous"]
+        let title = app.staticTexts["welcome.title"]
+
+        XCTAssertTrue(next.waitForExistence(timeout: 15))
+        XCTAssertEqual(title.label, "抬手录下日常，听懂临场改口")
+        XCTAssertFalse(back.exists, "First act should not show Back")
+
+        next.tap()
+        XCTAssertTrue(back.waitForExistence(timeout: 5))
+        let act2Title = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "label == %@", "本地转写，沉淀成待办与记忆"),
+            object: title
+        )
+        XCTAssertEqual(XCTWaiter.wait(for: [act2Title], timeout: 5), .completed)
+
+        // Verify Back returns cleanly to Act 1 and waits for transition removal.
+        back.tap()
+        let backGone = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: back)
+        XCTAssertEqual(XCTWaiter.wait(for: [backGone], timeout: 5), .completed)
+        XCTAssertEqual(title.label, "抬手录下日常，听懂临场改口")
+
+        // Verify direct chapter indicator jump to Act 3.
+        app.buttons["welcome.chapter.2"].tap()
+        let act3Title = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "label == %@", "回到工位，不用开口就已备好"),
+            object: title
+        )
+        XCTAssertEqual(XCTWaiter.wait(for: [act3Title], timeout: 5), .completed)
+        XCTAssertTrue(back.waitForExistence(timeout: 5))
+
+        next.tap()
+        let start = app.buttons["welcome.start"]
+        XCTAssertTrue(start.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["welcome.ready"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["welcome.skip"].exists)
+        XCTAssertFalse(next.exists)
     }
 
     func testDrawerSearchAndNewConversationKeepDraft() throws {

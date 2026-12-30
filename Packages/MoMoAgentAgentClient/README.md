@@ -6,10 +6,10 @@ An error after dispatch is surfaced to the durable task journal; it never causes
 an automatic replay of a write. Operation IDs, run IDs and event sequence numbers
 are unchanged across transports.
 
-`MoMoAgentRTC` implements the optional data path with a reliable, ordered WebRTC
-DataChannel. HTTPS remains the authenticated signaling and fallback path. ICE
-configuration uses standard STUN/TURN URLs and credentials without provider SDKs.
-Suspending the transport cancels subscriptions, not remote Agent execution.
+`MoMoAgentRTC` implements the WebRTC video transport for remote desktop viewing
+(`DesktopRTC`). All HTTP/SSE RPCs travel directly over Tailscale (`EmbeddedTailnetTransport`)
+or the E2EE Relay (`RelayTransport`), and suspending a transport cancels active
+subscriptions without cancelling remote Agent execution.
 
 Native dependency: [stasel/WebRTC 155.0.0](https://github.com/stasel/WebRTC/tree/155.0.0),
 a distribution of Google libwebrtc M155. The binary SHA-256 pinned by its manifest
@@ -18,7 +18,5 @@ Its BSD notices ship in `Apps/iPhoneApp/Resources/WebRTC-LICENSE.txt`.
 The Mac access adapter uses separately locked `aiortc==1.15.0` (BSD-3-Clause);
 it does not import the Agent or a model provider SDK.
 
-`momo-rtc-probe PRIVATE_FIXTURE direct|relay|fallback|revoke` exercises native
-interoperability. The fixture contains `{ "connection": ..., "credential": ... }`
-and should be mode 0600. See `Tests/AgentRuntime/test_webrtc.py` for the isolated
-backend, paired grant and local TURN test setup.
+See `Tests/AgentRuntime/test_webrtc.py` for the route allowlist and WebRTC video
+signaling setup, and `Tests/Support/test-network-chaos.py` for E2EE Relay recovery tests.

@@ -84,8 +84,6 @@ struct DesktopCompanionQuotaRing: Equatable {
 }
 
 struct DesktopCompanionState: Equatable {
-    static let defaultVisibleOpenLimit = 4
-
     let prepared: Bool
     let online: Bool
     let openTodos: [TodayTodoItem]
@@ -131,17 +129,5 @@ struct DesktopCompanionState: Equatable {
         }
         self.openTodos = open
         self.completedTodos = completed
-    }
-
-    func visibleOpenTodos(showAll: Bool, limit: Int = Self.defaultVisibleOpenLimit) -> [TodayTodoItem] {
-        showAll ? openTodos : Array(openTodos.prefix(max(0, limit)))
-    }
-
-    func hiddenOpenCount(limit: Int = Self.defaultVisibleOpenLimit) -> Int {
-        max(0, openTodos.count - max(0, limit))
-    }
-
-    func hasOverflowOrCompleted(limit: Int = Self.defaultVisibleOpenLimit) -> Bool {
-        hiddenOpenCount(limit: limit) > 0 || !completedTodos.isEmpty
     }
 }

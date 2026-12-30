@@ -835,12 +835,17 @@ struct DesktopAudioPlaybackBar: View {
     }
 }
 
+enum DesktopSpeakerMutation: Sendable {
+    case bound(spanID: String, clusterKey: String?, previousSpeaker: String?, targetName: String, isOwner: Bool, profileID: String?, applyToCluster: Bool)
+    case rejected(spanID: String, clusterKey: String?)
+}
+
 /// Compact AI-native speaker quick-picker (1-click existing person or type name + Return).
 struct DesktopSpeakerLockSheet: View {
     let model: DesktopModel
     let sourceID: String
     let span: SourceTextSpan
-    let onCommitted: (String?) -> Void
+    let onCommitted: (String?, DesktopSpeakerMutation) -> Void
     var onClose: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
 
@@ -888,6 +893,7 @@ struct DesktopSpeakerLockSheet: View {
                     .font(.system(size: 13))
                     .focused($inputFocused)
                     .onSubmit {
+                        guard !busy else { return }
                         if let first = filteredProfiles.first, trimmedQuery.caseInsensitiveCompare(first.name) == .orderedSame {
                             Task { await pickExisting(first) }
                         } else if canCreateTypedName {
@@ -1056,6 +1062,7 @@ struct DesktopSpeakerLockSheet: View {
     }
 
     private func commit(profileID: String?, targetName: String?, isOwner: Bool) async {
+        guard !busy else { return }
         busy = true; error = nil
         defer { busy = false }
         do {
@@ -1068,11 +1075,29 @@ struct DesktopSpeakerLockSheet: View {
                 isOwner: isOwner,
                 enrollVoiceprint: enrollVoiceprint,
                 rematchHistory: enrollVoiceprint,
+                asyncRematch: enrollVoiceprint,
                 scope: applyToCluster ? "cluster" : "selection"
             )
-            let updated = res.rematch?.updatedSpans ?? 0
-            let banner = updated > 0 ? String(localized: "已设为「\(res.targetName)」· 同步更新 \(updated) 处") : String(localized: "已设为「\(res.targetName)」")
-            onCommitted(banner)
+            let banner: String
+            if res.rematchScheduled == true {
+                banner = String(localized: "已设为「\(res.targetName)」· 正在后台匹配历史录音")
+            } else if let updated = res.rematch?.updatedSpans, updated > 0 {
+                banner = String(localized: "已设为「\(res.targetName)」· 同步更新 \(updated) 处")
+            } else {
+                banner = String(localized: "已设为「\(res.targetName)」")
+            }
+            onCommitted(
+                banner,
+                .bound(
+                    spanID: span.id,
+                    clusterKey: span.clusterKey,
+                    previousSpeaker: span.speaker,
+                    targetName: res.isOwner ? "我" : res.targetName,
+                    isOwner: res.isOwner,
+                    profileID: res.profileId,
+                    applyToCluster: applyToCluster
+                )
+            )
             if let onClose { onClose() } else { dismiss() }
         } catch {
             self.error = error.localizedDescription
@@ -1080,6 +1105,7 @@ struct DesktopSpeakerLockSheet: View {
     }
 
     private func rejectCurrent() async {
+        guard !busy else { return }
         busy = true; error = nil
         defer { busy = false }
         do {
@@ -1090,7 +1116,10 @@ struct DesktopSpeakerLockSheet: View {
                 spanIDs: [span.id],
                 clusterKey: span.clusterKey
             )
-            onCommitted(String(localized: "已取消「\(span.speaker ?? "")」标记"))
+            onCommitted(
+                String(localized: "已取消「\(span.speaker ?? "")」标记"),
+                .rejected(spanID: span.id, clusterKey: span.clusterKey)
+            )
             if let onClose { onClose() } else { dismiss() }
         } catch {
             self.error = error.localizedDescription

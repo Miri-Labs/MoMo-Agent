@@ -11,6 +11,22 @@ const core = context.MoMoChatCore;
 core.installRecordingSourceLinks(context.marked);
 let passed = 0;
 function test(name, block) { block(); passed++; console.log('PASS',name); }
+function extractFunction(src, name) {
+  const start = src.indexOf(`function ${name}(`);
+  assert.ok(start >= 0, `missing function ${name}`);
+  let i = src.indexOf('{', start);
+  assert.ok(i >= 0, `missing body for ${name}`);
+  let depth = 0;
+  for (; i < src.length; i++) {
+    const ch = src[i];
+    if (ch === '{') depth++;
+    else if (ch === '}') {
+      depth--;
+      if (depth === 0) return src.slice(start, i + 1);
+    }
+  }
+  throw new Error(`unterminated function ${name}`);
+}
 
 const sourceURL = 'momoagent://source/d64b7800-be32-49ed-b6f1-7530ebf8c1be/6b1b8ca7-8855-3eb4-756b-05400adf5599?version=78&generation=0';
 test('bare recording citations render as compact links with exact version and punctuation',() => {
@@ -583,23 +599,6 @@ test('collectBubbleRegions reports tapback chipRect and setBubbleHidden hides bo
   assert.ok(chatJS.includes('item.chipRect ? [Math.round(item.chipRect.x)'),
     'flushBubbleRegions signature must include chipRect so adding/removing a reaction flushes updated bounds');
 
-  function extractFunction(src, name) {
-    const start = src.indexOf(`function ${name}(`);
-    assert.ok(start >= 0, `missing function ${name} in chat.js`);
-    let i = src.indexOf('{', start);
-    assert.ok(i >= 0, `missing body for ${name}`);
-    let depth = 0;
-    for (; i < src.length; i++) {
-      const ch = src[i];
-      if (ch === '{') depth++;
-      else if (ch === '}') {
-        depth--;
-        if (depth === 0) return src.slice(start, i + 1);
-      }
-    }
-    throw new Error(`unterminated function ${name}`);
-  }
-
   function makeFakeNode({ bubbleId, messageId, copyText, isUser = false, rect, chip = null }) {
     const attrs = new Map();
     const wrap = isUser ? null : {
@@ -748,23 +747,6 @@ test('NB2: multi-message assistant turns preserve per-part messageID, messageSta
 });
 
 test('focusNotification arms guarded message entry scroll on iOS and Android chat.js', () => {
-  const vm = require('node:vm');
-  function extractFunction(src, name) {
-    const start = src.indexOf(`function ${name}(`);
-    assert.ok(start >= 0, `missing function ${name}`);
-    let i = src.indexOf('{', start);
-    assert.ok(i >= 0, `missing body for ${name}`);
-    let depth = 0;
-    for (; i < src.length; i++) {
-      const ch = src[i];
-      if (ch === '{') depth++;
-      else if (ch === '}') {
-        depth--;
-        if (depth === 0) return src.slice(start, i + 1);
-      }
-    }
-    throw new Error(`unterminated function ${name}`);
-  }
   const files = [
     path.join(web, 'chat.js'),
     path.join(__dirname, '../../Apps/AndroidApp/app/src/main/assets/chat/chat.js')
@@ -992,5 +974,445 @@ test('segmented bubbles sharing turnID keep earlier attachments in chronological
   assert.equal(turns[2].parts.length, 1);
   assert.equal(turns[2].attachments.length, 0);
   assert.ok(turns[2].parts[0].text.includes('momo-choices'));
+});
+
+test('positionReactionPopover flips up and clamps within [visTop, visBottom] for bottom long/short messages across iOS and Android chat.js', () => {
+  function makeClassList() {
+    const set = new Set();
+    return {
+      add(c) { set.add(c); },
+      remove(c) { set.delete(c); },
+      contains(c) { return set.has(c); },
+      toggle(c, force) {
+        const next = force === undefined ? !set.has(c) : Boolean(force);
+        if (next) set.add(c); else set.delete(c);
+        return next;
+      }
+    };
+  }
+  function makeStack({ width = 192, height = 87, rectWidth = width, rectHeight = height, hasPill = true, actionItems = 1 } = {}) {
+    return {
+      classList: makeClassList(),
+      style: { bottom: '' },
+      offsetWidth: width,
+      offsetHeight: height,
+      getBoundingClientRect: () => ({ width: rectWidth, height: rectHeight }),
+      querySelector: sel => {
+        if (sel === '.momo-pill-bar') return hasPill ? {} : null;
+        if (sel === '.momo-action-card') return actionItems > 0 ? {} : null;
+        return null;
+      },
+      querySelectorAll: sel => (sel === '.momo-action-card .menu-item' ? Array.from({ length: actionItems }, () => ({})) : [])
+    };
+  }
+  function placedBounds(stack, wrapRect, stackHeight = 87) {
+    if (stack.classList.contains('flip-up')) {
+      const bottomOffset = stack.style.bottom ? parseFloat(stack.style.bottom) : 8;
+      const bottom = wrapRect.bottom - bottomOffset;
+      return { top: bottom - stackHeight, bottom, bottomOffset };
+    }
+    const top = wrapRect.bottom - 10;
+    return { top, bottom: top + stackHeight, bottomOffset: null };
+  }
+
+  const files = [
+    path.join(web, 'chat.js'),
+    path.join(__dirname, '../../Apps/AndroidApp/app/src/main/assets/chat/chat.js')
+  ];
+  for (const filePath of files) {
+    const src = fs.readFileSync(filePath, 'utf8');
+    let curInnerHeight = 680;
+    let curHeaderInset = 12;
+    let curBottomInset = 0;
+    const harness = vm.createContext({
+      window: { get innerHeight() { return curInnerHeight; } },
+      headerInset: () => curHeaderInset,
+      visibleViewportBottom: () => Math.max(curHeaderInset, curInnerHeight - curBottomInset)
+    });
+    const positionReactionPopover = vm.runInContext(
+      `${extractFunction(src, 'positionReactionPopover')}\npositionReactionPopover`,
+      harness,
+      { filename: path.basename(filePath) }
+    );
+
+    // 1. Exact screenshot repro: latest long morning briefing scrolled to bottom (42px below bubble, 50px above bubble top).
+    {
+      curInnerHeight = 680; curHeaderInset = 12; curBottomInset = 0;
+      const wrapRect = { left: 36, right: 656, top: 60, bottom: 638, width: 620, height: 578 };
+      const stack = makeStack({ width: 192, height: 119, actionItems: 2 });
+      positionReactionPopover(stack, { getBoundingClientRect: () => wrapRect });
+      assert.equal(stack.classList.contains('flip-up'), true, `${filePath}: bottom long briefing must flip up`);
+      assert.equal(stack.classList.contains('align-left'), false);
+      const bounds = placedBounds(stack, wrapRect, 119);
+      assert.ok(bounds.bottom <= 680 - 10, `${filePath}: action card bottom (${bounds.bottom}) must stay inside visible bottom`);
+      assert.ok(bounds.top >= 12 + 8, `${filePath}: pill top (${bounds.top}) must stay below header`);
+    }
+
+    // 2. Extra-long message extending past viewport top (wrapRect.top < 0) at bottom of chat.
+    {
+      curInnerHeight = 680; curHeaderInset = 12; curBottomInset = 0;
+      const wrapRect = { left: 36, right: 656, top: -420, bottom: 638, width: 620, height: 1058 };
+      const stack = makeStack({ width: 192, height: 119, actionItems: 2 });
+      positionReactionPopover(stack, { getBoundingClientRect: () => wrapRect });
+      assert.equal(stack.classList.contains('flip-up'), true, `${filePath}: tall message with negative top must still flip up`);
+      const bounds = placedBounds(stack, wrapRect, 119);
+      assert.ok(bounds.bottom <= 680 - 10 && bounds.top >= 20, `${filePath}: tall message bounds=${JSON.stringify(bounds)}`);
+    }
+
+    // 3. Latest 1-line short message ("好的") at bottom of normal desktop viewport.
+    {
+      curInnerHeight = 680; curHeaderInset = 12; curBottomInset = 0;
+      const wrapRect = { left: 36, right: 100, top: 592, bottom: 638, width: 64, height: 46 };
+      const stack = makeStack({ width: 192, height: 87, actionItems: 1 });
+      positionReactionPopover(stack, { getBoundingClientRect: () => wrapRect });
+      assert.equal(stack.classList.contains('flip-up'), true, `${filePath}: bottom short message must flip up`);
+      assert.equal(stack.classList.contains('align-left'), true, `${filePath}: narrow short bubble must align-left`);
+      const bounds = placedBounds(stack, wrapRect, 87);
+      assert.ok(bounds.bottom <= 680 - 10 && bounds.top >= 20, `${filePath}: short message bounds=${JSON.stringify(bounds)}`);
+    }
+
+    // 4. Compact & ultra-compact viewports: default flip-up clamps top >= visTop even when minBottom > maxBottom.
+    {
+      curInnerHeight = 160; curHeaderInset = 12; curBottomInset = 0;
+      const wrapRect = { left: 36, right: 100, top: 56, bottom: 102, width: 64, height: 46 };
+      const stack = makeStack({ width: 192, height: 87, actionItems: 1 });
+      positionReactionPopover(stack, { getBoundingClientRect: () => wrapRect });
+      assert.equal(stack.classList.contains('flip-up'), true);
+      const bounds = placedBounds(stack, wrapRect, 87);
+      assert.ok(bounds.top >= 20 && bounds.bottom <= 150, `${filePath}: compact viewport bounds=${JSON.stringify(bounds)}`);
+    }
+    {
+      // Ultra-compact viewport where safeBottom - visTop (82) < stackHeight (119), so minBottom > maxBottom.
+      curInnerHeight = 200; curHeaderInset = 80; curBottomInset = 20;
+      const wrapRect = { left: 36, right: 500, top: 100, bottom: 165, width: 464, height: 65 };
+      const stack = makeStack({ width: 192, height: 119, actionItems: 2 });
+      positionReactionPopover(stack, { getBoundingClientRect: () => wrapRect });
+      assert.equal(stack.classList.contains('flip-up'), true);
+      const bounds = placedBounds(stack, wrapRect, 119);
+      assert.ok(bounds.top >= 88, `${filePath}: ultra-compact viewport must preserve header clearance, got top=${bounds.top}`);
+    }
+
+    // 5. Short & tall messages partially scrolled below visBottom, plus near-top downTop < visTop.
+    for (const wrapRect of [
+      { left: 36, right: 100, top: 654, bottom: 700, width: 64, height: 46 },
+      { left: 36, right: 656, top: -120, bottom: 840, width: 620, height: 960 },
+      { left: 36, right: 500, top: -40, bottom: 24, width: 464, height: 64 }
+    ]) {
+      curInnerHeight = 680; curHeaderInset = 12; curBottomInset = 0;
+      const stack = makeStack({ width: 192, height: 87, actionItems: 1 });
+      positionReactionPopover(stack, { getBoundingClientRect: () => wrapRect });
+      assert.equal(stack.classList.contains('flip-up'), true);
+      const bounds = placedBounds(stack, wrapRect, 87);
+      assert.ok(bounds.bottom <= 670 && bounds.top >= 20, `${filePath}: edge wrapRect bounds=${JSON.stringify(bounds)}`);
+    }
+
+    // 6. Android headerInset + non-zero bottomInsetPx overlay clearance.
+    {
+      curInnerHeight = 760; curHeaderInset = 116; curBottomInset = 280;
+      const wrapRect = { left: 28, right: 110, top: 392, bottom: 438, width: 82, height: 46 };
+      const stack = makeStack({ width: 192, height: 119, actionItems: 2 });
+      positionReactionPopover(stack, { getBoundingClientRect: () => wrapRect });
+      assert.equal(stack.classList.contains('flip-up'), true);
+      const bounds = placedBounds(stack, wrapRect, 119);
+      assert.ok(bounds.bottom <= 470 && bounds.top >= 124, `${filePath}: android/inset bounds=${JSON.stringify(bounds)}`);
+    }
+
+    // 7. Positive control, scaled anim-pop rect, zero-height fallbacks (2-item+pill / card-only / pill-only), and idempotent reset.
+    {
+      curInnerHeight = 680; curHeaderInset = 12; curBottomInset = 0;
+      const wrapRect = { left: 36, right: 500, top: 180, bottom: 280, width: 464, height: 100 };
+      const stack = makeStack({ width: 192, height: 119, actionItems: 2 });
+      stack.classList.add('flip-up');
+      stack.style.bottom = '24px';
+      positionReactionPopover(stack, { getBoundingClientRect: () => wrapRect });
+      assert.equal(stack.classList.contains('flip-up'), false, `${filePath}: mid-viewport message with room below opens downward`);
+      assert.equal(stack.style.bottom, '', `${filePath}: downward reset clears inline bottom offset`);
+      const bounds = placedBounds(stack, wrapRect, 119);
+      assert.ok(bounds.top >= 20 && bounds.bottom <= 670, `${filePath}: mid-viewport bounds=${JSON.stringify(bounds)}`);
+    }
+    {
+      // Scaled anim-pop rect (102px) must defer to unscaled offsetHeight (119px) at borderline bottom=570.
+      curInnerHeight = 680; curHeaderInset = 12; curBottomInset = 0;
+      const wrapRect = { left: 36, right: 500, top: 470, bottom: 570, width: 464, height: 100 };
+      const stack = makeStack({ width: 192, height: 119, rectWidth: 165, rectHeight: 102, actionItems: 2 });
+      positionReactionPopover(stack, { getBoundingClientRect: () => wrapRect });
+      assert.equal(stack.classList.contains('flip-up'), true, `${filePath}: anim-pop scaled rect must still flip up using offsetHeight`);
+    }
+    {
+      // Zero-height fallback honors 2-item+pill (~120px), card-only without pill (~72px, min-width 132px), and pill-only (~42px).
+      curInnerHeight = 680; curHeaderInset = 12; curBottomInset = 0;
+      const twoItem = makeStack({ width: 0, height: 0, hasPill: true, actionItems: 2 });
+      positionReactionPopover(twoItem, { getBoundingClientRect: () => ({ left: 36, right: 500, top: 480, bottom: 580, width: 464, height: 100 }) });
+      assert.equal(twoItem.classList.contains('flip-up'), true, `${filePath}: 2-item zero-height fallback must flip up when 120px overflows`);
+
+      const cardOnly = makeStack({ width: 0, height: 0, hasPill: false, actionItems: 2 });
+      positionReactionPopover(cardOnly, { getBoundingClientRect: () => ({ left: 36, right: 170, top: 520, bottom: 600, width: 134, height: 80 }) });
+      assert.equal(cardOnly.classList.contains('flip-up'), false, `${filePath}: 2-item card-only fallback (72px) fits below bottom=600`);
+      assert.equal(cardOnly.classList.contains('align-left'), false, `${filePath}: card-only fallback width (132px) fits right-aligned on right=170`);
+
+      const pillOnly = makeStack({ width: 0, height: 0, hasPill: true, actionItems: 0 });
+      positionReactionPopover(pillOnly, { getBoundingClientRect: () => ({ left: 36, right: 500, top: 580, bottom: 630, width: 464, height: 50 }) });
+      assert.equal(pillOnly.classList.contains('flip-up'), false, `${filePath}: pill-only fallback (42px) fits below bottom=630`);
+    }
+
+    // 8. Independently execute follow(), setBottomInset(), and handleViewportResize() (sync + rAF + coalesced frame).
+    {
+      const calls = [];
+      const rafQueue = [];
+      const popover = { node: { id: 'stack' }, wrap: { id: 'wrap' } };
+      const dynamicHarness = vm.createContext({
+        frame: null,
+        cachedScrollHeight: 0,
+        bottomInsetPx: 0,
+        lastViewportWidth: 760,
+        pendingWidthRestore: false,
+        viewportAnchor: null,
+        restoring: null,
+        entryGuard: null,
+        pendingPrependAnchor: null,
+        jumpMotion: null,
+        reduced: false,
+        userScrolling: false,
+        wheelScrolling: false,
+        pin: { pinned: false, top: 0 },
+        openReactionPopover: popover,
+        window: { scrollY: 0, innerWidth: 760 },
+        performance: { now: () => 0 },
+        document: { documentElement: { scrollHeight: 1200, style: { setProperty() {} } } },
+        requestAnimationFrame: cb => { rafQueue.push(cb); return rafQueue.length; },
+        internalScrollTo: () => {},
+        maximumScrollTop: () => 600,
+        restoreReadingPosition: () => {},
+        restoreViewportAnchor: () => false,
+        entryGuardTargetTop: () => null,
+        cancelScrollIntent: () => {},
+        updateJump: () => {},
+        scheduleReadingPosition: () => {},
+        syncBubbleRegions: () => {},
+        positionReactionPopover: (node, wrap) => calls.push([node, wrap])
+      });
+      const api = vm.runInContext(
+        [
+          extractFunction(src, 'follow'),
+          extractFunction(src, 'setBottomInset'),
+          extractFunction(src, 'handleViewportResize'),
+          '({ follow, setBottomInset, handleViewportResize })'
+        ].join('\n'),
+        dynamicHarness,
+        { filename: path.basename(filePath) }
+      );
+      api.setBottomInset(120);
+      assert.equal(calls.length, 1, `${filePath}: setBottomInset must reposition open popover`);
+      api.handleViewportResize();
+      assert.equal(calls.length, 2, `${filePath}: handleViewportResize must synchronously reposition open popover`);
+      assert.equal(rafQueue.length, 1);
+      rafQueue.shift()(16);
+      assert.equal(calls.length, 3, `${filePath}: handleViewportResize rAF must reposition open popover`);
+      api.follow();
+      api.handleViewportResize(); // coalesces into follow()'s pending rAF
+      assert.equal(calls.length, 4, `${filePath}: handleViewportResize still repositions sync while frame is pending`);
+      assert.equal(rafQueue.length, 1);
+      rafQueue.shift()(32);
+      assert.equal(calls.length, 5, `${filePath}: follow() rAF must reposition open popover on coalesced resize frame`);
+      for (const [n, w] of calls) {
+        assert.equal(n, popover.node);
+        assert.equal(w, popover.wrap);
+      }
+    }
+  }
+});
+
+test('handleViewportResize synchronously preserves scrolled-up anchor and pinned bottom across iOS/Mac and Android chat.js', () => {
+  const iosPath = path.join(web, 'chat.js');
+  const androidPath = path.join(__dirname, '../../Apps/AndroidApp/app/src/main/assets/chat/chat.js');
+  assert.equal(fs.readFileSync(iosPath, 'utf8'), fs.readFileSync(androidPath, 'utf8'),
+    'iOS/Mac and Android chat.js must stay byte-identical');
+  const files = [iosPath, androidPath];
+  for (const filePath of files) {
+    const src = fs.readFileSync(filePath, 'utf8');
+    // Verify scroll and ResizeObserver guard width transitions so resize-induced clamping cannot unpin or corrupt anchor.
+    assert.ok(src.includes('Math.abs(window.innerWidth - lastViewportWidth) > 0.5'),
+      `${filePath}: must guard scroll/ResizeObserver on viewport width changes`);
+    assert.ok(src.includes('if (pendingWidthRestore) return;'),
+      `${filePath}: scroll handler must ignore async resize-induced scroll events while pendingWidthRestore is armed`);
+
+    let curWidth = 760;
+    let curHeight = 680;
+    let curScrollY = 18000;
+    let curScrollHeight = 26000;
+    const headerPx = 12;
+    const rafQueue = [];
+
+    // Virtual turn layout: docTop & height updated on width change to simulate Markdown line re-wrap.
+    const turns = [
+      { id: 't0', docTop: 0, height: 17980, isConnected: true },
+      { id: 't1', docTop: 17980, height: 220, isConnected: true },
+      { id: 't2', docTop: 18200, height: 1000, isConnected: true },
+      { id: 't3', docTop: 19200, height: 6800, isConnected: true }
+    ];
+    for (const turn of turns) {
+      turn.getBoundingClientRect = () => ({
+        top: turn.docTop - curScrollY,
+        bottom: turn.docTop + turn.height - curScrollY,
+        height: turn.height
+      });
+    }
+
+    const scrollCalls = [];
+    const pin = { pinned: false, top: curScrollY };
+    const harness = vm.createContext({
+      root: { children: turns },
+      frame: null,
+      cachedScrollHeight: curScrollHeight,
+      lastViewportWidth: curWidth,
+      viewportAnchor: null,
+      pendingWidthRestore: false,
+      pendingPrependAnchor: null,
+      restoring: null,
+      entryGuard: null,
+      jumpMotion: null,
+      reduced: false,
+      userScrolling: false,
+      wheelScrolling: false,
+      pin,
+      openReactionPopover: null,
+      get scrollY() { return curScrollY; },
+      window: {
+        get innerWidth() { return curWidth; },
+        get innerHeight() { return curHeight; },
+        get scrollY() { return curScrollY; }
+      },
+      document: { documentElement: { get scrollHeight() { return curScrollHeight; } } },
+      headerInset: () => headerPx,
+      currentScrollHeight: () => curScrollHeight,
+      maximumScrollTop: () => Math.max(0, curScrollHeight - curHeight),
+      internalScrollTo: top => { curScrollY = top; scrollCalls.push(top); },
+      requestAnimationFrame: cb => { rafQueue.push(cb); return rafQueue.length; },
+      restoreReadingPosition: () => {},
+      entryGuardTargetTop: () => null,
+      saveReadingPosition: () => {},
+      post: () => {},
+      updateJump: () => {},
+      scheduleReadingPosition: () => {},
+      syncBubbleRegions: () => {},
+      positionReactionPopover: () => {}
+    });
+
+    const api = vm.runInContext(
+      [
+        extractFunction(src, 'firstVisibleTurnIndex'),
+        extractFunction(src, 'captureViewportAnchor'),
+        extractFunction(src, 'restoreViewportAnchor'),
+        extractFunction(src, 'follow'),
+        extractFunction(src, 'handleViewportResize'),
+        '({ captureViewportAnchor, restoreViewportAnchor, follow, handleViewportResize })'
+      ].join('\n'),
+      harness,
+      { filename: path.basename(filePath) }
+    );
+
+    // 1. Scrolled up, t1 starts inside viewport at offset = +28px (t0 ends above headerPx, t1 docTop=18040, scrollY=18000, header=12 -> top=40, offset=28).
+    turns[0].height = 18010;
+    turns[1].docTop = 18040;
+    curScrollY = 18000;
+    pin.pinned = false;
+    pin.top = curScrollY;
+    api.captureViewportAnchor();
+
+    // Simulate task panel opening: width shrinks 760 -> 610, causing messages above t1 to grow +3200px!
+    curWidth = 610;
+    turns[0].height = 21210;
+    turns[1].docTop = 21240;
+    curScrollHeight = 29200;
+    scrollCalls.length = 0;
+    api.handleViewportResize();
+    // Must restore synchronously BEFORE any rAF runs!
+    assert.equal(scrollCalls.length, 1, `${filePath}: must synchronously scroll on width change before paint`);
+    assert.equal(curScrollY, 21200, `${filePath}: anchor turn t1 must stay at exact +28px offset (scrollY=21200)`);
+    assert.equal(turns[1].getBoundingClientRect().top, headerPx + 28);
+    assert.equal(harness.pendingWidthRestore, true, `${filePath}: pendingWidthRestore stays armed until rAF settles`);
+    // Drain rAF — no secondary jump, clears pendingWidthRestore.
+    while (rafQueue.length) rafQueue.shift()(16);
+    assert.equal(curScrollY, 21200);
+    assert.equal(harness.pendingWidthRestore, false);
+
+    // 2. Scrolled halfway through tall turn t2 (docTop=21460, height=1000, scrollY=21972 -> top=-512 -> ratio=(12 - -512)/1000 = 0.524).
+    turns[2].docTop = 21460;
+    turns[2].height = 1000;
+    curScrollY = 21972;
+    pin.top = curScrollY;
+    api.captureViewportAnchor();
+    // Width shrinks further 610 -> 500: t2 shifts down +500px and grows to 1200px tall.
+    curWidth = 500;
+    turns[2].docTop = 21960;
+    turns[2].height = 1200;
+    curScrollHeight = 29900;
+    scrollCalls.length = 0;
+    api.handleViewportResize();
+    const expectedScrollY = 21960 + 0.524 * 1200 - headerPx;
+    assert.ok(Math.abs(curScrollY - expectedScrollY) < 1,
+      `${filePath}: tall turn proportional reading ratio must be preserved (got=${curScrollY}, expected=${expectedScrollY})`);
+    while (rafQueue.length) rafQueue.shift()(32);
+
+    // 3. Coalesced rAF: follow() already owns frame before width change, and a second layout shift lands before rAF runs.
+    turns[0].height = 18010;
+    turns[1].docTop = 18040;
+    curScrollY = 18000;
+    pin.pinned = false;
+    pin.top = curScrollY;
+    api.captureViewportAnchor();
+    api.follow(); // schedules frame via follow()
+    curWidth = 640;
+    turns[0].height = 19010;
+    turns[1].docTop = 19040;
+    curScrollHeight = 27000;
+    scrollCalls.length = 0;
+    api.handleViewportResize();
+    assert.equal(curScrollY, 19000, `${filePath}: sync restore runs even when follow() owns frame`);
+    // Late font/media reflow shifts t1 another +120px before rAF executes.
+    turns[0].height = 19130;
+    turns[1].docTop = 19160;
+    curScrollHeight = 27120;
+    while (rafQueue.length) rafQueue.shift()(40);
+    assert.equal(curScrollY, 19120, `${filePath}: coalesced follow() rAF must consume pendingWidthRestore and re-anchor`);
+    assert.equal(harness.pendingWidthRestore, false);
+
+    // 4. Hidden/zero-width WebView must not clobber lastViewportWidth or scroll.
+    const savedWidth = harness.lastViewportWidth;
+    curWidth = 0;
+    scrollCalls.length = 0;
+    api.handleViewportResize();
+    assert.equal(scrollCalls.length, 0, `${filePath}: zero-width resize must be ignored`);
+    assert.equal(harness.lastViewportWidth, savedWidth, `${filePath}: zero-width resize must not clobber lastViewportWidth`);
+    curWidth = savedWidth;
+
+    // 5. Rubber-band overscroll must not overwrite a valid viewportAnchor.
+    const savedAnchor = harness.viewportAnchor;
+    curScrollY = -30;
+    api.captureViewportAnchor();
+    assert.equal(harness.viewportAnchor, savedAnchor, `${filePath}: negative overscroll must not overwrite viewportAnchor`);
+    curScrollY = 19120;
+
+    // 6. Pinned at bottom: width change synchronously snaps to new maximumScrollTop BEFORE rAF.
+    pin.pinned = true;
+    curScrollY = 29220;
+    curWidth = 760;
+    curScrollHeight = 25000;
+    scrollCalls.length = 0;
+    api.handleViewportResize();
+    assert.equal(scrollCalls.length, 1, `${filePath}: pinned bottom must snap synchronously before paint`);
+    assert.equal(curScrollY, 25000 - curHeight);
+    while (rafQueue.length) rafQueue.shift()(48);
+
+    // 7. Positive control: height-only resize (width unchanged) when unpinned must NOT hijack scrollY.
+    pin.pinned = false;
+    curScrollY = 12000;
+    curHeight = 600;
+    scrollCalls.length = 0;
+    api.handleViewportResize();
+    assert.equal(scrollCalls.length, 0, `${filePath}: height-only resize while unpinned must not force scroll`);
+    while (rafQueue.length) rafQueue.shift()(64);
+    assert.equal(scrollCalls.length, 0);
+  }
 });
 console.log(`${passed} renderer core tests passed`);

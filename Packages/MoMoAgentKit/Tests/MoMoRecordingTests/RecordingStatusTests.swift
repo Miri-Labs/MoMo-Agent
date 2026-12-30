@@ -223,23 +223,21 @@ import MoMoContracts
         #expect(cache.count == 1 && cache.boundStatus?.sampledAt == snapshot.sampledAt)
     }
 
-    @Test func lateOldLibraryStatusCannotEvictThePendingReceiverSnapshot() throws {
+    @Test func lateOldLibraryStatusCannotEvictBoundReceiverSnapshot() throws {
         var cache = ReceiverStatusCache()
         let device = UUID(), oldLibrary = UUID(), newLibrary = UUID()
         cache.bind(deviceID: device, libraryInstanceID: oldLibrary)
         let original = try phoneStatus(device: device, library: oldLibrary, revision: 1)
         try cache.receive(original)
-        let candidate = try phoneStatus(device: device, library: newLibrary, revision: 1)
-        try cache.receive(candidate)
-        cache.expectReceiver(deviceID: device, libraryInstanceID: newLibrary)
+        let rotated = try phoneStatus(device: device, library: newLibrary, revision: 1)
+        cache.bind(deviceID: device, libraryInstanceID: newLibrary)
+        try cache.receive(rotated)
         try cache.receive(phoneStatus(device: device, library: oldLibrary, revision: 2))
         for _ in 0..<10 { try cache.receive(phoneStatus(device: device, library: UUID(), revision: 1)) }
         #expect(cache.count == ReceiverStatusCache.maximumSnapshots)
-        #expect(cache.boundStatus?.sourceStoreInstanceID == oldLibrary)
-        cache.bind(deviceID: device, libraryInstanceID: newLibrary)
-        #expect(cache.boundStatus == candidate)
+        #expect(cache.boundStatus == rotated)
         try cache.receive(original)
-        #expect(cache.boundStatus == candidate)
+        #expect(cache.boundStatus == rotated)
     }
 
     private func phoneStatus(device: UUID, library: UUID, revision: Int64) throws -> StatusSnapshot {

@@ -24,6 +24,7 @@ import struct
 import time
 import uuid
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -1910,6 +1911,114 @@ class VoiceprintStore:
     # Click-to-Lock (Separating `assign` vs `enroll_voiceprint`), Reject, Global Rematch
     # ------------------------------------------------------------------
 
+    def _resolve_bind_target_profile(
+        self,
+        *,
+        profile_id: str | None,
+        target_name: str | None,
+        is_owner: bool,
+        create_if_missing: bool,
+    ) -> tuple[dict[str, Any] | None, str, bool]:
+        profile = None
+        if profile_id:
+            profile = self.get_profile(profile_id)
+            if not profile:
+                raise ValueError(f"Voice profile not found: {profile_id}")
+        elif create_if_missing or target_name:
+            lookup = target_name or ("我" if is_owner else "")
+            profile = self.find_profile_by_name(lookup, is_owner=is_owner)
+            if profile is None and create_if_missing:
+                profile = self.create_or_update_profile(name=lookup, is_owner=is_owner)
+        resolved_name = profile["name"] if profile else ("我" if is_owner else str(target_name or "").strip())
+        resolved_is_owner = profile["is_owner"] if profile else bool(is_owner)
+        if not resolved_name:
+            raise ValueError("Provide either profile_id or target_name")
+        return profile, resolved_name, resolved_is_owner
+
+    def _clear_speaker_exclusions_in_txn(self, source_id: str, resolved_name: str, bound_set: set[str]) -> None:
+        if not bound_set:
+            return
+        name_cf = resolved_name.casefold()
+        for erow in self.db.execute(
+            "SELECT id, speaker, span_ids FROM speaker_exclusions WHERE source_id=?", (source_id,),
+        ).fetchall():
+            if erow["speaker"].casefold() != name_cf:
+                continue
+            orig = json.loads(erow["span_ids"] or "[]")
+            rem = [s for s in orig if s.lower() not in bound_set]
+            if not rem:
+                self.db.execute("DELETE FROM speaker_exclusions WHERE id=?", (erow["id"],))
+            elif len(rem) < len(orig):
+                self.db.execute(
+                    "UPDATE speaker_exclusions SET span_ids=? WHERE id=?",
+                    (json.dumps(sorted(rem), separators=(",", ":")), erow["id"]),
+                )
+
+    def _enroll_diverse_cluster_embeddings_in_txn(
+        self,
+        profile_id: str,
+        clusters: list[sqlite3.Row],
+        *,
+        now: float,
+        default_source_id: str | None = None,
+        fallback_span_id: str | None = None,
+        save_preview_clip: bool = False,
+    ) -> tuple[int, list[list[float]]]:
+        """Select up to 3 diverse (cosine < 0.96) cleanest cluster embeddings, insert, and prune >24 clip-less binds."""
+        candidates: list[tuple[float, float, sqlite3.Row, list[float]]] = []
+        for row in clusters:
+            clean_sec = float(row["clean_seconds"] or 0.0)
+            if clean_sec < 1.2:
+                continue
+            if vec := unpack_embedding(row["embedding"]):
+                candidates.append((clean_sec, float(row["snr_db"] or 0.0), row, vec))
+        candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        enrolled_vecs: list[list[float]] = []
+        for clean_sec, snr_db, row, vec in candidates:
+            if len(enrolled_vecs) >= 3:
+                break
+            if any(cosine(vec, prev) >= 0.96 for prev in enrolled_vecs):
+                continue
+            src_id = default_source_id if default_source_id is not None else str(row["source_id"])
+            spans = json.loads(row["span_ids"] or "[]") if save_preview_clip else None
+            origin_span = (str(spans[0]) if spans else None) if save_preview_clip else fallback_span_id
+            sample_id = str(uuid.uuid4())
+            clip_rel = (
+                self._try_save_cluster_preview_clip(profile_id, sample_id, src_id, spans or [])
+                if (save_preview_clip and not enrolled_vecs)
+                else None
+            )
+            self.db.execute(
+                """
+                INSERT INTO voice_embeddings(
+                    id, profile_id, source_kind, source_device, embedding, dim,
+                    clean_seconds, snr_db, clip_relative_path, origin_source_id, origin_span_id, created_at
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    sample_id, profile_id, "transcript_bind", "mac", row["embedding"],
+                    EMBEDDING_DIM, clean_sec, snr_db, clip_rel, src_id, origin_span, now,
+                ),
+            )
+            enrolled_vecs.append(vec)
+        if enrolled_vecs:
+            self.db.execute(
+                """
+                DELETE FROM voice_embeddings
+                WHERE id IN (
+                    SELECT id FROM voice_embeddings
+                    WHERE profile_id = ?
+                      AND source_kind = 'transcript_bind'
+                      AND (clip_relative_path IS NULL OR clip_relative_path = '')
+                    ORDER BY created_at DESC, clean_seconds DESC
+                    LIMIT -1 OFFSET 24
+                )
+                """,
+                (profile_id,),
+            )
+            self.db.execute("UPDATE voice_profiles SET updated_at=? WHERE id=?", (now, profile_id))
+        return len(enrolled_vecs), enrolled_vecs
+
     def bind_transcript_speaker(
         self,
         *,
@@ -1932,24 +2041,9 @@ class VoiceprintStore:
           - `enroll_voiceprint=True`: also adds the cluster's cached 192-d ReDimNet2+ vector to the
             person's `voice_embeddings` and optionally triggers `<100ms` global historical rematch.
         """
-        # Resolve or create target profile if enrolling or profile_id given
-        profile = None
-        if profile_id:
-            profile = self.get_profile(profile_id)
-            if not profile:
-                raise ValueError(f"Voice profile not found: {profile_id}")
-        elif enroll_voiceprint or target_name:
-            profile = self.find_profile_by_name(target_name or ("我" if is_owner else ""), is_owner=is_owner)
-            if profile is None and enroll_voiceprint:
-                profile = self.create_or_update_profile(
-                    name=target_name or ("我" if is_owner else ""),
-                    is_owner=is_owner,
-                )
-
-        resolved_name = profile["name"] if profile else ("我" if is_owner else str(target_name or "").strip())
-        resolved_is_owner = profile["is_owner"] if profile else bool(is_owner)
-        if not resolved_name:
-            raise ValueError("Provide either profile_id or target_name")
+        profile, resolved_name, resolved_is_owner = self._resolve_bind_target_profile(
+            profile_id=profile_id, target_name=target_name, is_owner=is_owner, create_if_missing=enroll_voiceprint,
+        )
 
         # Locate matching cluster row(s)
         target_clusters = self._find_clusters_for_selection(source_id, span_ids=span_ids, cluster_key=cluster_key)
@@ -1964,32 +2058,13 @@ class VoiceprintStore:
 
         # Clear any prior negative speaker exclusions for the bound target name so re-binding works.
         if all_span_ids:
-            bound_set = {s.lower() for s in all_span_ids}
             with self.store.write():
-                for erow in self.db.execute(
-                    "SELECT id, speaker, span_ids FROM speaker_exclusions WHERE source_id=?",
-                    (source_id,),
-                ).fetchall():
-                    if erow["speaker"].casefold() != resolved_name.casefold():
-                        continue
-                    rem = [s for s in json.loads(erow["span_ids"] or "[]") if s.lower() not in bound_set]
-                    if not rem:
-                        self.db.execute("DELETE FROM speaker_exclusions WHERE id=?", (erow["id"],))
-                    elif len(rem) < len(json.loads(erow["span_ids"] or "[]")):
-                        self.db.execute(
-                            "UPDATE speaker_exclusions SET span_ids=? WHERE id=?",
-                            (json.dumps(sorted(rem), separators=(",", ":")), erow["id"]),
-                        )
+                self._clear_speaker_exclusions_in_txn(source_id, resolved_name, {s.lower() for s in all_span_ids})
 
         # Relabel source spans directly in ContextStore (authoritative on Mac)
         relabel_res = self.store._relabel_speakers(
-            source_id,
-            resolved_name,
-            is_owner=resolved_is_owner,
-            span_ids=all_span_ids or None,
-            scope=scope,
-            reason=reason,
-            enqueue_phone_sync=False,
+            source_id, resolved_name, is_owner=resolved_is_owner, span_ids=all_span_ids or None,
+            scope=scope, reason=reason, enqueue_phone_sync=False,
         )
 
         # Only lock/enroll the cluster's 192-d vector when scope == "cluster";
@@ -1997,14 +2072,10 @@ class VoiceprintStore:
         enrolled_samples = 0
         now = time.time()
         if scope == "cluster":
-            # Also include sibling clusters in the same recording sharing the same speaker label
             extra_names = {c["matched_name"] for c in target_clusters if c["matched_name"]}
             cluster_map = {c["cluster_key"]: c for c in target_clusters}
             if extra_names:
-                for sib in self.db.execute(
-                    "SELECT * FROM session_speaker_clusters WHERE source_id=?",
-                    (source_id,),
-                ).fetchall():
+                for sib in self.db.execute("SELECT * FROM session_speaker_clusters WHERE source_id=?", (source_id,)).fetchall():
                     if sib["matched_name"] in extra_names and sib["cluster_key"] not in cluster_map:
                         cluster_map[sib["cluster_key"]] = sib
             clusters_to_update = list(cluster_map.values())
@@ -2012,82 +2083,20 @@ class VoiceprintStore:
             with self.store.write():
                 for c in clusters_to_update:
                     self.db.execute(
-                        """
-                        UPDATE session_speaker_clusters
-                        SET matched_profile_id=?, matched_name=?, locked_by_user=1, updated_at=?
-                        WHERE source_id=? AND cluster_key=?
-                        """,
+                        "UPDATE session_speaker_clusters SET matched_profile_id=?, matched_name=?, locked_by_user=1, updated_at=? WHERE source_id=? AND cluster_key=?",
                         (profile["id"] if profile else None, resolved_name, now, source_id, c["cluster_key"]),
                     )
                 if enroll_voiceprint and profile:
-                    # Pick up to 3 diverse, highest-quality clusters from this bind instead of
-                    # inserting dozens of near-identical embeddings from one long recording.
-                    candidates = []
-                    for c in clusters_to_update:
-                        clean_sec = float(c["clean_seconds"] or 0.0)
-                        if clean_sec < 1.2:
-                            continue
-                        vec = unpack_embedding(c["embedding"])
-                        if vec:
-                            candidates.append((clean_sec, float(c["snr_db"] or 0.0), c, vec))
-                    candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
-                    enrolled_vecs: list[list[float]] = []
-                    for clean_sec, snr_db, c, vec in candidates:
-                        if enrolled_samples >= 3:
-                            break
-                        if any(cosine(vec, prev) >= 0.96 for prev in enrolled_vecs):
-                            continue
-                        sid = str(uuid.uuid4())
-                        self.db.execute(
-                            """
-                            INSERT INTO voice_embeddings(
-                                id, profile_id, source_kind, source_device, embedding, dim,
-                                clean_seconds, snr_db, origin_source_id, origin_span_id, created_at
-                            ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
-                            """,
-                            (
-                                sid,
-                                profile["id"],
-                                "transcript_bind",
-                                "mac",
-                                c["embedding"],
-                                EMBEDDING_DIM,
-                                clean_sec,
-                                snr_db,
-                                source_id,
-                                (all_span_ids[0] if all_span_ids else None),
-                                now,
-                            ),
-                        )
-                        enrolled_vecs.append(vec)
-                        enrolled_samples += 1
-                    # Keep clip-less auto-bind embeddings bounded (top 24 newest/cleanest) so
-                    # subcenter clustering and profile payloads stay fast over months of use.
-                    if enrolled_samples > 0:
-                        self.db.execute(
-                            """
-                            DELETE FROM voice_embeddings
-                            WHERE id IN (
-                                SELECT id FROM voice_embeddings
-                                WHERE profile_id = ?
-                                  AND source_kind = 'transcript_bind'
-                                  AND (clip_relative_path IS NULL OR clip_relative_path = '')
-                                ORDER BY created_at DESC, clean_seconds DESC
-                                LIMIT -1 OFFSET 24
-                            )
-                            """,
-                            (profile["id"],),
-                        )
-                if enrolled_samples > 0 and profile:
-                    self.db.execute("UPDATE voice_profiles SET updated_at=? WHERE id=?", (now, profile["id"]))
+                    enrolled_samples, _ = self._enroll_diverse_cluster_embeddings_in_txn(
+                        profile["id"], clusters_to_update, now=now, default_source_id=source_id,
+                        fallback_span_id=(all_span_ids[0] if all_span_ids else None), save_preview_clip=False,
+                    )
                 self.store.advance()
 
         self.store.refresh_mac_source_speakers([source_id])
 
-        rematch_summary = None
         should_rematch = bool(enroll_voiceprint and rematch_history and enrolled_samples > 0)
-        if should_rematch and not async_rematch:
-            rematch_summary = self.rematch_history(profile_ids=[profile["id"]] if profile else None)
+        rematch_summary = self.rematch_history(profile_ids=[profile["id"]] if profile else None) if (should_rematch and not async_rematch) else None
 
         return {
             "success": True,
@@ -2887,7 +2896,9 @@ class VoiceprintStore:
             allowed_pids=allowed_pids,
         )
 
-        # Short critical section: commit Pass 1 + Pass 2 with shared live TOCTOU & cannot-link guards.
+        # Short per-recording critical sections: commit Pass 1 + Pass 2 one source_id at a time
+        # with shared live TOCTOU & cannot-link guards so large sweeps never starve concurrent
+        # live transcription or summary writes.
         updated_clusters = 0
         updated_spans = 0
         pooled_rescued_clusters = 0
@@ -2895,59 +2906,76 @@ class VoiceprintStore:
         now = time.time()
 
         if pass1_updates or rescue_plans:
-            with self.store.write():
-                live_claimed_by_source: dict[str, dict[tuple[str, str], dict[str, set[str]]]] = {}
-                live_cluster_state: dict[str, dict[str, tuple[str | None, int]]] = {}
-                live_rejected_by_source: dict[str, set[tuple[str, str]]] = {}
+            pass1_by_source: dict[str, list[tuple[sqlite3.Row, dict[str, Any]]]] = {}
+            for item in pass1_updates:
+                pass1_by_source.setdefault(str(item[0]["source_id"]), []).append(item)
+            rescues_by_source: dict[str, list[TrackRescuePlan]] = {}
+            for plan in rescue_plans:
+                rescues_by_source.setdefault(str(plan.source_id), []).append(plan)
+            ordered_sources = sorted(set(pass1_by_source) | set(rescues_by_source))
 
-                for row, res in pass1_updates:
-                    src_id = str(row["source_id"])
-                    ck = str(row["cluster_key"])
-                    pid = str(res["profile_id"])
-                    wh = (str(row["window_id"] or ""), _cluster_half_key(row["raw_speaker_tag"]))
-                    self._load_live_source_state_in_txn(
-                        src_id, live_claimed_by_source, live_cluster_state, live_rejected_by_source
-                    )
-                    if (pid, ck) in live_rejected_by_source[src_id]:
-                        continue
-                    owners = live_claimed_by_source[src_id].setdefault(wh, {})
-                    if any(other_ck != ck for other_ck in owners.get(pid, ())):
-                        continue
-                    c_cnt, s_cnt = self._apply_cluster_profile_match_in_txn(
-                        source_id=src_id,
-                        cluster_key=ck,
-                        profile_id=pid,
-                        score=float(res["score"]),
-                        margin=float(res["margin"]),
-                        span_ids=json.loads(row["span_ids"] or "[]"),
-                        override_reason=f"Voiceprint rematch ({res['score']:.2f})",
-                        now=now,
-                        require_unmatched=False,
-                    )
-                    if c_cnt > 0:
-                        prev_state = live_cluster_state[src_id].get(ck)
-                        prev_pid = prev_state[0] if prev_state else None
-                        if prev_pid and prev_pid != pid and prev_pid in owners:
-                            owners[prev_pid].discard(ck)
-                            if not owners[prev_pid]:
-                                del owners[prev_pid]
-                        owners.setdefault(pid, set()).add(ck)
-                        live_cluster_state[src_id][ck] = (pid, 0)
-                        updated_clusters += c_cnt
-                        updated_spans += s_cnt
-                        touched_sources.add(src_id)
+            in_outer_txn = self.db.in_transaction
+            for src_id in ordered_sources:
+                src_pass1 = pass1_by_source.get(src_id, [])
+                src_rescues = rescues_by_source.get(src_id, [])
+                src_updated = 0
+                with (nullcontext() if in_outer_txn else self.store.write()):
+                    live_claimed_by_source: dict[str, dict[tuple[str, str], dict[str, set[str]]]] = {}
+                    live_cluster_state: dict[str, dict[str, tuple[str | None, int]]] = {}
+                    live_rejected_by_source: dict[str, set[tuple[str, str]]] = {}
 
-                p_clusters, p_spans, p_sources = self.apply_track_rescues_in_txn(
-                    rescue_plans,
-                    now=now,
-                )
-                pooled_rescued_clusters = p_clusters
-                updated_clusters += p_clusters
-                updated_spans += p_spans
-                touched_sources.update(p_sources)
+                    for row, res in src_pass1:
+                        ck = str(row["cluster_key"])
+                        pid = str(res["profile_id"])
+                        wh = (str(row["window_id"] or ""), _cluster_half_key(row["raw_speaker_tag"]))
+                        self._load_live_source_state_in_txn(
+                            src_id, live_claimed_by_source, live_cluster_state, live_rejected_by_source
+                        )
+                        if (pid, ck) in live_rejected_by_source[src_id]:
+                            continue
+                        owners = live_claimed_by_source[src_id].setdefault(wh, {})
+                        if any(other_ck != ck for other_ck in owners.get(pid, ())):
+                            continue
+                        c_cnt, s_cnt = self._apply_cluster_profile_match_in_txn(
+                            source_id=src_id,
+                            cluster_key=ck,
+                            profile_id=pid,
+                            score=float(res["score"]),
+                            margin=float(res["margin"]),
+                            span_ids=json.loads(row["span_ids"] or "[]"),
+                            override_reason=f"Voiceprint rematch ({res['score']:.2f})",
+                            now=now,
+                            require_unmatched=False,
+                        )
+                        if c_cnt > 0:
+                            prev_state = live_cluster_state[src_id].get(ck)
+                            prev_pid = prev_state[0] if prev_state else None
+                            if prev_pid and prev_pid != pid and prev_pid in owners:
+                                owners[prev_pid].discard(ck)
+                                if not owners[prev_pid]:
+                                    del owners[prev_pid]
+                            owners.setdefault(pid, set()).add(ck)
+                            live_cluster_state[src_id][ck] = (pid, 0)
+                            src_updated += c_cnt
+                            updated_clusters += c_cnt
+                            updated_spans += s_cnt
+                            touched_sources.add(src_id)
 
-                if updated_clusters > 0:
-                    self.store.advance()
+                    if src_rescues:
+                        p_clusters, p_spans, p_sources = self.apply_track_rescues_in_txn(
+                            src_rescues,
+                            now=now,
+                        )
+                        pooled_rescued_clusters += p_clusters
+                        src_updated += p_clusters
+                        updated_clusters += p_clusters
+                        updated_spans += p_spans
+                        touched_sources.update(p_sources)
+
+                    if src_updated > 0 and not in_outer_txn:
+                        self.store.advance()
+            if in_outer_txn and updated_clusters > 0:
+                self.store.advance()
 
         if touched_sources:
             self.store.refresh_mac_source_speakers(touched_sources)
@@ -3369,21 +3397,10 @@ class VoiceprintStore:
         if not isinstance(clusters, list) or not clusters:
             raise ValueError("clusters must be a non-empty list")
 
-        profile = None
-        if profile_id:
-            profile = self.get_profile(profile_id)
-            if not profile:
-                raise ValueError(f"Voice profile not found: {profile_id}")
-        elif enroll_voiceprint or target_name or is_owner:
-            lookup_name = target_name or ("我" if is_owner else "")
-            profile = self.find_profile_by_name(lookup_name, is_owner=is_owner)
-            if profile is None:
-                profile = self.create_or_update_profile(name=lookup_name, is_owner=is_owner)
-
-        resolved_name = profile["name"] if profile else ("我" if is_owner else str(target_name or "").strip())
-        resolved_is_owner = profile["is_owner"] if profile else bool(is_owner)
-        if not resolved_name:
-            raise ValueError("Provide either profile_id or target_name")
+        profile, resolved_name, resolved_is_owner = self._resolve_bind_target_profile(
+            profile_id=profile_id, target_name=target_name, is_owner=is_owner,
+            create_if_missing=bool(enroll_voiceprint or target_name or is_owner),
+        )
 
         # Load matching cluster rows across all referenced recordings.
         selected_rows: list[sqlite3.Row] = []
@@ -3391,15 +3408,12 @@ class VoiceprintStore:
         for ref in clusters:
             if not isinstance(ref, dict):
                 continue
-            sid = str(ref.get("source_id") or "").strip()
-            ck = str(ref.get("cluster_key") or "").strip()
+            sid, ck = str(ref.get("source_id") or "").strip(), str(ref.get("cluster_key") or "").strip()
             if not sid or not ck or (sid, ck) in seen_keys:
                 continue
-            row = self.db.execute(
-                "SELECT * FROM session_speaker_clusters WHERE source_id=? AND cluster_key=?",
-                (sid, ck),
-            ).fetchone()
-            if row:
+            if row := self.db.execute(
+                "SELECT * FROM session_speaker_clusters WHERE source_id=? AND cluster_key=?", (sid, ck),
+            ).fetchone():
                 seen_keys.add((sid, ck))
                 selected_rows.append(row)
 
@@ -3407,8 +3421,7 @@ class VoiceprintStore:
             raise ValueError("No matching speaker clusters found for this guest")
 
         touched_sources: set[str] = set()
-        updated_spans = 0
-        enrolled_samples = 0
+        updated_spans = enrolled_samples = 0
         claimed_vecs: list[list[float]] = []
         now = time.time()
 
@@ -3422,8 +3435,7 @@ class VoiceprintStore:
                     names_by_source.setdefault(str(row["source_id"]), set()).add(nm)
             for sid, names in names_by_source.items():
                 for sib in self.db.execute(
-                    "SELECT * FROM session_speaker_clusters WHERE source_id=? AND matched_profile_id IS NULL",
-                    (sid,),
+                    "SELECT * FROM session_speaker_clusters WHERE source_id=? AND matched_profile_id IS NULL", (sid,),
                 ).fetchall():
                     key = (sid, str(sib["cluster_key"]))
                     if key not in seen_keys and str(sib["matched_name"] or "").strip() in names:
@@ -3435,21 +3447,7 @@ class VoiceprintStore:
                 touched_sources.add(src_id)
                 span_ids = [str(s).lower() for s in json.loads(row["span_ids"] or "[]") if str(s).strip()]
                 if span_ids:
-                    bound_set = set(span_ids)
-                    for erow in self.db.execute(
-                        "SELECT id, speaker, span_ids FROM speaker_exclusions WHERE source_id=?",
-                        (src_id,),
-                    ).fetchall():
-                        if erow["speaker"].casefold() != resolved_name.casefold():
-                            continue
-                        rem = [s for s in json.loads(erow["span_ids"] or "[]") if s.lower() not in bound_set]
-                        if not rem:
-                            self.db.execute("DELETE FROM speaker_exclusions WHERE id=?", (erow["id"],))
-                        elif len(rem) < len(json.loads(erow["span_ids"] or "[]")):
-                            self.db.execute(
-                                "UPDATE speaker_exclusions SET span_ids=? WHERE id=?",
-                                (json.dumps(sorted(rem), separators=(",", ":")), erow["id"]),
-                            )
+                    self._clear_speaker_exclusions_in_txn(src_id, resolved_name, set(span_ids))
                     for spid in span_ids:
                         updated_spans += self.db.execute(
                             """
@@ -3462,86 +3460,20 @@ class VoiceprintStore:
                             (src_id, spid, resolved_name, int(bool(resolved_is_owner)), reason, now),
                         ).rowcount
                 self.db.execute(
-                    """
-                    UPDATE session_speaker_clusters
-                    SET matched_profile_id=?, matched_name=?, locked_by_user=1, updated_at=?
-                    WHERE source_id=? AND cluster_key=?
-                    """,
+                    "UPDATE session_speaker_clusters SET matched_profile_id=?, matched_name=?, locked_by_user=1, updated_at=? WHERE source_id=? AND cluster_key=?",
                     (profile["id"] if profile else None, resolved_name, now, src_id, row["cluster_key"]),
                 )
 
             if enroll_voiceprint and profile:
-                emb_candidates: list[tuple[float, float, sqlite3.Row, list[float]]] = []
-                for row in expanded_rows:
-                    clean_sec = float(row["clean_seconds"] or 0.0)
-                    if clean_sec < 1.2:
-                        continue
-                    vec = unpack_embedding(row["embedding"])
-                    if vec:
-                        emb_candidates.append((clean_sec, float(row["snr_db"] or 0.0), row, vec))
-                emb_candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
-                for clean_sec, snr_db, row, vec in emb_candidates:
-                    if enrolled_samples >= 3:
-                        break
-                    if any(cosine(vec, prev) >= 0.96 for prev in claimed_vecs):
-                        continue
-                    spans = json.loads(row["span_ids"] or "[]")
-                    sample_id = str(uuid.uuid4())
-                    clip_rel = (
-                        self._try_save_cluster_preview_clip(profile["id"], sample_id, str(row["source_id"]), spans)
-                        if enrolled_samples == 0
-                        else None
-                    )
-                    self.db.execute(
-                        """
-                        INSERT INTO voice_embeddings(
-                            id, profile_id, source_kind, source_device, embedding, dim,
-                            clean_seconds, snr_db, clip_relative_path, origin_source_id, origin_span_id, created_at
-                        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
-                        """,
-                        (
-                            sample_id,
-                            profile["id"],
-                            "transcript_bind",
-                            "mac",
-                            row["embedding"],
-                            EMBEDDING_DIM,
-                            clean_sec,
-                            snr_db,
-                            clip_rel,
-                            str(row["source_id"]),
-                            (str(spans[0]) if spans else None),
-                            now,
-                        ),
-                    )
-                    claimed_vecs.append(vec)
-                    enrolled_samples += 1
-
-                if enrolled_samples > 0:
-                    self.db.execute(
-                        """
-                        DELETE FROM voice_embeddings
-                        WHERE id IN (
-                            SELECT id FROM voice_embeddings
-                            WHERE profile_id = ?
-                              AND source_kind = 'transcript_bind'
-                              AND (clip_relative_path IS NULL OR clip_relative_path = '')
-                            ORDER BY created_at DESC, clean_seconds DESC
-                            LIMIT -1 OFFSET 24
-                        )
-                        """,
-                        (profile["id"],),
-                    )
-                    self.db.execute("UPDATE voice_profiles SET updated_at=? WHERE id=?", (now, profile["id"]))
+                enrolled_samples, claimed_vecs = self._enroll_diverse_cluster_embeddings_in_txn(
+                    profile["id"], expanded_rows, now=now, save_preview_clip=True,
+                )
 
             # Remove matching guest dismissals if the user explicitly claimed this voice later.
-            if claimed_vecs:
-                centroid = _weighted_unit_mean(claimed_vecs)
-                if centroid is not None:
-                    for drow in self.db.execute("SELECT id, embedding FROM voice_guest_dismissals").fetchall():
-                        dv = unpack_embedding(drow["embedding"])
-                        if dv is not None and cosine(centroid, dv) >= GUEST_DISMISS_THRESHOLD:
-                            self.db.execute("DELETE FROM voice_guest_dismissals WHERE id=?", (drow["id"],))
+            if claimed_vecs and (centroid := _weighted_unit_mean(claimed_vecs)) is not None:
+                for drow in self.db.execute("SELECT id, embedding FROM voice_guest_dismissals").fetchall():
+                    if (dv := unpack_embedding(drow["embedding"])) is not None and cosine(centroid, dv) >= GUEST_DISMISS_THRESHOLD:
+                        self.db.execute("DELETE FROM voice_guest_dismissals WHERE id=?", (drow["id"],))
             self.store.advance()
 
         if touched_sources:
@@ -3549,10 +3481,8 @@ class VoiceprintStore:
         if profile and not resolved_is_owner:
             self._try_link_profile_memory_file(resolved_name)
 
-        rematch_summary = None
         should_rematch = bool(enroll_voiceprint and rematch_history and enrolled_samples > 0)
-        if should_rematch and not async_rematch:
-            rematch_summary = self.rematch_history(profile_ids=[profile["id"]] if profile else None)
+        rematch_summary = self.rematch_history(profile_ids=[profile["id"]] if profile else None) if (should_rematch and not async_rematch) else None
 
         return {
             "success": True,

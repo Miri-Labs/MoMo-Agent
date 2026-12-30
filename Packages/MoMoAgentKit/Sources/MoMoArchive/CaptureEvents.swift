@@ -76,16 +76,26 @@ extension ArchiveStore {
         }
     }
 
-    func validateCaptureEvents(for manifest: ChunkManifest) throws {
-        try validateCaptureIdentity(sessionID: manifest.sessionID, epochID: manifest.epochID, sourceDeviceID: manifest.sourceDeviceID)
+    func validateCaptureEvents(for manifest: ChunkManifest, adoptRestoredSession: Bool = true) throws {
+        try validateCaptureIdentity(
+            sessionID: manifest.sessionID,
+            epochID: manifest.epochID,
+            sourceDeviceID: manifest.sourceDeviceID,
+            adoptRestoredSession: adoptRestoredSession
+        )
         if let closure = try database.rows("SELECT end_frame FROM epoch_closures WHERE epoch_id=?", [.text(manifest.epochID.uuidString)]).first {
             guard manifest.frames.end <= (try closure.requireInt(0)) else { throw ArchiveError.conflictingEpoch(manifest.epochID) }
         }
     }
 
-    private func validateCaptureIdentity(sessionID: UUID, epochID: UUID, sourceDeviceID: UUID) throws {
-        if let session = try database.rows("SELECT source_device FROM sessions WHERE id=?", [.text(sessionID.uuidString)]).first {
-            guard session.string(0) == sourceDeviceID.uuidString else { throw ArchiveError.conflictingEpoch(epochID) }
+    private func validateCaptureIdentity(
+        sessionID: UUID,
+        epochID: UUID,
+        sourceDeviceID: UUID,
+        adoptRestoredSession: Bool = true
+    ) throws {
+        if try validateSessionOwnership(sessionID: sessionID, sourceDeviceID: sourceDeviceID, adoptIfUnbound: adoptRestoredSession) == .mismatch {
+            throw ArchiveError.conflictingEpoch(epochID)
         }
         if let epoch = try database.rows("SELECT session_id FROM epochs WHERE id=?", [.text(epochID.uuidString)]).first {
             guard epoch.string(0) == sessionID.uuidString else { throw ArchiveError.conflictingEpoch(epochID) }

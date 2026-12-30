@@ -95,6 +95,15 @@ targets:
           NSExceptionDomains:
             "100.64.0.0/10":
               NSExceptionAllowsInsecureHTTPLoads: true
+        UTExportedTypeDeclarations:
+          - UTTypeIdentifier: com.momoagent.migration-backup
+            UTTypeDescription: MoMo Agent Migration Archive
+            UTTypeConformsTo:
+              - public.tar-archive
+              - public.data
+            UTTypeTagSpecification:
+              public.filename-extension:
+                - momobackup
     dependencies:
       - framework: Vendor/TailscaleKit/Build/TailscaleKit.xcframework
         embed: true

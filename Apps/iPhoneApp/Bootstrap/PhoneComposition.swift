@@ -131,12 +131,14 @@ enum PhoneComposition {
                 statusReplyProvider: { [weak localSync, weak receiver] _ in
                     let grant = PhoneConnectivityTask.beginSync()
                     defer { grant.finish() }
-                    Task { @MainActor in
+                    let sourceDeviceID: UUID? = await MainActor.run {
                         receiver?.holdBackgroundSyncWindow(seconds: 15)
+                        return receiver?.selectedWatchSourceDeviceID
                     }
                     let endpoint = await localSync?.awaitCurrentEndpoint()
                     return try await archive.phoneStatus(
                         sourceBuild: phoneBuild,
+                        sourceDeviceID: sourceDeviceID,
                         localSync: endpoint,
                         refreshObservation: true)
                 },
@@ -145,7 +147,8 @@ enum PhoneComposition {
                     defer { grant.finish() }
                     return await receiver?.inlineControlReply(for: message)
                 },
-                controlScopeID: archive.libraryInstanceID
+                controlScopeID: archive.libraryInstanceID,
+                receiverIdentity: identity
             )
             receiver.attach(live)
             transport = live

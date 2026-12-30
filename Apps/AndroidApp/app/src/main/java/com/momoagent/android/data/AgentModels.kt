@@ -633,6 +633,7 @@ data class ContextWindow(
     val id: String,
     @SerialName("source_id") val sourceID: String = "",
     @SerialName("source_revision") val sourceRevision: String = "",
+    @SerialName("first_span_id") val firstSpanID: String? = null,
     @SerialName("recorded_at") val recordedAt: Double? = null,
     @SerialName("end_at") val endAt: Double? = null,
     @SerialName("natural_day") val naturalDay: String? = null,
@@ -1210,6 +1211,9 @@ data class SummaryCreateRequest(
     val revision: String,
     val text: String,
     @SerialName("user_requested") val userRequested: Boolean = true,
+    @SerialName("session_id") val sessionID: String? = null,
+    @SerialName("first_span_id") val firstSpanID: String? = null,
+    @SerialName("window_end_at") val windowEndAt: Double? = null,
 )
 
 @Serializable
@@ -1266,6 +1270,11 @@ data class SummaryLookupRequest(
 data class CompletedRecordingSummary(
     val id: String = "",
     val text: String = "",
+    val finished: Double? = null,
+    @SerialName("session_id") val sessionID: String? = null,
+    @SerialName("first_span_id") val firstSpanID: String? = null,
+    @SerialName("window_id") val windowID: String? = null,
+    @SerialName("window_end_at") val windowEndAt: Double? = null,
 )
 
 // ── Voiceprints & Speaker Attribution ────────────────────────────────────────

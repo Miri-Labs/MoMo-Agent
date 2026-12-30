@@ -20,49 +20,21 @@ public final class InterestReadingStore {
     public private(set) var isRefreshing = false
     public private(set) var hasLoaded = false
     public private(set) var error: String?
-    /// Number of local Today mutations (todos + reading feedback) queued for sync to Mac.
     public private(set) var pendingMutationCount = 0
-    /// True when todo edits are cached offline / waiting for Mac reconnection (avoids flicker on normal online taps).
     public private(set) var hasDeferredTodoSync = false
 
     private struct PendingTodoMutation: Codable, Equatable, Sendable {
-        var day: String
-        let todoId: String
-        var confirm: Bool
-        var delegate: Bool
-        var renew: Bool
-        var completed: Bool?
-        var dismiss: Bool
-        var sequence: UInt64
-
-        init(
-            day: String,
-            todoId: String,
-            confirm: Bool,
-            delegate: Bool,
-            renew: Bool = false,
-            completed: Bool?,
-            dismiss: Bool,
-            sequence: UInt64
-        ) {
-            self.day = day
-            self.todoId = todoId
-            self.confirm = confirm
-            self.delegate = delegate
-            self.renew = renew
-            self.completed = completed
-            self.dismiss = dismiss
-            self.sequence = sequence
+        var day: String; let todoId: String
+        var confirm, delegate, renew: Bool; var completed: Bool?; var dismiss: Bool; var sequence: UInt64
+        init(day: String, todoId: String, confirm: Bool = false, delegate: Bool = false, renew: Bool = false,
+             completed: Bool? = nil, dismiss: Bool = false, sequence: UInt64 = 0) {
+            self.day = day; self.todoId = todoId; self.confirm = confirm; self.delegate = delegate
+            self.renew = renew; self.completed = completed; self.dismiss = dismiss; self.sequence = sequence
         }
-
-        private enum CodingKeys: String, CodingKey {
-            case day, todoId, confirm, delegate, renew, completed, dismiss, sequence
-        }
-
+        private enum CodingKeys: String, CodingKey { case day, todoId, confirm, delegate, renew, completed, dismiss, sequence }
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
-            day = try c.decode(String.self, forKey: .day)
-            todoId = try c.decode(String.self, forKey: .todoId)
+            day = try c.decode(String.self, forKey: .day); todoId = try c.decode(String.self, forKey: .todoId)
             confirm = try c.decodeIfPresent(Bool.self, forKey: .confirm) ?? false
             delegate = try c.decodeIfPresent(Bool.self, forKey: .delegate) ?? false
             renew = try c.decodeIfPresent(Bool.self, forKey: .renew) ?? false
@@ -73,60 +45,31 @@ public final class InterestReadingStore {
     }
 
     private struct PendingReadingFeedback: Codable, Equatable, Sendable {
-        let day: String
-        let itemId: String
-        let title: String
-        let url: String
-        let topicSlug: String
-        var opened: Bool
-        var dismissed: Bool
-        var sequence: UInt64
+        let day, itemId, title, url, topicSlug: String
+        var opened, dismissed: Bool, sequence: UInt64
     }
-
     private struct PendingMutationsEnvelope: Codable, Sendable {
-        var version: Int = 1
-        var nextSequence: UInt64 = 1
-        var todos: [PendingTodoMutation] = []
-        var reading: [PendingReadingFeedback] = []
+        var version = 1, nextSequence: UInt64 = 1, todos: [PendingTodoMutation] = [], reading: [PendingReadingFeedback] = []
     }
-
     private struct PersistedTodayCache: Codable, Sendable {
-        var version: Int = 1
-        var latestDay: String = ""
-        var editionSummaries: [TodayEditionSummary] = []
-        var editions: [TodayEdition] = []
+        var version = 1, latestDay = "", editionSummaries: [TodayEditionSummary] = [], editions: [TodayEdition] = []
     }
 
-    /// Per-day observable slot so updating an adjacent prefetched day only invalidates that day's page,
-    /// never the active Today page while the user is scrolling vertically.
-    @MainActor @Observable
-    fileprivate final class EditionSlot {
+    @MainActor @Observable fileprivate final class EditionSlot {
         var edition: TodayEdition?
         init(_ edition: TodayEdition? = nil) { self.edition = edition }
     }
-
-    /// Per-image observable slot so downloading/classifying a cover image (especially for a prefetched
-    /// neighbor day) never invalidates unrelated cards or the active Today reading section.
-    @MainActor @Observable
-    fileprivate final class CoverImageSlot {
+    @MainActor @Observable fileprivate final class CoverImageSlot {
         var url: URL?
         init(_ url: URL? = nil) { self.url = url }
     }
-
-    /// Serializes Apple Vision OCR classification on a low-priority background executor so multiple
-    /// arriving cover images never contend with scrolling or GPU/ANE display compositing.
     private actor VisionTitleCardClassifier {
         static let shared = VisionTitleCardClassifier()
-
-        func classify(at fileURL: URL) -> Bool {
-            InterestReadingStore.loadOrClassifyTitleCard(at: fileURL)
-        }
+        func classify(at fileURL: URL) -> Bool { InterestReadingStore.loadOrClassifyTitleCard(at: fileURL) }
     }
 
-    /// Non-Observable backing dictionary paired with per-day `EditionSlot`s for fine-grained observation.
     @ObservationIgnored private var editionCache: [String: TodayEdition] = [:]
     @ObservationIgnored private var editionSlots: [String: EditionSlot] = [:]
-    /// Non-Observable raw disk URL & Vision verdict maps paired with per-filename `CoverImageSlot`s.
     @ObservationIgnored private var localImageURLs: [String: URL] = [:]
     @ObservationIgnored private var visionTitleCardFlags: [String: Bool] = [:]
     @ObservationIgnored private var coverSlots: [String: CoverImageSlot] = [:]
@@ -166,11 +109,7 @@ public final class InterestReadingStore {
     @ObservationIgnored internal var imageRetryDelay: Duration = .milliseconds(1500)
 
     private static let isoDayFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.calendar = Calendar(identifier: .gregorian)
-        f.locale = Locale(identifier: "en_US_POSIX")
-        f.dateFormat = "yyyy-MM-dd"
-        return f
+        let f = DateFormatter(); f.calendar = Calendar(identifier: .gregorian); f.locale = Locale(identifier: "en_US_POSIX"); f.dateFormat = "yyyy-MM-dd"; return f
     }()
 
     public var isConfigured: Bool { client != nil }
@@ -184,375 +123,211 @@ public final class InterestReadingStore {
     public var agingBacklogTodos: [TodayTodoItem] { todos.filter(\.isAgingBacklog) }
     public var suggestedTodos: [TodayTodoItem] { todos.filter(\.isSuggested) }
     public var confirmedTodos: [TodayTodoItem] { todos.filter { !$0.isSuggested } }
-    public var lastUpdatedAt: Date? {
-        if let ts = currentEdition?.updatedAt ?? currentEdition?.briefingGeneratedAt, ts > 0 {
-            return Date(timeIntervalSince1970: ts)
-        }
-        return nil
-    }
+    public var lastUpdatedAt: Date? { (currentEdition?.updatedAt ?? currentEdition?.briefingGeneratedAt).flatMap { $0 > 0 ? Date(timeIntervalSince1970: $0) : nil } }
     public var day: String { selectedDay.isEmpty ? feed.day : selectedDay }
-    public var latestDay: String {
-        if let latest = availableDays.first, !latest.isEmpty {
-            return latest
-        }
-        if let currentDay = currentEdition?.day, !currentDay.isEmpty {
-            return currentDay
-        }
-        return feed.day
-    }
-
-    /// Always returns the latest (today's) todos even when the Today magazine is viewing an older day.
+    public var latestDay: String { availableDays.first(where: { !$0.isEmpty }) ?? (currentEdition?.day.isEmpty == false ? currentEdition!.day : feed.day) }
     public var todayTodos: [TodayTodoItem] {
-        if isViewingLatestDay {
-            return todos
-        }
-        if let latest = availableDays.first, !latest.isEmpty,
-           let cached = cachedEdition(for: latest) {
-            return cached.todos
-        }
-        return todos
+        if isViewingLatestDay { return todos }
+        return availableDays.first(where: { !$0.isEmpty }).flatMap { cachedEdition(for: $0)?.todos } ?? todos
     }
+    public var isViewingLatestDay: Bool { availableDays.first(where: { !$0.isEmpty }).map { selectedDay.isEmpty || selectedDay == $0 } ?? true }
+    public var canStepOlder: Bool { currentDayIndex.map { $0 + 1 < availableDays.count } ?? false }
+    public var canStepNewer: Bool { currentDayIndex.map { $0 > 0 } ?? false }
+    private var currentDayIndex: Int? { (selectedDay.isEmpty ? availableDays.first : selectedDay).flatMap { availableDays.firstIndex(of: $0) } }
 
-    public func cachedEdition(for day: String) -> TodayEdition? {
-        guard !day.isEmpty else { return currentEdition }
-        return editionSlot(for: day).edition
-    }
+    public init(directory: URL) { self.baseDirectory = directory }
+
+    public func cachedEdition(for day: String) -> TodayEdition? { day.isEmpty ? currentEdition : editionSlot(for: day).edition }
 
     private func editionSlot(for day: String) -> EditionSlot {
-        if let existing = editionSlots[day] {
-            return existing
-        }
-        let created = EditionSlot(editionCache[day])
-        editionSlots[day] = created
-        return created
+        if let existing = editionSlots[day] { return existing }
+        let created = EditionSlot(editionCache[day]); editionSlots[day] = created; return created
     }
 
     private func setCachedEdition(_ edition: TodayEdition, for day: String) {
         guard !day.isEmpty else { return }
         editionCache[day] = edition
         let slot = editionSlot(for: day)
-        if slot.edition != edition {
-            slot.edition = edition
-        }
+        if slot.edition != edition { slot.edition = edition }
     }
 
     private func coverSlot(for filename: String) -> CoverImageSlot {
-        if let existing = coverSlots[filename] {
-            return existing
-        }
-        let initial: URL? = (visionTitleCardFlags[filename] == true) ? nil : localImageURLs[filename]
-        let created = CoverImageSlot(initial)
-        coverSlots[filename] = created
-        return created
+        if let existing = coverSlots[filename] { return existing }
+        let created = CoverImageSlot((visionTitleCardFlags[filename] == true) ? nil : localImageURLs[filename])
+        coverSlots[filename] = created; return created
     }
 
     private func publishCoverImageState(filename: String, fileURL: URL, isTitleCard: Bool) {
-        localImageURLs[filename] = fileURL
-        visionTitleCardFlags[filename] = isTitleCard
+        localImageURLs[filename] = fileURL; visionTitleCardFlags[filename] = isTitleCard
         let resolved: URL? = isTitleCard ? nil : fileURL
-        if let existing = coverSlots[filename] {
-            if existing.url != resolved {
-                existing.url = resolved
-            }
-        } else if let resolved {
-            coverSlots[filename] = CoverImageSlot(resolved)
-        }
-    }
-    public var isViewingLatestDay: Bool {
-        guard let latest = availableDays.first, !latest.isEmpty else { return true }
-        return selectedDay.isEmpty || selectedDay == latest
-    }
-    public var canStepOlder: Bool {
-        guard let idx = currentDayIndex else { return false }
-        return idx + 1 < availableDays.count
-    }
-    public var canStepNewer: Bool {
-        guard let idx = currentDayIndex else { return false }
-        return idx > 0
-    }
-    private var currentDayIndex: Int? {
-        let active = selectedDay.isEmpty ? availableDays.first : selectedDay
-        guard let active else { return nil }
-        return availableDays.firstIndex(of: active)
+        if let existing = coverSlots[filename] { if existing.url != resolved { existing.url = resolved } }
+        else if let resolved { coverSlots[filename] = CoverImageSlot(resolved) }
     }
 
-    public init(directory: URL) {
-        self.baseDirectory = directory
+    private func cancelTransientTasks(includePersist: Bool = false) {
+        revision += 1
+        refreshTask?.cancel(); refreshTask = nil
+        isRefreshing = false; isTodosGenerating = false; isLoadingEdition = false; isRegeneratingBriefing = false
+        pollTask?.cancel(); pollTask = nil; flushTask?.cancel(); flushTask = nil
+        retryFlushTask?.cancel(); retryFlushTask = nil; flushRetryAttempt = 0
+        for task in inFlightDayTasks.values { task.cancel() }; inFlightDayTasks.removeAll()
+        deferredPrefetchTask?.cancel(); deferredPrefetchTask = nil
+        summariesFallbackTask?.cancel(); summariesFallbackTask = nil
+        inFlightImages.removeAll(); setVerticalScrolling(false)
+        if includePersist { persistTask?.cancel(); persistTask = nil }
     }
 
     public func configure(client: AgentClient, scope: String) {
         self.client = client
-        revision += 1
-        refreshTask?.cancel(); refreshTask = nil
-        isRefreshing = false
-        isTodosGenerating = false
-        isLoadingEdition = false
-        isRegeneratingBriefing = false
-        pollTask?.cancel(); pollTask = nil
-        flushTask?.cancel(); flushTask = nil
-        retryFlushTask?.cancel(); retryFlushTask = nil
-        flushRetryAttempt = 0
-        for task in inFlightDayTasks.values { task.cancel() }
-        inFlightDayTasks.removeAll()
-        deferredPrefetchTask?.cancel(); deferredPrefetchTask = nil
-        summariesFallbackTask?.cancel(); summariesFallbackTask = nil
-        inFlightImages.removeAll()
-        setVerticalScrolling(false)
+        cancelTransientTasks()
         if self.scope == scope {
-            if hasPendingMutations {
-                scheduleFlush()
-            }
+            if hasPendingMutations { scheduleFlush() }
             prefetchImages(for: items)
             return
         }
-        persistTask?.cancel(); persistTask = nil
-        editionFetchedAt.removeAll()
-        self.scope = scope
-
+        persistTask?.cancel(); persistTask = nil; editionFetchedAt.removeAll(); self.scope = scope
         let scopeHash = SHA256.hash(data: Data(scope.utf8)).prefix(12).map { String(format: "%02x", $0) }.joined()
         let dir = baseDirectory.appendingPathComponent(scopeHash, isDirectory: true)
         self.scopeDirectory = dir
         let imagesDir = dir.appendingPathComponent("images", isDirectory: true)
-        diskQueue.async {
-            try? FileManager.default.createDirectory(at: imagesDir, withIntermediateDirectories: true)
-        }
+        diskQueue.async { try? FileManager.default.createDirectory(at: imagesDir, withIntermediateDirectories: true) }
 
-        feed = .empty
-        items = []
-        todos = []
-        isTodosGenerating = false
-        currentEdition = nil
-        availableDays = []
-        setEditionSummaries([])
-        selectedDay = ""
-        editionCache = [:]
-        for slot in editionSlots.values where slot.edition != nil {
-            slot.edition = nil
-        }
-        editionSlots.removeAll()
-        isLoadingEdition = false
-        isRegeneratingBriefing = false
-        localImageURLs = [:]
-        visionTitleCardFlags = [:]
-        for slot in coverSlots.values where slot.url != nil {
-            slot.url = nil
-        }
-        coverSlots.removeAll()
-        locallyDismissedIDs = []
-        locallyOpenedIDs = []
-        pendingTodoMutations = [:]
-        pendingReadingFeedback = [:]
-        mutationSequence = 1
-        pendingMutationCount = 0
-        hasDeferredTodoSync = false
-        hasLoaded = false
-        error = nil
-        refreshedAt = .distantPast
+        feed = .empty; items = []; todos = []; currentEdition = nil; availableDays = []; setEditionSummaries([])
+        selectedDay = ""; editionCache = [:]
+        for slot in editionSlots.values where slot.edition != nil { slot.edition = nil }; editionSlots.removeAll()
+        localImageURLs = [:]; visionTitleCardFlags = [:]
+        for slot in coverSlots.values where slot.url != nil { slot.url = nil }; coverSlots.removeAll()
+        locallyDismissedIDs = []; locallyOpenedIDs = []; pendingTodoMutations = [:]; pendingReadingFeedback = [:]
+        mutationSequence = 1; pendingMutationCount = 0; hasDeferredTodoSync = false; hasLoaded = false; error = nil; refreshedAt = .distantPast
 
         hydrateFromDisk(dir: dir)
         prefetchImages(for: items)
-        if hasPendingMutations {
-            scheduleFlush()
-        }
+        if hasPendingMutations { scheduleFlush() }
     }
 
     public func invalidate() {
-        revision += 1
-        refreshTask?.cancel(); refreshTask = nil
-        isRefreshing = false
-        isTodosGenerating = false
-        isLoadingEdition = false
-        isRegeneratingBriefing = false
-        pollTask?.cancel(); pollTask = nil
-        persistTask?.cancel(); persistTask = nil
-        flushTask?.cancel(); flushTask = nil
-        retryFlushTask?.cancel(); retryFlushTask = nil
-        flushRetryAttempt = 0
-        for task in inFlightDayTasks.values { task.cancel() }
-        inFlightDayTasks.removeAll()
-        deferredPrefetchTask?.cancel(); deferredPrefetchTask = nil
-        summariesFallbackTask?.cancel(); summariesFallbackTask = nil
-        inFlightImages.removeAll()
-        setVerticalScrolling(false)
+        cancelTransientTasks(includePersist: true)
+        editionFetchedAt.removeAll(); client = nil; refreshedAt = .distantPast
+        if hasPendingTodoMutations { hasDeferredTodoSync = true }
+    }
+
+    public func resetForMigration() async {
+        cancelTransientTasks(includePersist: true)
         editionFetchedAt.removeAll()
-        client = nil
-        refreshedAt = .distantPast
-        if hasPendingTodoMutations {
-            hasDeferredTodoSync = true
+        client = nil; scope = nil; scopeDirectory = nil
+        feed = .empty; items = []; todos = []; currentEdition = nil; availableDays = []; setEditionSummaries([])
+        selectedDay = ""; editionCache = [:]
+        for slot in editionSlots.values where slot.edition != nil { slot.edition = nil }; editionSlots.removeAll()
+        localImageURLs = [:]; visionTitleCardFlags = [:]
+        for slot in coverSlots.values where slot.url != nil { slot.url = nil }; coverSlots.removeAll()
+        locallyDismissedIDs = []; locallyOpenedIDs = []; pendingTodoMutations = [:]; pendingReadingFeedback = [:]
+        mutationSequence = 1; pendingMutationCount = 0; hasDeferredTodoSync = false; hasLoaded = false; error = nil; refreshedAt = .distantPast
+        // Drain any already-enqueued disk writes before the data directory is swapped.
+        await withCheckedContinuation { continuation in
+            diskQueue.async { continuation.resume() }
         }
     }
 
-    /// Returns a verified non-title-card local cover image URL when ready; nil triggers the editorial Serif poster.
-    /// Tracks ONLY this specific filename's `CoverImageSlot` (O(1) per-card observation isolation).
     public func coverImageURL(for item: InterestReadingItem) -> URL? {
-        guard let filename = item.imageFile, !filename.isEmpty, !item.imageIsTitleCard else { return nil }
-        return coverSlot(for: filename).url
+        guard let fn = item.imageFile, !fn.isEmpty, !item.imageIsTitleCard else { return nil }
+        return coverSlot(for: fn).url
     }
 
-    /// Marks cached Today edition freshness stale so the next tab appearance or refresh fetches immediately
-    /// without issuing an eager network request while the user is on another tab.
-    public func markStale() {
-        refreshedAt = .distantPast
-        editionFetchedAt.removeAll()
-    }
+    public func markStale() { refreshedAt = .distantPast; editionFetchedAt.removeAll() }
 
-    /// Tracks whether the user is actively dragging/decelerating the vertical Today scroll view so
-    /// low-priority offscreen neighbor-day commits and Vision OCR pause until scrolling settles.
     public func setVerticalScrolling(_ active: Bool) {
         guard verticalScrolling != active else { return }
         verticalScrolling = active
         if !active && !scrollIdleWaiters.isEmpty {
-            let waiters = scrollIdleWaiters
-            scrollIdleWaiters.removeAll()
-            for waiter in waiters {
-                waiter.resume()
-            }
+            let waiters = scrollIdleWaiters; scrollIdleWaiters.removeAll()
+            waiters.forEach { $0.resume() }
         }
     }
 
     private func waitUntilVerticalScrollIdle() async {
         guard verticalScrolling else { return }
-        await withCheckedContinuation { continuation in
-            if !verticalScrolling {
-                continuation.resume()
-            } else {
-                scrollIdleWaiters.append(continuation)
-            }
-        }
+        await withCheckedContinuation { c in if !verticalScrolling { c.resume() } else { scrollIdleWaiters.append(c) } }
     }
 
     public func refresh(minimumInterval: TimeInterval = 0) async {
         if let existing = refreshTask {
             await existing.value
-            if hasPendingMutations {
-                _ = await flushPendingMutations()
-            }
+            if hasPendingMutations { _ = await flushPendingMutations() }
             return
         }
         guard let client else { return }
-        let shouldFetch = Date().timeIntervalSince(refreshedAt) >= minimumInterval
-        if !shouldFetch {
+        if Date().timeIntervalSince(refreshedAt) < minimumInterval {
             prefetchImages(for: items)
-            if hasPendingMutations {
-                _ = await flushPendingMutations()
-            }
+            if hasPendingMutations { _ = await flushPendingMutations() }
             return
         }
-        let owner = revision
-        isRefreshing = true
+        let owner = revision; isRefreshing = true
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
-            defer {
-                if self.revision == owner {
-                    self.isRefreshing = false
-                    self.refreshTask = nil
-                }
-            }
+            defer { if self.revision == owner { self.isRefreshing = false; self.refreshTask = nil } }
             if self.hasPendingMutations {
                 let flushed = await self.flushPendingMutations()
                 guard self.revision == owner else { return }
-                if !flushed && self.hasLoaded {
-                    return
-                }
+                if !flushed && self.hasLoaded { return }
             }
             do {
                 let targetDay: String? = (self.selectedDay.isEmpty || self.isViewingLatestDay) ? nil : self.selectedDay
                 do {
                     let edition = try await client.todayEdition(day: targetDay, prefetch: false)
                     guard self.revision == owner else { return }
-                    self.applyEdition(edition)
-                    self.refreshedAt = Date()
+                    self.applyEdition(edition); self.refreshedAt = Date()
                     if self.error != nil { self.error = nil }
-                    if edition.reading.generating || edition.todosGenerating {
-                        self.scheduleGenerationPoll(owner: owner)
-                    }
-                    // Single-RTT path: modern servers embed edition_summaries directly in /edition.
-                    // Only fall back to /editions asynchronously on legacy servers without blocking refresh.
-                    if edition.editionSummaries.isEmpty && self.editionSummaries.isEmpty {
-                        self.fetchLegacySummariesInBackground(using: client, owner: owner)
-                    }
+                    if edition.reading.generating || edition.todosGenerating { self.scheduleGenerationPoll(owner: owner) }
+                    if edition.editionSummaries.isEmpty && self.editionSummaries.isEmpty { self.fetchLegacySummariesInBackground(using: client, owner: owner) }
                 } catch AgentClientError.http(404, _, _, _) {
-                    // Older gateway build: gracefully fall back to /momo/v1/briefing/reading
                     let fetched = try await client.interestReadingFeed()
                     guard self.revision == owner else { return }
-                    self.applyFeed(fetched)
-                    self.refreshedAt = Date()
+                    self.applyFeed(fetched); self.refreshedAt = Date()
                     if self.error != nil { self.error = nil }
-                    if fetched.generating {
-                        self.scheduleGenerationPoll(owner: owner)
-                    }
+                    if fetched.generating { self.scheduleGenerationPoll(owner: owner) }
                 }
             } catch {
                 guard self.revision == owner else { return }
-                if case AgentClientError.http(404, _, _, _) = error {
-                    self.hasLoaded = true
-                    return
-                }
-                if !self.hasLoaded {
-                    self.error = error.localizedDescription
-                }
+                if case AgentClientError.http(404, _, _, _) = error { self.hasLoaded = true; return }
+                if !self.hasLoaded { self.error = error.localizedDescription }
             }
         }
-        refreshTask = task
-        await task.value
+        refreshTask = task; await task.value
     }
 
-    /// Refreshes today's (latest day's) edition without disturbing `selectedDay` when browsing historical days.
     public func refreshLatestTodos(minimumInterval: TimeInterval = 20) async {
-        if isViewingLatestDay {
-            await refresh(minimumInterval: minimumInterval)
-            return
-        }
+        if isViewingLatestDay { await refresh(minimumInterval: minimumInterval); return }
         guard let client else { return }
         let targetLatest = latestDay
-        if !targetLatest.isEmpty,
-           let fetchedAt = editionFetchedAt[targetLatest],
-           Date().timeIntervalSince(fetchedAt) < minimumInterval,
-           editionCache[targetLatest] != nil {
-            if hasPendingMutations {
-                _ = await flushPendingMutations()
-            }
+        if !targetLatest.isEmpty, let fetchedAt = editionFetchedAt[targetLatest],
+           Date().timeIntervalSince(fetchedAt) < minimumInterval, editionCache[targetLatest] != nil {
+            if hasPendingMutations { _ = await flushPendingMutations() }
             return
         }
         let owner = revision
         if hasPendingMutations {
             let flushed = await flushPendingMutations()
             guard revision == owner else { return }
-            if !flushed && editionCache[targetLatest] != nil {
-                return
-            }
+            if !flushed && editionCache[targetLatest] != nil { return }
         }
         do {
             let edition = try await client.todayEdition(day: nil, prefetch: false)
             guard revision == owner else { return }
             let resolved = overlayPendingEdition(edition)
-            if !resolved.availableDays.isEmpty, availableDays != resolved.availableDays {
-                availableDays = resolved.availableDays
-            } else if !resolved.day.isEmpty, !availableDays.contains(resolved.day) {
-                availableDays = [resolved.day] + availableDays
-            }
-            if !resolved.editionSummaries.isEmpty, editionSummaries != resolved.editionSummaries {
-                setEditionSummaries(resolved.editionSummaries)
-            }
-            if !resolved.day.isEmpty {
-                setCachedEdition(resolved, for: resolved.day)
-                editionFetchedAt[resolved.day] = Date()
-            }
+            if !resolved.availableDays.isEmpty, availableDays != resolved.availableDays { availableDays = resolved.availableDays }
+            else if !resolved.day.isEmpty, !availableDays.contains(resolved.day) { availableDays = [resolved.day] + availableDays }
+            if !resolved.editionSummaries.isEmpty, editionSummaries != resolved.editionSummaries { setEditionSummaries(resolved.editionSummaries) }
+            if !resolved.day.isEmpty { setCachedEdition(resolved, for: resolved.day); editionFetchedAt[resolved.day] = Date() }
             persistFeedToDisk()
-        } catch {
-            // Keep existing cached today todos on transient background refresh failures.
-        }
+        } catch {}
     }
 
     public func selectLatestDay() async {
         if let latest = availableDays.first, !latest.isEmpty {
-            if selectedDay != latest {
-                await selectDay(latest)
-            }
+            if selectedDay != latest { await selectDay(latest) }
             return
         }
-        selectedDay = ""
-        await refresh(minimumInterval: 0)
+        selectedDay = ""; await refresh(minimumInterval: 0)
     }
 
     public func selectDay(_ day: String) async {
@@ -560,65 +335,42 @@ public final class InterestReadingStore {
         guard !trimmed.isEmpty else { return }
         selectedDay = trimmed
         let hadCached = editionCache[trimmed] != nil
-        if let cached = editionCache[trimmed] {
-            applyEdition(cached, persist: false)
-        }
+        if let cached = editionCache[trimmed] { applyEdition(cached, persist: false) }
         guard let client else { return }
         let isLatest = availableDays.first == nil || availableDays.first == trimmed
-        let freshWindow: TimeInterval = isLatest ? 15 : 120
-        if hadCached && !hasPendingMutations,
-           let fetchedAt = editionFetchedAt[trimmed],
-           Date().timeIntervalSince(fetchedAt) < freshWindow {
-            prefetchAdjacentDays(around: trimmed)
-            return
+        if hadCached && !hasPendingMutations, let fetchedAt = editionFetchedAt[trimmed],
+           Date().timeIntervalSince(fetchedAt) < (isLatest ? 15 : 120) {
+            prefetchAdjacentDays(around: trimmed); return
         }
-        if isLatest, let existingRefresh = refreshTask, !hasPendingMutations {
-            await existingRefresh.value
-            return
-        }
+        if isLatest, let existing = refreshTask, !hasPendingMutations { await existing.value; return }
         let owner = revision
-        if !hadCached {
-            isLoadingEdition = true
-        }
+        if !hadCached { isLoadingEdition = true }
         defer { if revision == owner { isLoadingEdition = false } }
 
-        // Coalesce with an already in-flight prefetch or selectDay request for the exact same day.
-        if let existingTask = inFlightDayTasks[trimmed] {
-            if let fetched = await existingTask.value, revision == owner, selectedDay == trimmed {
-                applyEdition(fetched)
-                error = nil
-                if fetched.reading.generating || fetched.todosGenerating {
-                    scheduleGenerationPoll(owner: owner)
+        let task: Task<TodayEdition?, Never>
+        if let existing = inFlightDayTasks[trimmed] {
+            task = existing
+        } else {
+            let created = Task<TodayEdition?, Never> { @MainActor [weak self] in
+                guard let self else { return nil }
+                defer { self.inFlightDayTasks.removeValue(forKey: trimmed) }
+                do {
+                    let fetched = try await client.todayEdition(day: trimmed, prefetch: false)
+                    guard self.revision == owner else { return nil }
+                    self.setCachedEdition(self.overlayPendingEdition(fetched), for: trimmed)
+                    self.editionFetchedAt[trimmed] = Date()
+                    return fetched
+                } catch {
+                    guard self.revision == owner else { return nil }
+                    if !hadCached && self.selectedDay == trimmed { self.error = error.localizedDescription }
+                    return nil
                 }
             }
-            return
+            inFlightDayTasks[trimmed] = created; task = created
         }
-
-        let fetchTask = Task<TodayEdition?, Never> { @MainActor [weak self] in
-            guard let self else { return nil }
-            defer { self.inFlightDayTasks.removeValue(forKey: trimmed) }
-            do {
-                let fetched = try await client.todayEdition(day: trimmed, prefetch: false)
-                guard self.revision == owner else { return nil }
-                let resolved = self.overlayPendingEdition(fetched)
-                self.setCachedEdition(resolved, for: trimmed)
-                self.editionFetchedAt[trimmed] = Date()
-                return fetched
-            } catch {
-                guard self.revision == owner else { return nil }
-                if !hadCached && self.selectedDay == trimmed {
-                    self.error = error.localizedDescription
-                }
-                return nil
-            }
-        }
-        inFlightDayTasks[trimmed] = fetchTask
-        if let fetched = await fetchTask.value, revision == owner, selectedDay == trimmed {
-            applyEdition(fetched)
-            error = nil
-            if fetched.reading.generating || fetched.todosGenerating {
-                scheduleGenerationPoll(owner: owner)
-            }
+        if let fetched = await task.value, revision == owner, selectedDay == trimmed {
+            applyEdition(fetched); error = nil
+            if fetched.reading.generating || fetched.todosGenerating { scheduleGenerationPoll(owner: owner) }
         }
     }
 
@@ -631,738 +383,343 @@ public final class InterestReadingStore {
 
     public func regenerateTodayBriefing() async {
         guard let client, !isRegeneratingBriefing else { return }
-        let owner = revision
-        isRegeneratingBriefing = true
-        error = nil
+        let owner = revision; isRegeneratingBriefing = true; error = nil
         defer { if revision == owner { isRegeneratingBriefing = false } }
         do {
-            try await client.regenerateBriefing(silent: true)
-            guard revision == owner else { return }
-            selectedDay = ""
-            refreshedAt = .distantPast
-            let edition = try await client.todayEdition(day: nil, prefetch: false)
-            guard revision == owner else { return }
+            try await client.regenerateBriefing(silent: true); guard revision == owner else { return }
+            selectedDay = ""; refreshedAt = .distantPast
+            let edition = try await client.todayEdition(day: nil, prefetch: false); guard revision == owner else { return }
             applyEdition(edition)
-            if edition.reading.generating || edition.todosGenerating {
-                scheduleGenerationPoll(owner: owner)
-            }
-            if edition.editionSummaries.isEmpty {
-                fetchLegacySummariesInBackground(using: client, owner: owner)
-            }
-        } catch {
-            guard revision == owner else { return }
-            self.error = error.localizedDescription
-        }
+            if edition.reading.generating || edition.todosGenerating { scheduleGenerationPoll(owner: owner) }
+            if edition.editionSummaries.isEmpty { fetchLegacySummariesInBackground(using: client, owner: owner) }
+        } catch { if revision == owner { self.error = error.localizedDescription } }
     }
 
     public func triggerServerRefresh() async {
         guard let client else { return }
-        let owner = revision
-        isRefreshing = true
-        error = nil
+        let owner = revision; isRefreshing = true; error = nil
         defer { if revision == owner { isRefreshing = false } }
         do {
-            let targetDay = selectedDay.isEmpty ? nil : selectedDay
-            let updated = try await client.refreshInterestReading(day: targetDay, wait: false)
+            let updated = try await client.refreshInterestReading(day: selectedDay.isEmpty ? nil : selectedDay, wait: false)
             guard revision == owner else { return }
-            applyFeed(updated)
-            refreshedAt = Date()
-            if updated.generating {
-                scheduleGenerationPoll(owner: owner)
-            }
-        } catch {
-            guard revision == owner else { return }
-            self.error = error.localizedDescription
-        }
+            applyFeed(updated); refreshedAt = Date()
+            if updated.generating { scheduleGenerationPoll(owner: owner) }
+        } catch { if revision == owner { self.error = error.localizedDescription } }
     }
 
-    public func markOpened(_ item: InterestReadingItem) {
-        locallyOpenedIDs.insert(item.id)
-        if let idx = items.firstIndex(where: { $0.id == item.id }) {
-            items[idx].opened = true
-        }
-        syncCurrentEditionReading()
-        persistFeedToDisk()
-        enqueueReadingFeedback(item: item, opened: true, dismissed: false)
-        persistOutboxToDisk()
-        scheduleFlush()
+    private func recordReadingAction(_ item: InterestReadingItem, opened: Bool, dismissed: Bool) {
+        if opened { locallyOpenedIDs.insert(item.id); if let i = items.firstIndex(where: { $0.id == item.id }) { items[i].opened = true } }
+        if dismissed { locallyDismissedIDs.insert(item.id); items.removeAll { $0.id == item.id } }
+        syncCurrentEditionReading(); persistFeedToDisk()
+        enqueueReadingFeedback(item: item, opened: opened, dismissed: dismissed); persistOutboxToDisk(); scheduleFlush()
     }
 
-    public func dismiss(_ item: InterestReadingItem) {
-        locallyDismissedIDs.insert(item.id)
-        items.removeAll { $0.id == item.id }
-        syncCurrentEditionReading()
-        persistFeedToDisk()
-        enqueueReadingFeedback(item: item, opened: false, dismissed: true)
-        persistOutboxToDisk()
-        scheduleFlush()
-    }
+    public func markOpened(_ item: InterestReadingItem) { recordReadingAction(item, opened: true, dismissed: false) }
+    public func dismiss(_ item: InterestReadingItem) { recordReadingAction(item, opened: false, dismissed: true) }
 
     // MARK: - Work & Life Todo Mutations (Offline-First Optimistic + Persistent Outbox)
 
+    private func mutateTodo(day targetDay: String, id: String, optimistic: (inout [TodayTodoItem]) -> Void, outbox: (inout PendingTodoMutation) -> Void) {
+        applyOptimisticTodoChange(day: targetDay, id: id, mutate: optimistic)
+        enqueueTodoMutation(day: targetDay, id: id, update: outbox)
+        persistOutboxToDisk(); scheduleFlush()
+    }
+
     public func confirmTodo(_ item: TodayTodoItem) {
-        let targetDay = resolvedTodoDay(for: item)
-        applyOptimisticTodoChange(day: targetDay, id: item.id) { list in
-            if let idx = list.firstIndex(where: { $0.id == item.id }) {
-                list[idx].status = .confirmed
-            }
-        }
-        enqueueTodoMutation(day: targetDay, id: item.id) { entry in
-            entry.confirm = true
-            entry.dismiss = false
-        }
-        persistOutboxToDisk()
-        scheduleFlush()
+        mutateTodo(day: resolvedTodoDay(for: item), id: item.id,
+                   optimistic: { if let i = $0.firstIndex(where: { $0.id == item.id }) { $0[i].status = .confirmed } },
+                   outbox: { $0.confirm = true; $0.dismiss = false })
     }
 
     public func delegateTodo(_ item: TodayTodoItem) {
-        let targetDay = resolvedTodoDay(for: item)
-        applyOptimisticTodoChange(day: targetDay, id: item.id) { list in
-            if let idx = list.firstIndex(where: { $0.id == item.id }) {
-                list[idx].status = .confirmed
-            }
-        }
-        enqueueTodoMutation(day: targetDay, id: item.id) { entry in
-            entry.delegate = true
-            entry.confirm = true
-            entry.dismiss = false
-        }
-        persistOutboxToDisk()
-        scheduleFlush()
+        mutateTodo(day: resolvedTodoDay(for: item), id: item.id,
+                   optimistic: { if let i = $0.firstIndex(where: { $0.id == item.id }) { $0[i].status = .confirmed } },
+                   outbox: { $0.delegate = true; $0.confirm = true; $0.dismiss = false })
     }
 
     public func toggleTodo(_ item: TodayTodoItem) {
         let targetDay = resolvedTodoDay(for: item)
-        let currentCompleted = liveTodo(day: targetDay, id: item.id)?.completed ?? item.completed
-        let nextCompleted = !currentCompleted
-        applyOptimisticTodoChange(day: targetDay, id: item.id) { list in
-            if let idx = list.firstIndex(where: { $0.id == item.id }) {
-                list[idx].completed = nextCompleted
-                if nextCompleted {
-                    list[idx].status = .confirmed
-                    list[idx].completionHint = ""
-                }
-            }
-        }
-        enqueueTodoMutation(day: targetDay, id: item.id) { entry in
-            entry.completed = nextCompleted
-            if nextCompleted {
-                entry.confirm = true
-            }
-            entry.dismiss = false
-        }
-        persistOutboxToDisk()
-        scheduleFlush()
+        let next = !(liveTodo(day: targetDay, id: item.id)?.completed ?? item.completed)
+        mutateTodo(day: targetDay, id: item.id,
+                   optimistic: { if let i = $0.firstIndex(where: { $0.id == item.id }) { $0[i].completed = next; if next { $0[i].status = .confirmed; $0[i].completionHint = "" } } },
+                   outbox: { $0.completed = next; if next { $0.confirm = true }; $0.dismiss = false })
     }
 
-    /// Bring an aging carried-over todo back into today's active focus (resets carry-over clock).
     public func renewTodo(_ item: TodayTodoItem) {
         let activeDay = day.isEmpty ? resolvedTodoDay(for: item) : day
-        applyOptimisticTodoChange(day: activeDay, id: item.id) { list in
-            if let idx = list.firstIndex(where: { $0.id == item.id }) {
-                list[idx].day = activeDay
-                list[idx].carriedDays = 0
-                list[idx].completionHint = ""
-                list[idx].status = .confirmed
-            }
-        }
-        enqueueTodoMutation(day: activeDay, id: item.id) { entry in
-            entry.renew = true
-            entry.confirm = true
-            entry.dismiss = false
-        }
-        persistOutboxToDisk()
-        scheduleFlush()
+        mutateTodo(day: activeDay, id: item.id,
+                   optimistic: { if let i = $0.firstIndex(where: { $0.id == item.id }) { $0[i].day = activeDay; $0[i].carriedDays = 0; $0[i].completionHint = ""; $0[i].status = .confirmed } },
+                   outbox: { $0.renew = true; $0.confirm = true; $0.dismiss = false })
+    }
+
+    public func dismissTodo(_ item: TodayTodoItem) {
+        mutateTodo(day: resolvedTodoDay(for: item), id: item.id,
+                   optimistic: { $0.removeAll { $0.id == item.id } },
+                   outbox: { $0.dismiss = true; $0.confirm = false; $0.delegate = false; $0.renew = false; $0.completed = nil })
     }
 
     public func addTodo(category: TodayTodoCategory, title: String, detail: String = "", due: String = "") async {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        let activeDay = day.isEmpty ? Self.todayISOString() : day
+        let activeDay = day.isEmpty ? Self.isoDayFormatter.string(from: Date()) : day
         let tempID = "td_tmp_\(UUID().uuidString.prefix(8))"
-        let optimistic = TodayTodoItem(
-            id: tempID,
-            day: activeDay,
-            category: category,
-            title: trimmed,
-            detail: detail.trimmingCharacters(in: .whitespacesAndNewlines),
-            due: due.trimmingCharacters(in: .whitespacesAndNewlines),
-            source: "手动添加",
-            status: .confirmed,
-            completed: false,
-            origin: "manual"
-        )
-        todos.append(optimistic)
-        sortTodosInPlace()
-        syncCurrentEditionTodos()
-        persistFeedToDisk()
-
+        let optimistic = TodayTodoItem(id: tempID, day: activeDay, category: category, title: trimmed,
+                                       detail: detail.trimmingCharacters(in: .whitespacesAndNewlines),
+                                       due: due.trimmingCharacters(in: .whitespacesAndNewlines), source: "手动添加",
+                                       status: .confirmed, completed: false, origin: "manual")
+        todos.append(optimistic); todos = Self.sortedTodos(todos); syncCurrentEditionTodos(); persistFeedToDisk()
         guard let client else { return }
         let owner = revision
         do {
-            let created = try await client.addTodayTodo(
-                day: activeDay,
-                category: category,
-                title: trimmed,
-                detail: optimistic.detail,
-                due: optimistic.due
-            )
+            let created = try await client.addTodayTodo(day: activeDay, category: category, title: trimmed, detail: optimistic.detail, due: optimistic.due)
             guard revision == owner else { return }
-            if let idx = todos.firstIndex(where: { $0.id == tempID }) {
-                todos[idx] = created
-            } else {
-                todos.append(created)
-            }
-            sortTodosInPlace()
-            syncCurrentEditionTodos()
-            persistFeedToDisk()
+            if let idx = todos.firstIndex(where: { $0.id == tempID }) { todos[idx] = created } else { todos.append(created) }
+            todos = Self.sortedTodos(todos); syncCurrentEditionTodos(); persistFeedToDisk()
         } catch {
             guard revision == owner else { return }
-            todos.removeAll { $0.id == tempID }
-            syncCurrentEditionTodos()
-            self.error = error.localizedDescription
+            todos.removeAll { $0.id == tempID }; syncCurrentEditionTodos(); self.error = error.localizedDescription
         }
     }
 
-    public func dismissTodo(_ item: TodayTodoItem) {
-        let targetDay = resolvedTodoDay(for: item)
-        applyOptimisticTodoChange(day: targetDay, id: item.id) { list in
-            list.removeAll { $0.id == item.id }
-        }
-        enqueueTodoMutation(day: targetDay, id: item.id) { entry in
-            entry.dismiss = true
-            entry.confirm = false
-            entry.delegate = false
-            entry.renew = false
-            entry.completed = nil
-        }
-        persistOutboxToDisk()
-        scheduleFlush()
-    }
-
-    /// Best-effort flush of all locally queued todo and reading mutations to Mac.
-    /// Returns `true` when the outbox is completely drained, `false` if deferred (offline/retryable).
     @discardableResult
-    public func flushPendingMutations() async -> Bool {
-        do {
-            try await synchronizePendingMutations()
-            return true
-        } catch {
-            return false
-        }
-    }
+    public func flushPendingMutations() async -> Bool { (try? await synchronizePendingMutations()) != nil }
 
-    /// Flushes all locally queued Today mutations to Mac serially, throwing on transient/auth failure
-    /// so background delivery schedulers (`PhoneContextDelivery`) can retry once connectivity returns.
     public func synchronizePendingMutations() async throws {
         while true {
-            if let existing = flushTask {
-                try await existing.value
-                if !hasPendingMutations {
-                    return
-                }
-                continue
-            }
-            guard hasPendingMutations else {
-                hasDeferredTodoSync = false
-                return
-            }
-            guard let client else {
-                if hasPendingTodoMutations {
-                    hasDeferredTodoSync = true
-                }
-                throw URLError(.notConnectedToInternet)
-            }
-            retryFlushTask?.cancel()
-            retryFlushTask = nil
+            if let existing = flushTask { try await existing.value; if !hasPendingMutations { return }; continue }
+            guard hasPendingMutations else { hasDeferredTodoSync = false; return }
+            guard let client else { if hasPendingTodoMutations { hasDeferredTodoSync = true }; throw URLError(.notConnectedToInternet) }
+            retryFlushTask?.cancel(); retryFlushTask = nil
             let owner = revision
             let task = Task<Void, Error> { @MainActor [weak self] in
                 guard let self else { return }
-                defer {
-                    if self.revision == owner {
-                        self.flushTask = nil
-                    }
-                }
+                defer { if self.revision == owner { self.flushTask = nil } }
                 try await self.drainOutbox(using: client, owner: owner)
             }
-            flushTask = task
-            try await task.value
-            if !hasPendingMutations {
-                return
-            }
+            flushTask = task; try await task.value
+            if !hasPendingMutations { return }
         }
     }
 
     public func refreshTodos() async {
         guard let client else { return }
-        let owner = revision
-        isTodosGenerating = true
-        error = nil
-        if hasPendingMutations {
-            _ = await flushPendingMutations()
-            guard revision == owner else { return }
-        }
+        let owner = revision; isTodosGenerating = true; error = nil
+        if hasPendingMutations { _ = await flushPendingMutations(); guard revision == owner else { return } }
         do {
             let targetDay = selectedDay.isEmpty ? nil : selectedDay
             let result = try await client.refreshTodayTodos(day: targetDay, wait: false)
             guard revision == owner else { return }
-            let resolvedDay = targetDay ?? currentEdition?.day ?? day
-            todos = overlayPendingTodos(result.todos, day: resolvedDay)
-            sortTodosInPlace()
-            isTodosGenerating = result.generating
-            syncCurrentEditionTodos()
-            persistFeedToDisk()
-            if result.generating {
-                scheduleGenerationPoll(owner: owner)
-            }
-        } catch {
-            guard revision == owner else { return }
-            isTodosGenerating = false
-            self.error = error.localizedDescription
-        }
+            todos = overlayPendingTodos(result.todos, day: targetDay ?? currentEdition?.day ?? day)
+            isTodosGenerating = result.generating; syncCurrentEditionTodos(); persistFeedToDisk()
+            if result.generating { scheduleGenerationPoll(owner: owner) }
+        } catch { if revision == owner { isTodosGenerating = false; self.error = error.localizedDescription } }
     }
 
     internal func waitForPendingDiskWrites() async {
         await persistTask?.value
-        await withCheckedContinuation { continuation in
-            diskQueue.async {
-                continuation.resume()
-            }
-        }
+        await withCheckedContinuation { c in diskQueue.async { c.resume() } }
     }
 
     // MARK: - Outbox Coalescing, Overlay & Serial Flush
 
     private func resolvedTodoDay(for item: TodayTodoItem) -> String {
-        if !item.day.isEmpty { return item.day }
-        if !day.isEmpty { return day }
-        return Self.todayISOString()
+        !item.day.isEmpty ? item.day : (!day.isEmpty ? day : Self.isoDayFormatter.string(from: Date()))
     }
-
     private func liveTodo(day targetDay: String, id: String) -> TodayTodoItem? {
-        if let found = todos.first(where: { $0.id == id }) {
-            return found
-        }
-        return editionCache[targetDay]?.todos.first(where: { $0.id == id })
+        todos.first { $0.id == id } ?? editionCache[targetDay]?.todos.first { $0.id == id }
     }
 
     private func applyOptimisticTodoChange(day targetDay: String, id: String, mutate: (inout [TodayTodoItem]) -> Void) {
         let activeDay = currentEdition?.day ?? day
         if activeDay.isEmpty || activeDay == targetDay || todos.contains(where: { $0.id == id }) {
-            mutate(&todos)
-            sortTodosInPlace()
-            syncCurrentEditionTodos()
+            mutate(&todos); todos = Self.sortedTodos(todos); syncCurrentEditionTodos()
         }
         if let cached = editionCache[targetDay], currentEdition?.day != targetDay {
-            var updatedTodos = cached.todos
-            mutate(&updatedTodos)
-            updatedTodos = Self.sortedTodos(updatedTodos)
-            setCachedEdition(TodayEdition(
-                day: cached.day,
-                briefingMarkdown: cached.briefingMarkdown,
-                briefingGeneratedAt: cached.briefingGeneratedAt,
-                todosUpdatedAt: cached.todosUpdatedAt,
-                updatedAt: cached.updatedAt,
-                reading: cached.reading,
-                todos: updatedTodos,
-                todosGenerating: cached.todosGenerating,
-                availableDays: cached.availableDays
-            ), for: targetDay)
+            var updated = cached.todos; mutate(&updated)
+            setCachedEdition(Self.copyEdition(cached, todos: Self.sortedTodos(updated)), for: targetDay)
         }
         persistFeedToDisk(immediate: true)
     }
 
-    private func nextMutationSequence() -> UInt64 {
-        let seq = mutationSequence
-        mutationSequence &+= 1
-        return seq
-    }
+    private func nextMutationSequence() -> UInt64 { defer { mutationSequence &+= 1 }; return mutationSequence }
 
     private func enqueueTodoMutation(day targetDay: String, id: String, update: (inout PendingTodoMutation) -> Void) {
-        var entry = pendingTodoMutations[id] ?? PendingTodoMutation(
-            day: targetDay,
-            todoId: id,
-            confirm: false,
-            delegate: false,
-            renew: false,
-            completed: nil,
-            dismiss: false,
-            sequence: 0
-        )
-        entry.day = targetDay
-        update(&entry)
-        entry.sequence = nextMutationSequence()
-        pendingTodoMutations[id] = entry
-        flushRetryAttempt = 0
-        if client == nil {
-            hasDeferredTodoSync = true
-        }
-        updatePendingSyncMetrics()
-        onPendingMutationsChanged?()
+        var entry = pendingTodoMutations[id] ?? PendingTodoMutation(day: targetDay, todoId: id)
+        entry.day = targetDay; update(&entry); entry.sequence = nextMutationSequence()
+        pendingTodoMutations[id] = entry; flushRetryAttempt = 0
+        if client == nil { hasDeferredTodoSync = true }
+        updatePendingSyncMetrics(); onPendingMutationsChanged?()
     }
 
     private func enqueueReadingFeedback(item: InterestReadingItem, opened: Bool, dismissed: Bool) {
         var entry = pendingReadingFeedback[item.id] ?? PendingReadingFeedback(
-            day: item.day.isEmpty ? day : item.day,
-            itemId: item.id,
-            title: item.title,
-            url: item.url,
-            topicSlug: item.topicSlug,
-            opened: false,
-            dismissed: false,
-            sequence: 0
-        )
-        if opened { entry.opened = true }
-        if dismissed { entry.dismissed = true }
-        entry.sequence = nextMutationSequence()
-        pendingReadingFeedback[item.id] = entry
-        flushRetryAttempt = 0
-        updatePendingSyncMetrics()
-        onPendingMutationsChanged?()
+            day: item.day.isEmpty ? day : item.day, itemId: item.id, title: item.title, url: item.url, topicSlug: item.topicSlug,
+            opened: false, dismissed: false, sequence: 0)
+        if opened { entry.opened = true }; if dismissed { entry.dismissed = true }
+        entry.sequence = nextMutationSequence(); pendingReadingFeedback[item.id] = entry
+        flushRetryAttempt = 0; updatePendingSyncMetrics(); onPendingMutationsChanged?()
     }
 
     private func updatePendingSyncMetrics() {
         pendingMutationCount = pendingTodoMutations.count + pendingReadingFeedback.count
-        if pendingTodoMutations.isEmpty {
-            hasDeferredTodoSync = false
-        }
+        if pendingTodoMutations.isEmpty { hasDeferredTodoSync = false }
     }
 
     private func scheduleFlush() {
         guard hasPendingMutations else { return }
-        guard client != nil else {
-            if hasPendingTodoMutations {
-                hasDeferredTodoSync = true
-            }
-            return
-        }
-        if flushTask != nil { return }
+        guard client != nil else { if hasPendingTodoMutations { hasDeferredTodoSync = true }; return }
+        guard flushTask == nil else { return }
         let owner = revision
-        Task { @MainActor [weak self] in
-            guard let self, self.revision == owner else { return }
-            _ = await self.flushPendingMutations()
-        }
+        Task { @MainActor [weak self] in guard let self, self.revision == owner else { return }; _ = await self.flushPendingMutations() }
     }
 
     private func scheduleRetryFlush(owner: Int) {
         guard flushRetryAttempt < Self.retryBackoffSeconds.count else { return }
-        let delay = Self.retryBackoffSeconds[flushRetryAttempt]
-        flushRetryAttempt += 1
+        let delay = Self.retryBackoffSeconds[flushRetryAttempt]; flushRetryAttempt += 1
         retryFlushTask?.cancel()
         retryFlushTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(delay))
             guard let self, !Task.isCancelled, self.revision == owner, self.client != nil, self.hasPendingMutations else { return }
-            self.retryFlushTask = nil
-            _ = await self.flushPendingMutations()
+            self.retryFlushTask = nil; _ = await self.flushPendingMutations()
         }
+    }
+
+    private func handleOutboxError(_ error: Error, owner: Int, isTodo: Bool, dropIfPermanent: () -> Void) throws {
+        guard revision == owner else { throw CancellationError() }
+        if case let AgentClientError.http(st, _, _, _) = error, [400, 404, 410, 422].contains(st) {
+            dropIfPermanent(); updatePendingSyncMetrics(); persistOutboxToDisk(); return
+        }
+        if isTodo { hasDeferredTodoSync = true }
+        if case let AgentClientError.http(st, _, _, _) = error, [401, 403].contains(st) { onAuthenticationRequired?(error) }
+        else { onLinkFailure?(error); scheduleRetryFlush(owner: owner) }
+        throw error
     }
 
     private func drainOutbox(using client: AgentClient, owner: Int) async throws {
         while true {
             guard revision == owner else { throw CancellationError() }
-
-            if let nextTodo = pendingTodoMutations.values.min(by: { $0.sequence < $1.sequence }) {
-                let todoId = nextTodo.todoId
+            if let next = pendingTodoMutations.values.min(by: { $0.sequence < $1.sequence }) {
                 do {
-                    let serverItem = try await sendTodoMutation(nextTodo, via: client)
+                    let serverItem = try await sendTodoMutation(next, via: client)
                     guard revision == owner else { throw CancellationError() }
                     flushRetryAttempt = 0
-                    if pendingTodoMutations[todoId]?.sequence == nextTodo.sequence {
-                        pendingTodoMutations.removeValue(forKey: todoId)
-                        updatePendingSyncMetrics()
-                        persistOutboxToDisk()
-                        if let serverItem {
-                            reconcileServerTodo(serverItem)
-                        }
+                    if pendingTodoMutations[next.todoId]?.sequence == next.sequence {
+                        pendingTodoMutations.removeValue(forKey: next.todoId); updatePendingSyncMetrics(); persistOutboxToDisk()
+                        if let serverItem { reconcileServerTodo(serverItem) }
                     }
                     continue
                 } catch {
-                    guard revision == owner else { throw CancellationError() }
-                    if Self.isPermanentMutationRejection(error) {
-                        if pendingTodoMutations[todoId]?.sequence == nextTodo.sequence {
-                            pendingTodoMutations.removeValue(forKey: todoId)
-                            updatePendingSyncMetrics()
-                            persistOutboxToDisk()
-                        }
-                        continue
+                    try handleOutboxError(error, owner: owner, isTodo: true) {
+                        if pendingTodoMutations[next.todoId]?.sequence == next.sequence { pendingTodoMutations.removeValue(forKey: next.todoId) }
                     }
-                    hasDeferredTodoSync = true
-                    if Self.isAuthenticationError(error) {
-                        onAuthenticationRequired?(error)
-                    } else {
-                        onLinkFailure?(error)
-                        scheduleRetryFlush(owner: owner)
-                    }
-                    throw error
+                    continue
                 }
             }
-
-            if let nextReading = pendingReadingFeedback.values.min(by: { $0.sequence < $1.sequence }) {
+            if let next = pendingReadingFeedback.values.min(by: { $0.sequence < $1.sequence }) {
                 do {
-                    try await sendReadingFeedback(nextReading, via: client)
+                    try await sendReadingFeedback(next, via: client)
                     guard revision == owner else { throw CancellationError() }
                     flushRetryAttempt = 0
-                    if pendingReadingFeedback[nextReading.itemId]?.sequence == nextReading.sequence {
-                        pendingReadingFeedback.removeValue(forKey: nextReading.itemId)
-                        updatePendingSyncMetrics()
-                        persistOutboxToDisk()
+                    if pendingReadingFeedback[next.itemId]?.sequence == next.sequence {
+                        pendingReadingFeedback.removeValue(forKey: next.itemId); updatePendingSyncMetrics(); persistOutboxToDisk()
                     }
                     continue
                 } catch {
-                    guard revision == owner else { throw CancellationError() }
-                    if Self.isPermanentMutationRejection(error) {
-                        if pendingReadingFeedback[nextReading.itemId]?.sequence == nextReading.sequence {
-                            pendingReadingFeedback.removeValue(forKey: nextReading.itemId)
-                            updatePendingSyncMetrics()
-                            persistOutboxToDisk()
-                        }
-                        continue
+                    try handleOutboxError(error, owner: owner, isTodo: false) {
+                        if pendingReadingFeedback[next.itemId]?.sequence == next.sequence { pendingReadingFeedback.removeValue(forKey: next.itemId) }
                     }
-                    if Self.isAuthenticationError(error) {
-                        onAuthenticationRequired?(error)
-                    } else {
-                        onLinkFailure?(error)
-                        scheduleRetryFlush(owner: owner)
-                    }
-                    throw error
+                    continue
                 }
             }
-
-            flushRetryAttempt = 0
-            hasDeferredTodoSync = false
-            updatePendingSyncMetrics()
-            return
+            flushRetryAttempt = 0; hasDeferredTodoSync = false; updatePendingSyncMetrics(); return
         }
     }
 
-    private func sendTodoMutation(_ mutation: PendingTodoMutation, via client: AgentClient) async throws -> TodayTodoItem? {
-        if mutation.dismiss {
-            try await client.dismissTodayTodo(day: mutation.day, id: mutation.todoId)
-            return nil
+    private func sendTodoMutation(_ m: PendingTodoMutation, via client: AgentClient) async throws -> TodayTodoItem? {
+        if m.dismiss { try await client.dismissTodayTodo(day: m.day, id: m.todoId); return nil }
+        var latest: TodayTodoItem?
+        if m.renew {
+            do { latest = try await client.renewTodayTodo(day: m.day, id: m.todoId) }
+            catch let AgentClientError.http(st, _, _, _) where st == 404 || st == 405 { latest = try await client.confirmTodayTodo(day: m.day, id: m.todoId) }
         }
-        var latestItem: TodayTodoItem?
-        if mutation.renew {
-            do {
-                latestItem = try await client.renewTodayTodo(day: mutation.day, id: mutation.todoId)
-            } catch let AgentClientError.http(status, _, _, _) where status == 404 || status == 405 {
-                // Fallback gracefully on older servers without /renew.
-                latestItem = try await client.confirmTodayTodo(day: mutation.day, id: mutation.todoId)
-            }
+        if m.delegate {
+            do { latest = try await client.delegateTodayTodo(day: m.day, id: m.todoId) }
+            catch let AgentClientError.http(st, _, _, _) where st == 404 || st == 405 { latest = try await client.confirmTodayTodo(day: m.day, id: m.todoId) }
+        } else if m.confirm && !m.renew && m.completed != true {
+            latest = try await client.confirmTodayTodo(day: m.day, id: m.todoId)
         }
-        if mutation.delegate {
-            do {
-                latestItem = try await client.delegateTodayTodo(day: mutation.day, id: mutation.todoId)
-            } catch let AgentClientError.http(status, _, _, _) where status == 404 || status == 405 {
-                // Fallback gracefully on older servers without /delegate; if confirm also 404s, item is gone.
-                latestItem = try await client.confirmTodayTodo(day: mutation.day, id: mutation.todoId)
-            }
-        } else if mutation.confirm && !mutation.renew && mutation.completed != true {
-            latestItem = try await client.confirmTodayTodo(day: mutation.day, id: mutation.todoId)
-        }
-        if let completed = mutation.completed {
-            latestItem = try await client.toggleTodayTodo(day: mutation.day, id: mutation.todoId, completed: completed)
-        }
-        return latestItem
+        if let completed = m.completed { latest = try await client.toggleTodayTodo(day: m.day, id: m.todoId, completed: completed) }
+        return latest
     }
 
-    private func sendReadingFeedback(_ feedback: PendingReadingFeedback, via client: AgentClient) async throws {
-        let stub = InterestReadingItem(
-            id: feedback.itemId,
-            day: feedback.day,
-            title: feedback.title,
-            source: "",
-            url: feedback.url,
-            hook: "",
-            reason: "",
-            topicSlug: feedback.topicSlug,
-            opened: feedback.opened
-        )
-        if feedback.opened && !feedback.dismissed {
-            try await client.recordInterestReadingFeedback(item: stub, action: .opened)
-        }
-        if feedback.dismissed {
-            try await client.recordInterestReadingFeedback(item: stub, action: .dismissed)
-        }
+    private func sendReadingFeedback(_ f: PendingReadingFeedback, via client: AgentClient) async throws {
+        let stub = InterestReadingItem(id: f.itemId, day: f.day, title: f.title, source: "", url: f.url, hook: "", reason: "", topicSlug: f.topicSlug, opened: f.opened)
+        if f.opened && !f.dismissed { try await client.recordInterestReadingFeedback(item: stub, action: .opened) }
+        if f.dismissed { try await client.recordInterestReadingFeedback(item: stub, action: .dismissed) }
     }
 
     private func reconcileServerTodo(_ updated: TodayTodoItem) {
         let targetDay = updated.day.isEmpty ? day : updated.day
         guard pendingTodoMutations[updated.id] == nil else { return }
         if let idx = todos.firstIndex(where: { $0.id == updated.id }) {
-            todos[idx] = updated
-            sortTodosInPlace()
-            syncCurrentEditionTodos()
-            persistFeedToDisk()
-        } else if let cached = editionCache[targetDay],
-                  let idx = cached.todos.firstIndex(where: { $0.id == updated.id }) {
-            var updatedTodos = cached.todos
-            updatedTodos[idx] = updated
-            updatedTodos = Self.sortedTodos(updatedTodos)
-            setCachedEdition(TodayEdition(
-                day: cached.day,
-                briefingMarkdown: cached.briefingMarkdown,
-                briefingGeneratedAt: cached.briefingGeneratedAt,
-                todosUpdatedAt: cached.todosUpdatedAt,
-                updatedAt: cached.updatedAt,
-                reading: cached.reading,
-                todos: updatedTodos,
-                todosGenerating: cached.todosGenerating,
-                availableDays: cached.availableDays
-            ), for: targetDay)
+            todos[idx] = updated; todos = Self.sortedTodos(todos); syncCurrentEditionTodos(); persistFeedToDisk()
+        } else if let cached = editionCache[targetDay], let idx = cached.todos.firstIndex(where: { $0.id == updated.id }) {
+            var list = cached.todos; list[idx] = updated
+            setCachedEdition(Self.copyEdition(cached, todos: Self.sortedTodos(list)), for: targetDay)
         }
     }
 
     private func overlayPendingEdition(_ edition: TodayEdition) -> TodayEdition {
-        let overlaidTodos = overlayPendingTodos(edition.todos, day: edition.day)
-        let overlaidItems = overlayPendingReading(edition.reading.items)
-        let overlaidFeed = InterestReadingFeed(
-            day: edition.reading.day,
-            status: edition.reading.status,
-            generatedAt: edition.reading.generatedAt,
-            items: overlaidItems,
-            generating: edition.reading.generating
-        )
-        return TodayEdition(
-            day: edition.day,
-            briefingMarkdown: edition.briefingMarkdown,
-            briefingGeneratedAt: edition.briefingGeneratedAt,
-            todosUpdatedAt: edition.todosUpdatedAt,
-            updatedAt: edition.updatedAt,
-            reading: overlaidFeed,
-            todos: overlaidTodos,
-            todosGenerating: edition.todosGenerating,
-            availableDays: edition.availableDays,
-            editionSummaries: edition.editionSummaries
-        )
+        let feed = InterestReadingFeed(day: edition.reading.day, status: edition.reading.status, generatedAt: edition.reading.generatedAt,
+                                       items: overlayPendingReading(edition.reading.items), generating: edition.reading.generating)
+        return Self.copyEdition(edition, reading: feed, todos: overlayPendingTodos(edition.todos, day: edition.day))
     }
 
     private func overlayPendingTodos(_ source: [TodayTodoItem], day targetDay: String) -> [TodayTodoItem] {
         guard !pendingTodoMutations.isEmpty else { return Self.sortedTodos(source) }
-        var result: [TodayTodoItem] = []
-        result.reserveCapacity(source.count)
-        for var item in source {
-            // Match by globally unique todoId so offline mutations queued under an earlier day
-            // still overlay cleanly after the Mac rolls the item forward into today.
-            if let pending = pendingTodoMutations[item.id] {
-                if pending.dismiss { continue }
-                if pending.renew {
-                    item.carriedDays = 0
-                    item.completionHint = ""
-                    item.status = .confirmed
-                }
-                if let completed = pending.completed {
-                    item.completed = completed
-                    if completed {
-                        item.completionHint = ""
-                    }
-                }
-                if pending.confirm || pending.delegate || pending.completed == true {
-                    item.status = .confirmed
-                }
-            }
-            result.append(item)
-        }
-        return Self.sortedTodos(result)
+        return Self.sortedTodos(source.compactMap { item in
+            guard let p = pendingTodoMutations[item.id] else { return item }
+            if p.dismiss { return nil }
+            var copy = item
+            if p.renew { copy.carriedDays = 0; copy.completionHint = ""; copy.status = .confirmed }
+            if let completed = p.completed { copy.completed = completed; if completed { copy.completionHint = "" } }
+            if p.confirm || p.delegate || p.completed == true { copy.status = .confirmed }
+            return copy
+        })
     }
 
     private func overlayPendingReading(_ source: [InterestReadingItem]) -> [InterestReadingItem] {
-        source
-            .filter { item in
-                if locallyDismissedIDs.contains(item.id) { return false }
-                if pendingReadingFeedback[item.id]?.dismissed == true { return false }
-                return true
-            }
-            .map { item in
-                var copy = item
-                if locallyOpenedIDs.contains(copy.id) || pendingReadingFeedback[copy.id]?.opened == true {
-                    copy.opened = true
-                }
-                return copy
-            }
-    }
-
-    private static func isAuthenticationError(_ error: Error) -> Bool {
-        if case let AgentClientError.http(status, _, _, _) = error {
-            return status == 401 || status == 403
+        source.filter { !locallyDismissedIDs.contains($0.id) && pendingReadingFeedback[$0.id]?.dismissed != true }.map { item in
+            var copy = item
+            if locallyOpenedIDs.contains(copy.id) || pendingReadingFeedback[copy.id]?.opened == true { copy.opened = true }
+            return copy
         }
-        return false
-    }
-
-    private static func isPermanentMutationRejection(_ error: Error) -> Bool {
-        if case let AgentClientError.http(status, _, _, _) = error {
-            return status == 400 || status == 404 || status == 410 || status == 422
-        }
-        return false
     }
 
     private static func sortedTodos(_ source: [TodayTodoItem]) -> [TodayTodoItem] {
-        // Stable partition: keep active items ahead of completed items without jumping rows on delegation.
-        var copy = source
-        copy.sort { lhs, rhs in
-            if lhs.completed != rhs.completed {
-                return !lhs.completed && rhs.completed
-            }
-            if lhs.category != rhs.category {
-                return lhs.category == .work
-            }
-            return false
-        }
-        return copy
+        source.sorted { $0.completed != $1.completed ? (!$0.completed && $1.completed) : ($0.category != $1.category ? $0.category == .work : false) }
     }
 
-    private func sortTodosInPlace() {
-        todos = Self.sortedTodos(todos)
+    private static func copyEdition(_ ed: TodayEdition, day: String? = nil, reading: InterestReadingFeed? = nil, todos: [TodayTodoItem]? = nil,
+                                    todosGenerating: Bool? = nil, availableDays: [String]? = nil, editionSummaries: [TodayEditionSummary]? = nil) -> TodayEdition {
+        TodayEdition(day: day ?? ed.day, briefingMarkdown: ed.briefingMarkdown, briefingGeneratedAt: ed.briefingGeneratedAt,
+                     todosUpdatedAt: ed.todosUpdatedAt, updatedAt: ed.updatedAt, reading: reading ?? ed.reading,
+                     todos: todos ?? ed.todos, todosGenerating: todosGenerating ?? ed.todosGenerating,
+                     availableDays: availableDays ?? ed.availableDays, editionSummaries: editionSummaries ?? ed.editionSummaries)
     }
 
     private func syncCurrentEditionTodos() {
         guard let cur = currentEdition else { return }
-        let updated = TodayEdition(
-            day: cur.day,
-            briefingMarkdown: cur.briefingMarkdown,
-            briefingGeneratedAt: cur.briefingGeneratedAt,
-            todosUpdatedAt: cur.todosUpdatedAt,
-            updatedAt: cur.updatedAt,
-            reading: cur.reading,
-            todos: todos,
-            todosGenerating: isTodosGenerating,
-            availableDays: cur.availableDays,
-            editionSummaries: cur.editionSummaries
-        )
-        currentEdition = updated
-        if !updated.day.isEmpty {
-            setCachedEdition(updated, for: updated.day)
-        }
+        let updated = Self.copyEdition(cur, todos: todos, todosGenerating: isTodosGenerating)
+        currentEdition = updated; if !updated.day.isEmpty { setCachedEdition(updated, for: updated.day) }
     }
 
     private func syncCurrentEditionReading() {
         guard let cur = currentEdition else { return }
-        let updatedFeed = InterestReadingFeed(
-            day: cur.reading.day,
-            status: items.isEmpty && cur.reading.status == "ready" ? "empty" : cur.reading.status,
-            generatedAt: cur.reading.generatedAt,
-            items: items,
-            generating: cur.reading.generating
-        )
-        let updated = TodayEdition(
-            day: cur.day,
-            briefingMarkdown: cur.briefingMarkdown,
-            briefingGeneratedAt: cur.briefingGeneratedAt,
-            todosUpdatedAt: cur.todosUpdatedAt,
-            updatedAt: cur.updatedAt,
-            reading: updatedFeed,
-            todos: cur.todos,
-            todosGenerating: cur.todosGenerating,
-            availableDays: cur.availableDays,
-            editionSummaries: cur.editionSummaries
-        )
-        currentEdition = updated
-        if !updated.day.isEmpty {
-            setCachedEdition(updated, for: updated.day)
-        }
-    }
-
-    private static func todayISOString() -> String {
-        isoDayFormatter.string(from: Date())
+        let nextFeed = InterestReadingFeed(day: cur.reading.day, status: items.isEmpty && cur.reading.status == "ready" ? "empty" : cur.reading.status,
+                                           generatedAt: cur.reading.generatedAt, items: items, generating: cur.reading.generating)
+        let updated = Self.copyEdition(cur, reading: nextFeed)
+        currentEdition = updated; if !updated.day.isEmpty { setCachedEdition(updated, for: updated.day) }
     }
 
     // MARK: - Private helpers
@@ -1377,169 +734,77 @@ public final class InterestReadingStore {
         let wasViewingLatest = isViewingLatestDay
         let resolved = overlayPendingEdition(edition)
         var stateChanged = false
-        if currentEdition != resolved {
-            currentEdition = resolved
-            stateChanged = true
-        }
-        if todos != resolved.todos {
-            todos = resolved.todos
-            stateChanged = true
-        }
-        if isTodosGenerating != resolved.todosGenerating {
-            isTodosGenerating = resolved.todosGenerating
-            stateChanged = true
-        }
-        if !resolved.editionSummaries.isEmpty {
-            if editionSummaries != resolved.editionSummaries {
-                setEditionSummaries(resolved.editionSummaries)
-                stateChanged = true
-            }
-        }
-        let nextAvailableDays: [String]?
-        if !resolved.availableDays.isEmpty {
-            nextAvailableDays = resolved.availableDays
-        } else if !resolved.editionSummaries.isEmpty {
-            nextAvailableDays = resolved.editionSummaries.map(\.day)
-        } else if !resolved.day.isEmpty, !availableDays.contains(resolved.day) {
-            nextAvailableDays = [resolved.day]
-        } else {
-            nextAvailableDays = nil
-        }
-        if let nextAvailableDays, availableDays != nextAvailableDays {
-            availableDays = nextAvailableDays
-            stateChanged = true
-        }
+        if currentEdition != resolved { currentEdition = resolved; stateChanged = true }
+        if todos != resolved.todos { todos = resolved.todos; stateChanged = true }
+        if isTodosGenerating != resolved.todosGenerating { isTodosGenerating = resolved.todosGenerating; stateChanged = true }
+        if !resolved.editionSummaries.isEmpty, editionSummaries != resolved.editionSummaries { setEditionSummaries(resolved.editionSummaries); stateChanged = true }
+        let nextAvailableDays: [String]? = !resolved.availableDays.isEmpty ? resolved.availableDays
+            : (!resolved.editionSummaries.isEmpty ? resolved.editionSummaries.map(\.day)
+               : (!resolved.day.isEmpty && !availableDays.contains(resolved.day) ? [resolved.day] : nil))
+        if let nextAvailableDays, availableDays != nextAvailableDays { availableDays = nextAvailableDays; stateChanged = true }
         if !resolved.day.isEmpty {
-            if editionCache[resolved.day] != resolved {
-                setCachedEdition(resolved, for: resolved.day)
-                stateChanged = true
-            }
-            if persist {
-                editionFetchedAt[resolved.day] = Date()
-            }
-            if selectedDay.isEmpty || (wasViewingLatest && resolved.day >= selectedDay) {
-                if selectedDay != resolved.day {
-                    selectedDay = resolved.day
-                    stateChanged = true
-                }
+            if editionCache[resolved.day] != resolved { setCachedEdition(resolved, for: resolved.day); stateChanged = true }
+            if persist { editionFetchedAt[resolved.day] = Date() }
+            if (selectedDay.isEmpty || (wasViewingLatest && resolved.day >= selectedDay)) && selectedDay != resolved.day {
+                selectedDay = resolved.day; stateChanged = true
             }
         }
         applyFeed(resolved.reading, persist: persist, onlyPersistIfChanged: !stateChanged)
-        if !resolved.day.isEmpty {
-            prefetchAdjacentDays(around: resolved.day)
-        }
+        if !resolved.day.isEmpty { prefetchAdjacentDays(around: resolved.day) }
     }
 
     private func fetchLegacySummariesInBackground(using client: AgentClient, owner: Int) {
         summariesFallbackTask?.cancel()
         summariesFallbackTask = Task(priority: .utility) { @MainActor [weak self] in
             guard let self, self.revision == owner else { return }
-            defer {
-                if self.revision == owner {
-                    self.summariesFallbackTask = nil
-                }
-            }
-            guard let summaries = try? await client.todayEditions(limit: 30),
-                  !Task.isCancelled,
-                  self.revision == owner,
-                  !summaries.isEmpty else { return }
+            defer { if self.revision == owner { self.summariesFallbackTask = nil } }
+            guard let summaries = try? await client.todayEditions(limit: 30), !Task.isCancelled, self.revision == owner, !summaries.isEmpty else { return }
             self.setEditionSummaries(summaries)
-            let nextDays = summaries.map(\.day)
-            if self.availableDays != nextDays {
-                self.availableDays = nextDays
-            }
+            let nextDays = summaries.map(\.day); if self.availableDays != nextDays { self.availableDays = nextDays }
             self.persistFeedToDisk()
         }
     }
 
     private func applyFeed(_ next: InterestReadingFeed, persist: Bool = true, onlyPersistIfChanged: Bool = false) {
         var feedChanged = false
-        if feed != next {
-            feed = next
-            feedChanged = true
-        }
-        if !hasLoaded {
-            hasLoaded = true
-            feedChanged = true
-        }
+        if feed != next { feed = next; feedChanged = true }
+        if !hasLoaded { hasLoaded = true; feedChanged = true }
         let visible = overlayPendingReading(next.items)
-        if items != visible {
-            items = visible
-            feedChanged = true
-        }
+        if items != visible { items = visible; feedChanged = true }
         if let cur = currentEdition, cur.day == next.day || cur.day.isEmpty {
-            let updatedFeed = InterestReadingFeed(
-                day: next.day,
-                status: next.status,
-                generatedAt: next.generatedAt,
-                items: visible,
-                generating: next.generating
-            )
-            let updatedEdition = TodayEdition(
-                day: cur.day.isEmpty ? next.day : cur.day,
-                briefingMarkdown: cur.briefingMarkdown,
-                briefingGeneratedAt: cur.briefingGeneratedAt,
-                todosUpdatedAt: cur.todosUpdatedAt,
-                updatedAt: cur.updatedAt,
-                reading: updatedFeed,
-                todos: cur.todos,
-                todosGenerating: isTodosGenerating,
-                availableDays: cur.availableDays,
-                editionSummaries: cur.editionSummaries
-            )
-            if currentEdition != updatedEdition {
-                currentEdition = updatedEdition
-                feedChanged = true
-            }
-            if !updatedEdition.day.isEmpty, editionCache[updatedEdition.day] != updatedEdition {
-                setCachedEdition(updatedEdition, for: updatedEdition.day)
-                feedChanged = true
-            }
+            let updatedFeed = InterestReadingFeed(day: next.day, status: next.status, generatedAt: next.generatedAt, items: visible, generating: next.generating)
+            let updated = Self.copyEdition(cur, day: cur.day.isEmpty ? next.day : cur.day, reading: updatedFeed, todosGenerating: isTodosGenerating)
+            if currentEdition != updated { currentEdition = updated; feedChanged = true }
+            if !updated.day.isEmpty, editionCache[updated.day] != updated { setCachedEdition(updated, for: updated.day); feedChanged = true }
         }
-        if persist && (!onlyPersistIfChanged || feedChanged) {
-            persistFeedToDisk()
-        }
+        if persist && (!onlyPersistIfChanged || feedChanged) { persistFeedToDisk() }
         prefetchImages(for: visible)
     }
 
-    /// Quietly warms immediate neighbor editions after a brief settle delay on the low-priority
-    /// background lane so horizontal day swiping is instant without contending with active fetches.
     private func prefetchAdjacentDays(around centerDay: String) {
         guard let client, let idx = availableDays.firstIndex(of: centerDay) else { return }
-        var candidates: [String] = []
-        if idx + 1 < availableDays.count { candidates.append(availableDays[idx + 1]) }
-        if idx - 1 >= 0 { candidates.append(availableDays[idx - 1]) }
-        let missing = candidates.filter { editionCache[$0] == nil && inFlightDayTasks[$0] == nil }
+        let missing = [idx + 1, idx - 1].compactMap { availableDays.indices.contains($0) ? availableDays[$0] : nil }
+            .filter { editionCache[$0] == nil && inFlightDayTasks[$0] == nil }
         guard !missing.isEmpty else { return }
-
-        let owner = revision
-        deferredPrefetchTask?.cancel()
+        let owner = revision; deferredPrefetchTask?.cancel()
         deferredPrefetchTask = Task(priority: .utility) { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(600))
             guard let self, !Task.isCancelled, self.revision == owner, self.client != nil else { return }
             await self.waitUntilVerticalScrollIdle()
             guard !Task.isCancelled, self.revision == owner, self.client != nil else { return }
             self.deferredPrefetchTask = nil
-            for targetDay in missing {
-                if self.editionCache[targetDay] != nil || self.inFlightDayTasks[targetDay] != nil {
-                    continue
-                }
-                let task = Task<TodayEdition?, Never>(priority: .utility) { @MainActor [weak self] in
+            for targetDay in missing where self.editionCache[targetDay] == nil && self.inFlightDayTasks[targetDay] == nil {
+                self.inFlightDayTasks[targetDay] = Task<TodayEdition?, Never>(priority: .utility) { @MainActor [weak self] in
                     defer { self?.inFlightDayTasks.removeValue(forKey: targetDay) }
-                    guard let self, self.revision == owner else { return nil }
-                    guard let fetched = try? await client.todayEdition(day: targetDay, prefetch: true),
-                          self.revision == owner else { return nil }
-                    // Wait until any active vertical scroll settles before mounting an offscreen neighbor page.
+                    guard let self, self.revision == owner,
+                          let fetched = try? await client.todayEdition(day: targetDay, prefetch: true), self.revision == owner else { return nil }
                     await self.waitUntilVerticalScrollIdle()
                     guard !Task.isCancelled, self.revision == owner else { return nil }
                     let resolved = self.overlayPendingEdition(fetched)
-                    self.setCachedEdition(resolved, for: targetDay)
-                    self.editionFetchedAt[targetDay] = Date()
-                    self.prefetchImages(for: resolved.reading.items)
-                    self.persistFeedToDisk()
+                    self.setCachedEdition(resolved, for: targetDay); self.editionFetchedAt[targetDay] = Date()
+                    self.prefetchImages(for: resolved.reading.items); self.persistFeedToDisk()
                     return fetched
                 }
-                self.inFlightDayTasks[targetDay] = task
             }
         }
     }
@@ -1550,419 +815,187 @@ public final class InterestReadingStore {
             for _ in 0..<45 {
                 try? await Task.sleep(for: .seconds(4))
                 guard let self, !Task.isCancelled, self.revision == owner, let client = self.client else { return }
-                do {
-                    let targetDay = self.selectedDay.isEmpty ? nil : self.selectedDay
-                    if let edition = try? await client.todayEdition(day: targetDay) {
-                        guard self.revision == owner else { return }
-                        self.applyEdition(edition)
-                        self.refreshedAt = Date()
-                        if !edition.reading.generating && !edition.todosGenerating {
-                            return
-                        }
-                    } else {
-                        let fetched = try await client.interestReadingFeed(day: targetDay)
-                        guard self.revision == owner else { return }
-                        self.applyFeed(fetched)
-                        self.refreshedAt = Date()
-                        if !fetched.generating {
-                            return
-                        }
-                    }
-                } catch {
-                    return
-                }
+                let targetDay = self.selectedDay.isEmpty ? nil : self.selectedDay
+                if let edition = try? await client.todayEdition(day: targetDay) {
+                    guard self.revision == owner else { return }
+                    self.applyEdition(edition); self.refreshedAt = Date()
+                    if !edition.reading.generating && !edition.todosGenerating { return }
+                } else if let fetched = try? await client.interestReadingFeed(day: targetDay) {
+                    guard self.revision == owner else { return }
+                    self.applyFeed(fetched); self.refreshedAt = Date()
+                    if !fetched.generating { return }
+                } else { return }
             }
         }
     }
 
     private func prefetchImages(for list: [InterestReadingItem]) {
         guard let client, let dir = scopeDirectory else { return }
-        let owner = revision
-        let retryDelay = imageRetryDelay
-        let imagesDir = dir.appendingPathComponent("images", isDirectory: true)
+        let owner = revision, retryDelay = imageRetryDelay, imagesDir = dir.appendingPathComponent("images", isDirectory: true)
         for item in list {
             guard let filename = item.imageFile, !filename.isEmpty, !item.imageIsTitleCard else { continue }
             if let existingURL = localImageURLs[filename] {
-                if visionTitleCardFlags[filename] == nil {
-                    classifyTitleCardAsync(filename: filename, fileURL: existingURL, owner: owner)
-                }
+                if visionTitleCardFlags[filename] == nil { classifyTitleCardAsync(filename: filename, fileURL: existingURL, owner: owner) }
                 continue
             }
-            guard !inFlightImages.contains(filename) else { continue }
-            inFlightImages.insert(filename)
+            guard inFlightImages.insert(filename).inserted else { continue }
             let fileURL = imagesDir.appendingPathComponent(filename)
             Task(priority: .utility) { @MainActor [weak self] in
-                defer {
-                    if self?.revision == owner {
-                        self?.inFlightImages.remove(filename)
-                    }
-                }
-                let fileExists: Bool = await Task.detached(priority: .background) {
-                    FileManager.default.fileExists(atPath: fileURL.path)
-                }.value
+                defer { if self?.revision == owner { self?.inFlightImages.remove(filename) } }
+                let exists = await Task.detached(priority: .background) { FileManager.default.fileExists(atPath: fileURL.path) }.value
                 guard let self, self.revision == owner else { return }
-                if fileExists {
-                    await self.waitUntilVerticalScrollIdle()
-                    guard !Task.isCancelled, self.revision == owner else { return }
-                    let isTC = await Task.detached(priority: .background) {
-                        await VisionTitleCardClassifier.shared.classify(at: fileURL)
-                    }.value
-                    guard self.revision == owner else { return }
-                    self.publishCoverImageState(filename: filename, fileURL: fileURL, isTitleCard: isTC)
-                    return
-                }
-                var downloaded: Data?
-                for attempt in 0..<2 {
-                    do {
-                        let data = try await client.interestReadingImage(filename: filename)
-                        guard self.revision == owner else { return }
-                        if !data.isEmpty {
-                            downloaded = data
-                            break
-                        }
-                    } catch is CancellationError {
-                        return
-                    } catch let AgentClientError.http(status, _, _, _) where status == 401 || status == 403 || status == 404 {
-                        return
-                    } catch {
-                        if attempt == 0 {
-                            try? await Task.sleep(for: retryDelay)
-                            guard !Task.isCancelled, self.revision == owner else { return }
+                if !exists {
+                    var downloaded: Data?
+                    for attempt in 0..<2 {
+                        do {
+                            let data = try await client.interestReadingImage(filename: filename)
+                            guard self.revision == owner else { return }
+                            if !data.isEmpty { downloaded = data; break }
+                        } catch is CancellationError { return }
+                        catch let AgentClientError.http(st, _, _, _) where [401, 403, 404].contains(st) { return }
+                        catch {
+                            if attempt == 0 { try? await Task.sleep(for: retryDelay); guard !Task.isCancelled, self.revision == owner else { return } }
                         }
                     }
+                    guard let data = downloaded, self.revision == owner else { return }
+                    let wrote = await Task.detached(priority: .background) { (try? AtomicFileIO.writeProtected(data, to: fileURL, ensureDirectory: true)) != nil }.value
+                    guard wrote, self.revision == owner else { return }
                 }
-                guard let data = downloaded, self.revision == owner else { return }
-                let wrote: Bool = await Task.detached(priority: .background) {
-                    do {
-                        try FileManager.default.createDirectory(at: imagesDir, withIntermediateDirectories: true)
-                        try data.write(to: fileURL, options: .atomic)
-                        return true
-                    } catch {
-                        return false
-                    }
-                }.value
-                guard wrote, self.revision == owner else { return }
                 await self.waitUntilVerticalScrollIdle()
                 guard !Task.isCancelled, self.revision == owner else { return }
-                let isTitleCard = await Task.detached(priority: .background) {
-                    await VisionTitleCardClassifier.shared.classify(at: fileURL)
-                }.value
+                let isTC = await Task.detached(priority: .background) { await VisionTitleCardClassifier.shared.classify(at: fileURL) }.value
                 guard self.revision == owner else { return }
-                // Publish into the single filename's CoverImageSlot only after Vision verdict settles.
-                self.publishCoverImageState(filename: filename, fileURL: fileURL, isTitleCard: isTitleCard)
+                self.publishCoverImageState(filename: filename, fileURL: fileURL, isTitleCard: isTC)
             }
         }
     }
 
     private func classifyTitleCardAsync(filename: String, fileURL: URL, owner: Int) {
         Task.detached(priority: .background) {
-            let isTitleCard = await VisionTitleCardClassifier.shared.classify(at: fileURL)
-            await MainActor.run { [weak self] in
-                guard let self, self.revision == owner else { return }
-                self.publishCoverImageState(filename: filename, fileURL: fileURL, isTitleCard: isTitleCard)
-            }
+            let isTC = await VisionTitleCardClassifier.shared.classify(at: fileURL)
+            await MainActor.run { [weak self] in guard let self, self.revision == owner else { return }; self.publishCoverImageState(filename: filename, fileURL: fileURL, isTitleCard: isTC) }
         }
     }
 
     nonisolated private static func loadOrClassifyTitleCard(at fileURL: URL) -> Bool {
         let flagURL = fileURL.appendingPathExtension("tc")
-        if let saved = try? String(contentsOf: flagURL, encoding: .utf8) {
-            let trimmed = saved.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed == "1" { return true }
-            if trimmed == "0" { return false }
+        if let saved = try? String(contentsOf: flagURL, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines), saved == "1" || saved == "0" {
+            return saved == "1"
         }
-        let isTitleCard = Self.detectTitleCardWithVision(at: fileURL)
-        try? (isTitleCard ? "1" : "0").write(to: flagURL, atomically: true, encoding: .utf8)
-        return isTitleCard
+        let isTC = Self.detectTitleCardWithVision(at: fileURL)
+        try? (isTC ? "1" : "0").write(to: flagURL, atomically: true, encoding: .utf8)
+        return isTC
     }
 
-    /// Dayflow-grade Vision OCR title-card detector: images whose recognized text covers >= 3% of
-    /// image area are auto-generated text share cards; preferring the native Serif poster looks much cleaner.
-    /// Always downsamples to <= 512px before Vision OCR so multi-megapixel covers never allocate huge
-    /// RGBA pixel buffers or starve display compositing during active scrolling.
     nonisolated private static func detectTitleCardWithVision(at url: URL) -> Bool {
-        let sourceOptions: [CFString: Any] = [
-            kCGImageSourceShouldCache: false,
-        ]
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions as CFDictionary) else {
-            return false
-        }
-        let thumbOptions: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceShouldCacheImmediately: false,
-            kCGImageSourceThumbnailMaxPixelSize: 512,
-        ]
-        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary)
-                ?? CGImageSourceCreateImageAtIndex(source, 0, nil) else {
-            return false
-        }
-        let request = VNRecognizeTextRequest()
-        request.recognitionLevel = .fast
-        request.usesLanguageCorrection = false
-        let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
-        do {
-            try handler.perform([request])
-        } catch {
-            return false
-        }
-        guard let observations = request.results, !observations.isEmpty else {
-            return false
-        }
-        var totalArea: CGFloat = 0
-        for obs in observations where obs.confidence >= 0.4 {
-            let box = obs.boundingBox
-            totalArea += max(0, box.width) * max(0, box.height)
-        }
-        return totalArea >= 0.03
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
+              let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                  kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true,
+                  kCGImageSourceShouldCacheImmediately: false, kCGImageSourceThumbnailMaxPixelSize: 512,
+              ] as CFDictionary) ?? CGImageSourceCreateImageAtIndex(source, 0, nil) else { return false }
+        let req = VNRecognizeTextRequest(); req.recognitionLevel = .fast; req.usesLanguageCorrection = false
+        guard (try? VNImageRequestHandler(cgImage: cgImage, options: [:]).perform([req])) != nil,
+              let results = req.results, !results.isEmpty else { return false }
+        return results.filter { $0.confidence >= 0.4 }.reduce(CGFloat(0)) { $0 + max(0, $1.boundingBox.width) * max(0, $1.boundingBox.height) } >= 0.03
+    }
+
+    private func mountHydratedEdition(_ primary: TodayEdition) {
+        currentEdition = primary
+        if !primary.day.isEmpty { selectedDay = primary.day }
+        availableDays = !primary.availableDays.isEmpty ? primary.availableDays : editionSummaries.map(\.day)
+        feed = primary.reading; items = primary.reading.items; todos = primary.todos; isTodosGenerating = false
+        hasLoaded = !primary.reading.items.isEmpty || !primary.todos.isEmpty || (primary.briefingMarkdown?.isEmpty == false)
     }
 
     private func hydrateFromDisk(dir: URL) {
         hydratePendingMutations(from: dir)
         let imagesDir = dir.appendingPathComponent("images", isDirectory: true)
-        let multiCacheURL = dir.appendingPathComponent("today-cache.json")
-        if let rawCache = try? Data(contentsOf: multiCacheURL),
-           let savedCache = try? JSONDecoder().decode(PersistedTodayCache.self, from: rawCache),
-           !savedCache.editions.isEmpty {
-            if !savedCache.editionSummaries.isEmpty {
-                setEditionSummaries(savedCache.editionSummaries)
-            }
-            for rawEd in savedCache.editions where !rawEd.day.isEmpty {
-                let resolved = overlayPendingEdition(rawEd)
-                setCachedEdition(resolved, for: resolved.day)
+        if let raw = try? Data(contentsOf: dir.appendingPathComponent("today-cache.json")),
+           let cache = try? JSONDecoder().decode(PersistedTodayCache.self, from: raw), !cache.editions.isEmpty {
+            if !cache.editionSummaries.isEmpty { setEditionSummaries(cache.editionSummaries) }
+            for rawEd in cache.editions where !rawEd.day.isEmpty {
+                let resolved = overlayPendingEdition(rawEd); setCachedEdition(resolved, for: resolved.day)
                 hydrateCachedImages(for: resolved.reading.items, in: imagesDir)
             }
-            let primaryDay = !savedCache.latestDay.isEmpty ? savedCache.latestDay : (savedCache.editions.first?.day ?? "")
-            if let primary = editionCache[primaryDay] ?? savedCache.editions.first.map(overlayPendingEdition) {
-                currentEdition = primary
-                selectedDay = primary.day
-                if !primary.availableDays.isEmpty {
-                    availableDays = primary.availableDays
-                } else if !editionSummaries.isEmpty {
-                    availableDays = editionSummaries.map(\.day)
-                }
-                feed = primary.reading
-                items = primary.reading.items
-                todos = primary.todos
-                isTodosGenerating = false
-                hasLoaded = !primary.reading.items.isEmpty || !primary.todos.isEmpty || (primary.briefingMarkdown?.isEmpty == false)
-                return
-            }
+            let primaryDay = !cache.latestDay.isEmpty ? cache.latestDay : (cache.editions.first?.day ?? "")
+            if let primary = editionCache[primaryDay] ?? cache.editions.first.map(overlayPendingEdition) { mountHydratedEdition(primary); return }
         }
-        let editionURL = dir.appendingPathComponent("today-edition.json")
-        if let rawEd = try? Data(contentsOf: editionURL),
-           let savedEd = try? JSONDecoder().decode(TodayEdition.self, from: rawEd) {
-            let resolvedEd = overlayPendingEdition(savedEd)
-            hydrateCachedImages(for: resolvedEd.reading.items, in: imagesDir)
-            currentEdition = resolvedEd
-            if !resolvedEd.day.isEmpty {
-                selectedDay = resolvedEd.day
-                setCachedEdition(resolvedEd, for: resolvedEd.day)
-            }
-            if !resolvedEd.editionSummaries.isEmpty {
-                setEditionSummaries(resolvedEd.editionSummaries)
-            }
-            availableDays = resolvedEd.availableDays
-            feed = resolvedEd.reading
-            items = resolvedEd.reading.items
-            todos = resolvedEd.todos
-            isTodosGenerating = false
-            hasLoaded = !resolvedEd.reading.items.isEmpty || !resolvedEd.todos.isEmpty || (resolvedEd.briefingMarkdown?.isEmpty == false)
-            return
+        if let raw = try? Data(contentsOf: dir.appendingPathComponent("today-edition.json")),
+           let saved = try? JSONDecoder().decode(TodayEdition.self, from: raw) {
+            let resolved = overlayPendingEdition(saved); hydrateCachedImages(for: resolved.reading.items, in: imagesDir)
+            if !resolved.day.isEmpty { setCachedEdition(resolved, for: resolved.day) }
+            if !resolved.editionSummaries.isEmpty { setEditionSummaries(resolved.editionSummaries) }
+            mountHydratedEdition(resolved); return
         }
-        let feedURL = dir.appendingPathComponent("feed.json")
-        guard let raw = try? Data(contentsOf: feedURL),
-              let saved = try? JSONDecoder().decode(InterestReadingFeed.self, from: raw) else {
-            return
-        }
-        let visibleItems = overlayPendingReading(saved.items)
-        hydrateCachedImages(for: visibleItems, in: imagesDir)
-        feed = InterestReadingFeed(
-            day: saved.day,
-            status: saved.status,
-            generatedAt: saved.generatedAt,
-            items: visibleItems,
-            generating: false
-        )
-        items = visibleItems
-        hasLoaded = !visibleItems.isEmpty
+        guard let raw = try? Data(contentsOf: dir.appendingPathComponent("feed.json")),
+              let saved = try? JSONDecoder().decode(InterestReadingFeed.self, from: raw) else { return }
+        let visible = overlayPendingReading(saved.items); hydrateCachedImages(for: visible, in: imagesDir)
+        feed = InterestReadingFeed(day: saved.day, status: saved.status, generatedAt: saved.generatedAt, items: visible, generating: false)
+        items = visible; hasLoaded = !visible.isEmpty
     }
 
     private func hydratePendingMutations(from dir: URL) {
-        let outboxURL = dir.appendingPathComponent("pending-mutations.json")
-        guard let raw = try? Data(contentsOf: outboxURL),
-              let envelope = try? JSONDecoder().decode(PendingMutationsEnvelope.self, from: raw) else {
-            return
+        guard let raw = try? Data(contentsOf: dir.appendingPathComponent("pending-mutations.json")),
+              let env = try? JSONDecoder().decode(PendingMutationsEnvelope.self, from: raw) else { return }
+        var maxSeq = max(UInt64(1), env.nextSequence)
+        for todo in env.todos where (pendingTodoMutations[todo.todoId]?.sequence ?? 0) <= todo.sequence {
+            pendingTodoMutations[todo.todoId] = todo; maxSeq = max(maxSeq, todo.sequence &+ 1)
         }
-        var maxSeq = max(UInt64(1), envelope.nextSequence)
-        for todo in envelope.todos {
-            if let existing = pendingTodoMutations[todo.todoId], existing.sequence > todo.sequence {
-                continue
-            }
-            pendingTodoMutations[todo.todoId] = todo
-            maxSeq = max(maxSeq, todo.sequence &+ 1)
+        for r in env.reading {
+            pendingReadingFeedback[r.itemId] = r
+            if r.opened { locallyOpenedIDs.insert(r.itemId) }; if r.dismissed { locallyDismissedIDs.insert(r.itemId) }
+            maxSeq = max(maxSeq, r.sequence &+ 1)
         }
-        for reading in envelope.reading {
-            pendingReadingFeedback[reading.itemId] = reading
-            if reading.opened { locallyOpenedIDs.insert(reading.itemId) }
-            if reading.dismissed { locallyDismissedIDs.insert(reading.itemId) }
-            maxSeq = max(maxSeq, reading.sequence &+ 1)
-        }
-        mutationSequence = maxSeq
-        if !pendingTodoMutations.isEmpty {
-            hasDeferredTodoSync = true
-        }
-        updatePendingSyncMetrics()
+        mutationSequence = maxSeq; if !pendingTodoMutations.isEmpty { hasDeferredTodoSync = true }; updatePendingSyncMetrics()
     }
 
     private func hydrateCachedImages(for readingItems: [InterestReadingItem], in imagesDir: URL) {
         for item in readingItems {
             guard let fn = item.imageFile, !fn.isEmpty else { continue }
             let path = imagesDir.appendingPathComponent(fn)
-            if FileManager.default.fileExists(atPath: path.path) {
-                localImageURLs[fn] = path
-                let flagPath = path.appendingPathExtension("tc")
-                if let savedFlag = try? String(contentsOf: flagPath, encoding: .utf8) {
-                    let isTC = (savedFlag.trimmingCharacters(in: .whitespacesAndNewlines) == "1")
-                    publishCoverImageState(filename: fn, fileURL: path, isTitleCard: isTC)
-                } else {
-                    publishCoverImageState(filename: fn, fileURL: path, isTitleCard: false)
-                }
-            }
+            guard FileManager.default.fileExists(atPath: path.path) else { continue }
+            localImageURLs[fn] = path
+            let isTC = (try? String(contentsOf: path.appendingPathExtension("tc"), encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)) == "1"
+            publishCoverImageState(filename: fn, fileURL: path, isTitleCard: isTC)
         }
     }
 
-    /// Writes the compact pending-mutation outbox immediately (no debounce delay) so offline
-    /// confirmations, checkmarks, and dismissals survive immediate app suspension or termination.
     private func persistOutboxToDisk() {
         guard let dir = scopeDirectory else { return }
         let outboxURL = dir.appendingPathComponent("pending-mutations.json")
-        let todosSnapshot = Array(pendingTodoMutations.values).sorted { $0.sequence < $1.sequence }
-        let readingSnapshot = Array(pendingReadingFeedback.values).sorted { $0.sequence < $1.sequence }
-        let nextSeq = mutationSequence
-        let queue = diskQueue
-        if todosSnapshot.isEmpty && readingSnapshot.isEmpty {
-            queue.async {
-                try? FileManager.default.removeItem(at: outboxURL)
-            }
-            return
-        }
-        let envelope = PendingMutationsEnvelope(
-            version: 1,
-            nextSequence: nextSeq,
-            todos: todosSnapshot,
-            reading: readingSnapshot
-        )
-        guard let encoded = try? JSONEncoder().encode(envelope) else { return }
-        queue.async {
-            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            #if os(iOS)
-            try? encoded.write(to: outboxURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-            #else
-            try? encoded.write(to: outboxURL, options: .atomic)
-            #endif
-        }
+        let todosSnap = pendingTodoMutations.values.sorted { $0.sequence < $1.sequence }
+        let readingSnap = pendingReadingFeedback.values.sorted { $0.sequence < $1.sequence }
+        if todosSnap.isEmpty && readingSnap.isEmpty { diskQueue.async { try? FileManager.default.removeItem(at: outboxURL) }; return }
+        guard let data = try? JSONEncoder().encode(PendingMutationsEnvelope(version: 1, nextSequence: mutationSequence, todos: todosSnap, reading: readingSnap)) else { return }
+        diskQueue.async { try? AtomicFileIO.writeProtected(data, to: outboxURL, ensureDirectory: true) }
     }
 
     private func persistFeedToDisk(immediate: Bool = false) {
         guard let dir = scopeDirectory else { return }
         let owner = revision
-        let snapshot = InterestReadingFeed(
-            day: feed.day,
-            status: items.isEmpty && feed.status == "ready" ? "empty" : feed.status,
-            generatedAt: feed.generatedAt,
-            items: items,
-            generating: false
-        )
-        let resolvedAvailableDays = availableDays.isEmpty ? (currentEdition?.availableDays ?? []) : availableDays
-        let editionSnap: TodayEdition? = {
-            guard isViewingLatestDay, let cur = currentEdition else { return nil }
-            return TodayEdition(
-                day: cur.day,
-                briefingMarkdown: cur.briefingMarkdown,
-                briefingGeneratedAt: cur.briefingGeneratedAt,
-                todosUpdatedAt: cur.todosUpdatedAt,
-                updatedAt: cur.updatedAt,
-                reading: snapshot,
-                todos: todos,
-                todosGenerating: false,
-                availableDays: resolvedAvailableDays,
-                editionSummaries: editionSummaries
-            )
-        }()
-        let multiCacheSnap: PersistedTodayCache? = {
-            var merged = editionCache
-            if let editionSnap, !editionSnap.day.isEmpty {
-                merged[editionSnap.day] = editionSnap
-            }
-            let recentEditions = merged.values
-                .filter { !$0.day.isEmpty }
-                .sorted { $0.day > $1.day }
-                .prefix(Self.maxPersistedEditions)
-                .map { ed in
-                    TodayEdition(
-                        day: ed.day,
-                        briefingMarkdown: ed.briefingMarkdown,
-                        briefingGeneratedAt: ed.briefingGeneratedAt,
-                        todosUpdatedAt: ed.todosUpdatedAt,
-                        updatedAt: ed.updatedAt,
-                        reading: InterestReadingFeed(
-                            day: ed.reading.day,
-                            status: ed.reading.status,
-                            generatedAt: ed.reading.generatedAt,
-                            items: ed.reading.items,
-                            generating: false
-                        ),
-                        todos: ed.todos,
-                        todosGenerating: false,
-                        availableDays: resolvedAvailableDays.isEmpty ? ed.availableDays : resolvedAvailableDays
-                    )
-                }
-            guard !recentEditions.isEmpty else { return nil }
-            let latestDay = resolvedAvailableDays.first ?? editionSnap?.day ?? recentEditions.first?.day ?? ""
-            return PersistedTodayCache(
-                version: 1,
-                latestDay: latestDay,
-                editionSummaries: editionSummaries,
-                editions: recentEditions
-            )
-        }()
-        let queue = diskQueue
+        let snap = InterestReadingFeed(day: feed.day, status: items.isEmpty && feed.status == "ready" ? "empty" : feed.status,
+                                       generatedAt: feed.generatedAt, items: items, generating: false)
+        let days = availableDays.isEmpty ? (currentEdition?.availableDays ?? []) : availableDays
+        let edSnap: TodayEdition? = isViewingLatestDay ? currentEdition.map { Self.copyEdition($0, reading: snap, todos: todos, todosGenerating: false, availableDays: days, editionSummaries: editionSummaries) } : nil
+        var merged = editionCache; if let edSnap, !edSnap.day.isEmpty { merged[edSnap.day] = edSnap }
+        let recent = merged.values.filter { !$0.day.isEmpty }.sorted { $0.day > $1.day }.prefix(Self.maxPersistedEditions).map { ed in
+            Self.copyEdition(ed, reading: InterestReadingFeed(day: ed.reading.day, status: ed.reading.status, generatedAt: ed.reading.generatedAt, items: ed.reading.items, generating: false),
+                             todosGenerating: false, availableDays: days.isEmpty ? ed.availableDays : days, editionSummaries: [])
+        }
+        let cacheSnap: PersistedTodayCache? = recent.isEmpty ? nil : PersistedTodayCache(
+            version: 1, latestDay: days.first ?? edSnap?.day ?? recent.first?.day ?? "", editionSummaries: editionSummaries, editions: Array(recent))
         let writeBlock: @Sendable () -> Void = {
-            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            let encoder = JSONEncoder()
-            #if os(iOS)
-            let writeOptions: Data.WritingOptions = [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
-            #else
-            let writeOptions: Data.WritingOptions = .atomic
-            #endif
-            let feedURL = dir.appendingPathComponent("feed.json")
-            if let data = try? encoder.encode(snapshot) {
-                try? data.write(to: feedURL, options: writeOptions)
-            }
-            if let editionSnap {
-                let editionURL = dir.appendingPathComponent("today-edition.json")
-                if let data = try? encoder.encode(editionSnap) {
-                    try? data.write(to: editionURL, options: writeOptions)
-                }
-            }
-            if let multiCacheSnap {
-                let cacheURL = dir.appendingPathComponent("today-cache.json")
-                if let data = try? encoder.encode(multiCacheSnap) {
-                    try? data.write(to: cacheURL, options: writeOptions)
-                }
-            }
+            let enc = JSONEncoder()
+            if let d = try? enc.encode(snap) { try? AtomicFileIO.writeProtected(d, to: dir.appendingPathComponent("feed.json"), ensureDirectory: true) }
+            if let edSnap, let d = try? enc.encode(edSnap) { try? AtomicFileIO.writeProtected(d, to: dir.appendingPathComponent("today-edition.json"), ensureDirectory: true) }
+            if let cacheSnap, let d = try? enc.encode(cacheSnap) { try? AtomicFileIO.writeProtected(d, to: dir.appendingPathComponent("today-cache.json"), ensureDirectory: true) }
         }
-        persistTask?.cancel()
-        persistTask = nil
-        if immediate {
-            queue.async(execute: writeBlock)
-            return
-        }
+        persistTask?.cancel(); persistTask = nil
+        if immediate { diskQueue.async(execute: writeBlock); return }
         persistTask = Task(priority: .utility) { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(120))
             guard let self, !Task.isCancelled, self.revision == owner else { return }
-            queue.async(execute: writeBlock)
+            self.diskQueue.async(execute: writeBlock)
         }
     }
 }

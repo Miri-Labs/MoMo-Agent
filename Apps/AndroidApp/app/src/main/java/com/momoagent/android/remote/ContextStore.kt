@@ -70,15 +70,48 @@ data class TranscriptDetail(
         val offset = selected.timezoneOffset ?: ZoneId.systemDefault().rules.getOffset(Instant.ofEpochSecond(started)).totalSeconds
         // Mac indexes one newline between spans in Unicode scalar offsets, and hashes canonical speaker-independent paragraphs.
         var position = 0
-        val text = spans.filter { span ->
+        val windowSpans = spans.filter { span ->
             val start = position
             position += span.text.codePointCount(0, span.text.length) + 1
             start < selected.end && position - 1 > selected.offset
-        }.joinToString("\n\n") { it.text }
+        }
+        val text = windowSpans.joinToString("\n\n") { it.text }
         require(text.isNotBlank())
         val fingerprint = canonicalSummaryFingerprint(text)
-        return SummaryInput(source.id.substringBefore('/'), "$started-$offset", fingerprint, text)
+        val sessionID = normalizedSummaryUUID(source.id.substringAfter('/', ""))
+        val firstSpanID = normalizedSummaryUUID(selected.firstSpanID)
+            ?: extractWindowFirstSpanUUID(selected.id)
+            ?: normalizedSummaryUUID(
+                windowSpans.firstOrNull { it.text.hasTranscriptContent() }?.id
+                    ?: windowSpans.firstOrNull()?.id,
+            )
+        val windowEndAt = selected.endAt?.takeIf { it.isFinite() }
+            ?: windowSpans.mapNotNull { span ->
+                if (span.text.hasTranscriptContent()) (span.endAt ?: span.recordedAt) else null
+            }.filter { it.isFinite() }.maxOrNull()
+        return SummaryInput(
+            library = source.id.substringBefore('/'),
+            window = "$started-$offset",
+            fingerprint = fingerprint,
+            text = text,
+            sessionID = sessionID,
+            firstSpanID = firstSpanID,
+            windowEndAt = windowEndAt,
+        )
     }
+}
+
+private fun normalizedSummaryUUID(raw: String?): String? {
+    val trimmed = raw?.trim().orEmpty()
+    if (trimmed.isEmpty()) return null
+    return runCatching { UUID.fromString(trimmed).toString().lowercase() }.getOrNull()
+}
+
+private fun extractWindowFirstSpanUUID(windowID: String): String? {
+    val afterHash = windowID.substringAfter('#', "")
+    if (afterHash.length < 36) return null
+    if (afterHash.length > 36 && afterHash[36].isLetterOrDigit()) return null
+    return normalizedSummaryUUID(afterHash.take(36))
 }
 
 private val speakerTagPrefixRegex = Regex("""^\[([^\[\]\r\n]{1,32})][\s\p{Z}]*""")
@@ -103,7 +136,15 @@ internal fun canonicalSummaryFingerprint(rawText: String): String {
         .joinToString("") { "%02x".format(it) }
 }
 
-internal data class SummaryInput(val library: String, val window: String, val fingerprint: String, val text: String)
+internal data class SummaryInput(
+    val library: String,
+    val window: String,
+    val fingerprint: String,
+    val text: String,
+    val sessionID: String? = null,
+    val firstSpanID: String? = null,
+    val windowEndAt: Double? = null,
+)
 
 private val nonTranscript = Regex("[\\p{P}\\p{Z}\\s]+")
 internal fun String.hasTranscriptContent(): Boolean = isNotBlank() && !nonTranscript.matches(this)
@@ -804,6 +845,9 @@ class ContextStore(
                     revision = input.fingerprint,
                     text = input.text,
                     userRequested = true,
+                    sessionID = input.sessionID,
+                    firstSpanID = input.firstSpanID,
+                    windowEndAt = input.windowEndAt,
                 )
             }
             for (attempt in 1..15) {

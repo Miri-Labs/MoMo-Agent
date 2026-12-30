@@ -470,6 +470,47 @@ class GatewayShutdownBgThreadHygieneTests(unittest.IsolatedAsyncioTestCase):
             await cleanup_task
             self.assertEqual(len(gw._bg_thread_events), 0)
 
+    async def test_bg_thread_call_discards_event_before_signaling_and_startup_resets_stopping(self) -> None:
+        import threading
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "Agent"
+            gw = _make_gateway(data)
+            app = gw.create_app()
+            started = threading.Event()
+            release = threading.Event()
+
+            def _worker() -> str:
+                started.set()
+                release.wait(timeout=5.0)
+                return "ok"
+
+            worker_task = asyncio.create_task(asyncio.to_thread(gw._bg_thread_call, _worker))
+            await asyncio.to_thread(started.wait, 5.0)
+            with gw._bg_thread_lock:
+                self.assertEqual(len(gw._bg_thread_events), 1)
+                done_event = next(iter(gw._bg_thread_events))
+
+            release.set()
+            # Because _bg_thread_call discards `done` under `_bg_thread_lock` BEFORE `done.set()`,
+            # the tracking set must already be empty the instant `done.wait()` returns.
+            await asyncio.to_thread(done_event.wait, 5.0)
+            with gw._bg_thread_lock:
+                self.assertNotIn(done_event, gw._bg_thread_events)
+                self.assertEqual(len(gw._bg_thread_events), 0)
+            self.assertEqual(await worker_task, "ok")
+
+            # on_shutdown sets `_stopping = True`; on_startup resets it under `_bg_thread_lock`.
+            await gw.on_shutdown(app)
+            self.assertIsNone(await asyncio.to_thread(gw._bg_thread_call, lambda: "blocked"))
+
+            gw.manage_dsh = False
+            await gw.on_startup(app)
+            try:
+                self.assertEqual(await asyncio.to_thread(gw._bg_thread_call, lambda: "resumed"), "resumed")
+            finally:
+                await gw.on_cleanup(app)
+
 
 if __name__ == "__main__":
     unittest.main()

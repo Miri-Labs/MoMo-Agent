@@ -221,6 +221,7 @@ private struct RemoteConversationView: View {
     @State private var previewAttachmentAction: ChatAttachmentAction = .preview
     @State private var dismissedBriefingCardIDs: Set<String> = DreamDismissedCardsStore.load()
     @State private var previewingMemoryNote: ContextMemory?
+    @State private var inspectingWorkDetail: PresentedWorkDetail?
     @State private var reportingTarget: ContentReportTarget?
     @State private var safetyBlockAlert: String?
 
@@ -237,9 +238,8 @@ private struct RemoteConversationView: View {
         }
         composerBridge.dictate = dictateHandler
         composerBridge.stopPlayback = stopPlayback
-        composerBridge.onCompose = { [composerScroll, agent] in
+        composerBridge.onCompose = { [composerScroll] in
             composerScroll.requestLatest()
-            agent.prewarmForCompose()
         }
         composerBridge.onEndEditing = { [agent] in
             agent.uploadKeyboardDiagnosticsIfNeeded()
@@ -307,6 +307,9 @@ private struct RemoteConversationView: View {
                             onPreviewAttachment: { item, action in
                                 previewAttachmentAction = action
                                 previewAttachment = item
+                            },
+                            onOpenWorkDetail: { workID in
+                                inspectingWorkDetail = .resolve(workID, in: store)
                             },
                             onDismissKeyboard: { composerController.dismissFromTranscriptDrag() },
                             onJumpStateChange: { composerBridge.updateJumpState($0) },
@@ -403,8 +406,6 @@ private struct RemoteConversationView: View {
         }
         .task {
             guard agent.connectionManager.state == .ready else { return }
-            await agent.waitForColdLaunchQuietWindowIfNeeded()
-            guard !Task.isCancelled, agent.connectionManager.state == .ready else { return }
             async let memories: Void = agent.context?.refreshMemories(minimumInterval: 15) ?? ()
             async let reading: Void = agent.interestReading.refresh(minimumInterval: 60)
             await memories
@@ -422,6 +423,17 @@ private struct RemoteConversationView: View {
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
         }
+        .sheet(item: $inspectingWorkDetail) { item in
+            AgentTaskDetailView(
+                store: store,
+                workID: item.id,
+                title: item.title,
+                status: item.status,
+                onDismissSheet: { inspectingWorkDetail = nil }
+            )
+            .presentationDetents([.large])
+            .presentationDragIndicator(.visible)
+        }
         .sheet(item: $reportingTarget) { target in
             ContentReportSheet(target: target)
         }
@@ -437,6 +449,10 @@ private struct RemoteConversationView: View {
             Text(safetyBlockAlert ?? "")
         }
         .environment(\.openURL, OpenURLAction { url in
+            if let workID = AgentWorkLinkResolver.workID(from: url) {
+                inspectingWorkDetail = .resolve(workID, in: store)
+                return .handled
+            }
             guard DreamMemoryLinkResolver.isMemoryURL(url) else {
                 parentOpenURL(url)
                 return .handled
@@ -556,6 +572,7 @@ private struct PhoneTranscriptHost: View {
     let bottomInset: CGFloat
     let openLibrary: () -> Void
     let onPreviewAttachment: (AgentAttachment?, ChatAttachmentAction) -> Void
+    var onOpenWorkDetail: ((String) -> Void)? = nil
     let onDismissKeyboard: () -> Void
     let onJumpStateChange: (ChatJumpButtonState) -> Void
     let onSentQuickReply: () -> Void
@@ -620,6 +637,7 @@ private struct PhoneTranscriptHost: View {
             onReplyToMessage: { reference, focusComposer in
                 store.beginReply(to: reference, focusComposer: focusComposer)
             },
+            onOpenWorkDetail: onOpenWorkDetail,
             onRequestComposerFocus: {
                 store.requestComposerFocus()
             },
@@ -851,14 +869,14 @@ struct PhoneMacConnectionView: View {
                 if let endpoint = agent.connection?.baseURL {
                     PhoneSettingsSection(title: "网络") {
                         PhoneSettingsSurface {
-                            if let network = agent.network {
-                                PhoneSettingsLinkRow(title: "传输方式", value: network.routeLabel, disclosure: false)
-                                    .accessibilityIdentifier("remote.networkRoute")
-                            } else if agent.connection?.network == "relay" {
+                            if agent.connection?.network == "relay" {
                                 PhoneSettingsLinkRow(title: "加密中继", value: "端到端加密", disclosure: false)
                                     .accessibilityIdentifier("remote.networkRoute")
                             } else if agent.connection?.network == "tailscale" {
                                 PhoneSettingsLinkRow(title: "Tailscale", value: agent.tailnet.state == "Running" ? "已连接私网" : "等待连接", disclosure: false)
+                                    .accessibilityIdentifier("remote.networkRoute")
+                            } else {
+                                PhoneSettingsLinkRow(title: "传输方式", value: agent.connection?.primaryRoute.kind.displayName ?? "HTTPS 直连", disclosure: false)
                                     .accessibilityIdentifier("remote.networkRoute")
                             }
                             VStack(alignment: .leading, spacing: 8) {

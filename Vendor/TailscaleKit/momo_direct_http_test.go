@@ -132,7 +132,7 @@ func TestMoMoDirectHTTPStreamSSEUploadTimeoutAndCancel(t *testing.T) {
 		t.Fatalf("expected timeout code %d, got code=%d err=%v", momoDirectErrTimeout, hangCode, hangErr)
 	}
 
-	// 4. Blackhole interactive lane -> probe lane bypasses it AND ResetLane evicts zombie conn immediately!
+	// 4. Blackhole interactive lane -> ResetLane evicts zombie conn immediately!
 	idWarm, _, _, err := openDirectHTTPStream(1, bridge, momoDirectReq{Peer: peer, Method: "GET", Path: "/echo", Lane: "interactive", TimeoutMs: 2000}, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -143,14 +143,6 @@ func TestMoMoDirectHTTPStreamSSEUploadTimeoutAndCancel(t *testing.T) {
 		c.hole.Store(true)
 	}
 	mu.Unlock()
-
-	probeID, probeMeta, probeCode, probeErr := openDirectHTTPStream(1, bridge, momoDirectReq{
-		Peer: peer, Method: "GET", Path: "/echo", Lane: "probe", TimeoutMs: 1500,
-	}, nil)
-	if probeErr != nil || probeCode != 0 || probeMeta.Status != 200 {
-		t.Fatalf("direct probe lane failed to bypass blackholed pool: code=%d err=%v", probeCode, probeErr)
-	}
-	closeDirectHTTPStream(probeID)
 
 	resetID, resetMeta, resetCode, resetErr := openDirectHTTPStream(1, bridge, momoDirectReq{
 		Peer: peer, Method: "GET", Path: "/echo", Lane: "interactive", ResetLane: true, TimeoutMs: 1500,
@@ -214,7 +206,7 @@ func TestMoMoDirectHTTPStreamSSEUploadTimeoutAndCancel(t *testing.T) {
 	openDone := make(chan int, 1)
 	go func() {
 		_, _, code, _ := openDirectHTTPStreamWithID(2, preID, b2, momoDirectReq{
-			Peer: hangSrv.Listener.Addr().String(), Method: "GET", Path: "/hang", Lane: "probe", TimeoutMs: 30000,
+			Peer: hangSrv.Listener.Addr().String(), Method: "GET", Path: "/hang", Lane: "interactive", TimeoutMs: 30000,
 		}, nil)
 		openDone <- int(code)
 	}()
@@ -469,7 +461,7 @@ func TestMoMoDirectHTTPStreamAsyncNonBlockingConcurrency(t *testing.T) {
 	// Invalid server handle returns momoDirectErrBadHandle synchronously via async runner and cleans up preallocID.
 	prealloc := allocDirectHTTPStream(999999)
 	gotCode := make(chan int, 1)
-	runAsyncDirectStreamOpen(999999, prealloc, `{"peer":"127.0.0.1:80","path":"/"}`, nil, func(result int, _ []byte) {
+	runAsyncDirectStreamOpen(999999, prealloc, momoDirectReq{Peer: "127.0.0.1:80", Path: "/"}, nil, func(result int, _ []byte) {
 		gotCode <- result
 	})
 	if code := <-gotCode; code != int(momoDirectErrBadHandle) {

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Callable
 from contextlib import suppress
 import hashlib
@@ -24,6 +24,7 @@ from aiohttp import web
 
 from backends.registry import read_configured_model
 from conversation_store import strip_delivery_directives
+from momo_choices_parser import strip_momo_choices_blocks
 from runtime_engine import PROACTIVE_MODES, read_engine_config, write_engine_config
 from runtime_logging import build_startup_banner, configure_runtime_logging
 from superagent_gateway import SuperAgentGateway
@@ -32,11 +33,10 @@ from .acp_client import (
     CHAT_ROUTER_MCP_TOOLS,
     DREAM_MCP_READ_TOOLS,
     AcpError,
-    AcpProcessExitedError,
     AcpRpcError,
     AcpTimeoutError,
     AgyAcpClient,
-    AllowAllPolicy,
+    DenyAllPolicy,
     McpOnlyPolicy,
     _extract_session_model_id,
     call_with_optional_stop,
@@ -71,6 +71,8 @@ from .triage import (
     AgyTriageRunner,
     AgyWorkerRunner,
     TriageDecision,
+    WorkerCompletionChannel,
+    WorkerResult,
     WorkerTrace,
     build_proactive_orchestrator_system_prompt,
     build_proactive_trigger_prompt,
@@ -79,11 +81,9 @@ from .triage import (
 log = logging.getLogger("momo.agy_gateway")
 
 DEFAULT_AGY_CHAT_MODEL = "gemini-4-neon-high"
-# Foreground interactive chat follows SuperAgent / Codex / Claude Code semantics:
-# no arbitrary wall-clock cap while ACP activity is still flowing; abort only if the
-# ACP server goes completely silent for `DEFAULT_CHAT_IDLE_TIMEOUT` seconds.
 DEFAULT_CHAT_TOTAL_TIMEOUT: float | None = None
 DEFAULT_CHAT_IDLE_TIMEOUT = 600.0
+DEFAULT_HANDOFF_TIMEOUT = 45.0
 MAX_CHAT_ROUTER_SESSION_TURNS = 32
 MAX_CONCURRENT_CHAT_WORKERS = 3
 MAX_PROACTIVE_SESSION_TURNS = 24
@@ -96,28 +96,21 @@ WARM_CLIENT_REAP_INTERVAL_SECONDS = 15.0
 THREAD_WINDOW_MAX_CHUNKS = 4
 THREAD_WINDOW_MAX_CHARS = 2400
 _THREAD_ROTATION_SUFFIX_RE = re.compile(r":r\d+$")
+_TERMINAL_TOOL_STATUSES = frozenset({"completed", "done", "success", "failed", "error", "denied", "rejected", "cancelled"})
 
 
 def _transcript_thread_base(thread_id: str) -> str:
-    """Strip `:r<N>` rotation suffix from transcript threads so context & attach survive rotation."""
     tid = str(thread_id or "").strip()
-    if tid.startswith("transcript:"):
-        return _THREAD_ROTATION_SUFFIX_RE.sub("", tid)
-    return tid
+    return _THREAD_ROTATION_SUFFIX_RE.sub("", tid) if tid.startswith("transcript:") else tid
 
 
 def _is_retryable_proactive_error(exc: Exception) -> bool:
-    """Return True when a proactive triage failure is likely transient and worth requeuing."""
     return is_transient_acp_error(exc)
 
 
 def _strip_recent_ticket_footer(text: str) -> str:
-    """Remove appended `[近期相关工单：...]` footer before reusing an older chunk as thread context."""
-    marker = "\n[近期相关工单："
-    idx = text.find(marker)
-    if idx >= 0:
-        return text[:idx].strip()
-    return text.strip()
+    idx = text.find("\n[近期相关工单：")
+    return (text[:idx] if idx >= 0 else text).strip()
 
 
 def _iso_now(ts: float | None = None) -> str:
@@ -125,16 +118,12 @@ def _iso_now(ts: float | None = None) -> str:
 
 
 def _materialize_momo_cli(data: Path, python_executable: Path) -> Path:
-    """Create `<data>/agy/bin/momo-cli` wrapper pointing to the verified `Apps/MacApp/Runtime/momo_cli.py`."""
     target = (REPOSITORY / "Apps/MacApp/Runtime/momo_cli.py").resolve()
     if not target.is_file():
         raise FileNotFoundError(f"MoMo CLI entrypoint not found at {target}")
     cli_path = Path(data) / "agy/bin/momo-cli"
     cli_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    script = (
-        "#!/bin/sh\n"
-        f'exec "{python_executable}" "{target}" --data-dir "{data}" "$@"\n'
-    )
+    script = f'#!/bin/sh\nexec "{python_executable}" "{target}" --data-dir "{data}" "$@"\n'
     fd, tmp_name = tempfile.mkstemp(prefix=".momo-cli-", suffix=".tmp", dir=str(cli_path.parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -149,29 +138,7 @@ def _materialize_momo_cli(data: Path, python_executable: Path) -> Path:
 
 
 class AgyGateway(SuperAgentGateway):
-    """Self-contained Antigravity ACP Gateway implementing MoMo's full local HTTP/SSE contract.
-
-    Inherits all conversation storage, SSE streaming, PushOutbox, Today/Briefing/Reading routes,
-    attachment validation, and ContextStore integration from SuperAgentGateway with `manage_dsh=False`
-    (zero Node/DSH subprocesses, zero Gemini API Key).
-
-    First-principles design (Codex / DSH SuperAgent parity):
-    - Foreground chat uses a two-tier Router + Worker architecture:
-      1. Warm continuous Chat Router (`agy/router`, `dangerously_skip_permissions=False`,
-         `McpOnlyPolicy(CHAT_ROUTER_MCP_TOOLS)`, dedicated `_mcp_router_token`) answers greetings
-         and known-context questions directly in seconds, and routes any actionable/lookup task
-         via `momo_dispatch_worker` / `momo_attach_worker` (immediately posting a warm
-         `acknowledgement` bubble and releasing `_main_session_lock`).
-      2. Concurrent isolated Chat Workers (`_chat_worker_sem`, `agy/worktrees/<ticket_id>`,
-         `--dangerously-skip-permissions`, `AllowAllPolicy`, full RW Host HTTP MCP) execute the
-         real work in parallel and deliver verified final results + deliverables.
-    - Proactive Orchestrator maintains one warm stateful `AgyAcpClient` + continuous session
-      (`DEFAULT_PROACTIVE_RULES` + `MOMO_PROMPT_CONFIG` + `PROACTIVE_PREFERENCES.md` +
-      `recent_tickets` + `proactive_feedback` + `life_context`) decoupled from up to
-      `MAX_CONCURRENT_PROACTIVE_WORKERS` isolated worktree Workers.
-    - Never passes `<data>` via `--add-dir`; keeps `self.dsh_ready = False` so inherited DSH HTTP
-      branches stay silent and Dream retains `hb_cb`.
-    """
+    """Self-contained Antigravity ACP Gateway implementing MoMo's full local HTTP/SSE contract."""
 
     def __init__(
         self,
@@ -185,57 +152,33 @@ class AgyGateway(SuperAgentGateway):
         segmented_reply: bool | None = None,
         segmented_reply_config: SegmentedReplyConfig | None = None,
     ) -> None:
-        super().__init__(
-            data,
-            connection,
-            python_executable=python_executable,
-            base_env=base_env,
-            manage_dsh=False,
-        )
+        super().__init__(data, connection, python_executable=python_executable, base_env=base_env, manage_dsh=False)
         self._client_factory = client_factory
         self._manage_acp = manage_acp
         self._segmented_reply_config: SegmentedReplyConfig = load_segmented_reply_config(
-            self.data,
-            base_env=base_env,
-            enabled_override=segmented_reply,
-            config_override=segmented_reply_config,
-            default_enabled=False,
+            self.data, base_env=base_env, enabled_override=segmented_reply,
+            config_override=segmented_reply_config, default_enabled=False,
         )
         self._segmented_reply_enabled: bool = self._segmented_reply_config.enabled
         _, cfg_model = read_configured_model(self.data)
         self.dsh_provider = "agy"
         self.model_name = cfg_model or DEFAULT_AGY_CHAT_MODEL
-        # Never overload dsh_ready=True: keeps inherited DSH HTTP branches silent and preserves Dream heartbeats.
         self.dsh_ready = False
         self.agy_ready = True
         self.dsh_error = None
-        # Align worktree root with _collect_ticket_attachments and _clean_outbound_reply_text.
         self.dsh_work_dir = self.data / "agy/worktrees"
         self.dsh_work_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-
         self._momo_cli_path = _materialize_momo_cli(self.data, self.python_executable)
 
-        # Scoped loopback MCP capability tokens — ACP processes NEVER receive the master bridge_secret.
         self._mcp_ro_token = secrets.token_urlsafe(32)
         self._mcp_rw_token = secrets.token_urlsafe(32)
         self._mcp_router_token = secrets.token_urlsafe(32)
 
-        # Separate bounded pools (with ZERO --add-dir <data>!) so long oneshots never starve summaries.
         acp_env = self._acp_env()
-        self._summary_pool = AgyAcpPool(
-            client_factory=client_factory,
-            max_clients=1,
-            env=acp_env,
-            add_dirs=(),
-        )
-        self._long_oneshot_pool = AgyAcpPool(
-            client_factory=client_factory,
-            max_clients=1,
-            env=acp_env,
-            add_dirs=(),
-        )
+        self._summary_pool = AgyAcpPool(client_factory=client_factory, max_clients=1, env=acp_env, add_dirs=())
+        self._long_oneshot_pool = AgyAcpPool(client_factory=client_factory, max_clients=1, env=acp_env, add_dirs=())
 
-        # Persistent warm foreground Chat Router ACP process + continuous main session.
+        # Warm foreground Chat Router + continuous main session state
         self._chat_client: AgyAcpClient | None = None
         self._chat_client_guard = threading.Lock()
         self._chat_client_model: str = ""
@@ -259,7 +202,7 @@ class AgyGateway(SuperAgentGateway):
         self._chat_total_timeout: float | None = DEFAULT_CHAT_TOTAL_TIMEOUT
         self._chat_idle_timeout: float | None = DEFAULT_CHAT_IDLE_TIMEOUT
 
-        # Persistent warm stateful Proactive Orchestrator ACP process + continuous session.
+        # Warm Proactive Orchestrator + continuous session state
         self._proactive_client: AgyAcpClient | None = None
         self._proactive_client_guard = threading.Lock()
         self._proactive_client_model: str = ""
@@ -274,16 +217,20 @@ class AgyGateway(SuperAgentGateway):
         self._proactive_prompt_hash: str = ""
         self._proactive_session_lock = asyncio.Lock()
 
-        # Tracked async tasks for non-blocking chat, orchestrator triage, and concurrent workers.
+        # Tracked async tasks, semaphores, and active worker registry
         self._active_stops: dict[str, threading.Event] = {}
         self._active_work_turns: dict[str, tuple[str, threading.Event, asyncio.Task[Any]]] = {}
         self._chat_tasks: set[asyncio.Task[Any]] = set()
+        self._handoff_tasks: set[asyncio.Task[Any]] = set()
         self._proactive_tasks: set[asyncio.Task[Any]] = set()
         self._worker_tasks: set[asyncio.Task[Any]] = set()
+        self._handoff_queue: deque[dict[str, Any]] = deque()
+        self._handoff_timeout: float = DEFAULT_HANDOFF_TIMEOUT
         self._worker_sem = asyncio.Semaphore(MAX_CONCURRENT_PROACTIVE_WORKERS)
         self._chat_worker_sem = asyncio.Semaphore(MAX_CONCURRENT_CHAT_WORKERS)
         self._active_workers: dict[str, dict[str, Any]] = {}
         self._active_worker_queues: dict[str, queue.Queue[tuple[int | None, str]]] = {}
+        self._worker_reply_channels: dict[str, WorkerCompletionChannel] = {}
         self._worker_attach_locks: dict[str, threading.Lock] = {}
         self._worker_closing: set[str] = set()
         self._worker_traces: OrderedDict[str, WorkerTrace] = OrderedDict()
@@ -294,11 +241,11 @@ class AgyGateway(SuperAgentGateway):
         self._max_proactive_retries: int = MAX_PROACTIVE_RETRIES
         self._proactive_retry_backoffs: tuple[float, ...] = PROACTIVE_RETRY_BACKOFFS
         self._dream_read_guards: dict[str, DreamReadGuard] = {}
-        self._cached_state = {
-            "backend": "agy",
-            "status": "ready",
-            "model": self.model_name,
-        }
+        self._cached_state = {"backend": "agy", "status": "ready", "model": self.model_name}
+
+    @property
+    def _segmented_active(self) -> bool:
+        return bool(self._segmented_reply_enabled and self._segmented_reply_config.enabled)
 
     # ── App routing, Disabled DSH Internal Endpoints & Capability-Scoped MCP ───
 
@@ -308,97 +255,80 @@ class AgyGateway(SuperAgentGateway):
         return app
 
     async def handle_internal_triggers(self, request: web.Request) -> web.Response:
-        # Disable DSH trigger polling under AGY so a stray DSH process can never steal triggers.
         return web.json_response({"error": "not_found"}, status=404)
 
     async def handle_internal_outbound(self, request: web.Request) -> web.Response:
-        # Disable DSH outbound injection under AGY.
         return web.json_response({"error": "not_found"}, status=404)
 
     def _authenticate_mcp_scope(self, request: web.Request) -> tuple[bool, str]:
-        """Return `(authorized, scope)` where `scope` is `'router' | 'ro' | 'rw' | ''`."""
         provided = request.headers.get("X-MoMo-Bridge", "").strip()
         if not provided:
             return False, ""
-        if hmac.compare_digest(provided, self._mcp_router_token):
-            return True, "router"
-        if hmac.compare_digest(provided, self._mcp_ro_token):
-            return True, "ro"
-        if hmac.compare_digest(provided, self._mcp_rw_token):
-            return True, "rw"
-        if self.bridge_secret and hmac.compare_digest(provided, self.bridge_secret):
-            return True, "rw"
+        for token, scope in (
+            (self._mcp_router_token, "router"),
+            (self._mcp_ro_token, "ro"),
+            (self._mcp_rw_token, "rw"),
+            (self.bridge_secret, "rw"),
+        ):
+            if token and hmac.compare_digest(provided, token):
+                return True, scope
         return False, ""
 
     async def handle_internal_agy_mcp(self, request: web.Request) -> web.Response:
         authorized, scope = self._authenticate_mcp_scope(request)
         if not authorized:
             return web.json_response({"error": "forbidden"}, status=403)
-        read_only = scope == "ro"
-        router_only = scope == "router"
+        read_only, router_only = (scope == "ro"), (scope == "router")
         try:
             body = await request.json()
         except (json.JSONDecodeError, ValueError, UnicodeDecodeError) as exc:
             log.debug("AGY MCP request JSON parse error: %s", exc)
-            return web.json_response(
-                {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}},
-                status=400,
-            )
+            return web.json_response({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}, status=400)
         if not isinstance(body, dict):
-            return web.json_response(
-                {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}},
-                status=400,
-            )
+            return web.json_response({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}}, status=400)
         raw_mem_sid = request.headers.get("X-MoMo-Memory-Session", "").strip()
         mem_sid = ""
         if raw_mem_sid:
             active_sessions = getattr(self, "_active_memory_sessions", set())
-            if (
-                not read_only
-                or not raw_mem_sid.startswith(("momo-review-", "momo-transcript-"))
-                or raw_mem_sid not in active_sessions
-            ):
+            if not read_only or not raw_mem_sid.startswith(("momo-review-", "momo-transcript-")) or raw_mem_sid not in active_sessions:
                 return web.json_response({"error": "forbidden"}, status=403)
             mem_sid = raw_mem_sid
             guards = getattr(self, "_dream_read_guards", None)
             if guards is None:
-                guards = {}
-                self._dream_read_guards = guards
+                guards = self._dream_read_guards = {}
             guard = guards.get(mem_sid)
             if guard is None and mem_sid.startswith("momo-review-"):
-                guard = DreamReadGuard()
-                guards[mem_sid] = guard
-            method = str(body.get("method") or "").strip()
+                guard = guards[mem_sid] = DreamReadGuard()
             refresh_hb = guard is None or not guard.stalled
-            if method == "tools/call":
+            if str(body.get("method") or "").strip() == "tools/call":
                 params = body.get("params") if isinstance(body.get("params"), dict) else {}
                 tool_name = str(params.get("name") or "").strip()
                 tool_args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
-                allowed_for_sid = (
-                    DREAM_MCP_READ_TOOLS
-                    if mem_sid.startswith("momo-review-")
-                    else (DREAM_MCP_READ_TOOLS - {"momo_read_daily_evidence"})
-                )
-                if tool_name not in allowed_for_sid:
+                allowed_tools = DREAM_MCP_READ_TOOLS if mem_sid.startswith("momo-review-") else (DREAM_MCP_READ_TOOLS - {"momo_read_daily_evidence"})
+                if tool_name not in allowed_tools:
                     refresh_hb = False
                 elif guard is not None:
                     allowed, reason = guard.check_read(tool_name, tool_args)
                     if not allowed:
-                        return web.json_response(
-                            _mcp_tool_result_reply(body.get("id"), {"error": reason}, is_error=True)
-                        )
+                        return web.json_response(_mcp_tool_result_reply(body.get("id"), {"error": reason}, is_error=True))
             if refresh_hb and (hb := getattr(self, "_memory_review_heartbeats", {}).get(mem_sid)):
                 hb()
+        raw_worker_ticket = request.headers.get("X-MoMo-Worker-Ticket", "").strip()
+        worker_ticket_id = ""
+        if raw_worker_ticket:
+            active_channels = getattr(self, "_worker_reply_channels", {})
+            if read_only or router_only or raw_worker_ticket not in active_channels:
+                return web.json_response({"error": "forbidden"}, status=403)
+            worker_ticket_id = raw_worker_ticket
         reply = await handle_mcp_jsonrpc(
             self,
             body,
             read_only=read_only,
             router_only=router_only,
             session_id=mem_sid,
+            worker_ticket_id=worker_ticket_id,
         )
-        if reply is None:
-            return web.Response(status=202)
-        return web.json_response(reply)
+        return web.Response(status=202) if reply is None else web.json_response(reply)
 
     def _mcp_servers(
         self,
@@ -406,43 +336,27 @@ class AgyGateway(SuperAgentGateway):
         read_only: bool = False,
         router_only: bool = False,
         memory_session_id: str = "",
+        worker_ticket_id: str = "",
     ) -> list[dict[str, Any]]:
         port = self.connection.get("port")
-        if router_only:
-            token = self._mcp_router_token
-        elif read_only:
-            token = self._mcp_ro_token
-        else:
-            token = self._mcp_rw_token
+        token = self._mcp_router_token if router_only else (self._mcp_ro_token if read_only else self._mcp_rw_token)
         if not port or not token:
             return []
         headers = [{"name": "X-MoMo-Bridge", "value": token}]
         if memory_session_id and not router_only:
             headers.append({"name": "X-MoMo-Memory-Session", "value": memory_session_id})
-        return [
-            {
-                "name": "momo",
-                "type": "http",
-                "url": f"http://127.0.0.1:{int(port)}/momo/internal/agy/mcp",
-                "headers": headers,
-            }
-        ]
+        if worker_ticket_id and not read_only and not router_only:
+            headers.append({"name": "X-MoMo-Worker-Ticket", "value": worker_ticket_id})
+        return [{"name": "momo", "type": "http", "url": f"http://127.0.0.1:{int(port)}/momo/internal/agy/mcp", "headers": headers}]
 
     # ── Environment, Memory Snapshots & Warm ACP Processes ─────────────────────
 
     def _acp_env(self) -> dict[str, str]:
-        env = dict(os.environ)
-        env.update(self.base_env)
+        env = {**os.environ, **self.base_env}
         env["DSH_SUPERAGENT_MOMO_CLI"] = str(self._momo_cli_path)
         env["DSH_SUPERAGENT_MOMO_WORKSPACE"] = str(self.data / "workspace")
-        # Ensure GUI-launched Mac app sessions see standard CLI tool locations (gh, rg, git, agy, etc.).
         path_parts = [p for p in str(env.get("PATH") or "").split(os.pathsep) if p]
-        for extra in (
-            str(self._momo_cli_path.parent),
-            str(Path.home() / ".local/bin"),
-            "/opt/homebrew/bin",
-            "/usr/local/bin",
-        ):
+        for extra in (str(self._momo_cli_path.parent), str(Path.home() / ".local/bin"), "/opt/homebrew/bin", "/usr/local/bin"):
             if extra not in path_parts:
                 path_parts.append(extra)
         env["PATH"] = os.pathsep.join(path_parts)
@@ -451,67 +365,37 @@ class AgyGateway(SuperAgentGateway):
     def _make_client(self, cwd: Path, *, dangerously_skip_permissions: bool = True) -> AgyAcpClient:
         if self._client_factory is not None:
             return self._client_factory(cwd)
-        # Never pass self.data via add_dirs; MoMo context/memories/PIM/web go through Host HTTP MCP.
-        return AgyAcpClient(
-            cwd=cwd,
-            env=self._acp_env(),
-            add_dirs=(),
-            dangerously_skip_permissions=dangerously_skip_permissions,
-        )
+        return AgyAcpClient(cwd=cwd, env=self._acp_env(), add_dirs=(), dangerously_skip_permissions=dangerously_skip_permissions)
 
     def _read_notebook_index_cached(self, mem: Any) -> tuple[str, str]:
-        """Return `(index_section, index_fp)` for Top-40 vault notes, cached by vault stat watermark."""
         watermark = mem.stat_watermark()
         cached = getattr(self, "_notebook_index_cache", None)
         if cached is not None and cached[0] == watermark:
             return cached[1], cached[2]
-
-        excluded_root = frozenset({"USER.MD", "MEMORY.MD", "MIND.MD", "BRIEFING.MD", "PROACTIVE_PREFERENCES.MD", "LEARNINGS.MD"})
-        vault_entries = [
-            entry
-            for entry in mem.list_notebook()
-            if str(entry.get("path") or "").upper() not in excluded_root
-        ]
-        index_section = ""
-        index_fp = ""
+        excluded = frozenset({"USER.MD", "MEMORY.MD", "MIND.MD", "BRIEFING.MD", "PROACTIVE_PREFERENCES.MD", "LEARNINGS.MD"})
+        vault_entries = [e for e in mem.list_notebook() if str(e.get("path") or "").upper() not in excluded]
+        index_section = index_fp = ""
         if vault_entries:
             vault_entries.sort(key=lambda e: (-float(e.get("updated_at") or 0.0), str(e.get("path") or "")))
             top_notes = sorted(vault_entries[:40], key=lambda e: str(e.get("path") or ""))
-            index_lines = [
-                f"- `{e['path']}` — {str(e.get('title') or '').strip() or e['path']}"
-                for e in top_notes
-            ]
+            index_lines = [f"- `{e['path']}` — {str(e.get('title') or '').strip() or e['path']}" for e in top_notes]
             index_section = (
                 "## Markdown 记忆库活跃索引（最近更新最多 40 条，完整内容通过 `momo_search_memory` / `momo_read_notebook` 读取）\n"
                 + "\n".join(index_lines)
             )
-            idx_sig = ";".join(f"{e['path']}:{e.get('updated_at', 0)}" for e in top_notes)
-            index_fp = f"index:{len(top_notes)}:{idx_sig}"
-
+            index_fp = f"index:{len(top_notes)}:" + ";".join(f"{e['path']}:{e.get('updated_at', 0)}" for e in top_notes)
         self._notebook_index_cache = (watermark, index_section, index_fp)
         return index_section, index_fp
 
     def _read_memory_snapshot_parts(self) -> dict[str, Any]:
-        """Read core memory sections and Top-40 vault index with separate core vs index fingerprints."""
-        from chat_feedback import (
-            LEARNINGS_HOT_MAX_CHARS,
-            PROACTIVE_PREFERENCES_HOT_MAX_CHARS,
-            extract_hot_learnings,
-        )
+        from chat_feedback import LEARNINGS_HOT_MAX_CHARS, PROACTIVE_PREFERENCES_HOT_MAX_CHARS, extract_hot_learnings
         from momo_memory import MIND_HOT_MAX_CHARS, MoMoMemory
 
         core_sections: dict[str, str] = {}
         section_fps: dict[str, str] = {}
-        index_section = ""
-        index_fp = ""
-        focus_section = ""
-        focus_fp = ""
+        index_section = index_fp = focus_section = focus_fp = ""
         try:
             mem = MoMoMemory(self.data)
-            # Preserve origin/main's 5,000-char hot-injection budget for PROACTIVE_PREFERENCES.md
-            # (shared with chat_feedback_store via PROACTIVE_PREFERENCES_HOT_MAX_CHARS) while keeping
-            # LEARNINGS.md within its dedicated active-section hot budget and MIND.md under its high
-            # defensive safety belt (MIND_HOT_MAX_CHARS).
             core_specs = (
                 ("USER.md", 4000, False),
                 ("MEMORY.md", 4000, False),
@@ -525,17 +409,12 @@ class AgyGateway(SuperAgentGateway):
                     st = fpath.stat()
                     section_fps[fname] = f"{fname}:{st.st_mtime_ns}:{st.st_size}"
                     raw = fpath.read_text(encoding="utf-8").strip()
-                    content = (
-                        extract_hot_learnings(raw, max_chars=max_chars)
-                        if use_hot_learnings
-                        else raw[:max_chars]
-                    )
+                    content = extract_hot_learnings(raw, max_chars=max_chars) if use_hot_learnings else raw[:max_chars]
                     if content:
                         core_sections[fname] = f"## {fname}\n{content}"
             index_section, index_fp = self._read_notebook_index_cached(mem)
             try:
                 from memory_graph import format_active_focus_prompt
-
                 focus_section, focus_fp = format_active_focus_prompt(self.data, max_chars=1400)
             except Exception as focus_exc:
                 log.debug("AGY active focus graph skipped: %s", focus_exc)
@@ -548,10 +427,9 @@ class AgyGateway(SuperAgentGateway):
             full_sections.append(focus_section)
         if index_section:
             full_sections.append(index_section)
-        core_fp = "|".join(section_fps[n] for n in ordered_names if n in section_fps)
         return {
             "full_snapshot": "\n\n".join(full_sections),
-            "core_fp": core_fp,
+            "core_fp": "|".join(section_fps[n] for n in ordered_names if n in section_fps),
             "index_fp": index_fp,
             "focus_fp": focus_fp,
             "section_fps": section_fps,
@@ -561,7 +439,6 @@ class AgyGateway(SuperAgentGateway):
         }
 
     def _read_memory_snapshot(self) -> tuple[str, str]:
-        """Return `(formatted_markdown, core_fingerprint)` separating core memory from Top-40 vault index."""
         parts = self._read_memory_snapshot_parts()
         return parts["full_snapshot"], parts["core_fp"]
 
@@ -572,43 +449,23 @@ class AgyGateway(SuperAgentGateway):
         prev_fp: str | None = None,
         prev_section_fps: dict[str, str] | None = None,
     ) -> str:
-        """Build per-section incremental memory update for resumed ACP sessions.
-
-        Always prioritizes PROACTIVE_PREFERENCES.md and LEARNINGS.md within their dedicated hot budgets
-        so USER.md/MEMORY.md can never truncate learned preferences, explicitly signals cleared/deleted
-        core files so revoked rules never linger in resumed context, and ignores ordinary notebook edits.
-        """
         core_fp = str(parts.get("core_fp") or "")
         core_sections: dict[str, str] = parts.get("core_sections") or {}
         section_fps: dict[str, str] = parts.get("section_fps") or {}
         prev_fp = str(getattr(self, "_main_mem_fingerprint", "") or "") if prev_fp is None else str(prev_fp or "")
-        prev_section_fps = (
-            dict(getattr(self, "_main_mem_section_fps", None) or {})
-            if prev_section_fps is None
-            else dict(prev_section_fps or {})
-        )
-        if prev_fp == core_fp:
+        prev_section_fps = dict(getattr(self, "_main_mem_section_fps", None) or {}) if prev_section_fps is None else dict(prev_section_fps or {})
+        if prev_fp == core_fp or (not prev_fp and not core_sections):
             return ""
-        if not prev_fp and not core_sections:
-            return ""
-
         blocks: list[str] = []
-        # Always include PROACTIVE_PREFERENCES.md and LEARNINGS.md first (never truncated by USER/MEMORY).
-        # If a priority file became empty or was deleted after previously existing, emit an explicit
-        # empty-section notice so revoked rules do not remain active in resumed ACP session context.
         for priority_file in ("PROACTIVE_PREFERENCES.md", "LEARNINGS.md"):
             if priority_file in core_sections:
                 blocks.append(core_sections[priority_file])
             elif prev_fp and ((not prev_section_fps) or (priority_file in prev_section_fps)):
                 blocks.append(f"## {priority_file}\n（当前无活跃规则，此前规则已清空或撤销，请勿继续沿用旧规则）")
-
-        # Include MIND.md / USER.md / MEMORY.md when they changed (or if prev_fp changed without per-section map).
         if prev_fp:
             from momo_memory import MIND_HOT_MAX_CHARS
-
             for aux_file, cap in (("MIND.md", MIND_HOT_MAX_CHARS), ("USER.md", 1500), ("MEMORY.md", 1500)):
-                changed = (not prev_section_fps) or (prev_section_fps.get(aux_file) != section_fps.get(aux_file))
-                if not changed:
+                if prev_section_fps and prev_section_fps.get(aux_file) == section_fps.get(aux_file):
                     continue
                 if aux_file in core_sections:
                     text = core_sections[aux_file]
@@ -674,11 +531,8 @@ class AgyGateway(SuperAgentGateway):
             "一旦 `momo_dispatch_worker` 或 `momo_attach_worker` 返回 `ok: true`（`acknowledgement_sent: true`），"
             "代表温暖回执已经实时送达主人聊天界面——请立刻用极短内部确认结束本轮（如“已派发。”），不要重复再写一遍回执。"
         )
-        parts = [
-            MOMO_PROMPT_CONFIG["communication"],
-            router_protocol,
-        ]
-        if self._segmented_reply_enabled and self._segmented_reply_config.enabled:
+        parts = [MOMO_PROMPT_CONFIG["communication"], router_protocol]
+        if self._segmented_active:
             parts.append(SEGMENTED_REPLY_PROMPT_HINT)
         if chat_mode == "creator":
             parts.append(
@@ -697,17 +551,10 @@ class AgyGateway(SuperAgentGateway):
         return "\n\n".join(parts)
 
     def _chat_router_prompt_hash(self, *, chat_mode: str = "standard") -> str:
-        """Stable fingerprint of the Chat Router prompt template so upgrades roll over legacy monolithic sessions."""
         base = self._build_main_chat_system_prompt(memory_snapshot="", chat_mode=chat_mode, include_language=False)
         return hashlib.sha256(base.encode("utf-8")).hexdigest()[:16]
 
-    def _ensure_warm_chat_client(
-        self,
-        router_dir: Path,
-        *,
-        stop: threading.Event | None = None,
-    ) -> tuple[AgyAcpClient, bool]:
-        """Return `(client, freshly_started)` reusing one warm restricted ACP process for the Chat Router."""
+    def _ensure_warm_chat_client(self, router_dir: Path, *, stop: threading.Event | None = None) -> tuple[AgyAcpClient, bool]:
         router_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         with self._chat_client_guard:
             self._chat_client_last_used_at = time.monotonic()
@@ -716,8 +563,6 @@ class AgyGateway(SuperAgentGateway):
             if self._chat_client is not None:
                 with suppress(Exception):
                     self._chat_client.close()
-            # Router runs with `dangerously_skip_permissions=False` + `McpOnlyPolicy(CHAT_ROUTER_MCP_TOOLS)`
-            # so it structurally cannot execute shell/file/write work directly.
             client = self._make_client(router_dir, dangerously_skip_permissions=False)
             try:
                 call_with_optional_stop(client.start, stop=stop)
@@ -725,30 +570,25 @@ class AgyGateway(SuperAgentGateway):
                 with suppress(Exception):
                     client.close()
                 raise
-            self._chat_client = client
-            self._chat_client_model = ""
-            self._chat_client_last_used_at = time.monotonic()
+            self._chat_client, self._chat_client_model, self._chat_client_last_used_at = client, "", time.monotonic()
             return client, True
 
-    def _reset_warm_chat_client(self, *, drop_session: bool = False) -> None:
-        with self._chat_client_guard:
-            client = self._chat_client
-            self._chat_client = None
-            self._chat_client_model = ""
+    def _reset_warm_slot(self, guard: threading.Lock, client_attr: str, model_attr: str, sid_attr: str, turns_attr: str, *, drop_session: bool) -> None:
+        with guard:
+            client = getattr(self, client_attr)
+            setattr(self, client_attr, None)
+            setattr(self, model_attr, "")
         if drop_session:
-            self._main_chat_session_id = ""
-            self._chat_turns_in_session = 0
+            setattr(self, sid_attr, "")
+            setattr(self, turns_attr, 0)
         if client is not None:
             with suppress(Exception):
                 client.close()
 
-    def _ensure_warm_proactive_client(
-        self,
-        triage_dir: Path,
-        *,
-        stop: threading.Event | None = None,
-    ) -> tuple[AgyAcpClient, bool]:
-        """Return `(client, freshly_started)` reusing one warm ACP process for the Proactive Orchestrator."""
+    def _reset_warm_chat_client(self, *, drop_session: bool = False) -> None:
+        self._reset_warm_slot(self._chat_client_guard, "_chat_client", "_chat_client_model", "_main_chat_session_id", "_chat_turns_in_session", drop_session=drop_session)
+
+    def _ensure_warm_proactive_client(self, triage_dir: Path, *, stop: threading.Event | None = None) -> tuple[AgyAcpClient, bool]:
         with self._proactive_client_guard:
             self._proactive_client_last_used_at = time.monotonic()
             if self._proactive_client is not None and self._proactive_client.alive:
@@ -763,133 +603,116 @@ class AgyGateway(SuperAgentGateway):
                 with suppress(Exception):
                     client.close()
                 raise
-            self._proactive_client = client
-            self._proactive_client_model = ""
-            self._proactive_client_last_used_at = time.monotonic()
+            self._proactive_client, self._proactive_client_model, self._proactive_client_last_used_at = client, "", time.monotonic()
             return client, True
 
     def _reset_warm_proactive_client(self, *, drop_session: bool = False) -> None:
-        with self._proactive_client_guard:
-            client = self._proactive_client
-            self._proactive_client = None
-            self._proactive_client_model = ""
-        if drop_session:
-            self._proactive_session_id = ""
-            self._proactive_turns_in_session = 0
-        if client is not None:
+        self._reset_warm_slot(self._proactive_client_guard, "_proactive_client", "_proactive_client_model", "_proactive_session_id", "_proactive_turns_in_session", drop_session=drop_session)
+
+    def _open_or_resume_acp_session(
+        self,
+        *,
+        ensure_client: Callable[..., tuple[AgyAcpClient, bool]],
+        model_attr: str,
+        cwd: Path,
+        target_sid: str,
+        rollover_sid: str,
+        rollover_closed: list[bool],
+        system_prompt: str,
+        desired_model: str,
+        mcp_servers: list[dict[str, Any]],
+        stop: threading.Event,
+        label: str,
+    ) -> tuple[AgyAcpClient, str, bool]:
+        """Shared warm ACP session lifecycle: optional rollover close -> resume or reuse -> model sync -> fresh fallback."""
+        client, freshly_started = call_with_optional_stop(ensure_client, cwd, stop=stop)
+        active_sid, reused = "", False
+        if rollover_sid and not rollover_closed[0]:
             with suppress(Exception):
-                client.close()
+                client.close_session(rollover_sid, timeout=3.0)
+            rollover_closed[0] = True
+        if target_sid:
+            if freshly_started:
+                try:
+                    resumed_info = call_with_optional_stop(client.resume_session, target_sid, cwd=cwd, mcp_servers=mcp_servers, stop=stop)
+                except Exception as exc:
+                    if stop.is_set() or not isinstance(exc, AcpRpcError) or is_transient_resume_error(exc):
+                        raise
+                    log.warning("AGY failed resuming %s session %s (model=%s); creating fresh session: %s", label, target_sid, desired_model, exc)
+                else:
+                    if desired_model and _extract_session_model_id(resumed_info) != desired_model:
+                        client.set_model(target_sid, desired_model, stop=stop)
+                    setattr(self, model_attr, desired_model)
+                    active_sid, reused = target_sid, True
+            else:
+                active_sid, reused = target_sid, True
+                if getattr(self, model_attr) != desired_model:
+                    client.set_model(active_sid, desired_model, stop=stop)
+                    setattr(self, model_attr, desired_model)
+        if not active_sid:
+            active_sid = call_with_optional_stop(
+                client.new_session, cwd=cwd, system_prompt_append=system_prompt,
+                model=desired_model, mcp_servers=mcp_servers, stop=stop,
+            )
+            setattr(self, model_attr, desired_model)
+        return client, active_sid, reused
 
     async def _reap_idle_warm_clients(self) -> int:
-        """Close idle warm Chat Router / Proactive Orchestrator ACP subprocesses while preserving session IDs."""
         now = time.monotonic()
         detached: list[AgyAcpClient] = []
-
-        chat_timeout = self._warm_chat_idle_timeout
-        if (
-            chat_timeout is not None
-            and chat_timeout > 0
-            and self._chat_client is not None
-            and not self._main_session_lock.locked()
-            and self._active_router_turn is None
-            and not any(not t.done() for t in self._chat_tasks)
-            and (now - self._chat_client_last_used_at) >= chat_timeout
-        ):
-            async with self._main_session_lock:
-                if (
-                    self._active_router_turn is None
-                    and not any(not t.done() for t in self._chat_tasks)
-                    and (time.monotonic() - self._chat_client_last_used_at) >= chat_timeout
-                ):
-                    with self._chat_client_guard:
-                        if self._chat_client is not None:
-                            detached.append(self._chat_client)
-                            self._chat_client = None
-                            self._chat_client_model = ""
-
-        pro_timeout = self._warm_proactive_idle_timeout
-        if (
-            pro_timeout is not None
-            and pro_timeout > 0
-            and self._proactive_client is not None
-            and not self._proactive_session_lock.locked()
-            and not any(not t.done() for t in self._proactive_tasks)
-            and (now - self._proactive_client_last_used_at) >= pro_timeout
-        ):
-            async with self._proactive_session_lock:
-                if (
-                    not any(not t.done() for t in self._proactive_tasks)
-                    and (time.monotonic() - self._proactive_client_last_used_at) >= pro_timeout
-                ):
-                    with self._proactive_client_guard:
-                        if self._proactive_client is not None:
-                            detached.append(self._proactive_client)
-                            self._proactive_client = None
-                            self._proactive_client_model = ""
-
-        for client in detached:
+        slots = (
+            (self._warm_chat_idle_timeout, "_chat_client", "_chat_client_model", "_chat_client_last_used_at", self._chat_client_guard, self._main_session_lock, lambda: self._active_router_turn is None and not any(not t.done() for t in self._chat_tasks) and not any(not t.done() for t in self._handoff_tasks)),
+            (self._warm_proactive_idle_timeout, "_proactive_client", "_proactive_client_model", "_proactive_client_last_used_at", self._proactive_client_guard, self._proactive_session_lock, lambda: not any(not t.done() for t in self._proactive_tasks)),
+        )
+        for timeout, c_attr, m_attr, used_attr, guard, lock, is_idle in slots:
+            if timeout and timeout > 0 and getattr(self, c_attr) is not None and not lock.locked() and is_idle() and (now - getattr(self, used_attr)) >= timeout:
+                async with lock:
+                    if is_idle() and (time.monotonic() - getattr(self, used_attr)) >= timeout:
+                        with guard:
+                            if (cli := getattr(self, c_attr)) is not None:
+                                detached.append(cli)
+                                setattr(self, c_attr, None)
+                                setattr(self, m_attr, "")
+        for cli in detached:
             with suppress(Exception):
-                await asyncio.to_thread(client.close)
+                await asyncio.to_thread(cli.close)
         return len(detached)
 
-    def _persist_chat_sessions_on_loop(self) -> None:
-        """Persist main chat router session ID, prompt hash, turn count & unseen-seq watermark on the event loop."""
+    def _set_meta_on_loop(self, items: dict[str, str]) -> None:
         with self.bridge.db:
-            self.bridge.db.execute(
-                "INSERT OR REPLACE INTO meta(key,value) VALUES('agy_chat_session_id',?)",
-                (self._main_chat_session_id,),
-            )
-            self.bridge.db.execute(
-                "INSERT OR REPLACE INTO meta(key,value) VALUES('agy_chat_turns',?)",
-                (str(max(0, int(self._chat_turns_in_session))),),
-            )
-            self.bridge.db.execute(
-                "INSERT OR REPLACE INTO meta(key,value) VALUES('agy_chat_last_seen_seq',?)",
-                (str(max(0, int(self._chat_router_last_seen_seq))),),
-            )
-            if self._chat_prompt_hash:
-                self.bridge.db.execute(
-                    "INSERT OR REPLACE INTO meta(key,value) VALUES('agy_chat_prompt_hash',?)",
-                    (self._chat_prompt_hash,),
-                )
+            self.bridge.db.executemany("INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)", list(items.items()))
+
+    def _get_meta_on_loop(self, key: str) -> str:
+        row = self.bridge.db.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+        return str(row[0]) if row and row[0] else ""
+
+    def _persist_chat_sessions_on_loop(self) -> None:
+        pairs = {
+            "agy_chat_session_id": self._main_chat_session_id,
+            "agy_chat_turns": str(max(0, int(self._chat_turns_in_session))),
+            "agy_chat_last_seen_seq": str(max(0, int(self._chat_router_last_seen_seq))),
+        }
+        if self._chat_prompt_hash:
+            pairs["agy_chat_prompt_hash"] = self._chat_prompt_hash
+        self._set_meta_on_loop(pairs)
 
     def _persist_proactive_state_on_loop(self) -> None:
-        """Persist proactive session ID, turn count, recent tickets, and recent decisions on the event-loop thread."""
-        with self.bridge.db:
-            self.bridge.db.execute(
-                "INSERT OR REPLACE INTO meta(key,value) VALUES('agy_proactive_session_id',?)",
-                (self._proactive_session_id,),
-            )
-            self.bridge.db.execute(
-                "INSERT OR REPLACE INTO meta(key,value) VALUES('agy_proactive_turns',?)",
-                (str(max(0, int(self._proactive_turns_in_session))),),
-            )
-            if self._proactive_prompt_hash:
-                self.bridge.db.execute(
-                    "INSERT OR REPLACE INTO meta(key,value) VALUES('agy_proactive_prompt_hash',?)",
-                    (self._proactive_prompt_hash,),
-                )
-            self.bridge.db.execute(
-                "INSERT OR REPLACE INTO meta(key,value) VALUES('agy_cached_tickets_json',?)",
-                (json.dumps(self._cached_tickets[:60], ensure_ascii=False),),
-            )
-            self.bridge.db.execute(
-                "INSERT OR REPLACE INTO meta(key,value) VALUES('agy_cached_decisions_json',?)",
-                (json.dumps(self._cached_decisions[:60], ensure_ascii=False),),
-            )
+        pairs = {
+            "agy_proactive_session_id": self._proactive_session_id,
+            "agy_proactive_turns": str(max(0, int(self._proactive_turns_in_session))),
+            "agy_cached_tickets_json": json.dumps(self._cached_tickets[:60], ensure_ascii=False),
+            "agy_cached_decisions_json": json.dumps(self._cached_decisions[:60], ensure_ascii=False),
+        }
+        if self._proactive_prompt_hash:
+            pairs["agy_proactive_prompt_hash"] = self._proactive_prompt_hash
+        self._set_meta_on_loop(pairs)
 
     def _advance_trigger_watermarks_on_loop(self, max_seq: int) -> None:
-        """Update both `agy_trigger_cursor` and backend-neutral `external_trigger_cursor` on the event loop."""
-        cur_row = self.bridge.db.execute("SELECT value FROM meta WHERE key='external_trigger_cursor'").fetchone()
-        prev = int(cur_row[0]) if cur_row and str(cur_row[0]).isdigit() else 0
-        merged = max(prev, int(max_seq))
-        self.bridge.db.execute(
-            "INSERT OR REPLACE INTO meta(key,value) VALUES('agy_trigger_cursor',?)",
-            (str(merged),),
-        )
-        self.bridge.db.execute(
-            "INSERT OR REPLACE INTO meta(key,value) VALUES('external_trigger_cursor',?)",
-            (str(merged),),
+        prev_raw = self._get_meta_on_loop("external_trigger_cursor")
+        merged = str(max(int(prev_raw) if prev_raw.isdigit() else 0, int(max_seq)))
+        self.bridge.db.executemany(
+            "INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)",
+            [("agy_trigger_cursor", merged), ("external_trigger_cursor", merged)],
         )
 
     # ── Lifecycle & Startup Reconciliation ─────────────────────────────────────
@@ -898,91 +721,72 @@ class AgyGateway(SuperAgentGateway):
         await super().on_startup(app)
         now = time.time()
 
-        # 1. Reconcile orphaned in-flight chat runs left behind by a prior restart (and settle pending steers).
-        orphans = self.bridge.db.execute(
-            "SELECT * FROM chat_runs WHERE status IN ('queued', 'started', 'waiting_for_input')"
-        ).fetchall()
+        pending_handoffs = self.bridge.list_pending_handoffs()
+        handoff_run_ids: set[str] = set()
+        for pending in pending_handoffs:
+            if trid := str(pending.get("target_run_id") or "").strip():
+                handoff_run_ids.add(trid)
+            for orid in (pending.get("other_run_ids") or ()):
+                if s_orid := str(orid or "").strip():
+                    handoff_run_ids.add(s_orid)
+
+        orphans = self.bridge.db.execute("SELECT * FROM chat_runs WHERE status IN ('queued', 'started', 'waiting_for_input')").fetchall()
+        orphan_settled: list[Any] = []
         if orphans:
             with self.bridge.db:
                 for row in orphans:
+                    if row["trigger_id"]:
+                        self.bridge.db.execute("UPDATE triggers SET polled_at=COALESCE(polled_at, ?) WHERE id=?", (now, row["trigger_id"]))
+                    if str(row["run_id"] or "") in handoff_run_ids:
+                        continue
                     self.bridge.db.execute(
                         "UPDATE chat_runs SET status='failed', error='gateway_restarted', wait_reason=NULL, cancellable=0, updated_at=? WHERE run_id=?",
                         (now, row["run_id"]),
                     )
-                    if row["trigger_id"]:
-                        self.bridge.db.execute(
-                            "UPDATE triggers SET polled_at=COALESCE(polled_at, ?) WHERE id=?",
-                            (now, row["trigger_id"]),
-                        )
-            for row in orphans:
+                    orphan_settled.append(row)
+            for row in orphan_settled:
                 self._settle_steer(row, "not_applied")
 
-        # 2. First-time AGY activation: watermark pre-existing triggers so switching from Codex never replays history.
-        init_row = self.bridge.db.execute("SELECT value FROM meta WHERE key='agy_trigger_initialized'").fetchone()
-        if not init_row:
+        if not self._get_meta_on_loop("agy_trigger_initialized"):
             max_seq_row = self.bridge.db.execute("SELECT coalesce(max(seq), 0) FROM triggers").fetchone()
             max_seq = int(max_seq_row[0]) if max_seq_row else 0
             with self.bridge.db:
                 if max_seq > 0:
-                    self.bridge.db.execute(
-                        "UPDATE triggers SET polled_at=COALESCE(polled_at, ?) WHERE seq <= ?",
-                        (now, max_seq),
-                    )
-                self.bridge.db.execute(
-                    "INSERT OR REPLACE INTO meta(key,value) VALUES('agy_trigger_initialized','1')"
-                )
+                    self.bridge.db.execute("UPDATE triggers SET polled_at=COALESCE(polled_at, ?) WHERE seq <= ?", (now, max_seq))
+                self.bridge.db.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('agy_trigger_initialized','1')")
                 self._advance_trigger_watermarks_on_loop(max_seq)
 
-        # 3. Load persisted chat & proactive session IDs and recent ticket/decision history.
-        main_row = self.bridge.db.execute("SELECT value FROM meta WHERE key='agy_chat_session_id'").fetchone()
-        if main_row and main_row[0]:
-            self._main_chat_session_id = str(main_row[0]).strip()
-        chat_turns_row = self.bridge.db.execute("SELECT value FROM meta WHERE key='agy_chat_turns'").fetchone()
-        if chat_turns_row and str(chat_turns_row[0]).isdigit():
-            self._chat_turns_in_session = int(chat_turns_row[0])
-        chat_ph_row = self.bridge.db.execute("SELECT value FROM meta WHERE key='agy_chat_prompt_hash'").fetchone()
-        if chat_ph_row and chat_ph_row[0]:
-            self._chat_prompt_hash = str(chat_ph_row[0]).strip()
-        seen_seq_row = self.bridge.db.execute("SELECT value FROM meta WHERE key='agy_chat_last_seen_seq'").fetchone()
-        if seen_seq_row and str(seen_seq_row[0]).isdigit():
-            self._chat_router_last_seen_seq = int(seen_seq_row[0])
+        for key, attr, as_int in (
+            ("agy_chat_session_id", "_main_chat_session_id", False),
+            ("agy_chat_turns", "_chat_turns_in_session", True),
+            ("agy_chat_prompt_hash", "_chat_prompt_hash", False),
+            ("agy_chat_last_seen_seq", "_chat_router_last_seen_seq", True),
+            ("agy_proactive_session_id", "_proactive_session_id", False),
+            ("agy_proactive_turns", "_proactive_turns_in_session", True),
+            ("agy_proactive_prompt_hash", "_proactive_prompt_hash", False),
+        ):
+            val = self._get_meta_on_loop(key).strip()
+            if val and (not as_int or val.isdigit()):
+                setattr(self, attr, int(val) if as_int else val)
 
-        pro_row = self.bridge.db.execute("SELECT value FROM meta WHERE key='agy_proactive_session_id'").fetchone()
-        if pro_row and pro_row[0]:
-            self._proactive_session_id = str(pro_row[0]).strip()
-        turns_row = self.bridge.db.execute("SELECT value FROM meta WHERE key='agy_proactive_turns'").fetchone()
-        if turns_row and str(turns_row[0]).isdigit():
-            self._proactive_turns_in_session = int(turns_row[0])
-        ph_row = self.bridge.db.execute("SELECT value FROM meta WHERE key='agy_proactive_prompt_hash'").fetchone()
-        if ph_row and ph_row[0]:
-            self._proactive_prompt_hash = str(ph_row[0]).strip()
-
-        tickets_row = self.bridge.db.execute("SELECT value FROM meta WHERE key='agy_cached_tickets_json'").fetchone()
-        if tickets_row and tickets_row[0]:
+        if raw_t := self._get_meta_on_loop("agy_cached_tickets_json"):
             with suppress(ValueError, TypeError):
-                loaded_t = json.loads(str(tickets_row[0]))
+                loaded_t = json.loads(raw_t)
                 if isinstance(loaded_t, list):
                     now_iso = _iso_now(now)
-                    reconciled: list[dict[str, Any]] = []
-                    for item in loaded_t[:60]:
-                        if not isinstance(item, dict) or not item.get("id"):
-                            continue
-                        tcopy = dict(item)
-                        if tcopy.get("state") == "active":
-                            tcopy["state"] = "ended"
-                            tcopy["updatedAt"] = now_iso
-                            tcopy["ended"] = {"outcome": "stopped", "at": now_iso, "reason": "gateway_restarted"}
-                        reconciled.append(tcopy)
-                    self._cached_tickets = reconciled
-
-        decisions_row = self.bridge.db.execute(
-            "SELECT value FROM meta WHERE key='agy_cached_decisions_json'"
-        ).fetchone()
-        if decisions_row and decisions_row[0]:
+                    self._cached_tickets = [
+                        {**item, "state": "ended", "updatedAt": now_iso, "ended": {"outcome": "stopped", "at": now_iso, "reason": "gateway_restarted"}}
+                        if item.get("state") == "active" else dict(item)
+                        for item in loaded_t[:60] if isinstance(item, dict) and item.get("id")
+                    ]
+        if raw_d := self._get_meta_on_loop("agy_cached_decisions_json"):
             with suppress(ValueError, TypeError):
-                loaded_d = json.loads(str(decisions_row[0]))
+                loaded_d = json.loads(raw_d)
                 if isinstance(loaded_d, list):
                     self._cached_decisions = [d for d in loaded_d[:60] if isinstance(d, dict)]
+
+        for pending in pending_handoffs:
+            self._handoff_queue.append(pending)
 
         if self._manage_acp:
             self._tasks.append(asyncio.create_task(self._agy_dispatch_loop()))
@@ -990,7 +794,7 @@ class AgyGateway(SuperAgentGateway):
     async def on_cleanup(self, app: web.Application) -> None:
         for ev in list(self._active_stops.values()):
             ev.set()
-        tracked = list(self._chat_tasks | self._proactive_tasks | self._worker_tasks)
+        tracked = list(self._chat_tasks | self._handoff_tasks | self._proactive_tasks | self._worker_tasks)
         for t in tracked:
             t.cancel()
         if tracked:
@@ -1025,49 +829,30 @@ class AgyGateway(SuperAgentGateway):
     ) -> str:
         from backends.protocols import OneshotRequest
 
-        # Isolate long-running oneshots (e.g. Weekly Wrapped at 320s) from recording summaries/briefings.
         target_pool = self._long_oneshot_pool if float(timeout) > 180.0 else self._summary_pool
         resolved_model = apply_reasoning_effort_suffix(self.model_name, reasoning_effort)
         runner = AgyOneshotRunner(self.data, pool=target_pool, model=resolved_model)
         return runner.complete(
             OneshotRequest(
-                prompt=prompt,
-                instructions=instructions,
-                max_tokens=max_tokens,
-                timeout_seconds=timeout,
-                reasoning_effort=reasoning_effort,
-                stop=stop,
-                model=resolved_model,
+                prompt=prompt, instructions=instructions, max_tokens=max_tokens,
+                timeout_seconds=timeout, reasoning_effort=reasoning_effort, stop=stop, model=resolved_model,
             )
         ).text
 
-    def _call_configured_llm_memory_review(
-        self,
-        session_id: str,
-        prompt: str,
-        stop: threading.Event | None = None,
-        heartbeat=None,
-    ) -> str:
+    def _call_configured_llm_memory_review(self, session_id: str, prompt: str, stop: threading.Event | None = None, heartbeat=None) -> str:
         base_system_prompt, _, _ = self._build_memory_review_session(session_id)
         if not hasattr(self, "_active_memory_sessions"):
             self._active_memory_sessions = set()
         added_here = bool(session_id and session_id not in self._active_memory_sessions)
         if added_here:
             self._active_memory_sessions.add(session_id)
-        guard = DreamReadGuard()
-        self._dream_read_guards[session_id] = guard
+        guard = self._dream_read_guards[session_id] = DreamReadGuard()
         try:
             runner = AgyDreamRunner(
-                self.data,
-                run_tool_op=self._run_memory_tool_op,
-                pool=None,
-                client_factory=self._client_factory,
-                env=self._acp_env(),
-                add_dirs=(),
+                self.data, run_tool_op=self._run_memory_tool_op, pool=None,
+                client_factory=self._client_factory, env=self._acp_env(), add_dirs=(),
                 mcp_servers=self._mcp_servers(read_only=True, memory_session_id=session_id),
-                base_system_prompt=base_system_prompt,
-                model=DEFAULT_ONESHOT_MODEL,
-                read_guard=guard,
+                base_system_prompt=base_system_prompt, model=DEFAULT_ONESHOT_MODEL, read_guard=guard,
             )
             return runner.run(session_id, prompt, stop=stop, heartbeat=heartbeat)
         finally:
@@ -1078,75 +863,39 @@ class AgyGateway(SuperAgentGateway):
     # ── Health / Capabilities / Conversation / Proactive ───────────────────────
 
     async def handle_health(self, _: web.Request) -> web.Response:
-        return web.json_response(
-            {
-                "status": "ok" if self.agy_ready else "starting",
-                "engine": "agy",
-                "backend": "agy",
-                "backend_ready": self.agy_ready,
-                "dsh_ready": self.agy_ready,
-            }
-        )
+        return web.json_response({"status": "ok" if self.agy_ready else "starting", "engine": "agy", "backend": "agy", "backend_ready": self.agy_ready, "dsh_ready": self.agy_ready})
 
     async def handle_capabilities(self, request: web.Request) -> web.Response:
         if refused := self._check_bearer(request):
             return refused
         cfg = read_engine_config(self.data)
         features = {
-            "chat_completions": False,
-            "chat_completions_streaming": False,
-            "responses_api": False,
-            "responses_streaming": False,
+            "chat_completions": False, "chat_completions_streaming": False,
+            "responses_api": False, "responses_streaming": False,
             "run_submission": True,
-            "runs_idempotency": {
-                "supported": True,
-                "durable": True,
-                "retention_seconds": self.bridge.RETENTION_SECONDS,
-            },
-            "run_status": True,
-            "run_events_sse": True,
-            "run_stop": True,
-            "run_steer": True,
-            "proactive_agent": True,
-            "chat_feedback": True,
+            "runs_idempotency": {"supported": True, "durable": True, "retention_seconds": self.bridge.RETENTION_SECONDS},
+            "run_status": True, "run_events_sse": True, "run_stop": True, "run_steer": True,
+            "proactive_agent": True, "chat_feedback": True,
         }
-        return web.json_response(
-            {
-                "object": "momo.api_server.capabilities",
-                "platform": "antigravity-acp",
-                "engine": "agy",
-                "backend": "agy",
-                "proactive_mode": cfg["proactive_mode"],
-                "backend_ready": self.agy_ready,
-                "dsh_ready": self.agy_ready,
-                "model": self.model_name,
-                "auth": {"type": "bearer", "required": True},
-                "runtime": {
-                    "mode": "server_agent",
-                    "engine": "agy",
-                    "tool_execution": "server",
-                    "split_runtime": False,
-                    "description": "Antigravity ACP (agy) self-contained backend bridged into MoMo Agent.",
-                },
-                "features": features,
-                "endpoints": {
-                    "health": {"method": "GET", "path": "/health"},
-                    "runs": {"method": "POST", "path": "/v1/runs"},
-                    "run_status": {"method": "GET", "path": "/v1/runs/{run_id}"},
-                    "proactive": {"method": "GET", "path": "/momo/v1/proactive"},
-                },
-            }
-        )
+        return web.json_response({
+            "object": "momo.api_server.capabilities", "platform": "antigravity-acp",
+            "engine": "agy", "backend": "agy", "proactive_mode": cfg["proactive_mode"],
+            "backend_ready": self.agy_ready, "dsh_ready": self.agy_ready, "model": self.model_name,
+            "auth": {"type": "bearer", "required": True},
+            "runtime": {"mode": "server_agent", "engine": "agy", "tool_execution": "server", "split_runtime": False,
+                        "description": "Antigravity ACP (agy) self-contained backend bridged into MoMo Agent."},
+            "features": features,
+            "endpoints": {
+                "health": {"method": "GET", "path": "/health"},
+                "runs": {"method": "POST", "path": "/v1/runs"},
+                "run_status": {"method": "GET", "path": "/v1/runs/{run_id}"},
+                "proactive": {"method": "GET", "path": "/momo/v1/proactive"},
+            },
+        })
 
     async def handle_conversation(self, request: web.Request) -> web.Response | web.StreamResponse:
         resp = await super().handle_conversation(request)
-        if (
-            request.method == "GET"
-            and request.match_info.get("tail") == ""
-            and isinstance(resp, web.Response)
-            and resp.status == 200
-            and resp.text
-        ):
+        if request.method == "GET" and request.match_info.get("tail") == "" and isinstance(resp, web.Response) and resp.status == 200 and resp.text:
             try:
                 payload = json.loads(resp.text)
                 if isinstance(payload, dict):
@@ -1160,21 +909,12 @@ class AgyGateway(SuperAgentGateway):
         if refused := self._check_bearer(request):
             return refused
         cfg = read_engine_config(self.data)
-        return web.json_response(
-            {
-                "engine": "agy",
-                "backend": "agy",
-                "proactive_mode": cfg["proactive_mode"],
-                "backend_ready": self.agy_ready,
-                "dsh_ready": self.agy_ready,
-                "dsh_port": None,
-                "dsh_error": self.dsh_error,
-                "state": self._cached_state,
-                "rules": DEFAULT_PROACTIVE_RULES,
-                "tickets": self._cached_tickets[:20],
-                "decisions": self._cached_decisions[:20],
-            }
-        )
+        return web.json_response({
+            "engine": "agy", "backend": "agy", "proactive_mode": cfg["proactive_mode"],
+            "backend_ready": self.agy_ready, "dsh_ready": self.agy_ready, "dsh_port": None,
+            "dsh_error": self.dsh_error, "state": self._cached_state, "rules": DEFAULT_PROACTIVE_RULES,
+            "tickets": self._cached_tickets[:20], "decisions": self._cached_decisions[:20],
+        })
 
     async def handle_post_proactive(self, request: web.Request) -> web.Response:
         if refused := self._check_bearer(request):
@@ -1182,8 +922,7 @@ class AgyGateway(SuperAgentGateway):
         body = await request.json()
         if not isinstance(body, dict):
             return web.json_response({"error": {"code": "invalid_request", "message": "JSON object required"}}, status=400)
-        new_mode = body.get("proactive_mode")
-        if new_mode is not None:
+        if (new_mode := body.get("proactive_mode")) is not None:
             if new_mode not in PROACTIVE_MODES:
                 return web.json_response({"error": {"code": "invalid_request", "message": "Invalid proactive_mode"}}, status=400)
             was_off = read_engine_config(self.data)["proactive_mode"] == "off"
@@ -1191,8 +930,7 @@ class AgyGateway(SuperAgentGateway):
             if was_off and new_mode != "off" and self.ingest_context_sources(force_flush=True):
                 self._trigger_wakeup.set()
         if body.get("stop_ticket_id"):
-            tid = str(body["stop_ticket_id"]).strip()
-            self._stop_active_worker_on_loop(tid, reason="已停止")
+            self._stop_active_worker_on_loop(str(body["stop_ticket_id"]).strip(), reason="已停止")
         if body.get("requeue_trigger_id"):
             raw_tid = str(body["requeue_trigger_id"]).strip()
             alt_tid = raw_tid.removeprefix("momo:") if raw_tid.startswith("momo:") else f"momo:{raw_tid}"
@@ -1200,17 +938,13 @@ class AgyGateway(SuperAgentGateway):
                 self._proactive_retry_counts.pop(key, None)
                 self._proactive_retry_not_before.pop(key, None)
             with self.bridge.db:
-                self.bridge.db.execute(
-                    "UPDATE triggers SET polled_at=NULL WHERE id IN (?, ?)",
-                    (raw_tid, alt_tid),
-                )
+                self.bridge.db.execute("UPDATE triggers SET polled_at=NULL WHERE id IN (?, ?)", (raw_tid, alt_tid))
             self._trigger_wakeup.set()
         return await self.handle_get_proactive(request)
 
     # ── Cancellation, Active Worker Board & WorkDetail projection ──────────────
 
     def _stop_active_worker_on_loop(self, ticket_id: str, *, reason: str = "已停止") -> bool:
-        """Stop an active chat/proactive worker and settle all of its non-terminal attached chat runs."""
         tid = str(ticket_id or "").strip()
         if not tid:
             return False
@@ -1218,33 +952,29 @@ class AgyGateway(SuperAgentGateway):
         if ev := self._active_stops.get(tid):
             ev.set()
             stopped_any = True
+        if hev := self._active_stops.get(f"handoff:{tid}"):
+            hev.set()
+            stopped_any = True
+        if any(item.get("ticket_id") == tid for item in self._handoff_queue):
+            self._handoff_queue = deque(item for item in self._handoff_queue if item.get("ticket_id") != tid)
+            stopped_any = True
+        self.bridge.delete_pending_handoff(tid)
         info = self._active_workers.get(tid)
-        attached = list(info.get("attached_runs") or ()) if isinstance(info, dict) else []
         if info is not None:
             stopped_any = True
-        seen_runs: set[str] = set()
-        for entry in attached:
-            rid = str(entry.get("run_id") or "").strip()
-            if rid and rid not in seen_runs:
-                seen_runs.add(rid)
+        run_ids = [str(e.get("run_id") or "").strip() for e in (info.get("attached_runs") or ())] if isinstance(info, dict) else []
+        run_ids.extend(
+            str(r["run_id"] or "").strip()
+            for r in self.bridge.db.execute("SELECT run_id FROM chat_runs WHERE ticket_id=? AND status IN ('queued','started','waiting_for_input')", (tid,)).fetchall()
+        )
+        seen: set[str] = set()
+        for rid in run_ids:
+            if rid and rid not in seen:
+                seen.add(rid)
                 if rev := self._active_stops.get(rid):
                     rev.set()
                 self._mark_chat_run_cancelled(rid, ticket_id="")
                 stopped_any = True
-        # Also cancel any DB chat_runs linked to this ticket_id that weren't in attached_runs.
-        db_runs = self.bridge.db.execute(
-            "SELECT run_id FROM chat_runs WHERE ticket_id=? AND status IN ('queued','started','waiting_for_input')",
-            (tid,),
-        ).fetchall()
-        for row in db_runs:
-            rid = str(row["run_id"] or "").strip()
-            if rid and rid not in seen_runs:
-                seen_runs.add(rid)
-                if rev := self._active_stops.get(rid):
-                    rev.set()
-                self._mark_chat_run_cancelled(rid, ticket_id="")
-                stopped_any = True
-        # Never overwrite an already-ended ticket's outcome or custom stop reason (e.g., completed or superseded).
         existing_ticket = next((t for t in self._cached_tickets if t.get("id") == tid), None)
         if existing_ticket is not None and existing_ticket.get("state") != "ended":
             stopped_any = True
@@ -1265,8 +995,7 @@ class AgyGateway(SuperAgentGateway):
                 _conflict("run_not_cancellable")
             if ev := self._active_stops.get(run_id):
                 ev.set()
-            linked_tid = str(chat_row["ticket_id"] or "").strip()
-            if linked_tid:
+            if linked_tid := str(chat_row["ticket_id"] or "").strip():
                 self._stop_active_worker_on_loop(linked_tid, reason="已停止")
         else:
             if ev := self._active_stops.get(run_id):
@@ -1281,18 +1010,11 @@ class AgyGateway(SuperAgentGateway):
         if set(body) - {"operation_id", "execution_generation", "target_run_id"} or type(body.get("execution_generation")) is not int:
             raise ValueError("Invalid cancellation")
         str(uuid.UUID(body["operation_id"]))
-        ticket_id = None
-        if ident.startswith("superagent:"):
-            ticket_id = ident.removeprefix("superagent:")
-        elif ident.startswith("proactive-"):
-            ticket_id = ident.removeprefix("proactive-")
+        ticket_id = ident.removeprefix("superagent:") if ident.startswith("superagent:") else (ident.removeprefix("proactive-") if ident.startswith("proactive-") else None)
         run_row = self.bridge.db.execute(
             """SELECT * FROM chat_runs WHERE (work_id=? OR (ticket_id IS NOT NULL AND ticket_id=?))
                AND (? IS NULL OR run_id=?)
-               ORDER BY CASE
-                   WHEN status IN ('queued','started','waiting_for_input') THEN 0
-                   ELSE 1
-               END, seq DESC LIMIT 1""",
+               ORDER BY CASE WHEN status IN ('queued','started','waiting_for_input') THEN 0 ELSE 1 END, seq DESC LIMIT 1""",
             (ident, ticket_id, body.get("target_run_id"), body.get("target_run_id")),
         ).fetchone()
         if run_row:
@@ -1303,18 +1025,15 @@ class AgyGateway(SuperAgentGateway):
             run_id = str(run_row["run_id"])
             if rev := self._active_stops.get(run_id):
                 rev.set()
-            if active := self._active_work_turns.get(ident):
-                if active[0] == run_id or active[1] is rev:
-                    active[1].set()
+            if (active := self._active_work_turns.get(ident)) and (active[0] == run_id or active[1] is rev):
+                active[1].set()
             target_tid = str(run_row["ticket_id"] or "") or self._find_active_chat_worker_for_work(ident) or (ticket_id or "")
-            if target_tid:
-                self._stop_active_worker_on_loop(target_tid, reason="已停止")
         elif body.get("target_run_id"):
             _conflict("target_run_not_found")
         else:
             target_tid = self._find_active_chat_worker_for_work(ident) or (ticket_id or "")
-            if target_tid:
-                self._stop_active_worker_on_loop(target_tid, reason="已停止")
+        if target_tid:
+            self._stop_active_worker_on_loop(target_tid, reason="已停止")
         self.publish_live_state()
         return web.json_response({"id": ident, "cancel_requested": True, "state": "cancelled"}, status=200)
 
@@ -1329,41 +1048,21 @@ class AgyGateway(SuperAgentGateway):
         with self._worker_traces_lock:
             return self._worker_traces.get(ticket_id)
 
-    def _parse_worker_session(
-        self,
-        ticket_id: str,
-        *,
-        is_active: bool = False,
-    ) -> tuple[int, int, str | None, list[dict], list[dict]]:
+    def _parse_worker_session(self, ticket_id: str, *, is_active: bool = False) -> tuple[int, int, str | None, list[dict], list[dict]]:
         trace = self._get_worker_trace(ticket_id)
-        if trace is None:
-            return 0, 0, None, [], []
-        return trace.snapshot(is_active=is_active)
+        return trace.snapshot(is_active=is_active) if trace is not None else (0, 0, None, [], [])
 
     def _upsert_ticket(self, ticket: dict[str, Any]) -> None:
         tid = str(ticket.get("id") or "")
-        if not tid:
-            return
-        self._cached_tickets = [t for t in self._cached_tickets if t.get("id") != tid]
-        self._cached_tickets.insert(0, ticket)
-        if len(self._cached_tickets) > 60:
-            self._cached_tickets = self._cached_tickets[:60]
+        if tid:
+            self._cached_tickets = [ticket, *(t for t in self._cached_tickets if t.get("id") != tid)][:60]
 
-    def _upsert_ticket_state(
-        self,
-        ticket_id: str,
-        *,
-        state: str,
-        outcome: str | None = None,
-        summary: str | None = None,
-    ) -> None:
+    def _upsert_ticket_state(self, ticket_id: str, *, state: str, outcome: str | None = None, summary: str | None = None) -> None:
         now_iso = _iso_now()
         updated: list[dict[str, Any]] = []
         for t in self._cached_tickets:
             if t.get("id") == ticket_id:
-                nt = dict(t)
-                nt["state"] = state
-                nt["updatedAt"] = now_iso
+                nt = {**t, "state": state, "updatedAt": now_iso}
                 if summary is not None:
                     nt["summary"] = summary
                 if state == "ended":
@@ -1375,8 +1074,40 @@ class AgyGateway(SuperAgentGateway):
 
     def _record_decision(self, decision: dict[str, Any]) -> None:
         self._cached_decisions.insert(0, decision)
-        if len(self._cached_decisions) > 60:
-            self._cached_decisions = self._cached_decisions[:60]
+        del self._cached_decisions[60:]
+
+    def _register_active_worker_ticket(
+        self,
+        *,
+        ticket_id: str,
+        kind: str,
+        title: str,
+        scope: str,
+        thread_id: str,
+        strength: str,
+        now_iso: str,
+        source_id: str = "",
+        extra_worker: dict[str, Any] | None = None,
+        mandate_basis: dict[str, Any] | None = None,
+    ) -> Path:
+        worktree_dir = self.dsh_work_dir / ticket_id
+        worktree_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self._active_workers[ticket_id] = {
+            "id": ticket_id, "kind": kind, "title": title, "thread_id": thread_id,
+            "source_id": source_id, "scope": scope[:240 if kind == "chat" else 200],
+            "started_at": now_iso, "started_mono": time.monotonic(),
+            **(extra_worker or {}),
+        }
+        mandate: dict[str, Any] = {"scope": scope}
+        if mandate_basis is not None:
+            mandate["basis"] = mandate_basis
+        self._upsert_ticket({
+            "id": ticket_id, "title": title, "state": "active", "strength": strength,
+            "threads": [f"momo:{thread_id}"], "createdAt": now_iso, "updatedAt": now_iso,
+            "directory": str(worktree_dir), "mandate": mandate,
+        })
+        self._persist_proactive_state_on_loop()
+        return worktree_dir
 
     # ── Async Trigger Dispatch Loop (Non-Blocking Chat + Stateful Proactive) ───
 
@@ -1392,22 +1123,16 @@ class AgyGateway(SuperAgentGateway):
             return None
         target_base = _transcript_thread_base(tid)
         for ticket_id, info in self._active_workers.items():
-            if info.get("kind") == "chat":
+            if info.get("kind") == "chat" or ticket_id not in self._active_worker_queues:
                 continue
             worker_tid = str(info.get("thread_id") or "").strip()
-            if not worker_tid or ticket_id not in self._active_worker_queues:
-                continue
-            if worker_tid == tid or (tid.startswith("transcript:") and _transcript_thread_base(worker_tid) == target_base):
+            if worker_tid and (worker_tid == tid or (tid.startswith("transcript:") and _transcript_thread_base(worker_tid) == target_base)):
                 return ticket_id, info
         return None
 
     def _is_worker_live(self, ticket_id: str) -> bool:
-        if ticket_id in self._worker_closing:
-            return False
         ev = self._active_stops.get(ticket_id)
-        if ev is not None and ev.is_set():
-            return False
-        return ticket_id in self._active_workers
+        return ticket_id not in self._worker_closing and (ev is None or not ev.is_set()) and ticket_id in self._active_workers
 
     def _find_active_chat_worker_for_work(self, work_id: str) -> str | None:
         wid = str(work_id or "").strip()
@@ -1416,48 +1141,22 @@ class AgyGateway(SuperAgentGateway):
         for ticket_id, info in list(self._active_workers.items()):
             if info.get("kind") != "chat" or not self._is_worker_live(ticket_id):
                 continue
-            if str(info.get("work_id") or "").strip() == wid:
+            if str(info.get("work_id") or "").strip() == wid or any(str(e.get("work_id") or "").strip() == wid for e in (info.get("attached_runs") or ())):
                 return ticket_id
-            for entry in info.get("attached_runs") or ():
-                if str(entry.get("work_id") or "").strip() == wid:
-                    return ticket_id
         return None
 
-    def _record_chat_worker_outcome(
-        self,
-        *,
-        ticket_id: str,
-        title: str,
-        outcome: str,
-        summary: str,
-        worktree_path: Path | None = None,
-    ) -> None:
+    def _record_chat_worker_outcome(self, *, ticket_id: str, title: str, outcome: str, summary: str, worktree_path: Path | None = None) -> None:
         deliverables: list[str] = []
         if worktree_path is not None and worktree_path.is_dir():
             with suppress(OSError):
-                deliverables = sorted(
-                    p.name for p in worktree_path.iterdir()
-                    if p.is_file() and not p.name.startswith(".")
-                )[:6]
-        entry: dict[str, Any] = {
-            "id": ticket_id,
-            "title": title[:80],
-            "outcome": outcome,
-            "summary": summary[:320],
-            "ended_at": _iso_now(),
-        }
+                deliverables = sorted(p.name for p in worktree_path.iterdir() if p.is_file() and not p.name.startswith("."))[:6]
+        entry: dict[str, Any] = {"id": ticket_id, "title": title[:80], "outcome": outcome, "summary": summary[:320], "ended_at": _iso_now()}
         if deliverables:
             entry["deliverables"] = deliverables
-        self._recent_chat_worker_outcomes = [
-            item for item in self._recent_chat_worker_outcomes if item.get("id") != ticket_id
-        ]
-        self._recent_chat_worker_outcomes.insert(0, entry)
-        if len(self._recent_chat_worker_outcomes) > 8:
-            self._recent_chat_worker_outcomes = self._recent_chat_worker_outcomes[:8]
+        self._recent_chat_worker_outcomes = [entry, *(i for i in self._recent_chat_worker_outcomes if i.get("id") != ticket_id)][:8]
 
     @staticmethod
     def _clip_with_choices_tail(text: str, max_chars: int) -> str:
-        """Clip long assistant replies while preserving any trailing `momo-choices` card intact."""
         if len(text) <= max_chars:
             return text
         m_start = text.rfind("```momo-choices")
@@ -1466,52 +1165,30 @@ class AgyGateway(SuperAgentGateway):
             if m_end >= 0:
                 choices_block = text[m_start : m_end + 3].strip()
                 if len(choices_block) < max_chars - 32:
-                    head_budget = max(0, max_chars - len(choices_block) - 8)
-                    head = text[:m_start].strip()[:head_budget].rstrip()
+                    head = text[:m_start].strip()[: max(0, max_chars - len(choices_block) - 8)].rstrip()
                     return f"{head}…\n\n{choices_block}" if head else choices_block
         return text[:max_chars]
 
     def _recent_conversation_excerpt(self, *, limit: int = 6, exclude_run_id: str = "") -> str:
-        """Return a compact recent chat transcript tail for worker continuity or fresh router sessions."""
         try:
-            bubble_cap = max(4, int(self._segmented_reply_config.max_bubbles))
-            fetch_limit = max(6, int(limit) * bubble_cap + 4)
-            rows = self.store.db.execute(
-                "SELECT role, content, run_id FROM messages WHERE role IN ('user', 'assistant') "
-                "ORDER BY seq DESC LIMIT ?",
-                (fetch_limit,),
-            ).fetchall()
+            fetch_limit = max(6, int(limit) * max(4, int(self._segmented_reply_config.max_bubbles)) + 4)
+            rows = self.store.db.execute("SELECT role, content, run_id FROM messages WHERE role IN ('user', 'assistant') ORDER BY seq DESC LIMIT ?", (fetch_limit,)).fetchall()
         except Exception as exc:
             log.debug("AGY failed reading recent conversation excerpt: %s", exc)
             return ""
-        stitched = stitch_assistant_turns(
-            ({"role": row["role"], "content": row["content"], "run_id": row["run_id"]} for row in reversed(rows)),
-            exclude_run_id=exclude_run_id,
-        )
-        lines: list[str] = []
-        for item in stitched:
-            speaker = "主人" if item["role"] == "user" else "Momo"
-            clipped = self._clip_with_choices_tail(item["content"], 600 if item["role"] == "assistant" else 360)
-            lines.append(f"[{speaker}] {clipped}")
-        if len(lines) > limit:
-            lines = lines[-limit:]
-        return "\n".join(lines)
+        stitched = stitch_assistant_turns(({"role": r["role"], "content": r["content"], "run_id": r["run_id"]} for r in reversed(rows)), exclude_run_id=exclude_run_id)
+        lines = [
+            f"[{'主人' if item['role'] == 'user' else 'Momo'}] {self._clip_with_choices_tail(item['content'], 600 if item['role'] == 'assistant' else 360)}"
+            for item in stitched
+        ]
+        return "\n".join(lines[-limit:])
 
     def _unseen_assistant_messages_since(self, after_seq: int) -> tuple[str, int]:
-        """Return assistant messages produced outside the Chat Router (Workers/Proactive/Scheduled) since `after_seq`."""
         try:
-            bubble_cap = max(4, int(self._segmented_reply_config.max_bubbles))
-            fetch_limit = max(6, 6 * bubble_cap + 4)
+            fetch_limit = max(6, 6 * max(4, int(self._segmented_reply_config.max_bubbles)) + 4)
             rows = self.store.db.execute(
-                """SELECT seq, content, run_id FROM messages
-                   WHERE role='assistant' AND seq > ?
-                     AND (
-                         source_key IS NULL
-                         OR (
-                             source_key NOT LIKE 'superagent:agy-ack-%'
-                             AND source_key NOT LIKE 'superagent:agy-router-%'
-                         )
-                     )
+                """SELECT seq, content, run_id FROM messages WHERE role='assistant' AND seq > ?
+                   AND (source_key IS NULL OR (source_key NOT LIKE 'superagent:agy-ack-%' AND source_key NOT LIKE 'superagent:agy-router-%'))
                    ORDER BY seq DESC LIMIT ?""",
                 (max(0, int(after_seq)), fetch_limit),
             ).fetchall()
@@ -1521,13 +1198,8 @@ class AgyGateway(SuperAgentGateway):
         if not rows:
             return "", max(0, int(after_seq))
         max_seq = max(int(r["seq"]) for r in rows)
-        stitched = stitch_assistant_turns(
-            ({"role": "assistant", "content": r["content"], "run_id": r["run_id"]} for r in reversed(rows))
-        )
-        if len(stitched) > 6:
-            stitched = stitched[-6:]
-        lines: list[str] = []
-        budget = 3600
+        stitched = stitch_assistant_turns(({"role": "assistant", "content": r["content"], "run_id": r["run_id"]} for r in reversed(rows)))[-6:]
+        lines, budget = [], 3600
         for item in stitched:
             body = str(item.get("content") or "").strip()
             if not body:
@@ -1546,123 +1218,76 @@ class AgyGateway(SuperAgentGateway):
         except Exception:
             return self._chat_router_last_seen_seq
 
-    def _format_active_worker_summary(
-        self,
-        tid: str,
-        info: dict[str, Any],
-        *,
-        now_mono: float,
-        include_activities: int = 0,
-    ) -> dict[str, Any]:
+    def _format_active_worker_summary(self, tid: str, info: dict[str, Any], *, now_mono: float, include_activities: int = 0) -> dict[str, Any]:
         trace = self._get_worker_trace(tid)
         turns, steps, _, _, acts = trace.snapshot(is_active=True) if trace is not None else (0, 0, None, [], [])
         started_mono = info.get("started_mono")
-        elapsed_s = int(max(0.0, now_mono - float(started_mono))) if isinstance(started_mono, (int, float)) else None
         doc: dict[str, Any] = {
-            "id": tid,
-            "kind": str(info.get("kind") or "proactive"),
-            "title": str(info.get("title") or "")[:80],
-            "scope": str(info.get("scope") or "")[:160],
-            "steps": steps,
-            "turns": turns,
+            "id": tid, "kind": str(info.get("kind") or "proactive"),
+            "title": str(info.get("title") or "")[:80], "scope": str(info.get("scope") or "")[:160],
+            "steps": steps, "turns": turns,
         }
-        if elapsed_s is not None:
-            doc["elapsed_s"] = elapsed_s
+        if isinstance(started_mono, (int, float)):
+            doc["elapsed_s"] = int(max(0.0, now_mono - float(started_mono)))
         if include_activities > 0:
             doc["recent_activities"] = acts[-include_activities:]
         elif acts:
-            last_a = acts[-1]
-            doc["latest_activity"] = f"{last_a.get('title', '')} ({last_a.get('status', '')})"[:120]
+            doc["latest_activity"] = f"{acts[-1].get('title', '')} ({acts[-1].get('status', '')})"[:120]
         if info.get("work_id"):
             doc["work_id"] = str(info["work_id"])
         return doc
 
     def _select_active_attached_run(self, attached: list[dict[str, str]]) -> dict[str, str] | None:
         for entry in reversed(attached):
-            rid = str(entry.get("run_id") or "")
-            if not rid:
-                continue
-            row = self.bridge.db.execute(
-                "SELECT status, cancel_requested FROM chat_runs WHERE run_id=?",
-                (rid,),
-            ).fetchone()
-            if row is not None and not row["cancel_requested"] and row["status"] != "cancelled":
-                return entry
+            if rid := str(entry.get("run_id") or ""):
+                row = self.bridge.db.execute("SELECT status, cancel_requested FROM chat_runs WHERE run_id=?", (rid,)).fetchone()
+                if row is not None and not row["cancel_requested"] and row["status"] != "cancelled":
+                    return entry
         return None
 
     def _build_chat_router_board_section(self) -> str:
-        """Render the live Active & Recent Workers Board for the foreground Chat Router."""
         now_mono = time.monotonic()
-        active_rows = [
-            self._format_active_worker_summary(tid, info, now_mono=now_mono)
-            for tid, info in list(self._active_workers.items())
-            if self._is_worker_live(tid)
+        active_rows = [self._format_active_worker_summary(tid, info, now_mono=now_mono) for tid, info in list(self._active_workers.items()) if self._is_worker_live(tid)]
+        sections = [
+            "[当前正在运行的后台任务（Active Workers Board）]\n" + json.dumps(active_rows[:8], ensure_ascii=False)
+            if active_rows else "[当前正在运行的后台任务] 暂无运行中的后台任务。"
         ]
-
-        sections: list[str] = []
-        if active_rows:
-            sections.append(
-                "[当前正在运行的后台任务（Active Workers Board）]\n"
-                + json.dumps(active_rows[:8], ensure_ascii=False)
-            )
-        else:
-            sections.append("[当前正在运行的后台任务] 暂无运行中的后台任务。")
         if self._recent_chat_worker_outcomes:
-            sections.append(
-                "[近期已完成/结束的后台任务结果（供承接后续追问与上下文连贯，不重复汇报）]\n"
-                + json.dumps(self._recent_chat_worker_outcomes[:6], ensure_ascii=False)
-            )
+            sections.append("[近期已完成/结束的后台任务结果（供承接后续追问与上下文连贯，不重复汇报）]\n" + json.dumps(self._recent_chat_worker_outcomes[:6], ensure_ascii=False))
         return "\n\n".join(sections)
 
     @staticmethod
     def _summarize_prompt_for_router(raw_prompt: str) -> str:
-        """Keep the Router's context compact for large payloads while NEVER dropping recording/image markers."""
         if len(raw_prompt) <= 2200:
             return raw_prompt
-        preserved_blocks: list[str] = []
-        body = raw_prompt
+        preserved_blocks, body = [], raw_prompt
         for marker in ("[用户选中的录音转录：", "[用户附带图片:"):
             start = 0
-            while True:
-                idx = body.find(marker, start)
-                if idx < 0:
-                    break
+            while (idx := body.find(marker, start)) >= 0:
                 end = body.find("\n\n[", idx + len(marker))
-                block = (body[idx:] if end < 0 else body[idx:end]).strip()
-                preserved_blocks.append(block[:600])
-                body = (body[:idx] + ("\n\n" if end >= 0 else "") + (body[end + 2 :] if end >= 0 else "")).strip()
+                preserved_blocks.append((body[idx:] if end < 0 else body[idx:end]).strip()[:600])
+                body = (body[:idx] + ("\n\n" + body[end + 2 :] if end >= 0 else "")).strip()
                 start = idx
-
         parts: list[str] = []
-        marker_idx = body.find("[附件文件:")
-        if marker_idx >= 0:
-            head = body[:marker_idx].strip()
-            tail = body[marker_idx:].strip()
+        if (marker_idx := body.find("[附件文件:")) >= 0:
+            head, tail = body[:marker_idx].strip(), body[marker_idx:].strip()
             if head:
                 parts.append(head[:1400] + ("…" if len(head) > 1400 else ""))
             names = re.findall(r"\[附件文件:\s*([^\]]+)\]", tail)
             label = "、".join(names[:4]) if names else "文档附件"
-            parts.append(
-                f"[附带文档：{label}，共 {len(tail)} 字符；预览：{tail[:450]}…]\n"
-                "[系统提示：调用 momo_dispatch_worker 时，宿主会自动把完整附件全文原样转交给后台 Worker。]"
-            )
-        else:
-            if len(body) > 1800:
-                parts.append(body[:1800] + f"\n…（其余 {len(body) - 1800} 字符将在派发 Worker 时由宿主完整转交）")
-            elif body:
-                parts.append(body)
-
-        if preserved_blocks:
-            parts.extend(preserved_blocks)
+            parts.append(f"[附带文档：{label}，共 {len(tail)} 字符；预览：{tail[:450]}…]\n[系统提示：调用 momo_dispatch_worker 时，宿主会自动把完整附件全文原样转交给后台 Worker。]")
+        elif len(body) > 1800:
+            parts.append(body[:1800] + f"\n…（其余 {len(body) - 1800} 字符将在派发 Worker 时由宿主完整转交）")
+        elif body:
+            parts.append(body)
+        parts.extend(preserved_blocks)
         return "\n\n".join(parts)
 
     async def _resolve_agy_error_message(self, exc: Exception, *, run_id: str) -> str:
-        """Map an AGY runtime exception to a clean user-facing error message (recording notices/quota)."""
         notice = self._record_provider_issue(exc, provider="agy")
         if notice is None and "quota" in str(exc).lower():
             try:
-                quota = await asyncio.to_thread(AgyAuthProvider().quota)
-                notice = record_quota_notice_if_exhausted(self.data, quota)
+                notice = record_quota_notice_if_exhausted(self.data, await asyncio.to_thread(AgyAuthProvider().quota))
             except Exception as qexc:
                 log.warning("AGY quota lookup failed after error (%s): %s", run_id, qexc)
         if notice is None:
@@ -1681,189 +1306,113 @@ class AgyGateway(SuperAgentGateway):
 
     async def _execute_router_mcp_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         args = dict(arguments) if isinstance(arguments, dict) else {}
-        if name == "momo_dispatch_worker":
-            return self._mcp_dispatch_chat_worker(args)
-        if name == "momo_attach_worker":
-            return self._mcp_attach_chat_worker(args)
-        if name == "momo_manage_worker":
-            return self._mcp_manage_chat_worker(args)
+        handlers = {
+            "momo_dispatch_worker": self._mcp_dispatch_chat_worker,
+            "momo_attach_worker": self._mcp_attach_chat_worker,
+            "momo_manage_worker": self._mcp_manage_chat_worker,
+        }
+        if handler := handlers.get(name):
+            return handler(args)
         raise ValueError(f"Unknown Chat Router MCP tool: {name}")
 
-    def _mcp_dispatch_chat_worker(self, args: dict[str, Any]) -> dict[str, Any]:
+    def _validate_active_router_turn(self, action: str) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
         turn = self._active_router_turn
         if turn is None:
-            return {"ok": False, "error": "No active foreground chat turn available for dispatch."}
+            return None, {"ok": False, "error": f"No active foreground chat turn available for {action}."}
         if turn["stop_ev"].is_set():
-            return {"ok": False, "cancelled": True, "error": "Current chat turn has been cancelled."}
+            return None, {"ok": False, "cancelled": True, "error": "Current chat turn has been cancelled."}
         if turn.get("dispatched"):
-            return {
-                "ok": True,
-                "already_dispatched": True,
-                "ticket_id": turn.get("dispatched_ticket_id") or "",
-                "acknowledgement_sent": True,
-                "instruction": "Already dispatched for this user message; end this turn briefly.",
+            return None, {
+                "ok": True, "already_dispatched": True,
+                "ticket_id": turn.get("dispatched_ticket_id") or "", "acknowledgement_sent": True,
+                "instruction": "Already routed for this user message; end this turn briefly.",
             }
+        return turn, None
 
+    def _mcp_dispatch_chat_worker(self, args: dict[str, Any]) -> dict[str, Any]:
+        turn, err = self._validate_active_router_turn("dispatch")
+        if err is not None:
+            return err
+        assert turn is not None
         title = str(args.get("title") or "").strip()[:64]
         scope = str(args.get("scope") or "").strip()
         ack = sanitize_message_breaks(str(args.get("acknowledgement") or ""), replacement=" ").strip()
-        missing: list[str] = []
-        if not title:
-            missing.append("title")
-        if not scope:
-            missing.append("scope")
-        if not ack:
-            missing.append("acknowledgement")
+        missing = [k for k, v in (("title", title), ("scope", scope), ("acknowledgement", ack)) if not v]
         if missing:
             return {
                 "ok": False,
                 "error": (
-                    f"Missing required field(s): {', '.join(missing)}. "
-                    "Pass JSON object with required string fields: "
+                    f"Missing required field(s): {', '.join(missing)}. Pass JSON object with required string fields: "
                     "`title` (short task label), `scope` (full goal for the background Worker), "
                     "and `acknowledgement` (one warm, concrete Chinese sentence sent immediately to the user)."
                 ),
             }
         ack = ack[:240]
-
-        run_id = str(turn["run_id"])
-        work_id = str(turn["work_id"])
-        thread_id = str(turn["thread_id"])
-        message_id = str(turn["message_id"])
-        raw_prompt = str(turn["raw_prompt"])
-        chat_mode = str(turn["chat_mode"] or "standard")
-
+        run_id, work_id, thread_id, message_id = str(turn["run_id"]), str(turn["work_id"]), str(turn["thread_id"]), str(turn["message_id"])
+        raw_prompt, chat_mode = str(turn["raw_prompt"]), str(turn["chat_mode"] or "standard")
         ticket_id = f"agy-chat-{uuid.uuid4().hex[:10]}"
         now = time.time()
         now_iso = _iso_now(now)
 
-        # Claim chat_runs via CAS FIRST before stopping superseded workers or creating disk directories.
         with self.bridge.db:
             claimed = self.bridge.db.execute(
-                """UPDATE chat_runs
-                   SET status='started', ticket_id=?, title=?, updated_at=?
-                   WHERE run_id=? AND status IN ('queued', 'started') AND cancel_requested=0""",
+                "UPDATE chat_runs SET status='started', ticket_id=?, title=?, updated_at=? WHERE run_id=? AND status IN ('queued', 'started') AND cancel_requested=0",
                 (ticket_id, title, now, run_id),
             ).rowcount
         if claimed == 0:
             return {"ok": False, "cancelled": True, "error": "Chat run was cancelled or already settled."}
 
-        # Handle optional superseded active tickets only after this run's CAS claim succeeds.
-        superseded: list[str] = []
-        raw_sup = args.get("supersedes_ticket_ids")
-        if isinstance(raw_sup, list):
-            for old_tid in raw_sup[:10]:
-                clean_old = str(old_tid or "").strip()
-                if clean_old and self._stop_active_worker_on_loop(clean_old, reason="已由新任务替代"):
-                    superseded.append(clean_old)
-
-        worktree_dir = self.dsh_work_dir / ticket_id
-        worktree_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-
-        latest_row = self.bridge.db.execute("SELECT * FROM chat_runs WHERE run_id=?", (run_id,)).fetchone()
-        if latest_row is not None:
+        superseded = [
+            old for old in (str(x or "").strip() for x in (args.get("supersedes_ticket_ids") if isinstance(args.get("supersedes_ticket_ids"), list) else [])[:10])
+            if old and self._stop_active_worker_on_loop(old, reason="已由新任务替代")
+        ]
+        if (latest_row := self.bridge.db.execute("SELECT * FROM chat_runs WHERE run_id=?", (run_id,)).fetchone()) is not None:
             self._settle_steer(latest_row, "applied")
 
         worker_stop_ev = threading.Event()
         followup_q: queue.Queue[tuple[int | None, str]] = queue.Queue()
         attach_lock = threading.Lock()
-        trace = WorkerTrace(ticket_id=ticket_id, worktree_path=str(worktree_dir))
-        self._record_worker_trace(ticket_id, trace)
         self._worker_attach_locks[ticket_id] = attach_lock
         self._worker_closing.discard(ticket_id)
         self._active_worker_queues[ticket_id] = followup_q
-        self._active_stops[ticket_id] = worker_stop_ev
-        self._active_stops[run_id] = worker_stop_ev
-
-        attached_runs: list[dict[str, str]] = [
-            {"run_id": run_id, "work_id": work_id, "thread_id": thread_id, "message_id": message_id}
-        ]
-        self._active_workers[ticket_id] = {
-            "id": ticket_id,
-            "kind": "chat",
-            "title": title,
-            "work_id": work_id,
-            "run_id": run_id,
-            "thread_id": thread_id,
-            "source_id": "",
-            "chat_mode": chat_mode,
-            "scope": scope[:240],
-            "started_at": now_iso,
-            "started_mono": time.monotonic(),
-            "attached_runs": attached_runs,
-        }
-        self._upsert_ticket(
-            {
-                "id": ticket_id,
-                "title": title,
-                "state": "active",
-                "strength": "explicit",
-                "threads": [f"momo:{thread_id}"],
-                "createdAt": now_iso,
-                "updatedAt": now_iso,
-                "directory": str(worktree_dir),
-                "mandate": {"scope": scope},
-            }
+        self._active_stops[ticket_id] = self._active_stops[run_id] = worker_stop_ev
+        worktree_dir = self._register_active_worker_ticket(
+            ticket_id=ticket_id, kind="chat", title=title, scope=scope, thread_id=thread_id,
+            strength="explicit", now_iso=now_iso,
+            extra_worker={
+                "work_id": work_id, "run_id": run_id, "chat_mode": chat_mode,
+                "attached_runs": [{"run_id": run_id, "work_id": work_id, "thread_id": thread_id, "message_id": message_id}],
+            },
         )
-        self._persist_proactive_state_on_loop()
+        self._record_worker_trace(ticket_id, WorkerTrace(ticket_id=ticket_id, worktree_path=str(worktree_dir)))
 
-        # Immediately send the warm acknowledgement bubble BEFORE the Router turn even ends!
         self._deliver_outbound(
             {
                 "id": f"agy-ack-{run_id}",
                 "kind": "acknowledgement",
                 "text": ack,
                 "ticket_id": ticket_id,
-                "channel": {
-                    "id": thread_id,
-                    "address": {"messageId": message_id},
-                },
+                "channel": {"id": thread_id, "address": {"messageId": message_id}},
             },
             direct_run_id=run_id,
         )
 
         recent_excerpt = self._recent_conversation_excerpt(limit=6, exclude_run_id=run_id)
-        worker_context_parts: list[str] = []
-        if recent_excerpt:
-            worker_context_parts.append(f"[近期对话脉络]\n{recent_excerpt}")
-        worker_context_parts.append(f"[主人本轮原始消息（完整原件）]\n{raw_prompt}")
-        worker_context = "\n\n".join(worker_context_parts)
-
+        worker_context = (f"[近期对话脉络]\n{recent_excerpt}\n\n" if recent_excerpt else "") + f"[主人本轮原始消息（完整原件）]\n{raw_prompt}"
         worker_task = self._track_task(
             self._worker_tasks,
             self._run_chat_worker(
-                ticket_id=ticket_id,
-                title=title,
-                scope=scope,
-                context_text=worker_context,
-                work_id=work_id,
-                chat_mode=chat_mode,
-                worktree_dir=worktree_dir,
-                stop_ev=worker_stop_ev,
-                followup_queue=followup_q,
-                attach_lock=attach_lock,
+                ticket_id=ticket_id, title=title, scope=scope, context_text=worker_context,
+                work_id=work_id, chat_mode=chat_mode, worktree_dir=worktree_dir,
+                stop_ev=worker_stop_ev, followup_queue=followup_q, attach_lock=attach_lock,
             ),
         )
         self._active_workers[ticket_id]["task"] = worker_task
         self._active_work_turns[work_id] = (run_id, worker_stop_ev, worker_task)
-        turn["dispatched"] = True
-        turn["dispatched_ticket_id"] = ticket_id
-        turn["worker_stop_ev"] = worker_stop_ev
-
-        log.info(
-            "agy.chat_dispatched run_id=%s ticket_id=%s work_id=%s mode=%s ack_chars=%d",
-            run_id,
-            ticket_id,
-            work_id,
-            chat_mode,
-            len(ack),
-        )
+        turn["dispatched"], turn["dispatched_ticket_id"], turn["worker_stop_ev"] = True, ticket_id, worker_stop_ev
+        log.info("agy.chat_dispatched run_id=%s ticket_id=%s work_id=%s mode=%s ack_chars=%d", run_id, ticket_id, work_id, chat_mode, len(ack))
         resp: dict[str, Any] = {
-            "ok": True,
-            "ticket_id": ticket_id,
-            "title": title,
-            "status": "dispatched",
-            "acknowledgement_sent": True,
+            "ok": True, "ticket_id": ticket_id, "title": title, "status": "dispatched", "acknowledgement_sent": True,
             "instruction": "Warm acknowledgement has already been sent to the user; end this turn immediately without repeating it.",
         }
         if superseded:
@@ -1871,86 +1420,42 @@ class AgyGateway(SuperAgentGateway):
         return resp
 
     def _mcp_attach_chat_worker(self, args: dict[str, Any]) -> dict[str, Any]:
-        turn = self._active_router_turn
-        if turn is None:
-            return {"ok": False, "error": "No active foreground chat turn available for attach."}
-        if turn["stop_ev"].is_set():
-            return {"ok": False, "cancelled": True, "error": "Current chat turn has been cancelled."}
-        if turn.get("dispatched"):
-            return {
-                "ok": True,
-                "already_dispatched": True,
-                "ticket_id": turn.get("dispatched_ticket_id") or "",
-                "acknowledgement_sent": True,
-                "instruction": "Already routed for this user message; end this turn briefly.",
-            }
-
+        turn, err = self._validate_active_router_turn("attach")
+        if err is not None:
+            return err
+        assert turn is not None
         ticket_id = str(args.get("ticket_id") or "").strip()
         ack = sanitize_message_breaks(str(args.get("acknowledgement") or ""), replacement=" ").strip()[:240]
         note = str(args.get("note") or "").strip()[:600]
         if not ticket_id or not ack:
-            return {
-                "ok": False,
-                "error": "Both `ticket_id` and `acknowledgement` are required for momo_attach_worker.",
-            }
-
+            return {"ok": False, "error": "Both `ticket_id` and `acknowledgement` are required for momo_attach_worker."}
         attach_lock = self._worker_attach_locks.get(ticket_id)
         if attach_lock is None:
-            return {
-                "ok": False,
-                "ended": True,
-                "error": f"Worker '{ticket_id}' is no longer running; call momo_dispatch_worker to start a new task instead.",
-            }
+            return {"ok": False, "ended": True, "error": f"Worker '{ticket_id}' is no longer running; call momo_dispatch_worker to start a new task instead."}
 
-        run_id = str(turn["run_id"])
-        work_id = str(turn["work_id"])
-        thread_id = str(turn["thread_id"])
-        message_id = str(turn["message_id"])
+        run_id, work_id, thread_id, message_id = str(turn["run_id"]), str(turn["work_id"]), str(turn["thread_id"]), str(turn["message_id"])
         raw_prompt = str(turn["raw_prompt"])
         followup_body = f"{note}\n\n[主人原话]\n{raw_prompt}" if note else raw_prompt
 
         with attach_lock:
-            worker_info = self._active_workers.get(ticket_id)
-            fq = self._active_worker_queues.get(ticket_id)
-            worker_stop_ev = self._active_stops.get(ticket_id)
-            if (
-                worker_info is None
-                or worker_info.get("kind") != "chat"
-                or fq is None
-                or ticket_id in self._worker_closing
-                or (worker_stop_ev is not None and worker_stop_ev.is_set())
-            ):
-                return {
-                    "ok": False,
-                    "ended": True,
-                    "error": f"Worker '{ticket_id}' just finished; call momo_dispatch_worker to handle this follow-up.",
-                }
+            worker_info, fq, worker_stop_ev = self._active_workers.get(ticket_id), self._active_worker_queues.get(ticket_id), self._active_stops.get(ticket_id)
+            if worker_info is None or worker_info.get("kind") != "chat" or fq is None or ticket_id in self._worker_closing or (worker_stop_ev is not None and worker_stop_ev.is_set()):
+                return {"ok": False, "ended": True, "error": f"Worker '{ticket_id}' just finished; call momo_dispatch_worker to handle this follow-up."}
             attached_runs = worker_info.setdefault("attached_runs", [])
             if len(attached_runs) >= 6:
-                return {
-                    "ok": False,
-                    "ended": True,
-                    "error": f"Worker '{ticket_id}' reached follow-up capacity; call momo_dispatch_worker to continue in a fresh task.",
-                }
-            now = time.time()
+                return {"ok": False, "ended": True, "error": f"Worker '{ticket_id}' reached follow-up capacity; call momo_dispatch_worker to continue in a fresh task."}
             with self.bridge.db:
                 claimed = self.bridge.db.execute(
-                    """UPDATE chat_runs
-                       SET status='started', ticket_id=?, updated_at=?
-                       WHERE run_id=? AND status IN ('queued', 'started') AND cancel_requested=0""",
-                    (ticket_id, now, run_id),
+                    "UPDATE chat_runs SET status='started', ticket_id=?, updated_at=? WHERE run_id=? AND status IN ('queued', 'started') AND cancel_requested=0",
+                    (ticket_id, time.time(), run_id),
                 ).rowcount
             if claimed == 0:
                 return {"ok": False, "cancelled": True, "error": "Chat run was cancelled or already settled."}
-
-            latest_row = self.bridge.db.execute("SELECT * FROM chat_runs WHERE run_id=?", (run_id,)).fetchone()
-            if latest_row is not None:
+            if (latest_row := self.bridge.db.execute("SELECT * FROM chat_runs WHERE run_id=?", (run_id,)).fetchone()) is not None:
                 self._settle_steer(latest_row, "applied")
-
             if worker_stop_ev is not None:
                 self._active_stops[run_id] = worker_stop_ev
-                w_task = worker_info.get("task")
-                if isinstance(w_task, asyncio.Task):
+                if isinstance(w_task := worker_info.get("task"), asyncio.Task):
                     self._active_work_turns[work_id] = (run_id, worker_stop_ev, w_task)
             attached_runs.append({"run_id": run_id, "work_id": work_id, "thread_id": thread_id, "message_id": message_id})
             fq.put((None, followup_body))
@@ -1961,28 +1466,19 @@ class AgyGateway(SuperAgentGateway):
                 "kind": "acknowledgement",
                 "text": ack,
                 "ticket_id": ticket_id,
-                "channel": {
-                    "id": thread_id,
-                    "address": {"messageId": message_id},
-                },
+                "channel": {"id": thread_id, "address": {"messageId": message_id}},
             },
             direct_run_id=run_id,
         )
-        turn["dispatched"] = True
-        turn["dispatched_ticket_id"] = ticket_id
-        turn["worker_stop_ev"] = worker_stop_ev
+        turn["dispatched"], turn["dispatched_ticket_id"], turn["worker_stop_ev"] = True, ticket_id, worker_stop_ev
         log.info("agy.chat_attached run_id=%s ticket_id=%s work_id=%s", run_id, ticket_id, work_id)
         return {
-            "ok": True,
-            "ticket_id": ticket_id,
-            "status": "attached",
-            "acknowledgement_sent": True,
+            "ok": True, "ticket_id": ticket_id, "status": "attached", "acknowledgement_sent": True,
             "instruction": "Follow-up attached and acknowledgement sent; end this turn immediately without repeating it.",
         }
 
     def _mcp_manage_chat_worker(self, args: dict[str, Any]) -> dict[str, Any]:
-        op = str(args.get("op") or "").strip().lower()
-        ticket_id = str(args.get("ticket_id") or "").strip()
+        op, ticket_id = str(args.get("op") or "").strip().lower(), str(args.get("ticket_id") or "").strip()
         if op == "inspect":
             now_mono = time.monotonic()
             if ticket_id:
@@ -1994,39 +1490,25 @@ class AgyGateway(SuperAgentGateway):
                     return {"ok": False, "error": f"Worker '{ticket_id}' not found."}
                 started_mono = info.get("started_mono") if isinstance(info, dict) else None
                 return {
-                    "ok": True,
-                    "ticket_id": ticket_id,
-                    "active": info is not None,
+                    "ok": True, "ticket_id": ticket_id, "active": info is not None,
                     "title": (info or cached or {}).get("title", ""),
                     "state": "running" if info is not None else str((cached or {}).get("state") or "ended"),
                     "elapsed_s": int(max(0.0, now_mono - float(started_mono))) if isinstance(started_mono, (int, float)) else None,
-                    "turns": turns,
-                    "steps": steps,
-                    "recent_activities": acts[-8:],
+                    "turns": turns, "steps": steps, "recent_activities": acts[-8:],
                     "summary": str((cached or {}).get("summary") or "")[:400],
                 }
-            active_list = [
-                self._format_active_worker_summary(tid, info, now_mono=now_mono, include_activities=4)
-                for tid, info in list(self._active_workers.items())
-                if self._is_worker_live(tid)
-            ]
             return {
                 "ok": True,
-                "active_workers": active_list,
+                "active_workers": [self._format_active_worker_summary(tid, info, now_mono=now_mono, include_activities=4) for tid, info in list(self._active_workers.items()) if self._is_worker_live(tid)],
                 "recent_outcomes": list(self._recent_chat_worker_outcomes[:6]),
             }
-
         if op == "stop":
             if not ticket_id:
                 return {"ok": False, "error": "`ticket_id` is required when op='stop'."}
-            reason = str(args.get("reason") or "主人要求停止").strip()[:200]
-            stopped = self._stop_active_worker_on_loop(ticket_id, reason=reason)
-            return {"ok": True, "ticket_id": ticket_id, "stopped": stopped}
-
+            return {"ok": True, "ticket_id": ticket_id, "stopped": self._stop_active_worker_on_loop(ticket_id, reason=str(args.get("reason") or "主人要求停止").strip()[:200])}
         return {"ok": False, "error": f"Unsupported momo_manage_worker op: {op!r} (expected 'inspect' or 'stop')."}
 
     def _sync_contiguous_trigger_watermarks_on_loop(self) -> None:
-        """Advance `agy_trigger_cursor`/`external_trigger_cursor` up to the highest contiguous polled seq."""
         min_row = self.bridge.db.execute("SELECT MIN(seq) FROM triggers WHERE polled_at IS NULL").fetchone()
         if min_row and min_row[0] is not None:
             watermark = max(0, int(min_row[0]) - 1)
@@ -2040,24 +1522,16 @@ class AgyGateway(SuperAgentGateway):
         while not self._stopping:
             try:
                 self.bridge.coalesce_unpolled_transcripts(min_group_size=2)
-                chat_rows = self.bridge.db.execute(
-                    "SELECT * FROM triggers WHERE polled_at IS NULL AND kind='chat' ORDER BY seq ASC LIMIT 20"
-                ).fetchall()
-                proactive_rows = self.bridge.db.execute(
-                    "SELECT * FROM triggers WHERE polled_at IS NULL AND kind != 'chat' ORDER BY seq ASC LIMIT 20"
-                ).fetchall()
+                chat_rows = self.bridge.db.execute("SELECT * FROM triggers WHERE polled_at IS NULL AND kind='chat' ORDER BY seq ASC LIMIT 20").fetchall()
+                proactive_rows = self.bridge.db.execute("SELECT * FROM triggers WHERE polled_at IS NULL AND kind != 'chat' ORDER BY seq ASC LIMIT 20").fetchall()
             except Exception as exc:
                 log.warning("AGY trigger poll error: %s", exc)
                 await asyncio.sleep(1.0)
                 continue
 
-            now = time.time()
-            did_work = False
-            earliest_retry: float | None = None
-
-            # 1. Foreground chat triggers ALWAYS dispatch immediately without waiting on proactive work.
+            now, did_work, earliest_retry = time.time(), False, None
             if chat_rows:
-                claimed_chat: list[dict[str, Any]] = [dict(r) for r in chat_rows]
+                claimed_chat = [dict(r) for r in chat_rows]
                 with self.bridge.db:
                     for item in claimed_chat:
                         self.bridge.db.execute("UPDATE triggers SET polled_at=? WHERE seq=?", (now, item["seq"]))
@@ -2069,35 +1543,37 @@ class AgyGateway(SuperAgentGateway):
                     except Exception as exc:
                         log.exception("AGY failed scheduling chat trigger seq=%s: %s", item.get("seq"), exc)
 
-            # 2. Proactive triggers:
-            #    - Streaming transcript chunks matching an actively running Worker attach directly to that Worker.
-            #    - Otherwise claim at most ONE proactive trigger while idle so buffered chunks keep coalescing.
+            if (
+                not chat_rows
+                and self._handoff_queue
+                and not self._main_session_lock.locked()
+                and not any(not t.done() for t in self._chat_tasks)
+                and not any(not t.done() for t in self._handoff_tasks)
+            ):
+                handoff_item = self._handoff_queue.popleft()
+                try:
+                    htask = self._track_task(self._handoff_tasks, self._process_worker_handoff(handoff_item))
+                    htask.add_done_callback(lambda _: self._trigger_wakeup.set())
+                    did_work = True
+                except Exception as exc:
+                    log.exception("AGY failed scheduling worker handoff ticket=%s: %s", handoff_item.get("ticket_id"), exc)
+
             if proactive_rows:
                 proactive_busy = any(not t.done() for t in self._proactive_tasks) or self._proactive_session_lock.locked()
                 attached_items: list[tuple[dict[str, Any], str, dict[str, Any]]] = []
                 next_proactive: dict[str, Any] | None = None
-
                 for raw_row in proactive_rows:
                     item = dict(raw_row)
-                    kind = str(item.get("kind") or "")
-                    thread_id = str(item.get("thread_id") or "").strip()
-                    trig_id = str(item.get("id") or "")
-
-                    if kind == "transcripts" and thread_id:
-                        active_match = self._find_active_worker_for_thread(thread_id)
-                        if active_match is not None:
-                            attached_items.append((item, active_match[0], active_match[1]))
-                            continue
-
+                    kind, thread_id, trig_id = str(item.get("kind") or ""), str(item.get("thread_id") or "").strip(), str(item.get("id") or "")
+                    if kind == "transcripts" and thread_id and (active_match := self._find_active_worker_for_thread(thread_id)) is not None:
+                        attached_items.append((item, active_match[0], active_match[1]))
+                        continue
                     if proactive_busy or next_proactive is not None:
                         continue
-
                     not_before = self._proactive_retry_not_before.get(trig_id, 0.0)
                     if not_before > now:
-                        if earliest_retry is None or not_before < earliest_retry:
-                            earliest_retry = not_before
+                        earliest_retry = not_before if earliest_retry is None else min(earliest_retry, not_before)
                         continue
-
                     next_proactive = item
 
                 if attached_items or next_proactive is not None:
@@ -2105,35 +1581,23 @@ class AgyGateway(SuperAgentGateway):
                         for item, _, _ in attached_items:
                             self.bridge.db.execute("UPDATE triggers SET polled_at=? WHERE seq=?", (now, item["seq"]))
                         if next_proactive is not None:
-                            self.bridge.db.execute(
-                                "UPDATE triggers SET polled_at=? WHERE seq=?",
-                                (now, next_proactive["seq"]),
-                            )
+                            self.bridge.db.execute("UPDATE triggers SET polled_at=? WHERE seq=?", (now, next_proactive["seq"]))
                         self._sync_contiguous_trigger_watermarks_on_loop()
-
                     for item, ticket_id, worker_info in attached_items:
-                        fq = self._active_worker_queues.get(ticket_id)
-                        if fq is not None:
+                        if (fq := self._active_worker_queues.get(ticket_id)) is not None:
                             fq.put((int(item["seq"]), str(item.get("text") or "")))
-                            self._record_decision(
-                                {
-                                    "id": f"dec-{uuid.uuid4().hex[:10]}",
-                                    "triggerId": str(item.get("id") or ""),
-                                    "kind": str(item.get("kind") or "transcripts"),
-                                    "decision": "attach",
-                                    "title": str(worker_info.get("title") or "同场对话续传")[:80],
-                                    "reason": f"同场对话新片段已直达活跃 Worker（{ticket_id}）",
-                                    "at": _iso_now(now),
-                                }
-                            )
+                            self._record_decision({
+                                "id": f"dec-{uuid.uuid4().hex[:10]}", "triggerId": str(item.get("id") or ""),
+                                "kind": str(item.get("kind") or "transcripts"), "decision": "attach",
+                                "title": str(worker_info.get("title") or "同场对话续传")[:80],
+                                "reason": f"同场对话新片段已直达活跃 Worker（{ticket_id}）", "at": _iso_now(now),
+                            })
                             self._persist_proactive_state_on_loop()
                             self.publish_live_state()
                             did_work = True
                         else:
-                            # Worker ended between selection and delivery; requeue so nothing is lost.
                             with self.bridge.db:
                                 self.bridge.db.execute("UPDATE triggers SET polled_at=NULL WHERE seq=?", (item["seq"],))
-
                     if next_proactive is not None:
                         try:
                             ptask = self._track_task(self._proactive_tasks, self._dispatch_proactive_trigger(next_proactive))
@@ -2148,9 +1612,7 @@ class AgyGateway(SuperAgentGateway):
                     self._last_warm_reap_at = now_mono
                     with suppress(Exception):
                         await self._reap_idle_warm_clients()
-                wait_timeout = 1.0
-                if earliest_retry is not None:
-                    wait_timeout = max(0.05, min(1.0, earliest_retry - time.time()))
+                wait_timeout = max(0.05, min(1.0, earliest_retry - time.time())) if earliest_retry is not None else 1.0
                 self._trigger_wakeup.clear()
                 with suppress(asyncio.TimeoutError):
                     await asyncio.wait_for(self._trigger_wakeup.wait(), timeout=wait_timeout)
@@ -2162,74 +1624,52 @@ class AgyGateway(SuperAgentGateway):
         run_row = self.bridge.db.execute("SELECT * FROM chat_runs WHERE run_id=?", (run_id,)).fetchone()
         if run_row is None or run_row["status"] in ("cancelled", "completed"):
             return
-        work_id = str(run_row["work_id"] or f"run:{run_id}")
-        intent = str(run_row["intent"] or "new")
-
+        work_id, intent = str(run_row["work_id"] or f"run:{run_id}"), str(run_row["intent"] or "new")
         prior_task: asyncio.Task[Any] | None = None
         steer_target_ticket_id = ""
         if intent == "steer":
-            active_worker_tid = self._find_active_chat_worker_for_work(work_id)
-            if active_worker_tid:
-                # An explicit background Chat Worker is already running for this work_id: keep it
-                # alive so the Chat Router can cleanly attach the correction, stop it, or supersede it.
+            if active_worker_tid := self._find_active_chat_worker_for_work(work_id):
                 steer_target_ticket_id = active_worker_tid
-            else:
-                prior_turn = self._active_work_turns.get(work_id)
-                if prior_turn is not None:
-                    _, prior_stop, prior_t = prior_turn
-                    prior_stop.set()
-                    if not prior_t.done():
-                        prior_task = prior_t
-
+            elif (prior_turn := self._active_work_turns.get(work_id)) is not None:
+                prior_turn[1].set()
+                if not prior_turn[2].done():
+                    prior_task = prior_turn[2]
         stop_ev = threading.Event()
         self._active_stops[run_id] = stop_ev
         task = self._track_task(
             self._chat_tasks,
-            self._dispatch_chat_trigger(
-                trig,
-                dict(run_row),
-                stop_ev=stop_ev,
-                wait_for_prior=prior_task,
-                steer_target_ticket_id=steer_target_ticket_id,
-            ),
+            self._dispatch_chat_trigger(trig, dict(run_row), stop_ev=stop_ev, wait_for_prior=prior_task, steer_target_ticket_id=steer_target_ticket_id),
         )
+        task.add_done_callback(lambda _: self._trigger_wakeup.set())
         if not steer_target_ticket_id:
             self._active_work_turns[work_id] = (run_id, stop_ev, task)
 
     def _mark_chat_run_cancelled(self, run_id: str, *, ticket_id: str = "") -> None:
         pacer = self._active_segmented_pacer
-        if pacer is not None and pacer.get("run_id") == run_id:
-            abort_ev = pacer.get("abort_event")
-            if isinstance(abort_ev, asyncio.Event):
-                abort_ev.set()
+        if pacer is not None and pacer.get("run_id") == run_id and isinstance(abort_ev := pacer.get("abort_event"), asyncio.Event):
+            abort_ev.set()
         if ticket_id:
             existing_ticket = next((t for t in self._cached_tickets if t.get("id") == ticket_id), None)
             if existing_ticket is not None and existing_ticket.get("state") != "ended":
                 self._upsert_ticket_state(ticket_id, state="ended", outcome="stopped", summary="已停止")
         with self.bridge.db:
             changed = self.bridge.db.execute(
-                """UPDATE chat_runs
-                   SET status='cancelled', wait_reason=NULL, cancellable=0, cancel_requested=1, updated_at=?
-                   WHERE run_id=? AND status IN ('queued', 'started', 'waiting_for_input')""",
+                "UPDATE chat_runs SET status='cancelled', wait_reason=NULL, cancellable=0, cancel_requested=1, updated_at=? WHERE run_id=? AND status IN ('queued', 'started', 'waiting_for_input')",
                 (time.time(), run_id),
             ).rowcount
         if changed:
-            cancelled_row = self.bridge.db.execute("SELECT * FROM chat_runs WHERE run_id=?", (run_id,)).fetchone()
-            if cancelled_row:
+            if cancelled_row := self.bridge.db.execute("SELECT * FROM chat_runs WHERE run_id=?", (run_id,)).fetchone():
                 self._settle_steer(cancelled_row, "not_applied")
             self._finish_run_stream(run_id, "cancelled")
             self.publish_live_state()
 
     async def _abort_active_segmented_pacer(self, *, excluding_run_id: str = "") -> None:
-        """Immediately abort and settle any prior foreground pacing loop released from `_main_session_lock`."""
         pacer = self._active_segmented_pacer
         if pacer is None or (excluding_run_id and pacer.get("run_id") == excluding_run_id):
             return
-        abort_ev = pacer.get("abort_event")
-        if isinstance(abort_ev, asyncio.Event):
+        if isinstance(abort_ev := pacer.get("abort_event"), asyncio.Event):
             abort_ev.set()
-        task = pacer.get("task")
-        if isinstance(task, asyncio.Task) and not task.done():
+        if isinstance(task := pacer.get("task"), asyncio.Task) and not task.done():
             with suppress(Exception):
                 await task
         if self._active_segmented_pacer is pacer:
@@ -2247,66 +1687,39 @@ class AgyGateway(SuperAgentGateway):
         delivery_cwd: Path | None = None,
         legacy_since_ns: int | None = None,
         stop_ev: threading.Event | None = None,
+        precollected_attachments: list[dict[str, Any]] | None = None,
+        work_ref: dict[str, Any] | None = None,
     ) -> int:
-        """Deliver a completed Worker or proactive reply across 1..max_bubbles paced bubbles.
-
-        - Always strips explicit `<message_break/>` tags outside code even when segmentation is disabled.
-        - Single-bubble replies preserve the exact legacy receipt ID (`out_id_prefix`) with zero overhead.
-        - Multi-bubble replies emit Bubble 0 with 0s added delay, keep `wait_reason="segmented_reply"`
-          and `suppress_push=True` on intermediate bubbles, deduct elapsed wall-clock time on subsequent
-          pauses, and fire a single mobile notification on the final bubble.
-        """
         raw_text = str(text or "").strip()
         if not raw_text:
             return 0
-        use_segmented = bool(self._segmented_reply_enabled and self._segmented_reply_config.enabled)
-        if use_segmented:
-            bubbles = split_into_bubbles(raw_text, self._segmented_reply_config)
-        else:
-            cleaned = sanitize_message_breaks(raw_text).strip()
-            bubbles = [cleaned] if cleaned else []
+        bubbles = split_into_bubbles(raw_text, self._segmented_reply_config) if self._segmented_active else ([c] if (c := sanitize_message_breaks(raw_text).strip()) else [])
         if not bubbles:
             return 0
-
         if len(bubbles) == 1:
-            body: dict[str, Any] = {
-                "id": out_id_prefix,
-                "kind": "reply",
-                "text": bubbles[0],
-                "ticket_id": ticket_id,
-                "channel": channel,
-            }
+            body: dict[str, Any] = {"id": out_id_prefix, "kind": "reply", "text": bubbles[0], "ticket_id": ticket_id, "channel": channel}
             if result_outcome is not None:
                 body["result_outcome"] = result_outcome
-            self._deliver_outbound(
-                body,
-                delivery_cwd=delivery_cwd,
-                direct_run_id=direct_run_id,
-                legacy_since_ns=legacy_since_ns,
-            )
+            if precollected_attachments is not None:
+                body["precollected_attachments"] = precollected_attachments
+            if work_ref is not None:
+                body["work_ref"] = work_ref
+            self._deliver_outbound(body, delivery_cwd=delivery_cwd, direct_run_id=direct_run_id, legacy_since_ns=legacy_since_ns)
             return 1
 
         def _should_abort() -> bool:
-            if self._stopping:
-                return True
-            if stop_ev is not None and stop_ev.is_set():
+            if self._stopping or (stop_ev is not None and stop_ev.is_set()):
                 return True
             if direct_run_id:
                 try:
-                    cur = self.bridge.db.execute(
-                        "SELECT status, cancel_requested FROM chat_runs WHERE run_id=?",
-                        (direct_run_id,),
-                    ).fetchone()
+                    cur = self.bridge.db.execute("SELECT status, cancel_requested FROM chat_runs WHERE run_id=?", (direct_run_id,)).fetchone()
                     if cur is not None and (cur["cancel_requested"] or cur["status"] == "cancelled"):
                         return True
                 except Exception:
                     return False
             return False
 
-        cfg = self._segmented_reply_config
-        delivered = 0
-        last_delivered_mono = 0.0
-        aborted = False
+        cfg, delivered, last_delivered_mono, aborted = self._segmented_reply_config, 0, 0.0, False
         has_explicit_delivery_intent = any(strip_delivery_directives(b).strip() != b.strip() for b in bubbles)
         delivered_any_attachment = False
         full_outcome_summary = sanitize_message_breaks(raw_text, replacement=" ").strip()
@@ -2317,69 +1730,44 @@ class AgyGateway(SuperAgentGateway):
             if idx > 0:
                 elapsed_s = max(0.0, time.monotonic() - last_delivered_mono) if last_delivered_mono > 0.0 else 0.0
                 delay_s = compute_bubble_delay(bubble, idx, cfg, elapsed_s=elapsed_s)
-                if delay_s > 0.0:
-                    if await interruptible_sleep(
-                        delay_s,
-                        should_abort=_should_abort,
-                        poll_interval_s=cfg.poll_interval_s,
-                    ):
-                        aborted = True
-                        break
+                if delay_s > 0.0 and await interruptible_sleep(delay_s, should_abort=_should_abort, poll_interval_s=cfg.poll_interval_s):
+                    aborted = True
+                    break
             if _should_abort():
                 aborted = True
                 break
             is_final = idx == (len(bubbles) - 1)
             seg_out_id = f"{out_id_prefix}-seg-{idx}"
-            allow_legacy_scan = bool(is_final and not has_explicit_delivery_intent and not delivered_any_attachment)
             seg_body: dict[str, Any] = {
-                "id": seg_out_id,
-                "kind": "reply",
-                "text": bubble,
-                "ticket_id": ticket_id,
-                "intermediate": not is_final,
-                "suppress_push": not is_final,
+                "id": seg_out_id, "kind": "reply", "text": bubble, "ticket_id": ticket_id,
+                "intermediate": not is_final, "suppress_push": not is_final,
                 "wait_reason": SEGMENTED_REPLY_WAIT_REASON if not is_final else None,
-                "allow_legacy_attachment_scan": allow_legacy_scan,
+                "allow_legacy_attachment_scan": bool(is_final and not has_explicit_delivery_intent and not delivered_any_attachment),
                 "channel": channel,
             }
             if is_final and full_outcome_summary:
                 seg_body["outcome_summary"] = full_outcome_summary
             if result_outcome is not None and is_final:
                 seg_body["result_outcome"] = result_outcome
-            self._deliver_outbound(
-                seg_body,
-                delivery_cwd=delivery_cwd,
-                direct_run_id=direct_run_id,
-                legacy_since_ns=legacy_since_ns,
-            )
+            if precollected_attachments is not None:
+                seg_body["precollected_attachments"] = precollected_attachments if is_final else []
+            if work_ref is not None and is_final:
+                seg_body["work_ref"] = work_ref
+            self._deliver_outbound(seg_body, delivery_cwd=delivery_cwd, direct_run_id=direct_run_id, legacy_since_ns=legacy_since_ns)
             if not delivered_any_attachment:
-                att_row = self.store.db.execute(
-                    "SELECT attachments_json FROM messages WHERE source_key=?",
-                    (f"superagent:{seg_out_id}",),
-                ).fetchone()
+                att_row = self.store.db.execute("SELECT attachments_json FROM messages WHERE source_key=?", (f"superagent:{seg_out_id}",)).fetchone()
                 if att_row is not None and str(att_row["attachments_json"] or "").strip() not in ("", "[]", "null"):
                     delivered_any_attachment = True
             delivered += 1
             last_delivered_mono = time.monotonic()
 
-        if aborted and delivered > 0 and delivered < len(bubbles):
+        if aborted and 0 < delivered < len(bubbles):
             with self.bridge.db:
                 if direct_run_id:
-                    self.bridge.db.execute(
-                        """UPDATE chat_runs
-                           SET wait_reason=NULL, updated_at=?
-                           WHERE run_id=? AND wait_reason=?""",
-                        (time.time(), direct_run_id, SEGMENTED_REPLY_WAIT_REASON),
-                    )
+                    self.bridge.db.execute("UPDATE chat_runs SET wait_reason=NULL, updated_at=? WHERE run_id=? AND wait_reason=?", (time.time(), direct_run_id, SEGMENTED_REPLY_WAIT_REASON))
                 elif ticket_id:
-                    self.bridge.db.execute(
-                        """UPDATE chat_runs
-                           SET status='completed', wait_reason=NULL, cancellable=0, updated_at=?
-                           WHERE ticket_id=? AND wait_reason=?""",
-                        (time.time(), ticket_id, SEGMENTED_REPLY_WAIT_REASON),
-                    )
+                    self.bridge.db.execute("UPDATE chat_runs SET status='completed', wait_reason=NULL, cancellable=0, updated_at=? WHERE ticket_id=? AND wait_reason=?", (time.time(), ticket_id, SEGMENTED_REPLY_WAIT_REASON))
             self.publish_live_state()
-
         return delivered
 
     async def _dispatch_chat_trigger(
@@ -2418,124 +1806,97 @@ class AgyGateway(SuperAgentGateway):
                     self._mark_chat_run_cancelled(run_id)
                     return
 
-                now = time.time()
                 self._active_stops[run_id] = stop_ev
                 with self.bridge.db:
-                    self.bridge.db.execute(
-                        "UPDATE chat_runs SET status='started', updated_at=? WHERE run_id=? AND status='queued'",
-                        (now, run_id),
-                    )
-                refreshed = self.bridge.db.execute("SELECT * FROM chat_runs WHERE run_id=?", (run_id,)).fetchone()
-                if refreshed is not None:
+                    self.bridge.db.execute("UPDATE chat_runs SET status='started', updated_at=? WHERE run_id=? AND status='queued'", (time.time(), run_id))
+                if (refreshed := self.bridge.db.execute("SELECT * FROM chat_runs WHERE run_id=?", (run_id,)).fetchone()) is not None:
                     self.store.events.changed("run:" + run_id, "run.updated", {"run": self._project_chat_run(refreshed)})
                 self.publish_live_state()
 
                 raw_prompt = str(trig.get("text") or "").strip()
                 thread_id = str(trig.get("thread_id") or f"chat:{work_id}")
                 message_id = str(trig.get("message_id") or "")
-                raw_chat_mode = str(trig.get("chat_mode") or "standard").strip().lower()
-                chat_mode = "creator" if raw_chat_mode == "creator" else "standard"
+                chat_mode = "creator" if str(trig.get("chat_mode") or "standard").strip().lower() == "creator" else "standard"
                 mem_parts = self._read_memory_snapshot_parts()
-                mem_snapshot = mem_parts["full_snapshot"]
-                mem_fp = mem_parts["core_fp"]
+                mem_snapshot, mem_fp = mem_parts["full_snapshot"], mem_parts["core_fp"]
                 prompt_hash = self._chat_router_prompt_hash(chat_mode="standard")
-
-                rollover = bool(
-                    self._main_chat_session_id
-                    and (
-                        self._chat_turns_in_session >= MAX_CHAT_ROUTER_SESSION_TURNS
-                        or (self._chat_prompt_hash != prompt_hash)
-                    )
-                )
+                rollover = bool(self._main_chat_session_id and (self._chat_turns_in_session >= MAX_CHAT_ROUTER_SESSION_TURNS or self._chat_prompt_hash != prompt_hash))
                 target_sid = "" if rollover else self._main_chat_session_id
 
-                router_dir = self.data / "agy/router"
+                router_dir, workspace = self.data / "agy/router", self.data / "workspace"
                 router_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-                workspace = self.data / "workspace"
                 workspace.mkdir(parents=True, exist_ok=True, mode=0o700)
 
-                prompt_prefixes: list[str] = [self._build_chat_router_board_section()]
+                board_section = self._build_chat_router_board_section()
+                steer_prefix = (
+                    f"[系统提示：主人正在对运行中的后台任务 `{steer_target_ticket_id}`（标题：{(self._active_workers.get(steer_target_ticket_id) or {}).get('title') or '对话任务'}）发起补充/纠偏。"
+                    "若属于同一任务的补充修正，请优先调用 `momo_attach_worker`；若主人要求取消请调用 `momo_manage_worker(op='stop')`；"
+                    "若完全改做新任务请调用 `momo_dispatch_worker` 并传入 `supersedes_ticket_ids`。]"
+                    if steer_target_ticket_id else ""
+                )
+                user_msg_suffix = f"\n\n[用户本轮消息]\n{self._summarize_prompt_for_router(raw_prompt)}"
                 seen_seq_watermark = self._chat_router_last_seen_seq
+
+                def _build_fresh_prompt() -> tuple[str, int]:
+                    prefixes = [board_section]
+                    latest_seq = max(seen_seq_watermark, self._latest_message_seq())
+                    if recent_conv := self._recent_conversation_excerpt(limit=6, exclude_run_id=run_id):
+                        prefixes.append(f"[近期聊天上下文回顾（供自然承接）]\n{recent_conv}")
+                    if steer_prefix:
+                        prefixes.append(steer_prefix)
+                    return "\n\n".join(prefixes) + user_msg_suffix, latest_seq
+
+                from app_language import resolve_app_language, session_language_switch_note
+                current_chat_lang = resolve_app_language(data_dir=self.data)
                 if not target_sid:
-                    seen_seq_watermark = max(seen_seq_watermark, self._latest_message_seq())
-                    recent_conv = self._recent_conversation_excerpt(limit=6, exclude_run_id=run_id)
-                    if recent_conv:
-                        prompt_prefixes.append(f"[近期聊天上下文回顾（供自然承接）]\n{recent_conv}")
+                    prompt_text, seen_seq_watermark = _build_fresh_prompt()
+                    fresh_prompt_text, fresh_seen_seq = prompt_text, seen_seq_watermark
+                    self._pending_barge_in_notice = ""
                 else:
+                    prompt_prefixes = [board_section]
                     unseen_msgs, unseen_max_seq = self._unseen_assistant_messages_since(self._chat_router_last_seen_seq)
                     seen_seq_watermark = max(seen_seq_watermark, unseen_max_seq)
                     if unseen_msgs:
-                        prompt_prefixes.append(
-                            "[自上次对话以来后台/主动发给主人的消息（供无缝承接追问，不必重复复述）]\n"
-                            + unseen_msgs
-                        )
-                if steer_target_ticket_id:
-                    w_info = self._active_workers.get(steer_target_ticket_id) or {}
-                    prompt_prefixes.append(
-                        f"[系统提示：主人正在对运行中的后台任务 `{steer_target_ticket_id}`"
-                        f"（标题：{w_info.get('title') or '对话任务'}）发起补充/纠偏。"
-                        "若属于同一任务的补充修正，请优先调用 `momo_attach_worker`；"
-                        "若主人要求取消请调用 `momo_manage_worker(op='stop')`；"
-                        "若完全改做新任务请调用 `momo_dispatch_worker` 并传入 `supersedes_ticket_ids`。]"
-                    )
-                if target_sid:
-                    resumed_mem_refresh = self._build_resumed_memory_refresh(mem_parts)
-                    if resumed_mem_refresh:
+                        prompt_prefixes.append("[自上次对话以来后台/主动发给主人的消息（供无缝承接追问，不必重复复述）]\n" + unseen_msgs)
+                    if steer_prefix:
+                        prompt_prefixes.append(steer_prefix)
+                    if resumed_mem_refresh := self._build_resumed_memory_refresh(mem_parts):
                         prompt_prefixes.append(f"[系统提示：个人长期记忆与互动偏好已更新，以下为最新分节快照]\n{resumed_mem_refresh}")
-                if target_sid and chat_mode != self._main_chat_mode:
-                    if chat_mode == "creator":
+                    if chat_mode != self._main_chat_mode:
                         prompt_prefixes.append(
                             "[系统提示：当前对话已切换为 Creator 模式。主人提出的 MoMo 能力/规则改进请求请派发后台 Worker 落实。]"
+                            if chat_mode == "creator" else "[系统提示：当前对话已切换回标准（standard）模式。]"
                         )
-                    else:
-                        prompt_prefixes.append("[系统提示：当前对话已切换回标准（standard）模式。]")
-                from app_language import resolve_app_language, session_language_switch_note
-                current_chat_lang = resolve_app_language(data_dir=self.data)
-                if target_sid and self._main_chat_language and current_chat_lang != self._main_chat_language:
-                    prompt_prefixes.append(session_language_switch_note(current_chat_lang))
-                if self._pending_barge_in_notice:
-                    if target_sid:
+                    if self._main_chat_language and current_chat_lang != self._main_chat_language:
+                        prompt_prefixes.append(session_language_switch_note(current_chat_lang))
+                    if self._pending_barge_in_notice:
                         prompt_prefixes.append(self._pending_barge_in_notice)
-                    self._pending_barge_in_notice = ""
-                router_visible_msg = self._summarize_prompt_for_router(raw_prompt)
-                prompt_text = "\n\n".join(prompt_prefixes) + f"\n\n[用户本轮消息]\n{router_visible_msg}"
-                system_prompt = self._build_main_chat_system_prompt(
-                    memory_snapshot=mem_snapshot,
-                    chat_mode=chat_mode,
-                    language=current_chat_lang,
-                )
+                        self._pending_barge_in_notice = ""
+                    prompt_text = "\n\n".join(prompt_prefixes) + user_msg_suffix
+                    if self._chat_client is None or not self._chat_client.alive:
+                        fresh_prompt_text, fresh_seen_seq = _build_fresh_prompt()
+                    else:
+                        fresh_prompt_text, fresh_seen_seq = prompt_text, seen_seq_watermark
+                system_prompt = self._build_main_chat_system_prompt(memory_snapshot=mem_snapshot, chat_mode=chat_mode, language=current_chat_lang)
                 mcp_servers = self._mcp_servers(router_only=True)
                 desired_model = self.model_name
 
-                router_turn_ctx: dict[str, Any] = {
-                    "run_id": run_id,
-                    "work_id": work_id,
-                    "thread_id": thread_id,
-                    "message_id": message_id,
-                    "trigger_id": str(trig.get("id") or ""),
-                    "raw_prompt": raw_prompt,
-                    "chat_mode": chat_mode,
-                    "stop_ev": stop_ev,
-                    "dispatched": False,
-                    "dispatched_ticket_id": "",
-                    "worker_stop_ev": None,
+                router_turn_ctx = {
+                    "run_id": run_id, "work_id": work_id, "thread_id": thread_id, "message_id": message_id,
+                    "trigger_id": str(trig.get("id") or ""), "raw_prompt": raw_prompt, "chat_mode": chat_mode,
+                    "stop_ev": stop_ev, "dispatched": False, "dispatched_ticket_id": "", "worker_stop_ev": None,
                 }
                 self._active_router_turn = router_turn_ctx
-
                 denied_tools: list[str] = []
-
-                def _record_denied(tc: dict[str, Any], reason: str) -> None:
-                    denied_tools.append(str(tc.get("name") or tc.get("kind") or reason)[:80])
-
                 router_policy = McpOnlyPolicy(
                     allowed_tools=CHAT_ROUTER_MCP_TOOLS,
                     allowed_servers=("momo",),
-                    on_denied=_record_denied,
+                    on_denied=lambda tc, reason: denied_tools.append(str(tc.get("name") or tc.get("kind") or reason)[:80]),
                 )
 
                 prompt_started = False
                 loop = asyncio.get_running_loop()
-                use_segmented = bool(self._segmented_reply_enabled and self._segmented_reply_config.enabled)
+                use_segmented = self._segmented_active
                 seg_chunker = StreamingBubbleChunker(self._segmented_reply_config) if use_segmented else None
                 seg_queue: asyncio.Queue[str | None] | None = asyncio.Queue() if use_segmented else None
                 seg_router_done = asyncio.Event() if use_segmented else None
@@ -2543,9 +1904,6 @@ class AgyGateway(SuperAgentGateway):
                 seg_state: dict[str, Any] = {"close_mode": "complete", "sentinel_sent": False}
                 seg_turn_started_ns = 0
                 active_tool_calls: set[str] = set()
-                terminal_tool_statuses = frozenset(
-                    {"completed", "done", "success", "failed", "error", "denied", "rejected", "cancelled"}
-                )
 
                 def _finish_seg_queue(close_mode: str) -> None:
                     if seg_router_done is None or seg_queue is None:
@@ -2556,80 +1914,51 @@ class AgyGateway(SuperAgentGateway):
                         seg_state["sentinel_sent"] = True
                         seg_queue.put_nowait(None)
 
-                def _clear_segmented_wait_reason() -> None:
-                    with self.bridge.db:
-                        self.bridge.db.execute(
-                            """UPDATE chat_runs
-                               SET wait_reason=NULL, updated_at=?
-                               WHERE run_id=? AND wait_reason=?""",
-                            (time.time(), run_id, SEGMENTED_REPLY_WAIT_REASON),
-                        )
-
                 def _is_explicit_cancel() -> bool:
                     if stop_ev.is_set() or self._stopping:
                         return True
                     try:
-                        cur_row = self.bridge.db.execute(
-                            "SELECT status, cancel_requested FROM chat_runs WHERE run_id=?",
-                            (run_id,),
-                        ).fetchone()
-                        if cur_row is None or cur_row["cancel_requested"] or cur_row["status"] == "cancelled":
-                            return True
+                        cur = self.bridge.db.execute("SELECT status, cancel_requested FROM chat_runs WHERE run_id=?", (run_id,)).fetchone()
+                        return cur is None or bool(cur["cancel_requested"]) or cur["status"] == "cancelled"
                     except Exception:
                         return False
-                    return False
 
                 def _has_newer_run() -> bool:
                     if seg_abort_ev is not None and seg_abort_ev.is_set() and not _is_explicit_cancel():
                         return True
                     try:
-                        cur_row = self.bridge.db.execute(
-                            "SELECT status, seq FROM chat_runs WHERE run_id=?",
-                            (run_id,),
-                        ).fetchone()
-                        if cur_row is None or cur_row["status"] in ("completed", "failed"):
+                        cur = self.bridge.db.execute("SELECT status, seq FROM chat_runs WHERE run_id=?", (run_id,)).fetchone()
+                        if cur is None or cur["status"] in ("completed", "failed"):
                             return True
-                        newer = self.bridge.db.execute(
-                            "SELECT 1 FROM chat_runs WHERE seq > ? AND status IN ('queued', 'started') LIMIT 1",
-                            (cur_row["seq"],),
-                        ).fetchone()
-                        return newer is not None
+                        return self.bridge.db.execute("SELECT 1 FROM chat_runs WHERE seq > ? AND status IN ('queued', 'started') LIMIT 1", (cur["seq"],)).fetchone() is not None
                     except Exception:
                         return False
 
+                def _pump_abort_reason() -> str | None:
+                    if router_turn_ctx["dispatched"] or seg_state["close_mode"] in ("dispatched", "failed"):
+                        return "suppressed"
+                    if _is_explicit_cancel() or seg_state["close_mode"] == "cancelled":
+                        return "cancel"
+                    if _has_newer_run():
+                        return "barge_in"
+                    return None
+
                 def _has_barge_in() -> bool:
-                    return (
-                        _is_explicit_cancel()
-                        or bool(router_turn_ctx["dispatched"])
-                        or (seg_abort_ev is not None and seg_abort_ev.is_set())
-                        or _has_newer_run()
-                    )
+                    return _is_explicit_cancel() or bool(router_turn_ctx["dispatched"]) or (seg_abort_ev is not None and seg_abort_ev.is_set()) or _has_newer_run()
 
                 def _on_router_update(su: dict[str, Any]) -> None:
                     if seg_chunker is None or seg_queue is None:
                         return
                     utype = str(su.get("sessionUpdate") or "")
-                    if utype == "tool_call":
-                        call_id = str(su.get("toolCallId") or su.get("id") or f"tc-{len(active_tool_calls)}")
-                        raw_status = str(su.get("status") or "in_progress").lower()
-                        if raw_status not in terminal_tool_statuses:
-                            active_tool_calls.add(call_id)
-                        seg_chunker.begin_tool_call()
-                        return
-                    if utype == "tool_call_update":
-                        call_id = str(su.get("toolCallId") or su.get("id") or "")
-                        raw_status = str(su.get("status") or "").lower()
-                        if raw_status in terminal_tool_statuses:
+                    if utype in ("tool_call", "tool_call_update"):
+                        call_id = str(su.get("toolCallId") or su.get("id") or (f"tc-{len(active_tool_calls)}" if utype == "tool_call" else ""))
+                        raw_status = str(su.get("status") or ("in_progress" if utype == "tool_call" else "")).lower()
+                        if utype == "tool_call_update" and raw_status in _TERMINAL_TOOL_STATUSES:
                             active_tool_calls.discard(call_id)
-                            if (
-                                not active_tool_calls
-                                and not router_turn_ctx["dispatched"]
-                                and not denied_tools
-                                and not stop_ev.is_set()
-                            ):
+                            if not active_tool_calls and not router_turn_ctx["dispatched"] and not denied_tools and not stop_ev.is_set():
                                 seg_chunker.end_tool_call()
                         else:
-                            if call_id:
+                            if call_id and raw_status not in _TERMINAL_TOOL_STATUSES:
                                 active_tool_calls.add(call_id)
                             seg_chunker.begin_tool_call()
                         return
@@ -2642,316 +1971,154 @@ class AgyGateway(SuperAgentGateway):
                         active_tool_calls.clear()
                         seg_chunker.end_tool_call()
                     body = su.get("content") if isinstance(su.get("content"), dict) else {}
-                    piece = body.get("text")
-                    if not isinstance(piece, str) or not piece:
-                        return
-                    for ready_bubble in seg_chunker.feed(piece):
-                        with suppress(RuntimeError):
-                            loop.call_soon_threadsafe(seg_queue.put_nowait, ready_bubble)
+                    if isinstance(piece := body.get("text"), str) and piece:
+                        for ready_bubble in seg_chunker.feed(piece):
+                            with suppress(RuntimeError):
+                                loop.call_soon_threadsafe(seg_queue.put_nowait, ready_bubble)
 
                 async def _pump_segmented_bubbles() -> dict[str, Any]:
                     assert seg_queue is not None and seg_router_done is not None
-                    delivered = 0
-                    dropped = 0
-                    final_delivered = False
-                    aborted_by_barge_in = False
-                    aborted_by_cancel = False
-                    last_out_id = ""
-                    last_delivered_mono = 0.0
-                    cfg = self._segmented_reply_config
-                    while True:
-                        item = await seg_queue.get()
-                        if item is None:
-                            break
-                        if router_turn_ctx["dispatched"] or seg_state["close_mode"] == "dispatched":
+                    delivered = dropped = 0
+                    final_delivered = aborted_by_barge_in = aborted_by_cancel = False
+                    last_out_id, last_delivered_mono, cfg = "", 0.0, self._segmented_reply_config
+                    while (item := await seg_queue.get()) is not None:
+                        if reason := _pump_abort_reason():
                             dropped += 1
-                            break
-                        if seg_state["close_mode"] == "failed":
-                            dropped += 1
-                            break
-                        if _is_explicit_cancel() or seg_state["close_mode"] == "cancelled":
-                            aborted_by_cancel = True
-                            dropped += 1
-                            break
-                        if _has_newer_run():
-                            aborted_by_barge_in = True
-                            dropped += 1
+                            aborted_by_cancel |= (reason == "cancel")
+                            aborted_by_barge_in |= (reason == "barge_in")
                             break
                         if delivered > 0:
-                            elapsed_s = (
-                                max(0.0, time.monotonic() - last_delivered_mono)
-                                if last_delivered_mono > 0.0
-                                else 0.0
-                            )
+                            elapsed_s = max(0.0, time.monotonic() - last_delivered_mono) if last_delivered_mono > 0.0 else 0.0
                             delay_s = compute_bubble_delay(item, delivered, cfg, elapsed_s=elapsed_s)
-                            if delay_s > 0.0:
-                                was_aborted = await interruptible_sleep(
-                                    delay_s,
-                                    should_abort=_has_barge_in,
-                                    poll_interval_s=cfg.poll_interval_s,
-                                    wake_event=seg_abort_ev,
-                                )
-                                if was_aborted:
-                                    dropped += 1
-                                    if router_turn_ctx["dispatched"] or seg_state["close_mode"] == "dispatched":
-                                        break
-                                    if _is_explicit_cancel() or seg_state["close_mode"] == "cancelled":
-                                        aborted_by_cancel = True
-                                    else:
-                                        aborted_by_barge_in = True
-                                    break
-                        if router_turn_ctx["dispatched"] or seg_state["close_mode"] in ("dispatched", "failed"):
+                            if delay_s > 0.0 and await interruptible_sleep(delay_s, should_abort=_has_barge_in, poll_interval_s=cfg.poll_interval_s, wake_event=seg_abort_ev):
+                                dropped += 1
+                                r = _pump_abort_reason()
+                                if r == "cancel":
+                                    aborted_by_cancel = True
+                                elif r != "suppressed":
+                                    aborted_by_barge_in = True
+                                break
+                        if reason := _pump_abort_reason():
                             dropped += 1
+                            aborted_by_cancel |= (reason == "cancel")
+                            aborted_by_barge_in |= (reason == "barge_in")
                             break
-                        if _is_explicit_cancel() or seg_state["close_mode"] == "cancelled":
-                            aborted_by_cancel = True
-                            dropped += 1
-                            break
-                        if _has_newer_run():
-                            aborted_by_barge_in = True
-                            dropped += 1
-                            break
-                        # Close the turn atomically on the final queued bubble once the router finished cleanly.
-                        is_final = (
-                            seg_router_done.is_set()
-                            and seg_queue.qsize() == 1
-                            and seg_state["close_mode"] == "complete"
-                        )
-                        out_id = (
-                            f"agy-router-{run_id}"
-                            if (delivered == 0 and is_final)
-                            else f"agy-router-{run_id}-seg-{delivered}"
-                        )
+                        is_final = seg_router_done.is_set() and seg_queue.qsize() == 1 and seg_state["close_mode"] == "complete"
+                        out_id = f"agy-router-{run_id}" if (delivered == 0 and is_final) else f"agy-router-{run_id}-seg-{delivered}"
                         if delivered == 0:
-                            direct_row = self.bridge.db.execute(
-                                "SELECT * FROM chat_runs WHERE run_id=?",
-                                (run_id,),
-                            ).fetchone()
-                            if (
-                                direct_row is not None
-                                and not direct_row["cancel_requested"]
-                                and direct_row["status"] != "cancelled"
-                            ):
+                            direct_row = self.bridge.db.execute("SELECT * FROM chat_runs WHERE run_id=?", (run_id,)).fetchone()
+                            if direct_row is not None and not direct_row["cancel_requested"] and direct_row["status"] != "cancelled":
                                 self._settle_steer(direct_row, "applied")
-                        clean_item = sanitize_message_breaks(item).strip() or item
                         self._deliver_outbound(
                             {
-                                "id": out_id,
-                                "kind": "reply",
-                                "text": clean_item,
-                                "ticket_id": None,
-                                "intermediate": not is_final,
-                                "suppress_push": not is_final,
+                                "id": out_id, "kind": "reply", "text": sanitize_message_breaks(item).strip() or item,
+                                "ticket_id": None, "intermediate": not is_final, "suppress_push": not is_final,
                                 "wait_reason": SEGMENTED_REPLY_WAIT_REASON if not is_final else None,
-                                "channel": {
-                                    "id": thread_id,
-                                    "address": {"messageId": message_id},
-                                },
+                                "channel": {"id": thread_id, "address": {"messageId": message_id}},
                             },
-                            delivery_cwd=workspace,
-                            direct_run_id=run_id,
-                            legacy_since_ns=seg_turn_started_ns,
+                            delivery_cwd=workspace, direct_run_id=run_id, legacy_since_ns=seg_turn_started_ns,
                         )
                         delivered += 1
-                        last_out_id = out_id
-                        last_delivered_mono = time.monotonic()
+                        last_out_id, last_delivered_mono = out_id, time.monotonic()
                         if is_final:
                             final_delivered = True
 
-                    # Count any remaining unsent segments already buffered in the queue.
                     while not seg_queue.empty():
                         with suppress(asyncio.QueueEmpty):
-                            leftover = seg_queue.get_nowait()
-                            if leftover is not None:
+                            if seg_queue.get_nowait() is not None:
                                 dropped += 1
 
                     close_mode = str(seg_state.get("close_mode") or "complete")
-                    if close_mode == "dispatched" or router_turn_ctx["dispatched"]:
+                    if close_mode in ("dispatched", "failed") or router_turn_ctx["dispatched"]:
                         if delivered > 0:
-                            _clear_segmented_wait_reason()
-                    elif close_mode == "failed":
-                        if delivered > 0:
-                            _clear_segmented_wait_reason()
+                            with self.bridge.db:
+                                self.bridge.db.execute("UPDATE chat_runs SET wait_reason=NULL, updated_at=? WHERE run_id=? AND wait_reason=?", (time.time(), run_id, SEGMENTED_REPLY_WAIT_REASON))
                     elif close_mode == "cancelled" or aborted_by_cancel:
                         self._mark_chat_run_cancelled(run_id)
                         self.publish_live_state()
                     elif (delivered > 0 or aborted_by_barge_in) and not final_delivered:
                         with self.bridge.db:
                             self.bridge.db.execute(
-                                """UPDATE chat_runs
-                                   SET status='completed', wait_reason=NULL, error=NULL, cancellable=0, updated_at=?
-                                   WHERE run_id=? AND status IN ('queued','started','waiting_for_input')""",
+                                "UPDATE chat_runs SET status='completed', wait_reason=NULL, error=NULL, cancellable=0, updated_at=? WHERE run_id=? AND status IN ('queued','started','waiting_for_input')",
                                 (time.time(), run_id),
                             )
-                        # Only fire fallback mobile push on normal empty-tail completion, NOT on active user barge-in.
                         if not aborted_by_barge_in and last_out_id:
-                            last_msg = self.store.db.execute(
-                                "SELECT * FROM messages WHERE source_key=?",
-                                (f"superagent:{last_out_id}",),
-                            ).fetchone()
-                            if last_msg is not None:
-                                self.push.emit(
-                                    f"terminal:superagent:{last_out_id}",
-                                    "final",
-                                    run_id=run_id,
-                                    message=self.store._format_message(last_msg),
-                                    historical=False,
-                                )
+                            if last_msg := self.store.db.execute("SELECT * FROM messages WHERE source_key=?", (f"superagent:{last_out_id}",)).fetchone():
+                                self.push.emit(f"terminal:superagent:{last_out_id}", "final", run_id=run_id, message=self.store._format_message(last_msg), historical=False)
                         self._finish_run_stream(run_id, "completed")
                         self.publish_live_state()
 
                     has_buffered = bool(seg_chunker is not None and seg_chunker.has_buffered_text)
-                    has_unsent_remainder = dropped > 0 or has_buffered
-                    if aborted_by_barge_in and has_unsent_remainder:
+                    if aborted_by_barge_in and (dropped > 0 or has_buffered):
                         if delivered == 0:
-                            count_phrase = f"至少 {dropped} 条" if (dropped > 0 and has_buffered) else f"{max(1, dropped)} 条"
-                            self._pending_barge_in_notice = (
-                                f"[系统提示：上一轮你的分段回复尚未向主人发出（共 {count_phrase}已因主人插话取消），"
-                                "主人并未看到。请直接回应主人本轮新消息。]"
-                            )
+                            cnt = f"至少 {dropped} 条" if (dropped > 0 and has_buffered) else f"{max(1, dropped)} 条"
+                            self._pending_barge_in_notice = f"[系统提示：上一轮你的分段回复尚未向主人发出（共 {cnt}已因主人插话取消），主人并未看到。请直接回应主人本轮新消息。]"
                         elif dropped > 0:
-                            count_phrase = f"其余至少 {dropped} 条" if has_buffered else f"其余 {dropped} 条"
-                            self._pending_barge_in_notice = (
-                                f"[系统提示：上一轮你的分段回复只向主人发出了前 {delivered} 条气泡，"
-                                f"{count_phrase}已因主人插话取消，主人并未看到未发出的段落。请直接衔接并回应主人本轮新消息。]"
-                            )
+                            cnt = f"其余至少 {dropped} 条" if has_buffered else f"其余 {dropped} 条"
+                            self._pending_barge_in_notice = f"[系统提示：上一轮你的分段回复只向主人发出了前 {delivered} 条气泡，{cnt}已因主人插话取消，主人并未看到未发出的段落。请直接衔接并回应主人本轮新消息。]"
                         else:
-                            self._pending_barge_in_notice = (
-                                f"[系统提示：上一轮你的分段回复只向主人发出了前 {delivered} 条气泡，"
-                                "后续未发出的段落已因主人插话取消，主人并未看到。请直接衔接并回应主人本轮新消息。]"
-                            )
+                            self._pending_barge_in_notice = f"[系统提示：上一轮你的分段回复只向主人发出了前 {delivered} 条气泡，后续未发出的段落已因主人插话取消，主人并未看到。请直接衔接并回应主人本轮新消息。]"
 
-                    return {
-                        "delivered": delivered,
-                        "dropped": dropped,
-                        "final_delivered": final_delivered,
-                        "aborted": aborted_by_barge_in or aborted_by_cancel,
-                        "aborted_by_barge_in": aborted_by_barge_in,
-                        "aborted_by_cancel": aborted_by_cancel,
-                    }
+                    return {"delivered": delivered, "dropped": dropped, "final_delivered": final_delivered,
+                            "aborted": aborted_by_barge_in or aborted_by_cancel, "aborted_by_barge_in": aborted_by_barge_in, "aborted_by_cancel": aborted_by_cancel}
 
                 def _run_router_turn() -> tuple[str, bool, str, str]:
                     nonlocal prompt_started
-                    rollover_closed = False
-
-                    def _open_router_session(_rem: float | None) -> tuple[AgyAcpClient, str, bool]:
-                        nonlocal rollover_closed
-                        client, freshly_started = call_with_optional_stop(
-                            self._ensure_warm_chat_client,
-                            router_dir,
-                            stop=stop_ev,
-                        )
-                        active_sid = ""
-                        reused = False
-                        if rollover and self._main_chat_session_id and not rollover_closed:
-                            with suppress(Exception):
-                                client.close_session(self._main_chat_session_id, timeout=3.0)
-                            rollover_closed = True
-                        if target_sid:
-                            if freshly_started:
-                                try:
-                                    resumed_info = call_with_optional_stop(
-                                        client.resume_session,
-                                        target_sid,
-                                        cwd=router_dir,
-                                        mcp_servers=mcp_servers,
-                                        stop=stop_ev,
-                                    )
-                                except Exception as exc:
-                                    if is_transient_resume_error(exc):
-                                        raise
-                                    log.warning(
-                                        "AGY failed resuming chat router session %s (model=%s); resetting to fresh session: %s",
-                                        target_sid,
-                                        desired_model,
-                                        exc,
-                                    )
-                                    active_sid = ""
-                                else:
-                                    resumed_model = _extract_session_model_id(resumed_info)
-                                    if desired_model and resumed_model != desired_model:
-                                        client.set_model(target_sid, desired_model, stop=stop_ev)
-                                    self._chat_client_model = desired_model
-                                    active_sid = target_sid
-                                    reused = True
-                            else:
-                                active_sid = target_sid
-                                reused = True
-                                if self._chat_client_model != desired_model:
-                                    client.set_model(active_sid, desired_model, stop=stop_ev)
-                                    self._chat_client_model = desired_model
-                        if not active_sid:
-                            active_sid = call_with_optional_stop(
-                                client.new_session,
-                                cwd=router_dir,
-                                system_prompt_append=system_prompt,
-                                model=desired_model,
-                                mcp_servers=mcp_servers,
-                                stop=stop_ev,
-                            )
-                            self._chat_client_model = desired_model
-                        return client, active_sid, reused
-
-                    def _on_router_cold_start_retry(att: int, total: int, wait_s: float, exc: Exception) -> None:
-                        log.warning(
-                            "agy.chat_cold_start_retry run_id=%s attempt=%d/%d backoff=%.1fs detail=%s",
-                            run_id,
-                            att,
-                            total,
-                            wait_s,
-                            exc,
-                        )
-                        self._reset_warm_chat_client(drop_session=False)
-
+                    rollover_closed = [False]
                     client, active_sid, reused = retry_acp_cold_start(
-                        _open_router_session,
+                        lambda _rem: self._open_or_resume_acp_session(
+                            ensure_client=self._ensure_warm_chat_client, model_attr="_chat_client_model",
+                            cwd=router_dir, target_sid=target_sid,
+                            rollover_sid=self._main_chat_session_id if rollover else "",
+                            rollover_closed=rollover_closed, system_prompt=system_prompt,
+                            desired_model=desired_model, mcp_servers=mcp_servers, stop=stop_ev, label="chat router",
+                        ),
                         stop=stop_ev,
-                        on_retry=_on_router_cold_start_retry,
+                        on_retry=lambda att, total, wait_s, exc: (
+                            log.warning("agy.chat_cold_start_retry run_id=%s attempt=%d/%d backoff=%.1fs detail=%s", run_id, att, total, wait_s, exc),
+                            self._reset_warm_chat_client(drop_session=False),
+                        ),
                     )
                     prompt_started = True
                     turn = client.prompt(
-                        active_sid,
-                        prompt_text,
+                        active_sid, prompt_text if reused else fresh_prompt_text,
                         policy=router_policy,
-                        timeout=self._chat_total_timeout,
-                        idle_timeout=self._chat_idle_timeout,
-                        stop=stop_ev,
-                        on_update=_on_router_update if use_segmented else None,
+                        timeout=self._chat_total_timeout, idle_timeout=self._chat_idle_timeout,
+                        stop=stop_ev, on_update=_on_router_update if use_segmented else None,
                     )
-                    # Self-healing nudge: if the router attempted a forbidden built-in tool (denied by
-                    # McpOnlyPolicy) and did not dispatch a worker (whether ACP cancelled OR returned
-                    # non-empty refusal prose), nudge once so the request routes cleanly to a Worker.
-                    if (
-                        denied_tools
-                        and not router_turn_ctx["dispatched"]
-                        and not stop_ev.is_set()
-                    ):
+                    if denied_tools and not router_turn_ctx["dispatched"] and not stop_ev.is_set():
                         if seg_chunker is not None:
                             seg_chunker.suppress()
-                        log.info(
-                            "agy.chat_router_nudge run_id=%s denied_tools=%s",
-                            run_id,
-                            ",".join(denied_tools[:3]),
-                        )
+                        log.info("agy.chat_router_nudge run_id=%s denied_tools=%s", run_id, ",".join(denied_tools[:3]))
                         denied_tools.clear()
                         turn = client.prompt(
                             active_sid,
-                            (
-                                "系统提示：前台主会话禁止直接调用本地命令行/文件/搜索工具，请不要自己执行，也不要向主人回复“我无权执行”。"
-                                "请立刻调用 MCP 工具 `momo_dispatch_worker(title, scope, acknowledgement)` 派给后台全权限 Worker 处理；"
-                                "仅当确实无需任何工具就能直接回答时，才直接给出自然简短的中文答复。"
-                            ),
+                            "系统提示：前台主会话禁止直接调用本地命令行/文件/搜索工具，请不要自己执行，也不要向主人回复“我无权执行”。"
+                            "请立刻调用 MCP 工具 `momo_dispatch_worker(title, scope, acknowledgement)` 派给后台全权限 Worker 处理；"
+                            "仅当确实无需任何工具就能直接回答时，才直接给出自然简短的中文答复。",
                             policy=router_policy,
-                            timeout=self._chat_total_timeout,
-                            idle_timeout=self._chat_idle_timeout,
-                            stop=stop_ev,
+                            timeout=self._chat_total_timeout, idle_timeout=self._chat_idle_timeout, stop=stop_ev,
                         )
                     return active_sid, reused, turn.text.strip(), turn.stop_reason
 
                 pacer_task: asyncio.Task[dict[str, Any]] | None = None
+
+                async def _stop_pacer(mode: str) -> dict[str, Any]:
+                    if seg_chunker is not None:
+                        seg_chunker.suppress()
+                    _finish_seg_queue(mode)
+                    if pacer_task is not None and not pacer_task.done():
+                        return await pacer_task
+                    return (pacer_task.result() if pacer_task is not None and not pacer_task.cancelled() and pacer_task.exception() is None else {"delivered": 0})
+
+                async def _reset_chat_if_acp_err(exc: Exception, *, drop_session: bool) -> None:
+                    if isinstance(exc, (AcpError, TimeoutError)):
+                        await asyncio.to_thread(self._reset_warm_chat_client, drop_session=drop_session)
+                        if drop_session:
+                            self._persist_chat_sessions_on_loop()
+
                 try:
-                    turn_started_ns = time.time_ns()
-                    seg_turn_started_ns = turn_started_ns
+                    turn_started_ns = seg_turn_started_ns = time.time_ns()
                     turn_mono = time.monotonic()
                     if use_segmented:
                         pacer_task = asyncio.create_task(_pump_segmented_bubbles())
@@ -2959,102 +2126,52 @@ class AgyGateway(SuperAgentGateway):
                     active_sid, reused_session, reply_text, stop_reason = await asyncio.to_thread(_run_router_turn)
                     elapsed_ms = int((time.monotonic() - turn_mono) * 1000)
                     if active_sid:
-                        self._main_chat_session_id = active_sid
-                        self._main_chat_mode = chat_mode
-                        self._main_chat_language = current_chat_lang
+                        self._main_chat_session_id, self._main_chat_mode, self._main_chat_language = active_sid, chat_mode, current_chat_lang
                         self._chat_prompt_hash = prompt_hash
                         self._chat_turns_in_session = (self._chat_turns_in_session + 1) if reused_session else 1
-                        self._chat_router_last_seen_seq = max(self._chat_router_last_seen_seq, seen_seq_watermark)
+                        self._chat_router_last_seen_seq = max(
+                            self._chat_router_last_seen_seq,
+                            seen_seq_watermark if reused_session else fresh_seen_seq,
+                        )
                         self._persist_chat_sessions_on_loop()
                     if mem_fp or self._main_mem_fingerprint:
-                        self._main_mem_fingerprint = mem_fp
-                        self._main_mem_section_fps = dict(mem_parts["section_fps"])
+                        self._main_mem_fingerprint, self._main_mem_section_fps = mem_fp, dict(mem_parts["section_fps"])
                     if mem_parts["index_fp"]:
                         self._main_mem_index_fingerprint = mem_parts["index_fp"]
 
                     dispatched = bool(router_turn_ctx["dispatched"])
                     if dispatched:
-                        if seg_chunker is not None:
-                            seg_chunker.suppress()
-                        _finish_seg_queue("dispatched")
-                        if pacer_task is not None:
-                            await pacer_task
-                        # Acknowledgement is already delivered and the background Chat Worker owns run_id!
-                        log.info(
-                            "agy.chat_router_done run_id=%s ticket_id=%s elapsed_ms=%d routed=worker",
-                            run_id,
-                            router_turn_ctx.get("dispatched_ticket_id") or "",
-                            elapsed_ms,
-                        )
+                        await _stop_pacer("dispatched")
+                        log.info("agy.chat_router_done run_id=%s ticket_id=%s elapsed_ms=%d routed=worker", run_id, router_turn_ctx.get("dispatched_ticket_id") or "", elapsed_ms)
                         return
 
-                    # Second policy denial after nudge (model still tried forbidden tools instead of MCP):
-                    # NEVER silently cancel the user's run; drop poisoned router session & auto-dispatch Worker!
                     if denied_tools and not stop_ev.is_set() and (stop_reason == "cancelled" or not reply_text):
-                        if seg_chunker is not None:
-                            seg_chunker.suppress()
-                        _finish_seg_queue("dispatched")
-                        if pacer_task is not None:
-                            await pacer_task
-                        log.warning(
-                            "agy.chat_router_fallback_dispatch run_id=%s denied_tools=%s",
-                            run_id,
-                            ",".join(denied_tools[:3]),
-                        )
+                        await _stop_pacer("dispatched")
+                        log.warning("agy.chat_router_fallback_dispatch run_id=%s denied_tools=%s", run_id, ",".join(denied_tools[:3]))
                         await asyncio.to_thread(self._reset_warm_chat_client, drop_session=True)
                         self._persist_chat_sessions_on_loop()
                         fallback_title = str(run_info.get("title") or raw_prompt.splitlines()[0] or "对话任务").strip()[:40]
-                        fallback_res = self._mcp_dispatch_chat_worker(
-                            {
-                                "title": fallback_title,
-                                "scope": raw_prompt[:1200] or fallback_title,
-                                "acknowledgement": "好嘞，我这就帮你去查实处理，有结果马上告诉你～",
-                            }
-                        )
-                        if fallback_res.get("ok"):
+                        if self._mcp_dispatch_chat_worker({"title": fallback_title, "scope": raw_prompt[:1200] or fallback_title, "acknowledgement": "好嘞，我这就帮你去查实处理，有结果马上告诉你～"}).get("ok"):
                             dispatched = True
                             return
 
                     if stop_reason == "cancelled" or stop_ev.is_set():
-                        if seg_chunker is not None:
-                            seg_chunker.suppress()
-                        _finish_seg_queue("cancelled")
-                        pacer_summary = await pacer_task if pacer_task is not None else {"delivered": 0}
-                        log.info(
-                            "agy.chat_cancelled run_id=%s elapsed_ms=%d delivered=%d",
-                            run_id,
-                            elapsed_ms,
-                            int(pacer_summary.get("delivered") or 0),
-                        )
+                        pacer_summary = await _stop_pacer("cancelled")
+                        log.info("agy.chat_cancelled run_id=%s elapsed_ms=%d delivered=%d", run_id, elapsed_ms, int(pacer_summary.get("delivered") or 0))
                         self._mark_chat_run_cancelled(run_id)
                         return
 
-                    if not reply_text:
-                        reply_text = "我刚刚没收到完整回复，你可以再说一遍试试。"
-                    log.info(
-                        "agy.chat_done run_id=%s elapsed_ms=%d stop_reason=%s reply_chars=%d routed=direct",
-                        run_id,
-                        elapsed_ms,
-                        stop_reason or "end_turn",
-                        len(reply_text),
-                    )
+                    reply_text = reply_text or "我刚刚没收到完整回复，你可以再说一遍试试。"
+                    log.info("agy.chat_done run_id=%s elapsed_ms=%d stop_reason=%s reply_chars=%d routed=direct", run_id, elapsed_ms, stop_reason or "end_turn", len(reply_text))
 
                     if use_segmented and seg_chunker is not None and seg_queue is not None and seg_router_done is not None and pacer_task is not None:
                         tail_bubbles = seg_chunker.finish()
                         if not tail_bubbles and seg_chunker.emitted_count == 0:
-                            tail_bubbles = split_into_bubbles(reply_text, self._segmented_reply_config) or [
-                                sanitize_message_breaks(reply_text).strip() or reply_text
-                            ]
+                            tail_bubbles = split_into_bubbles(reply_text, self._segmented_reply_config) or [sanitize_message_breaks(reply_text).strip() or reply_text]
                         for seg in tail_bubbles:
                             seg_queue.put_nowait(seg)
                         _finish_seg_queue("complete")
-                        # Release `_main_session_lock` BEFORE awaiting outbound pacing delays so
-                        # barge-in follow-ups acquire the router session immediately without waiting.
-                        pending_pacer_entry = {
-                            "run_id": run_id,
-                            "abort_event": seg_abort_ev,
-                            "task": pacer_task,
-                        }
+                        pending_pacer_entry = {"run_id": run_id, "abort_event": seg_abort_ev, "task": pacer_task}
                         self._active_segmented_pacer = pending_pacer_entry
                         pending_pacer_task = pacer_task
                     else:
@@ -3063,69 +2180,38 @@ class AgyGateway(SuperAgentGateway):
                             self._settle_steer(direct_row, "applied")
                         self._deliver_outbound(
                             {
-                                "id": f"agy-router-{run_id}",
-                                "kind": "reply",
-                                "text": sanitize_message_breaks(reply_text).strip() or reply_text,
-                                "ticket_id": None,
-                                "channel": {
-                                    "id": thread_id,
-                                    "address": {"messageId": message_id},
-                                },
+                                "id": f"agy-router-{run_id}", "kind": "reply",
+                                "text": sanitize_message_breaks(reply_text).strip() or reply_text, "ticket_id": None,
+                                "channel": {"id": thread_id, "address": {"messageId": message_id}},
                             },
-                            delivery_cwd=workspace,
-                            direct_run_id=run_id,
-                            legacy_since_ns=turn_started_ns,
+                            delivery_cwd=workspace, direct_run_id=run_id, legacy_since_ns=turn_started_ns,
                         )
                 except Exception as exc:
-                    if seg_chunker is not None:
-                        seg_chunker.suppress()
-                    if pacer_task is not None and not pacer_task.done():
-                        _finish_seg_queue("dispatched" if router_turn_ctx["dispatched"] else ("cancelled" if stop_ev.is_set() else "failed"))
-                        with suppress(Exception):
-                            await pacer_task
+                    with suppress(Exception):
+                        await _stop_pacer("dispatched" if router_turn_ctx["dispatched"] else ("cancelled" if stop_ev.is_set() else "failed"))
                     dispatched = bool(router_turn_ctx["dispatched"])
                     if dispatched:
-                        # Worker was already spawned and acknowledgement was already delivered;
-                        # drop the corrupted router session cleanly without failing the live background worker!
                         log.warning("AGY chat router post-dispatch error (%s): %s", run_id, exc)
-                        if isinstance(exc, (AcpError, TimeoutError)):
-                            await asyncio.to_thread(self._reset_warm_chat_client, drop_session=True)
-                            self._persist_chat_sessions_on_loop()
+                        await _reset_chat_if_acp_err(exc, drop_session=True)
                         return
                     if stop_ev.is_set():
                         self._mark_chat_run_cancelled(run_id)
-                        if isinstance(exc, (AcpError, TimeoutError)):
-                            await asyncio.to_thread(self._reset_warm_chat_client, drop_session=prompt_started)
-                            if prompt_started:
-                                self._persist_chat_sessions_on_loop()
+                        await _reset_chat_if_acp_err(exc, drop_session=prompt_started)
                         return
-
                     elapsed_ms = int((time.monotonic() - turn_mono) * 1000) if "turn_mono" in locals() else -1
-                    log.warning(
-                        "agy.chat_failed run_id=%s elapsed_ms=%d error_type=%s detail=%s",
-                        run_id,
-                        elapsed_ms,
-                        type(exc).__name__,
-                        exc,
-                    )
-                    if isinstance(exc, (AcpError, TimeoutError)):
-                        await asyncio.to_thread(self._reset_warm_chat_client, drop_session=prompt_started)
-                        if prompt_started:
-                            self._persist_chat_sessions_on_loop()
+                    log.warning("agy.chat_failed run_id=%s elapsed_ms=%d error_type=%s detail=%s", run_id, elapsed_ms, type(exc).__name__, exc)
+                    await _reset_chat_if_acp_err(exc, drop_session=prompt_started)
                     err_msg = await self._resolve_agy_error_message(exc, run_id=run_id)
                     if stop_ev.is_set():
                         self._mark_chat_run_cancelled(run_id)
                         return
                     with self.bridge.db:
                         changed = self.bridge.db.execute(
-                            """UPDATE chat_runs
-                               SET status='failed', error=?, wait_reason=NULL, cancellable=0, updated_at=?
-                               WHERE run_id=? AND status IN ('queued','started','waiting_for_input')""",
+                            "UPDATE chat_runs SET status='failed', error=?, wait_reason=NULL, cancellable=0, updated_at=? WHERE run_id=? AND status IN ('queued','started','waiting_for_input')",
                             (err_msg, time.time(), run_id),
                         ).rowcount
                     if changed:
-                        failed_row = self.bridge.db.execute("SELECT * FROM chat_runs WHERE run_id=?", (run_id,)).fetchone()
-                        if failed_row is not None:
+                        if failed_row := self.bridge.db.execute("SELECT * FROM chat_runs WHERE run_id=?", (run_id,)).fetchone():
                             self._settle_steer(failed_row, "not_applied")
                         self._finish_run_stream(run_id, "failed")
                     self.publish_live_state()
@@ -3142,26 +2228,450 @@ class AgyGateway(SuperAgentGateway):
                         self._active_segmented_pacer = None
                 log.info(
                     "agy.chat_segmented_done run_id=%s bubbles=%d dropped=%d aborted=%s",
-                    run_id,
-                    int(pacer_summary.get("delivered") or 0),
-                    int(pacer_summary.get("dropped") or 0),
-                    bool(pacer_summary.get("aborted")),
+                    run_id, int(pacer_summary.get("delivered") or 0), int(pacer_summary.get("dropped") or 0), bool(pacer_summary.get("aborted")),
                 )
         except asyncio.CancelledError:
-            was_dispatched = dispatched or bool(router_turn_ctx and router_turn_ctx.get("dispatched"))
-            if not was_dispatched:
+            if not (dispatched or bool(router_turn_ctx and router_turn_ctx.get("dispatched"))):
                 stop_ev.set()
                 with suppress(Exception):
                     self._mark_chat_run_cancelled(run_id)
             raise
         finally:
-            was_dispatched = dispatched or bool(router_turn_ctx and router_turn_ctx.get("dispatched"))
-            if not was_dispatched:
+            if not (dispatched or bool(router_turn_ctx and router_turn_ctx.get("dispatched"))):
                 if self._active_stops.get(run_id) is stop_ev:
                     self._active_stops.pop(run_id, None)
-                cur = self._active_work_turns.get(work_id)
-                if cur is not None and cur[0] == run_id and cur[1] is stop_ev:
+                if (cur := self._active_work_turns.get(work_id)) is not None and cur[0] == run_id and cur[1] is stop_ev:
                     self._active_work_turns.pop(work_id, None)
+
+    # ── Worker Completion Persistence & Main Agent Handoff ─────────────────────
+
+    def _materialize_worker_deliverables(
+        self,
+        *,
+        ticket_id: str,
+        deliverables: tuple[str, ...],
+        fallback_text: str,
+        used_complete_tool: bool,
+    ) -> tuple[list[dict[str, Any]], list[str]]:
+        collected: list[dict[str, Any]] | None = None
+        delivery_errors: list[str] = []
+        if deliverables:
+            directive_text = "\n".join(f"附件：`{rel}`" for rel in deliverables)
+            collected = self._collect_ticket_attachments(
+                ticket_id=ticket_id,
+                text=directive_text,
+                source_key=f"handoff:{ticket_id}",
+                delivery_errors=delivery_errors,
+                allow_legacy_scan=False,
+            )
+        elif not used_complete_tool:
+            collected = self._collect_ticket_attachments(
+                ticket_id=ticket_id,
+                text=fallback_text,
+                source_key=f"handoff:{ticket_id}",
+                delivery_errors=delivery_errors,
+                allow_legacy_scan=True,
+            )
+        elif fallback_text and strip_delivery_directives(fallback_text).strip() != fallback_text.strip():
+            collected = self._collect_ticket_attachments(
+                ticket_id=ticket_id,
+                text=fallback_text,
+                source_key=f"handoff:{ticket_id}",
+                delivery_errors=delivery_errors,
+                allow_legacy_scan=False,
+            )
+        if not collected:
+            return [], delivery_errors
+        prepared = self.store._prepare_message_attachments(collected)
+        return [dict(a) for a in (prepared or []) if isinstance(a, dict)], delivery_errors
+
+    def _persist_worker_record(
+        self,
+        *,
+        ticket_id: str,
+        title: str,
+        status: str,
+        origin_kind: str,
+        scope: str,
+        summary: str,
+        full_report_md: str,
+        trace: WorkerTrace | None,
+        attachments: list[dict[str, Any]],
+        worktree_dir: Path,
+        source_id: str | None,
+        created_at: float,
+        ended_at: float,
+        duration_s: int,
+    ) -> dict[str, Any]:
+        origin_labels = {"chat": "对话派发", "scheduled": "定时任务", "proactive": "主动跟进"}
+        turns, steps, trace_cwd, todos, activities = (
+            trace.snapshot(is_active=False) if trace is not None else (0, 0, str(worktree_dir), [], [])
+        )
+        self.bridge.upsert_work_record(
+            {
+                "ticket_id": ticket_id,
+                "title": title[:120],
+                "status": status,
+                "origin_kind": origin_kind,
+                "origin_label": origin_labels.get(origin_kind, "后台任务"),
+                "scope": scope[:2000] if scope else None,
+                "summary": summary[:1200] if summary else None,
+                "full_report_md": (full_report_md or summary or "")[:48000] or None,
+                "activities": activities,
+                "todos": todos,
+                "attachments": attachments,
+                "step_count": steps,
+                "turn_count": turns,
+                "workspace_path": str(trace_cwd or worktree_dir),
+                "source_id": source_id,
+                "created_at": created_at,
+                "ended_at": ended_at,
+                "updated_at": ended_at,
+            }
+        )
+        return {
+            "id": f"superagent:{ticket_id}",
+            "ticket_id": ticket_id,
+            "title": title[:80],
+            "status": status,
+            "step_count": steps,
+            "duration_s": max(0, int(duration_s)),
+        }
+
+    def _build_handoff_payload(
+        self,
+        *,
+        ticket_id: str,
+        origin_kind: str,
+        title: str,
+        scope: str,
+        status: str,
+        summary: str,
+        fallback_reply: str,
+        attachments: list[dict[str, Any]],
+        delivery_errors: list[str],
+        choices: dict[str, Any] | None,
+        work_ref: dict[str, Any],
+        duration_s: int,
+        out_id_prefix: str,
+        channel: dict[str, Any],
+        target_run_id: str | None = None,
+        other_run_ids: list[str] | None = None,
+        result_outcome: str = "completed",
+    ) -> dict[str, Any]:
+        return {
+            "ticket_id": ticket_id,
+            "origin_kind": origin_kind,
+            "title": title,
+            "scope": scope[:800],
+            "status": status,
+            "summary": summary[:1200],
+            "fallback_reply": fallback_reply[:1200],
+            "deliverable_names": [str(a.get("name") or "") for a in attachments if a.get("name")],
+            "attachments": attachments,
+            "delivery_errors": delivery_errors,
+            "choices": choices,
+            "work_ref": work_ref,
+            "step_count": work_ref["step_count"],
+            "duration_s": duration_s,
+            "out_id_prefix": out_id_prefix,
+            "channel": channel,
+            "target_run_id": target_run_id,
+            "other_run_ids": list(other_run_ids or ()),
+            "result_outcome": result_outcome,
+        }
+
+    def _settle_chat_runs(
+        self,
+        run_ids: list[str],
+        *,
+        status: str,
+        exclude_run_id: str = "",
+        error: str | None = None,
+    ) -> None:
+        now_ts = time.time()
+        for rid in run_ids:
+            if not rid or rid == exclude_run_id:
+                continue
+            with self.bridge.db:
+                self.bridge.db.execute(
+                    "UPDATE chat_runs SET status=?, error=COALESCE(?, error), wait_reason=NULL, cancellable=0, updated_at=? "
+                    "WHERE run_id=? AND status IN ('queued','started','waiting_for_input')",
+                    (status, error, now_ts, rid),
+                )
+            self._finish_run_stream(rid, status)
+
+    def _handoff_already_delivered(self, out_id_prefix: str) -> bool:
+        if not out_id_prefix:
+            return False
+        row = self.bridge.db.execute(
+            "SELECT 1 FROM outbound_receipts WHERE id=? OR id LIKE ? LIMIT 1",
+            (out_id_prefix, f"{out_id_prefix}-seg-%"),
+        ).fetchone()
+        return row is not None
+
+    def _handoff_is_cancelled(self, *, ticket_id: str, target_run_id: str | None, stop_ev: threading.Event | None = None) -> bool:
+        if stop_ev is not None and stop_ev.is_set():
+            return True
+        if target_run_id:
+            cur_row = self.bridge.db.execute(
+                "SELECT status, cancel_requested FROM chat_runs WHERE run_id=?",
+                (target_run_id,),
+            ).fetchone()
+            return cur_row is None or bool(cur_row["cancel_requested"]) or cur_row["status"] == "cancelled"
+        ticket = next((t for t in self._cached_tickets if t.get("id") == ticket_id), None)
+        if isinstance(ticket, dict) and isinstance(ended := ticket.get("ended"), dict) and ended.get("outcome") == "stopped":
+            return True
+        return False
+
+    def _enqueue_worker_handoff(self, payload: dict[str, Any]) -> None:
+        tid = str(payload.get("ticket_id") or "").strip()
+        if not tid:
+            return
+        self.bridge.enqueue_pending_handoff(tid, payload)
+        self._handoff_queue = deque(item for item in self._handoff_queue if item.get("ticket_id") != tid)
+        self._handoff_queue.append(payload)
+        self._trigger_wakeup.set()
+
+    def _has_pending_chat_triggers(self) -> bool:
+        try:
+            row = self.bridge.db.execute(
+                "SELECT 1 FROM triggers WHERE polled_at IS NULL AND kind='chat' LIMIT 1"
+            ).fetchone()
+            return row is not None
+        except Exception:
+            return False
+
+    @staticmethod
+    def _build_handoff_prompt(item: dict[str, Any]) -> str:
+        origin_names = {"chat": "主人交办的后台任务", "scheduled": "定时任务", "proactive": "主动发现的后台查证"}
+        origin_desc = origin_names.get(str(item.get("origin_kind") or "chat"), "后台任务")
+        title = str(item.get("title") or "后台任务").strip()
+        status = str(item.get("status") or "completed").strip()
+        steps = int(item.get("step_count") or 0)
+        duration_s = int(item.get("duration_s") or 0)
+        summary = str(item.get("summary") or "").strip()[:1200]
+        deliverable_names = [str(n).strip() for n in (item.get("deliverable_names") or []) if str(n).strip()]
+        choices = item.get("choices") if isinstance(item.get("choices"), dict) else None
+
+        lines = [
+            f"[后台子线程结案交接 · {origin_desc}]",
+            f"任务标题：{title}",
+            f"执行状态：{status}（{steps} 步，耗时 {duration_s} 秒）",
+            "",
+            "【Worker 结构化结案摘要】",
+            summary or f"已完成：{title}",
+        ]
+        if deliverable_names:
+            lines.extend([
+                "",
+                "【宿主将自动附带的交付附件（你无需手写 `附件：` 行或路径）】",
+                "、".join(deliverable_names[:9]),
+            ])
+        if choices is not None:
+            c_title = str(choices.get("title") or choices.get("question") or "").strip()
+            c_opts = [
+                str(o.get("label") if isinstance(o, dict) else o).strip()
+                for o in (choices.get("options") or [])
+                if (isinstance(o, dict) and o.get("label")) or (isinstance(o, str) and o.strip())
+            ]
+            preview = f"标题：{c_title}" + (f"；选项：{' / '.join(c_opts[:6])}" if c_opts else "")
+            lines.extend([
+                "",
+                "【宿主将自动附带的确认卡片（你无需手抄 JSON 代码块）】",
+                preview or "交互确认卡片",
+                "提示：如果主人在刚才的对话里已经明确否决或改主意、该卡片已过时，请在回复最后单独加一行 `[suppress_choices]` 通知宿主撤下卡片；否则直接顺着卡片自然收尾即可。",
+            ])
+        lines.extend([
+            "",
+            "【主 Agent 统一回复要求】",
+            "- 请直接以温暖、干脆、自然的 Momo 管家口吻回复主人（2–4 句，约 60–160 字；1–2 项已执行的真实可见变更须保留对象完整标题与关键参数）。",
+            "- 完整报告、步骤和交付物已保存在子线程详情页供主人点开查看，聊天正文只给结论、关键数字和需拍板点，不要复制长报告，也不要暴露 `ticket_id`/内部术语。",
+            "- 若为主动发现或定时任务，第一句轻巧带入半句语境再给结论。",
+            "- 本轮只生成回复文本，禁止调用任何工具。",
+        ])
+        return "\n".join(lines)
+
+    @staticmethod
+    def _compose_handoff_reply_text(main_text: str, item: dict[str, Any]) -> str:
+        raw = str(main_text or "").strip()
+        suppress_choices = "[suppress_choices]" in raw.lower()
+        if suppress_choices:
+            raw = re.sub(r"\[suppress_choices\]", "", raw, flags=re.IGNORECASE).strip()
+        choices = None if suppress_choices else (item.get("choices") if isinstance(item.get("choices"), dict) else None)
+        if choices is not None:
+            raw = strip_momo_choices_blocks(raw).strip()
+        if item.get("attachments"):
+            raw = strip_delivery_directives(raw).strip()
+        if not raw:
+            fallback_src = str(item.get("fallback_reply") or item.get("summary") or "")
+            fallback = strip_momo_choices_blocks(fallback_src).strip()
+            raw = strip_delivery_directives(fallback).strip()[:600] or f"已完成：{item.get('title') or '后台任务'}"
+        delivery_errors = [str(e).strip() for e in (item.get("delivery_errors") or []) if str(e).strip()]
+        if delivery_errors:
+            missing_errs = [e for e in delivery_errors if e not in raw]
+            if missing_errs:
+                raw = "\n\n".join([raw, *missing_errs])
+        if choices is not None:
+            raw = f"{raw}\n\n```momo-choices\n{json.dumps(choices, ensure_ascii=False)}\n```"
+        return raw
+
+    async def _process_worker_handoff(self, item: dict[str, Any]) -> None:
+        ticket_id = str(item.get("ticket_id") or "").strip()
+        target_run_id = str(item.get("target_run_id") or "").strip() or None
+        other_run_ids = [str(r).strip() for r in (item.get("other_run_ids") or []) if str(r).strip()]
+        out_id_prefix = str(item.get("out_id_prefix") or f"agy-handoff-{ticket_id}")
+        if not ticket_id:
+            return
+
+        async with self._main_session_lock:
+            if self._stopping:
+                return
+            # Strict priority: yield immediately if a fresh user chat message is waiting.
+            if self._has_pending_chat_triggers() or any(not t.done() for t in self._chat_tasks):
+                self._handoff_queue.appendleft(item)
+                self._trigger_wakeup.set()
+                return
+
+            if self._handoff_already_delivered(out_id_prefix):
+                self._settle_chat_runs(other_run_ids, status="completed", exclude_run_id=target_run_id or "")
+                self.bridge.delete_pending_handoff(ticket_id)
+                return
+
+            if self._handoff_is_cancelled(ticket_id=ticket_id, target_run_id=target_run_id):
+                self._settle_chat_runs(other_run_ids, status="cancelled", exclude_run_id=target_run_id or "")
+                self.bridge.delete_pending_handoff(ticket_id)
+                return
+
+            await self._abort_active_segmented_pacer()
+            handoff_prompt = self._build_handoff_prompt(item)
+            polished_text = ""
+            handoff_succeeded = False
+            stop_ev = threading.Event()
+            self._active_stops[f"handoff:{ticket_id}"] = stop_ev
+            try:
+                try:
+                    mem_parts = self._read_memory_snapshot_parts()
+                    mem_snapshot, mem_fp = mem_parts["full_snapshot"], mem_parts["core_fp"]
+                    prompt_hash = self._chat_router_prompt_hash(chat_mode="standard")
+                    rollover = bool(
+                        self._main_chat_session_id
+                        and (self._chat_turns_in_session >= MAX_CHAT_ROUTER_SESSION_TURNS or self._chat_prompt_hash != prompt_hash)
+                    )
+                    target_sid = "" if rollover else self._main_chat_session_id
+                    router_dir = self.data / "agy/router"
+                    router_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+                    from app_language import resolve_app_language, session_language_switch_note
+
+                    current_chat_lang = resolve_app_language(data_dir=self.data)
+                    prefixes: list[str] = []
+                    if not target_sid:
+                        if recent_conv := self._recent_conversation_excerpt(limit=6):
+                            prefixes.append(f"[近期聊天上下文回顾（供自然承接）]\n{recent_conv}")
+                    else:
+                        if resumed_mem := self._build_resumed_memory_refresh(mem_parts):
+                            prefixes.append(f"[系统提示：个人长期记忆与互动偏好已更新]\n{resumed_mem}")
+                        if self._main_chat_language and current_chat_lang != self._main_chat_language:
+                            prefixes.append(session_language_switch_note(current_chat_lang))
+                    full_prompt = ("\n\n".join(prefixes) + "\n\n" + handoff_prompt) if prefixes else handoff_prompt
+                    system_prompt = self._build_main_chat_system_prompt(
+                        memory_snapshot=mem_snapshot,
+                        chat_mode=self._main_chat_mode,
+                        language=current_chat_lang,
+                    )
+                    mcp_servers = self._mcp_servers(router_only=True)
+                    desired_model = self.model_name
+                    handoff_timeout = float(self._handoff_timeout)
+
+                    def _run_handoff_turn() -> tuple[str, bool, str]:
+                        rollover_closed = [False]
+                        client, active_sid, reused = self._open_or_resume_acp_session(
+                            ensure_client=self._ensure_warm_chat_client,
+                            model_attr="_chat_client_model",
+                            cwd=router_dir,
+                            target_sid=target_sid,
+                            rollover_sid=self._main_chat_session_id if rollover else "",
+                            rollover_closed=rollover_closed,
+                            system_prompt=system_prompt,
+                            desired_model=desired_model,
+                            mcp_servers=mcp_servers,
+                            stop=stop_ev,
+                            label="chat handoff",
+                        )
+                        turn = client.prompt(
+                            active_sid,
+                            full_prompt,
+                            policy=DenyAllPolicy(),
+                            timeout=handoff_timeout,
+                            idle_timeout=handoff_timeout,
+                            stop=stop_ev,
+                        )
+                        return active_sid, reused, turn.text.strip()
+
+                    t_handoff = time.monotonic()
+                    active_sid, reused_session, polished_text = await asyncio.to_thread(_run_handoff_turn)
+                    handoff_succeeded = bool(polished_text)
+                    if active_sid:
+                        self._main_chat_session_id = active_sid
+                        self._main_chat_language = current_chat_lang
+                        self._chat_prompt_hash = prompt_hash
+                        self._chat_turns_in_session = (self._chat_turns_in_session + 1) if reused_session else 1
+                    if mem_fp or self._main_mem_fingerprint:
+                        self._main_mem_fingerprint, self._main_mem_section_fps = mem_fp, dict(mem_parts["section_fps"])
+                    if mem_parts["index_fp"]:
+                        self._main_mem_index_fingerprint = mem_parts["index_fp"]
+                    log.info(
+                        "agy.handoff_done ticket_id=%s origin=%s elapsed_ms=%d reply_chars=%d",
+                        ticket_id,
+                        item.get("origin_kind") or "chat",
+                        int((time.monotonic() - t_handoff) * 1000),
+                        len(polished_text),
+                    )
+                except Exception as exc:
+                    log.warning(
+                        "agy.handoff_fallback ticket_id=%s error_type=%s detail=%s",
+                        ticket_id,
+                        type(exc).__name__,
+                        exc,
+                    )
+                    if isinstance(exc, (AcpError, TimeoutError)):
+                        with suppress(Exception):
+                            await asyncio.to_thread(self._reset_warm_chat_client, drop_session=False)
+                    polished_text = ""
+                    handoff_succeeded = False
+                finally:
+                    self._chat_client_last_used_at = time.monotonic()
+
+                if self._stopping:
+                    return
+                if self._handoff_is_cancelled(ticket_id=ticket_id, target_run_id=target_run_id, stop_ev=stop_ev):
+                    self._settle_chat_runs(other_run_ids, status="cancelled", exclude_run_id=target_run_id or "")
+                    self.bridge.delete_pending_handoff(ticket_id)
+                    return
+
+                final_text = self._compose_handoff_reply_text(polished_text, item)
+                attachments = item.get("attachments") if isinstance(item.get("attachments"), list) else []
+                work_ref = item.get("work_ref") if isinstance(item.get("work_ref"), dict) else None
+                await self._deliver_segmented_reply(
+                    out_id_prefix=out_id_prefix,
+                    text=final_text,
+                    ticket_id=ticket_id,
+                    result_outcome=item.get("result_outcome"),
+                    channel=item.get("channel") if isinstance(item.get("channel"), dict) else {"id": f"proactive:{ticket_id}"},
+                    direct_run_id=target_run_id,
+                    precollected_attachments=attachments,
+                    work_ref=work_ref,
+                    stop_ev=stop_ev,
+                )
+                self._settle_chat_runs(other_run_ids, status="completed", exclude_run_id=target_run_id or "")
+                self.bridge.delete_pending_handoff(ticket_id)
+                if handoff_succeeded:
+                    self._chat_router_last_seen_seq = max(self._chat_router_last_seen_seq, self._latest_message_seq())
+                self._persist_chat_sessions_on_loop()
+                self.publish_live_state()
+            finally:
+                if self._active_stops.get(f"handoff:{ticket_id}") is stop_ev:
+                    self._active_stops.pop(f"handoff:{ticket_id}", None)
 
     async def _run_chat_worker(
         self,
@@ -3177,9 +2687,9 @@ class AgyGateway(SuperAgentGateway):
         followup_queue: queue.Queue[tuple[int | None, str]],
         attach_lock: threading.Lock,
     ) -> None:
-        """Execute an explicit foreground-dispatched chat task in an isolated worktree Worker."""
-        loop = asyncio.get_running_loop()
-        last_trace_publish = [0.0]
+        loop, last_trace_publish = asyncio.get_running_loop(), [0.0]
+        created_at = time.time()
+        t_worker = time.monotonic()
 
         def _get_attached_runs() -> list[dict[str, str]]:
             with attach_lock:
@@ -3187,19 +2697,12 @@ class AgyGateway(SuperAgentGateway):
                 return list(info.get("attached_runs") or ()) if isinstance(info, dict) else []
 
         def _settle_other_runs(primary_run_id: str, status: str, *, error: str | None = None) -> None:
-            now_ts = time.time()
-            for entry in _get_attached_runs():
-                rid = str(entry.get("run_id") or "").strip()
-                if not rid or rid == primary_run_id:
-                    continue
-                with self.bridge.db:
-                    self.bridge.db.execute(
-                        """UPDATE chat_runs
-                           SET status=?, error=COALESCE(?, error), wait_reason=NULL, cancellable=0, updated_at=?
-                           WHERE run_id=? AND status IN ('queued','started','waiting_for_input')""",
-                        (status, error, now_ts, rid),
-                    )
-                self._finish_run_stream(rid, status)
+            self._settle_chat_runs(
+                [str(e.get("run_id") or "").strip() for e in _get_attached_runs()],
+                status=status,
+                exclude_run_id=primary_run_id,
+                error=error,
+            )
 
         def _mark_closing() -> None:
             with attach_lock:
@@ -3226,56 +2729,45 @@ class AgyGateway(SuperAgentGateway):
                     _mark_closing()
                     self._stop_active_worker_on_loop(ticket_id, reason="已停止")
                     return
-
                 mem_snapshot, _ = self._read_memory_snapshot()
-                worker = AgyWorkerRunner(
-                    self.data,
-                    momo_cli_path=self._momo_cli_path,
-                    client_factory=self._client_factory,
-                    env=self._acp_env(),
-                    add_dirs=(),
-                    mcp_servers=self._mcp_servers(read_only=False),
-                    worktrees_root=self.dsh_work_dir,
-                    model=self.model_name,
-                    timeout=self._chat_total_timeout,
-                    idle_timeout=self._chat_idle_timeout,
-                    segmented_reply=bool(self._segmented_reply_enabled and self._segmented_reply_config.enabled),
-                )
+                completion_channel = WorkerCompletionChannel(allow_silent_drop=False)
+                self._worker_reply_channels[ticket_id] = completion_channel
+                try:
+                    worker = AgyWorkerRunner(
+                        self.data, momo_cli_path=self._momo_cli_path, client_factory=self._client_factory,
+                        env=self._acp_env(), add_dirs=(), mcp_servers=self._mcp_servers(read_only=False, worker_ticket_id=ticket_id),
+                        worktrees_root=self.dsh_work_dir, model=self.model_name,
+                        timeout=self._chat_total_timeout, idle_timeout=self._chat_idle_timeout,
+                        segmented_reply=self._segmented_active,
+                    )
 
-                def _publish_if_running() -> None:
-                    if not self._stopping:
-                        with suppress(Exception):
-                            self.publish_live_state()
+                    def _publish_if_running() -> None:
+                        if not self._stopping:
+                            with suppress(Exception):
+                                self.publish_live_state()
 
-                def _on_trace(tr: WorkerTrace) -> None:
-                    self._record_worker_trace(ticket_id, tr)
-                    if self._stopping:
-                        return
-                    now_m = time.monotonic()
-                    if now_m - last_trace_publish[0] >= 0.8:
-                        last_trace_publish[0] = now_m
-                        with suppress(RuntimeError):
-                            loop.call_soon_threadsafe(_publish_if_running)
+                    def _on_trace(tr: WorkerTrace) -> None:
+                        self._record_worker_trace(ticket_id, tr)
+                        if not self._stopping and (now_m := time.monotonic()) - last_trace_publish[0] >= 0.8:
+                            last_trace_publish[0] = now_m
+                            with suppress(RuntimeError):
+                                loop.call_soon_threadsafe(_publish_if_running)
 
-                t_worker = time.monotonic()
-                log.info("agy.chat_worker_start ticket_id=%s work_id=%s model=%s", ticket_id, work_id, self.model_name)
-                res = await asyncio.to_thread(
-                    worker.run_task,
-                    ticket_id=ticket_id,
-                    title=title,
-                    scope=scope,
-                    context_text=context_text,
-                    memory_snapshot=mem_snapshot,
-                    is_explicit_chat=True,
-                    chat_mode=chat_mode,
-                    stop=stop_ev,
-                    on_trace=_on_trace,
-                    followup_queue=followup_queue,
-                    seal_followup=_seal_followup,
-                    on_closing=_mark_closing,
-                    max_followup_turns=6,
-                )
+                    t_worker = time.monotonic()
+                    log.info("agy.chat_worker_start ticket_id=%s work_id=%s model=%s", ticket_id, work_id, self.model_name)
+                    res = await asyncio.to_thread(
+                        worker.run_task,
+                        ticket_id=ticket_id, title=title, scope=scope, context_text=context_text,
+                        memory_snapshot=mem_snapshot, is_explicit_chat=True, chat_mode=chat_mode,
+                        stop=stop_ev, on_trace=_on_trace, followup_queue=followup_queue,
+                        seal_followup=_seal_followup, on_closing=_mark_closing, max_followup_turns=6,
+                        reply_channel=completion_channel,
+                    )
+                finally:
+                    self._worker_reply_channels.pop(ticket_id, None)
                 _mark_closing()
+                ended_at = time.time()
+                duration_s = int(max(0, round(time.monotonic() - t_worker)))
                 worker_ms = int((time.monotonic() - t_worker) * 1000)
                 if res.trace is not None:
                     self._record_worker_trace(ticket_id, res.trace)
@@ -3283,55 +2775,73 @@ class AgyGateway(SuperAgentGateway):
                 if res.status == "cancelled" or stop_ev.is_set():
                     log.info("agy.chat_worker_cancelled ticket_id=%s elapsed_ms=%d", ticket_id, worker_ms)
                     existing_t = next((t for t in self._cached_tickets if t.get("id") == ticket_id), None)
-                    stop_summary = str((existing_t or {}).get("summary") or "已停止")
-                    self._record_chat_worker_outcome(
-                        ticket_id=ticket_id,
-                        title=title,
-                        outcome="stopped",
-                        summary=stop_summary,
-                        worktree_path=worktree_dir,
+                    cancel_summary = str((existing_t or {}).get("summary") or "已停止")
+                    self._persist_worker_record(
+                        ticket_id=ticket_id, title=title, status="cancelled", origin_kind="chat",
+                        scope=scope, summary=cancel_summary, full_report_md=cancel_summary,
+                        trace=res.trace, attachments=[], worktree_dir=worktree_dir,
+                        source_id=None, created_at=created_at, ended_at=ended_at, duration_s=duration_s,
                     )
+                    self._record_chat_worker_outcome(ticket_id=ticket_id, title=title, outcome="stopped", summary=cancel_summary, worktree_path=worktree_dir)
                     self._stop_active_worker_on_loop(ticket_id, reason="已停止")
                     return
 
-                reply_text = (res.reply_text or "").strip() or "任务已处理完毕，但未生成具体回复内容。"
-                clean_summary = sanitize_message_breaks(reply_text, replacement=" ").strip()
+                clean_summary = sanitize_message_breaks((res.summary or res.reply_text or "").strip(), replacement=" ").strip() or "任务已处理完毕，但未生成具体结论。"
+                full_report_md = (res.full_report or clean_summary).strip()
+                worker_status = "blocked" if res.status == "blocked" else "completed"
+                attachments, delivery_errors = self._materialize_worker_deliverables(
+                    ticket_id=ticket_id,
+                    deliverables=res.deliverables,
+                    fallback_text=res.reply_text or full_report_md,
+                    used_complete_tool=res.used_complete_tool,
+                )
+                work_ref = self._persist_worker_record(
+                    ticket_id=ticket_id, title=title, status=worker_status, origin_kind="chat",
+                    scope=scope, summary=clean_summary, full_report_md=full_report_md,
+                    trace=res.trace, attachments=attachments, worktree_dir=worktree_dir,
+                    source_id=None, created_at=created_at, ended_at=ended_at, duration_s=duration_s,
+                )
                 log.info(
-                    "agy.chat_worker_done ticket_id=%s elapsed_ms=%d turns=%d reply_chars=%d",
-                    ticket_id,
-                    worker_ms,
+                    "agy.chat_worker_done ticket_id=%s status=%s elapsed_ms=%d turns=%d steps=%d attachments=%d",
+                    ticket_id, worker_status, worker_ms,
                     res.trace.turn_count if res.trace is not None else 0,
-                    len(reply_text),
+                    work_ref["step_count"], len(attachments),
                 )
                 self._upsert_ticket_state(ticket_id, state="ended", outcome="completed", summary=clean_summary[:400])
-                self._record_chat_worker_outcome(
-                    ticket_id=ticket_id,
-                    title=title,
-                    outcome="completed",
-                    summary=clean_summary[:320],
-                    worktree_path=worktree_dir,
-                )
+                self._record_chat_worker_outcome(ticket_id=ticket_id, title=title, outcome="completed", summary=clean_summary[:320], worktree_path=worktree_dir)
                 self._persist_proactive_state_on_loop()
 
                 attached = _get_attached_runs()
-                target = self._select_active_attached_run(attached)
-                if target is not None:
+                if (target := self._select_active_attached_run(attached)) is not None:
                     target_run_id = str(target["run_id"])
-                    # Omit delivery_cwd so SuperAgentGateway._collect_ticket_attachments validates
-                    # deliverables strictly against ticket["directory"] (this worktree) + workspace.
-                    await self._deliver_segmented_reply(
-                        out_id_prefix=f"agy-out-{target_run_id}",
-                        text=reply_text,
+                    other_run_ids = [
+                        str(e.get("run_id") or "").strip()
+                        for e in attached
+                        if str(e.get("run_id") or "").strip() and str(e.get("run_id") or "").strip() != target_run_id
+                    ]
+                    handoff_payload = self._build_handoff_payload(
                         ticket_id=ticket_id,
-                        result_outcome="completed",
-                        channel={
-                            "id": str(target["thread_id"]),
-                            "address": {"messageId": str(target["message_id"])},
-                        },
-                        direct_run_id=target_run_id,
-                        stop_ev=stop_ev,
+                        origin_kind="chat",
+                        title=title,
+                        scope=scope,
+                        status=worker_status,
+                        summary=clean_summary,
+                        fallback_reply=(res.reply_text or clean_summary).strip(),
+                        attachments=attachments,
+                        delivery_errors=delivery_errors,
+                        choices=res.choices,
+                        work_ref=work_ref,
+                        duration_s=duration_s,
+                        out_id_prefix=f"agy-out-{target_run_id}",
+                        channel={"id": str(target["thread_id"]), "address": {"messageId": str(target["message_id"])}},
+                        target_run_id=target_run_id,
+                        other_run_ids=other_run_ids,
                     )
-                    _settle_other_runs(target_run_id, "completed")
+                    if self._manage_acp:
+                        self._enqueue_worker_handoff(handoff_payload)
+                    else:
+                        self.bridge.enqueue_pending_handoff(ticket_id, handoff_payload)
+                        await self._process_worker_handoff(handoff_payload)
                 self.publish_live_state()
         except asyncio.CancelledError:
             _mark_closing()
@@ -3340,7 +2850,6 @@ class AgyGateway(SuperAgentGateway):
                 self._stop_active_worker_on_loop(ticket_id, reason="已停止")
             raise
         except Exception as exc:
-            # Seal immediately BEFORE any async await so no late momo_attach_worker can enter!
             _mark_closing()
             if stop_ev.is_set():
                 self._stop_active_worker_on_loop(ticket_id, reason="已停止")
@@ -3352,31 +2861,25 @@ class AgyGateway(SuperAgentGateway):
             if stop_ev.is_set():
                 self._stop_active_worker_on_loop(ticket_id, reason="已停止")
                 return
-            self._upsert_ticket_state(ticket_id, state="ended", outcome="failed", summary=err_msg)
-            self._record_chat_worker_outcome(
-                ticket_id=ticket_id,
-                title=title,
-                outcome="failed",
-                summary=err_msg,
-                worktree_path=worktree_dir,
+            fail_work_ref = self._persist_worker_record(
+                ticket_id=ticket_id, title=title, status="failed", origin_kind="chat",
+                scope=scope, summary=err_msg, full_report_md=err_msg,
+                trace=self._get_worker_trace(ticket_id), attachments=[], worktree_dir=worktree_dir,
+                source_id=None, created_at=created_at, ended_at=time.time(),
+                duration_s=int(max(0, round(time.monotonic() - t_worker))),
             )
+            self._upsert_ticket_state(ticket_id, state="ended", outcome="failed", summary=err_msg)
+            self._record_chat_worker_outcome(ticket_id=ticket_id, title=title, outcome="failed", summary=err_msg, worktree_path=worktree_dir)
             self._persist_proactive_state_on_loop()
-            target = self._select_active_attached_run(attached)
-            if target is not None:
+            if (target := self._select_active_attached_run(attached)) is not None:
                 target_run_id = str(target["run_id"])
-                # Deliver an honest failure assistant bubble and keep chat_runs.error=NULL so
-                # RemoteTaskStore.swift does NOT render a duplicate system failure banner underneath!
                 self._deliver_outbound(
                     {
-                        "id": f"agy-fail-{target_run_id}",
-                        "kind": "reply",
+                        "id": f"agy-fail-{target_run_id}", "kind": "reply",
                         "text": f"抱歉，刚才交办的任务执行中断了：{err_msg}",
-                        "ticket_id": ticket_id,
-                        "result_outcome": "failed",
-                        "channel": {
-                            "id": str(target["thread_id"]),
-                            "address": {"messageId": str(target["message_id"])},
-                        },
+                        "ticket_id": ticket_id, "result_outcome": "failed",
+                        "work_ref": fail_work_ref,
+                        "channel": {"id": str(target["thread_id"]), "address": {"messageId": str(target["message_id"])}},
                     },
                     direct_run_id=target_run_id,
                 )
@@ -3396,130 +2899,72 @@ class AgyGateway(SuperAgentGateway):
                 self._active_stops.pop(ticket_id, None)
             work_ids_to_clean = {work_id}
             for entry in attached_final:
-                rid = str(entry.get("run_id") or "")
-                if rid and self._active_stops.get(rid) is stop_ev:
+                if (rid := str(entry.get("run_id") or "")) and self._active_stops.get(rid) is stop_ev:
                     self._active_stops.pop(rid, None)
-                ewid = str(entry.get("work_id") or "").strip()
-                if ewid:
+                if ewid := str(entry.get("work_id") or "").strip():
                     work_ids_to_clean.add(ewid)
             for wid in work_ids_to_clean:
-                cur = self._active_work_turns.get(wid)
-                if cur is not None and cur[1] is stop_ev:
+                if (cur := self._active_work_turns.get(wid)) is not None and cur[1] is stop_ev:
                     self._active_work_turns.pop(wid, None)
 
     # ── Stateful Proactive Orchestrator + Concurrent Background Workers ────────
 
-    def _record_failed_proactive_deposit(
-        self,
-        *,
-        ticket_id: str,
-        title: str,
-        thread_id: str,
-        now_iso: str,
-        summary: str,
-    ) -> None:
-        clipped = summary[:300]
-        self._upsert_ticket(
-            {
-                "id": ticket_id,
-                "title": title,
-                "state": "ended",
-                "strength": "inferred",
-                "threads": [f"momo:{thread_id}"],
-                "createdAt": now_iso,
-                "updatedAt": now_iso,
-                "summary": clipped,
-                "ended": {"outcome": "failed", "at": now_iso, "reason": clipped},
-            }
-        )
+    def _record_ended_proactive_ticket(self, *, ticket_id: str, title: str, thread_id: str, now_iso: str, outcome: str, summary: str, reason: str | None = None, publish: bool = True) -> None:
+        self._upsert_ticket({
+            "id": ticket_id, "title": title, "state": "ended", "strength": "inferred",
+            "threads": [f"momo:{thread_id}"], "createdAt": now_iso, "updatedAt": now_iso,
+            "summary": summary, "ended": {"outcome": outcome, "at": now_iso, "reason": summary if reason is None else reason},
+        })
         self._persist_proactive_state_on_loop()
-        self.publish_live_state()
+        if publish:
+            self.publish_live_state()
 
-    def _build_proactive_context_pack_sync(
-        self,
-        *,
-        kind: str,
-        text: str,
-        source_id: str | None,
-    ) -> tuple[list[dict[str, Any]], dict[str, Any] | None, dict[str, Any] | None]:
-        """Gather recent_tickets, proactive_feedback, and life_context matching Codex's `orchestrator_eval`."""
+    def _record_failed_proactive_deposit(self, *, ticket_id: str, title: str, thread_id: str, now_iso: str, summary: str) -> None:
+        self._record_ended_proactive_ticket(ticket_id=ticket_id, title=title, thread_id=thread_id, now_iso=now_iso, outcome="failed", summary=summary[:300])
+
+    def _build_proactive_context_pack_sync(self, *, kind: str, text: str, source_id: str | None) -> tuple[list[dict[str, Any]], dict[str, Any] | None, dict[str, Any] | None]:
         from life_context import build_life_context_pack
         from life_pulse import compute_proactive_engagement_feedback
 
         recent_tickets: list[dict[str, Any]] = []
         with suppress(Exception):
             recent_tickets = self._recent_proactive_ticket_summaries(source_id=source_id, max_items=8)
-
         proactive_feedback: dict[str, Any] | None = None
         with suppress(Exception):
-            fb = compute_proactive_engagement_feedback(self.data)
-            if fb:
-                proactive_feedback = fb
-
+            proactive_feedback = compute_proactive_engagement_feedback(self.data) or None
         life_ctx: dict[str, Any] | None = None
         with suppress(Exception):
             pack = build_life_context_pack(
-                self.data,
-                texts=[text[:4000]] if text else [],
+                self.data, texts=[text[:4000]] if text else [],
                 exclude_source_ids={source_id} if source_id else (),
-                include_core_memory=False,
-                include_situation=(kind == "transcripts"),
+                include_core_memory=False, include_situation=(kind == "transcripts"),
                 recall_limit=5 if kind == "transcripts" else 4,
                 max_recall_chars=1800 if kind == "transcripts" else 1400,
             )
             if isinstance(pack, dict) and pack:
                 life_ctx = pack
-
         return recent_tickets, proactive_feedback, life_ctx
 
-    def _recent_thread_context_on_loop(
-        self,
-        *,
-        thread_id: str,
-        before_seq: int | None = None,
-        exclude_id: str = "",
-    ) -> str:
-        """Load recent prior chunks from the same transcript thread (across `:rN` rotations)."""
+    def _recent_thread_context_on_loop(self, *, thread_id: str, before_seq: int | None = None, exclude_id: str = "") -> str:
         tid = str(thread_id or "").strip()
         if not tid:
             return ""
         base_tid = _transcript_thread_base(tid)
-        is_transcript = tid.startswith("transcript:")
-        like_pattern = base_tid.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + ":r%"
+        if tid.startswith("transcript:"):
+            like_pat = base_tid.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + ":r%"
+            where, params = "(thread_id=? OR thread_id LIKE ? ESCAPE '\\')", [base_tid, like_pat]
+        else:
+            where, params = "thread_id=?", [tid]
+        where += " AND seq < ?" if before_seq is not None else " AND id != ?"
+        params.extend([int(before_seq) if before_seq is not None else exclude_id, THREAD_WINDOW_MAX_CHUNKS])
         try:
-            if before_seq is not None:
-                if is_transcript:
-                    rows = self.bridge.db.execute(
-                        "SELECT seq, at_iso, text FROM triggers "
-                        "WHERE (thread_id=? OR thread_id LIKE ? ESCAPE '\\') AND seq < ? "
-                        "ORDER BY seq DESC LIMIT ?",
-                        (base_tid, like_pattern, int(before_seq), THREAD_WINDOW_MAX_CHUNKS),
-                    ).fetchall()
-                else:
-                    rows = self.bridge.db.execute(
-                        "SELECT seq, at_iso, text FROM triggers WHERE thread_id=? AND seq < ? ORDER BY seq DESC LIMIT ?",
-                        (tid, int(before_seq), THREAD_WINDOW_MAX_CHUNKS),
-                    ).fetchall()
-            else:
-                if is_transcript:
-                    rows = self.bridge.db.execute(
-                        "SELECT seq, at_iso, text FROM triggers "
-                        "WHERE (thread_id=? OR thread_id LIKE ? ESCAPE '\\') AND id != ? "
-                        "ORDER BY seq DESC LIMIT ?",
-                        (base_tid, like_pattern, exclude_id, THREAD_WINDOW_MAX_CHUNKS),
-                    ).fetchall()
-                else:
-                    rows = self.bridge.db.execute(
-                        "SELECT seq, at_iso, text FROM triggers WHERE thread_id=? AND id != ? ORDER BY seq DESC LIMIT ?",
-                        (tid, exclude_id, THREAD_WINDOW_MAX_CHUNKS),
-                    ).fetchall()
+            rows = self.bridge.db.execute(f"SELECT seq, at_iso, text FROM triggers WHERE {where} ORDER BY seq DESC LIMIT ?", params).fetchall()
         except Exception as exc:
             log.debug("AGY failed loading thread window for %s: %s", tid, exc)
             return ""
         if not rows:
             return ""
-        parts: list[str] = []
-        total_chars = 0
+        parts, total_chars = [], 0
         per_chunk_budget = max(350, THREAD_WINDOW_MAX_CHARS // max(1, len(rows)))
         for row in reversed(rows):
             body = _strip_recent_ticket_footer(str(row["text"] or ""))
@@ -3536,14 +2981,7 @@ class AgyGateway(SuperAgentGateway):
             total_chars += len(body)
         return "\n\n---\n\n".join(parts)
 
-    def _schedule_proactive_retry_on_loop(
-        self,
-        *,
-        trig_id: str,
-        trig_seq: int,
-        exc: Exception,
-    ) -> bool:
-        """Requeue a transiently failed proactive trigger with bounded exponential backoff."""
+    def _schedule_proactive_retry_on_loop(self, *, trig_id: str, trig_seq: int, exc: Exception) -> bool:
         attempt = self._proactive_retry_counts.get(trig_id, 0)
         if attempt >= self._max_proactive_retries:
             return False
@@ -3556,24 +2994,14 @@ class AgyGateway(SuperAgentGateway):
         self._proactive_retry_not_before[trig_id] = time.time() + backoff
         with self.bridge.db:
             self.bridge.db.execute("UPDATE triggers SET polled_at=NULL WHERE seq=?", (int(trig_seq),))
-        log.warning(
-            "AGY proactive triage transient failure (%s, attempt %d/%d); requeuing in %.1fs: %s",
-            trig_id,
-            attempt + 1,
-            self._max_proactive_retries + 1,
-            backoff,
-            exc,
-        )
+        log.warning("AGY proactive triage transient failure (%s, attempt %d/%d); requeuing in %.1fs: %s", trig_id, attempt + 1, self._max_proactive_retries + 1, backoff, exc)
         with suppress(RuntimeError):
             asyncio.get_running_loop().call_later(backoff, self._trigger_wakeup.set)
         return True
 
     async def _dispatch_proactive_trigger(self, trig: dict[str, Any]) -> None:
-        cfg = read_engine_config(self.data)
-        mode = cfg.get("proactive_mode", "auto")
-        if mode == "off":
+        if read_engine_config(self.data).get("proactive_mode", "auto") == "off":
             return
-
         kind = str(trig.get("kind") or "transcripts")
         text = str(trig.get("text") or "").strip()
         title = str(trig.get("title") or "后台观察").strip()
@@ -3586,162 +3014,59 @@ class AgyGateway(SuperAgentGateway):
 
         triage_stop = threading.Event()
         self._active_stops[trig_id] = triage_stop
-
         try:
             async with self._proactive_session_lock:
-                # Re-check proactive_mode after acquiring lock in case the user disabled it while queued.
                 mode = read_engine_config(self.data).get("proactive_mode", "auto")
                 if mode == "off":
                     return
-
                 mem_parts = self._read_memory_snapshot_parts()
-                mem_snapshot = str(mem_parts.get("full_snapshot") or "")
-                mem_fp = str(mem_parts.get("core_fp") or "")
+                mem_snapshot, mem_fp = str(mem_parts.get("full_snapshot") or ""), str(mem_parts.get("core_fp") or "")
                 thread_context = (
-                    self._recent_thread_context_on_loop(
-                        thread_id=thread_id,
-                        before_seq=int(trig_seq) if trig_seq is not None else None,
-                        exclude_id=trig_id,
-                    )
-                    if kind == "transcripts" and thread_id
-                    else ""
+                    self._recent_thread_context_on_loop(thread_id=thread_id, before_seq=int(trig_seq) if trig_seq is not None else None, exclude_id=trig_id)
+                    if kind == "transcripts" and thread_id else ""
                 )
-                recent_tickets, proactive_feedback, life_ctx = await asyncio.to_thread(
-                    self._build_proactive_context_pack_sync,
-                    kind=kind,
-                    text=text,
-                    source_id=source_id,
-                )
-                active_workers_snapshot = [
-                    {k: v for k, v in w.items() if k not in ("attached_runs", "started_mono")}
-                    for tid, w in self._active_workers.items()
-                    if w.get("kind") != "chat" and self._is_worker_live(tid)
-                ]
+                recent_tickets, proactive_feedback, life_ctx = await asyncio.to_thread(self._build_proactive_context_pack_sync, kind=kind, text=text, source_id=source_id)
+                active_workers_snapshot = [{k: v for k, v in w.items() if k not in ("attached_runs", "started_mono")} for tid, w in self._active_workers.items() if w.get("kind") != "chat" and self._is_worker_live(tid)]
 
-                mcp_servers = self._mcp_servers(read_only=True)
-                desired_model = self.model_name
+                mcp_servers, desired_model = self._mcp_servers(read_only=True), self.model_name
                 triage_dir = self.data / "agy/triage"
                 triage_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-
-                proactive_segmented = bool(self._segmented_reply_enabled and self._segmented_reply_config.enabled)
-                sys_prompt_base = build_proactive_orchestrator_system_prompt(
-                    self._momo_cli_path,
-                    has_mcp=bool(mcp_servers),
-                    memory_snapshot="",
-                    segmented_reply=proactive_segmented,
-                )
+                proactive_segmented = self._segmented_active
+                sys_prompt_base = build_proactive_orchestrator_system_prompt(self._momo_cli_path, has_mcp=bool(mcp_servers), memory_snapshot="", segmented_reply=proactive_segmented)
                 prompt_hash = hashlib.sha256(sys_prompt_base.encode("utf-8")).hexdigest()[:16]
-                prompt_changed = bool(self._proactive_session_id and self._proactive_prompt_hash != prompt_hash)
-                rollover = self._proactive_turns_in_session >= MAX_PROACTIVE_SESSION_TURNS or prompt_changed
+                rollover = self._proactive_turns_in_session >= MAX_PROACTIVE_SESSION_TURNS or bool(self._proactive_session_id and self._proactive_prompt_hash != prompt_hash)
                 target_sid = "" if rollover else self._proactive_session_id
+
                 from app_language import resolve_app_language, session_language_switch_note
                 current_proactive_lang = resolve_app_language(data_dir=self.data)
                 mem_update = (
-                    self._build_resumed_memory_refresh(
-                        mem_parts,
-                        prev_fp=self._proactive_mem_fingerprint,
-                        prev_section_fps=self._proactive_mem_section_fps,
-                    )
-                    if (target_sid and self._proactive_mem_fingerprint and self._proactive_mem_fingerprint != mem_fp)
-                    else ""
+                    self._build_resumed_memory_refresh(mem_parts, prev_fp=self._proactive_mem_fingerprint, prev_section_fps=self._proactive_mem_section_fps)
+                    if (target_sid and self._proactive_mem_fingerprint and self._proactive_mem_fingerprint != mem_fp) else ""
                 )
                 if target_sid and self._proactive_language and current_proactive_lang != self._proactive_language:
                     lang_note = session_language_switch_note(current_proactive_lang)
                     mem_update = f"{mem_update}\n\n{lang_note}".strip() if mem_update else lang_note
-                sys_prompt = build_proactive_orchestrator_system_prompt(
-                    self._momo_cli_path,
-                    has_mcp=bool(mcp_servers),
-                    memory_snapshot=mem_snapshot,
-                    segmented_reply=proactive_segmented,
-                    language=current_proactive_lang,
-                )
+                sys_prompt = build_proactive_orchestrator_system_prompt(self._momo_cli_path, has_mcp=bool(mcp_servers), memory_snapshot=mem_snapshot, segmented_reply=proactive_segmented, language=current_proactive_lang)
                 user_prompt = build_proactive_trigger_prompt(
-                    kind=kind,
-                    text=text,
-                    title=title,
-                    source_id=source_id,
-                    thread_id=thread_id,
-                    thread_context=thread_context,
-                    active_workers=active_workers_snapshot,
-                    recent_tickets=recent_tickets,
-                    proactive_feedback=proactive_feedback,
-                    life_context=life_ctx,
-                    memory_update=mem_update,
+                    kind=kind, text=text, title=title, source_id=source_id, thread_id=thread_id,
+                    thread_context=thread_context, active_workers=active_workers_snapshot,
+                    recent_tickets=recent_tickets, proactive_feedback=proactive_feedback,
+                    life_context=life_ctx, memory_update=mem_update,
                 )
-                triage_runner = AgyTriageRunner(
-                    self.data,
-                    momo_cli_path=self._momo_cli_path,
-                    env=self._acp_env(),
-                    add_dirs=(),
-                    mcp_servers=mcp_servers,
-                    model=desired_model,
-                )
-
+                triage_runner = AgyTriageRunner(self.data, momo_cli_path=self._momo_cli_path, env=self._acp_env(), add_dirs=(), mcp_servers=mcp_servers, model=desired_model)
                 prompt_started = False
 
                 def _run_orchestrator_turn() -> tuple[str, bool, TriageDecision]:
                     nonlocal prompt_started
-                    client, freshly_started = call_with_optional_stop(
-                        self._ensure_warm_proactive_client,
-                        triage_dir,
-                        stop=triage_stop,
+                    client, active_sid, reused = self._open_or_resume_acp_session(
+                        ensure_client=self._ensure_warm_proactive_client, model_attr="_proactive_client_model",
+                        cwd=triage_dir, target_sid=target_sid,
+                        rollover_sid=self._proactive_session_id if rollover else "",
+                        rollover_closed=[False], system_prompt=sys_prompt,
+                        desired_model=desired_model, mcp_servers=mcp_servers, stop=triage_stop, label="proactive",
                     )
-                    active_sid = ""
-                    reused = False
-                    if rollover and self._proactive_session_id:
-                        with suppress(Exception):
-                            client.close_session(self._proactive_session_id, timeout=3.0)
-                    if target_sid:
-                        if freshly_started:
-                            try:
-                                resumed_info = call_with_optional_stop(
-                                    client.resume_session,
-                                    target_sid,
-                                    cwd=triage_dir,
-                                    mcp_servers=mcp_servers,
-                                    stop=triage_stop,
-                                )
-                            except Exception as exc:
-                                if is_transient_resume_error(exc):
-                                    raise
-                                log.warning(
-                                    "AGY failed resuming proactive session %s; creating fresh session: %s",
-                                    target_sid,
-                                    exc,
-                                )
-                                active_sid = ""
-                            else:
-                                resumed_model = _extract_session_model_id(resumed_info)
-                                if desired_model and resumed_model != desired_model:
-                                    client.set_model(target_sid, desired_model, stop=triage_stop)
-                                self._proactive_client_model = desired_model
-                                active_sid = target_sid
-                                reused = True
-                        else:
-                            active_sid = target_sid
-                            reused = True
-                            if self._proactive_client_model != desired_model:
-                                client.set_model(active_sid, desired_model, stop=triage_stop)
-                                self._proactive_client_model = desired_model
-                    if not active_sid:
-                        active_sid = call_with_optional_stop(
-                            client.new_session,
-                            cwd=triage_dir,
-                            system_prompt_append=sys_prompt,
-                            model=desired_model,
-                            mcp_servers=mcp_servers,
-                            stop=triage_stop,
-                        )
-                        self._proactive_client_model = desired_model
                     prompt_started = True
-                    dec = triage_runner.evaluate_in_session(
-                        client,
-                        active_sid,
-                        user_prompt=user_prompt,
-                        title=title,
-                        stop=triage_stop,
-                    )
-                    return active_sid, reused, dec
+                    return active_sid, reused, triage_runner.evaluate_in_session(client, active_sid, user_prompt=user_prompt, title=title, stop=triage_stop)
 
                 t_triage = time.monotonic()
                 try:
@@ -3751,34 +3076,14 @@ class AgyGateway(SuperAgentGateway):
                     if triage_stop.is_set() or self._stopping:
                         return
                     if isinstance(exc, (AcpError, TimeoutError)):
-                        # Preserve persisted session_id when cold-start/set_model failed before prompt started.
                         await asyncio.to_thread(self._reset_warm_proactive_client, drop_session=prompt_started)
-                    if trig_seq is not None and _is_retryable_proactive_error(exc):
-                        if self._schedule_proactive_retry_on_loop(trig_id=trig_id, trig_seq=int(trig_seq), exc=exc):
-                            return
+                    if trig_seq is not None and _is_retryable_proactive_error(exc) and self._schedule_proactive_retry_on_loop(trig_id=trig_id, trig_seq=int(trig_seq), exc=exc):
+                        return
                     attempts_used = self._proactive_retry_counts.pop(trig_id, 0)
                     self._proactive_retry_not_before.pop(trig_id, None)
-                    log.warning(
-                        "agy.triage_failed trig_id=%s kind=%s elapsed_ms=%d attempts=%d error_type=%s detail=%s",
-                        trig_id,
-                        kind,
-                        triage_ms,
-                        attempts_used,
-                        type(exc).__name__,
-                        exc,
-                    )
+                    log.warning("agy.triage_failed trig_id=%s kind=%s elapsed_ms=%d attempts=%d error_type=%s detail=%s", trig_id, kind, triage_ms, attempts_used, type(exc).__name__, exc)
                     self._record_provider_issue(exc, provider="agy")
-                    self._record_decision(
-                        {
-                            "id": f"dec-{uuid.uuid4().hex[:10]}",
-                            "triggerId": trig_id,
-                            "kind": kind,
-                            "decision": "failed",
-                            "title": title[:80],
-                            "reason": f"主动评估失败（重试 {attempts_used} 次后放弃）：{str(exc)[:180]}",
-                            "at": _iso_now(),
-                        }
-                    )
+                    self._record_decision({"id": f"dec-{uuid.uuid4().hex[:10]}", "triggerId": trig_id, "kind": kind, "decision": "failed", "title": title[:80], "reason": f"主动评估失败（重试 {attempts_used} 次后放弃）：{str(exc)[:180]}", "at": _iso_now()})
                     self._persist_proactive_state_on_loop()
                     self.publish_live_state()
                     return
@@ -3786,58 +3091,32 @@ class AgyGateway(SuperAgentGateway):
                 self._proactive_retry_counts.pop(trig_id, None)
                 self._proactive_retry_not_before.pop(trig_id, None)
                 if active_sid:
-                    self._proactive_session_id = active_sid
-                    self._proactive_language = current_proactive_lang
+                    self._proactive_session_id, self._proactive_language, self._proactive_prompt_hash = active_sid, current_proactive_lang, prompt_hash
                     self._proactive_turns_in_session = (self._proactive_turns_in_session + 1) if reused_session else 1
-                    self._proactive_prompt_hash = prompt_hash
                 if mem_fp or self._proactive_mem_fingerprint:
-                    self._proactive_mem_fingerprint = mem_fp
-                    self._proactive_mem_section_fps = dict(mem_parts.get("section_fps") or {})
+                    self._proactive_mem_fingerprint, self._proactive_mem_section_fps = mem_fp, dict(mem_parts.get("section_fps") or {})
         finally:
             self._proactive_client_last_used_at = time.monotonic()
             self._active_stops.pop(trig_id, None)
             self._trigger_wakeup.set()
 
-        triage_ms = int((time.monotonic() - t_triage) * 1000)
-        log.info(
-            "agy.triage_done trig_id=%s kind=%s decision=%s elapsed_ms=%d reused=%s",
-            trig_id,
-            kind,
-            decision.decision,
-            triage_ms,
-            reused_session,
-        )
-
+        log.info("agy.triage_done trig_id=%s kind=%s decision=%s elapsed_ms=%d reused=%s", trig_id, kind, decision.decision, int((time.monotonic() - t_triage) * 1000), reused_session)
         now_iso = _iso_now()
 
         if mode != "observe" and decision.decision == "attach":
             target_id = decision.target_worker_id.strip()
-            fq = self._active_worker_queues.get(target_id) if target_id else None
-            target_info = self._active_workers.get(target_id) if target_id else None
+            fq, target_info = (self._active_worker_queues.get(target_id), self._active_workers.get(target_id)) if target_id else (None, None)
             if fq is not None and target_info is not None and target_info.get("kind") != "chat":
                 self._attach_miss_requeued.pop(trig_id, None)
-                payload_text = (
-                    f"[Triage 语义路由补充指引：{decision.attach_note}]\n\n{text}"
-                    if decision.attach_note
-                    else text
-                )
-                fq.put((int(trig_seq) if trig_seq is not None else None, payload_text))
-                self._record_decision(
-                    {
-                        "id": f"dec-{uuid.uuid4().hex[:10]}",
-                        "triggerId": trig_id,
-                        "kind": kind,
-                        "decision": "attach",
-                        "targetWorkerId": target_id,
-                        "title": decision.title or str(target_info.get("title") or "语义续接")[:80],
-                        "reason": decision.reason or f"语义关联线索已直达活跃 Worker（{target_id}）",
-                        "at": now_iso,
-                    }
-                )
+                fq.put((int(trig_seq) if trig_seq is not None else None, f"[Triage 语义路由补充指引：{decision.attach_note}]\n\n{text}" if decision.attach_note else text))
+                self._record_decision({
+                    "id": f"dec-{uuid.uuid4().hex[:10]}", "triggerId": trig_id, "kind": kind, "decision": "attach",
+                    "targetWorkerId": target_id, "title": decision.title or str(target_info.get("title") or "语义续接")[:80],
+                    "reason": decision.reason or f"语义关联线索已直达活跃 Worker（{target_id}）", "at": now_iso,
+                })
                 self._persist_proactive_state_on_loop()
                 self.publish_live_state()
                 return
-            # Target Worker finished while Triage was evaluating (or unknown ID): requeue once for fresh triage.
             if trig_seq is not None and self._attach_miss_requeued.get(trig_id, 0) < 1:
                 if len(self._attach_miss_requeued) >= 200:
                     self._attach_miss_requeued.pop(next(iter(self._attach_miss_requeued)), None)
@@ -3845,251 +3124,88 @@ class AgyGateway(SuperAgentGateway):
                 with self.bridge.db:
                     self.bridge.db.execute("UPDATE triggers SET polled_at=NULL WHERE seq=?", (int(trig_seq),))
                 self._trigger_wakeup.set()
-                log.info(
-                    "AGY semantic attach target %s ended before delivery; requeuing %s for fresh triage",
-                    target_id or "(empty)",
-                    trig_id,
-                )
+                log.info("AGY semantic attach target %s ended before delivery; requeuing %s for fresh triage", target_id or "(empty)", trig_id)
                 return
             self._attach_miss_requeued.pop(trig_id, None)
             if decision.worker_scope or decision.attach_note:
-                decision = TriageDecision(
-                    decision="worker",
-                    title=decision.title,
-                    reason=decision.reason or f"目标 Worker（{target_id or 'unknown'}）已结束，转派新 Worker 跟进",
-                    worker_scope=decision.worker_scope or decision.attach_note or decision.reason,
-                )
+                decision = TriageDecision(decision="worker", title=decision.title, reason=decision.reason or f"目标 Worker（{target_id or 'unknown'}）已结束，转派新 Worker 跟进", worker_scope=decision.worker_scope or decision.attach_note or decision.reason)
             else:
-                self._record_decision(
-                    {
-                        "id": f"dec-{uuid.uuid4().hex[:10]}",
-                        "triggerId": trig_id,
-                        "kind": kind,
-                        "decision": "ignore",
-                        "title": decision.title,
-                        "reason": f"目标 Worker（{target_id or 'unknown'}）已结束，跳过过时追附",
-                        "at": now_iso,
-                    }
-                )
+                self._record_decision({"id": f"dec-{uuid.uuid4().hex[:10]}", "triggerId": trig_id, "kind": kind, "decision": "ignore", "title": decision.title, "reason": f"目标 Worker（{target_id or 'unknown'}）已结束，跳过过时追附", "at": now_iso})
                 self._persist_proactive_state_on_loop()
                 self.publish_live_state()
                 return
 
         self._attach_miss_requeued.pop(trig_id, None)
-        self._record_decision(
-            {
-                "id": f"dec-{uuid.uuid4().hex[:10]}",
-                "triggerId": trig_id,
-                "kind": kind,
-                "decision": decision.decision,
-                "title": decision.title,
-                "reason": decision.reason,
-                "at": now_iso,
-            }
-        )
-
+        self._record_decision({"id": f"dec-{uuid.uuid4().hex[:10]}", "triggerId": trig_id, "kind": kind, "decision": decision.decision, "title": decision.title, "reason": decision.reason, "at": now_iso})
         if mode == "observe" or decision.decision == "ignore":
             self._persist_proactive_state_on_loop()
             self.publish_live_state()
             return
 
         ticket_id = f"agy-work-{uuid.uuid4().hex[:10]}"
-        if decision.decision == "deposit" and isinstance(decision.deposit_note, dict):
-            note = decision.deposit_note
-            path = str(note.get("path") or "").strip()
-            content = str(note.get("content") or "").strip()
+        if decision.decision == "deposit" and isinstance(note := decision.deposit_note, dict):
+            path, content = str(note.get("path") or "").strip(), str(note.get("content") or "").strip()
             if not path or not content or ".." in path or path.startswith("/"):
                 log.warning("AGY proactive deposit skipped invalid payload (%s): path=%r", trig_id, path)
-                self._record_failed_proactive_deposit(
-                    ticket_id=ticket_id,
-                    title=decision.title,
-                    thread_id=thread_id,
-                    now_iso=now_iso,
-                    summary=f"静默沉淀参数无效，已跳过：{path or '(empty)'}",
-                )
+                self._record_failed_proactive_deposit(ticket_id=ticket_id, title=decision.title, thread_id=thread_id, now_iso=now_iso, summary=f"静默沉淀参数无效，已跳过：{path or '(empty)'}")
                 return
             try:
-                write_res = await asyncio.to_thread(
-                    self._run_memory_tool_op,
-                    "write_memory_notebook",
-                    {
-                        "path": path,
-                        "title": note.get("title"),
-                        "content": content,
-                        "mode": str(note.get("mode") or "replace"),
-                    },
-                )
+                write_res = await asyncio.to_thread(self._run_memory_tool_op, "write_memory_notebook", {"path": path, "title": note.get("title"), "content": content, "mode": str(note.get("mode") or "replace")})
             except Exception as exc:
                 log.warning("AGY proactive deposit failed writing %s (%s): %s", path, trig_id, exc)
-                self._record_failed_proactive_deposit(
-                    ticket_id=ticket_id,
-                    title=decision.title,
-                    thread_id=thread_id,
-                    now_iso=now_iso,
-                    summary=f"静默沉淀写入失败（{path}）：{exc}",
-                )
+                self._record_failed_proactive_deposit(ticket_id=ticket_id, title=decision.title, thread_id=thread_id, now_iso=now_iso, summary=f"静默沉淀写入失败（{path}）：{exc}")
                 return
             if not isinstance(write_res, dict) or write_res.get("success") is not True:
                 err_detail = str(write_res.get("error") if isinstance(write_res, dict) else write_res or "unknown error")
                 log.warning("AGY proactive deposit write returned failure for %s (%s): %s", path, trig_id, err_detail)
-                self._record_failed_proactive_deposit(
-                    ticket_id=ticket_id,
-                    title=decision.title,
-                    thread_id=thread_id,
-                    now_iso=now_iso,
-                    summary=f"静默沉淀写入失败（{path}）：{err_detail}",
-                )
+                self._record_failed_proactive_deposit(ticket_id=ticket_id, title=decision.title, thread_id=thread_id, now_iso=now_iso, summary=f"静默沉淀写入失败（{path}）：{err_detail}")
                 return
-            summary = f"[deposited] {decision.reason or f'已静默更新 {path}'}"
-            self._upsert_ticket(
-                {
-                    "id": ticket_id,
-                    "title": decision.title,
-                    "state": "ended",
-                    "strength": "inferred",
-                    "threads": [f"momo:{thread_id}"],
-                    "createdAt": now_iso,
-                    "updatedAt": now_iso,
-                    "summary": summary,
-                    "ended": {"outcome": "dropped", "at": now_iso, "reason": summary},
-                }
-            )
-            self._persist_proactive_state_on_loop()
-            self.publish_live_state()
+            self._record_ended_proactive_ticket(ticket_id=ticket_id, title=decision.title, thread_id=thread_id, now_iso=now_iso, outcome="dropped", summary=f"[deposited] {decision.reason or f'已静默更新 {path}'}")
             return
 
         if decision.decision == "reply" and decision.reply_text:
             body_text = decision.reply_text
             if decision.choices and "```momo-choices" not in body_text:
-                sep = (
-                    "<message_break/>"
-                    if (self._segmented_reply_enabled and self._segmented_reply_config.enabled)
-                    else "\n\n"
-                )
-                body_text += f"{sep}```momo-choices\n" + json.dumps(decision.choices, ensure_ascii=False) + "\n```"
-            clean_summary = sanitize_message_breaks(body_text, replacement=" ").strip()
-            self._upsert_ticket(
-                {
-                    "id": ticket_id,
-                    "title": decision.title,
-                    "state": "ended",
-                    "strength": "inferred",
-                    "threads": [f"momo:{thread_id}"],
-                    "createdAt": now_iso,
-                    "updatedAt": now_iso,
-                    "summary": clean_summary[:400],
-                    "ended": {"outcome": "completed", "at": now_iso, "reason": decision.reason},
-                }
-            )
-            self._persist_proactive_state_on_loop()
-            await self._deliver_segmented_reply(
-                out_id_prefix=f"agy-proactive-{ticket_id}",
-                text=body_text,
-                ticket_id=ticket_id,
-                channel={"id": f"proactive:{ticket_id}"},
-            )
+                sep = "<message_break/>" if self._segmented_active else "\n\n"
+                body_text += f"{sep}```momo-choices\n{json.dumps(decision.choices, ensure_ascii=False)}\n```"
+            self._record_ended_proactive_ticket(ticket_id=ticket_id, title=decision.title, thread_id=thread_id, now_iso=now_iso, outcome="completed", summary=sanitize_message_breaks(body_text, replacement=" ").strip()[:400], reason=decision.reason, publish=False)
+            await self._deliver_segmented_reply(out_id_prefix=f"agy-proactive-{ticket_id}", text=body_text, ticket_id=ticket_id, channel={"id": f"proactive:{ticket_id}"})
             return
 
         if decision.decision == "worker":
-            worktree_dir = self.dsh_work_dir / ticket_id
-            worktree_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
             scope = decision.worker_scope or decision.reason
             followup_q: queue.Queue[tuple[int | None, str]] = queue.Queue()
-            # Register active worker, follow-up queue & ticket synchronously before spawning task so
-            # back-to-back triggers on the same thread stream directly to this Worker cleanly.
             self._active_worker_queues[ticket_id] = followup_q
-            self._active_workers[ticket_id] = {
-                "id": ticket_id,
-                "kind": "proactive",
-                "title": decision.title,
-                "thread_id": thread_id,
-                "source_id": source_id or "",
-                "scope": scope[:200],
-                "started_at": now_iso,
-                "started_mono": time.monotonic(),
-            }
-            self._upsert_ticket(
-                {
-                    "id": ticket_id,
-                    "title": decision.title,
-                    "state": "active",
-                    "strength": "inferred",
-                    "threads": [f"momo:{thread_id}"],
-                    "createdAt": now_iso,
-                    "updatedAt": now_iso,
-                    "directory": str(worktree_dir),
-                    "mandate": {
-                        "scope": scope,
-                        "basis": {"scope": {"sourceId": source_id}} if source_id else {},
-                    },
-                }
+            worktree_dir = self._register_active_worker_ticket(
+                ticket_id=ticket_id, kind="proactive", title=decision.title, scope=scope,
+                thread_id=thread_id, strength="inferred", now_iso=now_iso, source_id=source_id or "",
+                mandate_basis={"scope": {"sourceId": source_id}} if source_id else {},
             )
-            self._persist_proactive_state_on_loop()
             self.publish_live_state()
-            # Launch background worker asynchronously so the Proactive Orchestrator stays responsive.
             self._track_task(
                 self._worker_tasks,
                 self._run_proactive_worker(
-                    ticket_id=ticket_id,
-                    title=decision.title,
-                    scope=scope,
-                    context_text=text,
-                    source_id=source_id,
-                    thread_id=thread_id,
-                    now_iso=now_iso,
-                    worktree_dir=worktree_dir,
-                    followup_queue=followup_q,
+                    ticket_id=ticket_id, title=decision.title, scope=scope, context_text=text,
+                    source_id=source_id, thread_id=thread_id, now_iso=now_iso, worktree_dir=worktree_dir, followup_queue=followup_q,
                 ),
             )
 
-    def _dispatch_scheduled_task(
-        self,
-        task: dict,
-        *,
-        slot_key: str,
-        work_id: str,
-        trigger_kind: str,
-    ) -> None:
-        """Run a scheduled task directly via `AgyWorkerRunner` with full MoMo Host MCP tools."""
+    def _dispatch_scheduled_task(self, task: dict, *, slot_key: str, work_id: str, trigger_kind: str) -> None:
         import scheduled_tasks as scheduled_tasks_mod
 
         now_iso = _iso_now()
         prompt_text = scheduled_tasks_mod.build_scheduled_trigger_prompt(task, trigger_kind=trigger_kind)
         thread_id = f"scheduled:{task['id']}:{slot_key}"
-        worktree_dir = self.dsh_work_dir / work_id
-        worktree_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        self._active_workers[work_id] = {
-            "id": work_id,
-            "kind": "scheduled",
-            "title": task["title"],
-            "thread_id": thread_id,
-            "source_id": "",
-            "scope": task["prompt"][:200],
-            "started_at": now_iso,
-            "started_mono": time.monotonic(),
-        }
-        self._upsert_ticket(
-            {
-                "id": work_id,
-                "title": task["title"],
-                "state": "active",
-                "strength": "explicit",
-                "threads": [f"momo:{thread_id}"],
-                "createdAt": now_iso,
-                "updatedAt": now_iso,
-                "directory": str(worktree_dir),
-                "mandate": {"scope": task["prompt"]},
-            }
+        worktree_dir = self._register_active_worker_ticket(
+            ticket_id=work_id, kind="scheduled", title=task["title"], scope=task["prompt"],
+            thread_id=thread_id, strength="explicit", now_iso=now_iso,
         )
-        self._persist_proactive_state_on_loop()
         self._notify_scheduled_tasks_changed()
         self.publish_live_state()
-
         task_id = task["id"]
 
         def _on_settled(outcome: str, summary: str) -> None:
-            status_map = {"completed": "completed", "dropped": "skipped", "stopped": "cancelled"}
-            status = status_map.get(outcome, "failed")
+            status = {"completed": "completed", "dropped": "skipped", "stopped": "cancelled"}.get(outcome, "failed")
             with suppress(Exception):
                 self.scheduled_tasks.record_outcome(task_id, status=status, summary=summary)
             self._notify_scheduled_tasks_changed()
@@ -4097,16 +3213,9 @@ class AgyGateway(SuperAgentGateway):
         self._track_task(
             self._worker_tasks,
             self._run_proactive_worker(
-                ticket_id=work_id,
-                title=task["title"],
-                scope=prompt_text,
-                context_text="",
-                source_id=None,
-                thread_id=thread_id,
-                now_iso=now_iso,
-                worktree_dir=worktree_dir,
-                channel_id=thread_id,
-                on_settled=_on_settled,
+                ticket_id=work_id, title=task["title"], scope=prompt_text, context_text="",
+                source_id=None, thread_id=thread_id, now_iso=now_iso, worktree_dir=worktree_dir,
+                channel_id=thread_id, on_settled=_on_settled,
             ),
         )
 
@@ -4127,156 +3236,146 @@ class AgyGateway(SuperAgentGateway):
     ) -> None:
         stop_ev = threading.Event()
         self._active_stops[ticket_id] = stop_ev
+        created_at = time.time()
+        t_worker = time.monotonic()
+        origin_kind = "scheduled" if str(channel_id or thread_id or "").startswith("scheduled:") else "proactive"
+
+        def _finish(outcome: str, summary: str) -> None:
+            self._upsert_ticket_state(ticket_id, state="ended", outcome=outcome, summary=summary)
+            self._persist_proactive_state_on_loop()
+            if on_settled is not None:
+                on_settled(outcome, summary)
 
         try:
             async with self._worker_sem:
                 if stop_ev.is_set():
-                    self._upsert_ticket_state(ticket_id, state="ended", outcome="stopped", summary="已停止")
-                    self._persist_proactive_state_on_loop()
-                    if on_settled is not None:
-                        on_settled("stopped", "已停止")
+                    _finish("stopped", "已停止")
                     self.publish_live_state()
                     return
-
                 mem_snapshot, _ = self._read_memory_snapshot()
-                worker = AgyWorkerRunner(
-                    self.data,
-                    momo_cli_path=self._momo_cli_path,
-                    client_factory=self._client_factory,
-                    env=self._acp_env(),
-                    add_dirs=(),
-                    mcp_servers=self._mcp_servers(read_only=False),
-                    worktrees_root=self.dsh_work_dir,
-                    model=self.model_name,
-                    segmented_reply=bool(self._segmented_reply_enabled and self._segmented_reply_config.enabled),
-                )
-
-                def _on_trace(tr: WorkerTrace) -> None:
-                    self._record_worker_trace(ticket_id, tr)
-
-                t_worker = time.monotonic()
-                log.info("agy.worker_start ticket_id=%s model=%s", ticket_id, self.model_name)
-                res = await asyncio.to_thread(
-                    worker.run_task,
-                    ticket_id=ticket_id,
-                    title=title,
-                    scope=scope,
-                    context_text=context_text,
-                    source_id=source_id,
-                    memory_snapshot=mem_snapshot,
-                    stop=stop_ev,
-                    on_trace=_on_trace,
-                    followup_queue=followup_queue,
-                )
-                worker_ms = int((time.monotonic() - t_worker) * 1000)
+                completion_channel = WorkerCompletionChannel(allow_silent_drop=True)
+                self._worker_reply_channels[ticket_id] = completion_channel
+                try:
+                    worker = AgyWorkerRunner(
+                        self.data, momo_cli_path=self._momo_cli_path, client_factory=self._client_factory,
+                        env=self._acp_env(), add_dirs=(), mcp_servers=self._mcp_servers(read_only=False, worker_ticket_id=ticket_id),
+                        worktrees_root=self.dsh_work_dir, model=self.model_name, segmented_reply=self._segmented_active,
+                    )
+                    t_worker = time.monotonic()
+                    log.info("agy.worker_start ticket_id=%s model=%s", ticket_id, self.model_name)
+                    res = await asyncio.to_thread(
+                        worker.run_task,
+                        ticket_id=ticket_id, title=title, scope=scope, context_text=context_text,
+                        source_id=source_id, memory_snapshot=mem_snapshot, stop=stop_ev,
+                        on_trace=lambda tr: self._record_worker_trace(ticket_id, tr), followup_queue=followup_queue,
+                        reply_channel=completion_channel,
+                    )
+                finally:
+                    self._worker_reply_channels.pop(ticket_id, None)
+                ended_at = time.time()
+                duration_s = int(max(0, round(time.monotonic() - t_worker)))
                 if res.trace is not None:
                     self._record_worker_trace(ticket_id, res.trace)
-                if res.status == "completed" and not (res.reply_text or "").strip():
-                    outcome = "dropped"
-                else:
-                    outcome = "completed" if res.status == "completed" else ("stopped" if res.status == "cancelled" else res.status)
-                log.info(
-                    "agy.worker_done ticket_id=%s outcome=%s elapsed_ms=%d turns=%d reply_chars=%d",
-                    ticket_id,
-                    outcome,
-                    worker_ms,
-                    res.trace.turn_count if res.trace is not None else 0,
-                    len(res.reply_text or ""),
-                )
-                self._upsert_ticket_state(ticket_id, state="ended", outcome=outcome, summary=res.summary)
-                self._persist_proactive_state_on_loop()
-                if on_settled is not None:
-                    on_settled(outcome, res.summary)
-                if res.status == "completed" and res.reply_text:
-                    # Omit delivery_cwd so SuperAgentGateway._collect_ticket_attachments uses
-                    # allowed_roots=[workspace_root, work_root] + ticket["directory"] (worktree_dir).
-                    await self._deliver_segmented_reply(
-                        out_id_prefix=f"agy-worker-{ticket_id}",
-                        text=res.reply_text,
+                needs_notify = res.status in ("completed", "blocked") and bool((res.reply_text or "").strip())
+                outcome = "dropped" if (res.status == "completed" and not needs_notify) else ("completed" if res.status in ("completed", "blocked") else ("stopped" if res.status == "cancelled" else res.status))
+                record_status = "cancelled" if outcome == "stopped" else ("blocked" if res.status == "blocked" else outcome)
+                attachments, delivery_errors = (
+                    self._materialize_worker_deliverables(
                         ticket_id=ticket_id,
-                        channel={"id": channel_id or f"proactive:{ticket_id}"},
-                        stop_ev=stop_ev,
+                        deliverables=res.deliverables,
+                        fallback_text=res.reply_text or res.full_report,
+                        used_complete_tool=res.used_complete_tool,
                     )
+                    if needs_notify
+                    else ([], [])
+                )
+                work_ref = self._persist_worker_record(
+                    ticket_id=ticket_id, title=title, status=record_status, origin_kind=origin_kind,
+                    scope=scope, summary=res.summary, full_report_md=res.full_report or res.summary,
+                    trace=res.trace, attachments=attachments, worktree_dir=worktree_dir,
+                    source_id=source_id, created_at=created_at, ended_at=ended_at, duration_s=duration_s,
+                )
+                log.info(
+                    "agy.worker_done ticket_id=%s outcome=%s elapsed_ms=%d turns=%d steps=%d notify=%s",
+                    ticket_id, outcome, int((time.monotonic() - t_worker) * 1000),
+                    res.trace.turn_count if res.trace is not None else 0,
+                    work_ref["step_count"], needs_notify,
+                )
+                _finish(outcome, res.summary)
+                if needs_notify:
+                    handoff_payload = self._build_handoff_payload(
+                        ticket_id=ticket_id,
+                        origin_kind=origin_kind,
+                        title=title,
+                        scope=scope,
+                        status=record_status,
+                        summary=(res.summary or res.reply_text or "").strip(),
+                        fallback_reply=(res.reply_text or res.summary or "").strip(),
+                        attachments=attachments,
+                        delivery_errors=delivery_errors,
+                        choices=res.choices,
+                        work_ref=work_ref,
+                        duration_s=duration_s,
+                        out_id_prefix=f"agy-worker-{ticket_id}",
+                        channel={"id": channel_id or f"proactive:{ticket_id}"},
+                    )
+                    if self._manage_acp:
+                        self._enqueue_worker_handoff(handoff_payload)
+                    else:
+                        self.bridge.enqueue_pending_handoff(ticket_id, handoff_payload)
+                        await self._process_worker_handoff(handoff_payload)
                 else:
                     self.publish_live_state()
         except asyncio.CancelledError:
             stop_ev.set()
             with suppress(Exception):
-                self._upsert_ticket_state(ticket_id, state="ended", outcome="stopped", summary="已停止")
-                self._persist_proactive_state_on_loop()
-                if on_settled is not None:
-                    on_settled("stopped", "已停止")
+                _finish("stopped", "已停止")
                 self.publish_live_state()
             raise
         except Exception as exc:
             log.warning("AGY proactive worker failed (%s): %s", ticket_id, exc)
             self._record_provider_issue(exc, provider="agy")
-            self._upsert_ticket_state(ticket_id, state="ended", outcome="failed", summary=str(exc)[:200])
-            self._persist_proactive_state_on_loop()
-            if on_settled is not None:
-                on_settled("failed", str(exc)[:200])
+            err_summary = str(exc)[:200]
+            self._persist_worker_record(
+                ticket_id=ticket_id, title=title, status="failed", origin_kind=origin_kind,
+                scope=scope, summary=err_summary, full_report_md=err_summary,
+                trace=self._get_worker_trace(ticket_id), attachments=[], worktree_dir=worktree_dir,
+                source_id=source_id, created_at=created_at, ended_at=time.time(),
+                duration_s=int(max(0, round(time.monotonic() - t_worker))),
+            )
+            _finish("failed", err_summary)
             self.publish_live_state()
         finally:
             self._active_stops.pop(ticket_id, None)
             self._active_workers.pop(ticket_id, None)
-            fq = self._active_worker_queues.pop(ticket_id, None)
-            if fq is not None:
-                straggler_seqs: list[int] = []
+            if (fq := self._active_worker_queues.pop(ticket_id, None)) is not None:
+                stragglers: list[int] = []
                 while True:
                     try:
                         seq_val, _ = fq.get_nowait()
                     except queue.Empty:
                         break
                     if seq_val is not None:
-                        straggler_seqs.append(int(seq_val))
-                if straggler_seqs and not self._stopping:
+                        stragglers.append(int(seq_val))
+                if stragglers and not self._stopping:
                     with suppress(Exception):
                         with self.bridge.db:
-                            for seq_val in straggler_seqs:
-                                self.bridge.db.execute("UPDATE triggers SET polled_at=NULL WHERE seq=?", (seq_val,))
+                            self.bridge.db.executemany("UPDATE triggers SET polled_at=NULL WHERE seq=?", [(s,) for s in stragglers])
                         self._trigger_wakeup.set()
 
 
-def run_agy_gateway(
-    data: Path,
-    connection: dict[str, Any],
-    *,
-    python_executable: Path,
-    base_env: dict[str, str],
-) -> None:
-    """Start ContextService + AgyGateway on MoMo's configured loopback ports (zero DSH, zero Gemini API Key)."""
+def run_agy_gateway(data: Path, connection: dict[str, Any], *, python_executable: Path, base_env: dict[str, str]) -> None:
     from context_server import ContextService
 
     configure_runtime_logging("momo.agy_gateway", log_path=data / "runtime/desktop-momo_agent.log")
-    auth = AgyAuthProvider()
-    if not auth.binary():
+    if not AgyAuthProvider().binary():
         raise ValueError("Antigravity CLI (agy) is not installed; install agy or switch model provider")
-
     context = ContextService(data, connection)
-    gateway = AgyGateway(
-        data,
-        connection,
-        python_executable=python_executable,
-        base_env=base_env,
-        manage_acp=True,
-    )
+    gateway = AgyGateway(data, connection, python_executable=python_executable, base_env=base_env, manage_acp=True)
     app = gateway.create_app()
-    banner = build_startup_banner(
-        data,
-        engine="agy",
-        provider="agy",
-        model=gateway.model_name,
-        repo_root=REPOSITORY,
-        extra={"backend": "agy", "runtime_source": str(REPOSITORY / "Apps/MacApp/Runtime/backends/agy")},
-    )
+    banner = build_startup_banner(data, engine="agy", provider="agy", model=gateway.model_name, repo_root=REPOSITORY, extra={"backend": "agy", "runtime_source": str(REPOSITORY / "Apps/MacApp/Runtime/backends/agy")})
     print(json.dumps(banner, ensure_ascii=False), flush=True)
-    log.info(
-        "gateway.started engine=agy app=%s(%s) model=%s port=%s",
-        banner["app_version"],
-        banner["app_build"],
-        banner["model"] or "-",
-        connection["port"],
-    )
+    log.info("gateway.started engine=agy app=%s(%s) model=%s port=%s", banner["app_version"], banner["app_build"], banner["model"] or "-", connection["port"])
 
     async def start_context(_: web.Application) -> None:
         context.start()

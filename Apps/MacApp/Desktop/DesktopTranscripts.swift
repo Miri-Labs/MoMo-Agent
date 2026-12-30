@@ -327,10 +327,12 @@ struct DesktopSources: View {
                 )
                 .id(selectedDayKey)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .sandInsetStage(cornerRadius: 16, fill: MoMoPalette.pane)
             } else {
                 HStack(spacing: 0) {
                     timeline(activeWindowID: activeWindowID)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .sandInsetStage(cornerRadius: 16, fill: MoMoPalette.pane)
 
                     DesktopRightInspectorContainer(isOpen: $detailOpen, width: $inspectorWidth) {
                         if let activeWindow = activeDetailWindow {
@@ -386,7 +388,6 @@ struct DesktopSources: View {
                 }
             }
         }
-        .background(MoMoPalette.pane)
         .task(id: "\(selectedDayKey)|\(dayIllustrations.map(\.id).joined(separator: ","))") {
             guard selectedIllustrationID == nil,
                   dayIllustrations.contains(where: { $0.coordinate != nil }) else { return }
@@ -1987,16 +1988,27 @@ struct DesktopSourceReader: View {
     @State private var audioLookup = AudioLookup.loading
     @State private var audioRetry = 0
     @State private var loadedDocument: String?
+    @State private var loadedDocumentID: String?
+    @State private var overrideSource: (parentRevision: String, source: ContextSource)?
     @State private var speakerBanner: String?
     @State private var speakerBannerTask: Task<Void, Never>?
 
     private static let clockFormat = Date.FormatStyle().hour(.twoDigits(amPM: .omitted)).minute(.twoDigits)
 
-    private var recordedAt: Double? { window?.recordedAt ?? source.recordedAt }
-    private var endAt: Double? { window?.endAt ?? recordedAt }
-    private var summary: String? { window?.summary ?? source.summary }
-    private var startOffset: Int { window?.offset ?? 0 }
-    private var endOffset: Int { window?.end ?? source.totalCharacters }
+    private var effectiveSource: ContextSource {
+        if let overrideSource,
+           overrideSource.source.id == source.id,
+           overrideSource.parentRevision == source.revision {
+            return overrideSource.source
+        }
+        return source
+    }
+    private var effectiveWindow: ContextSourceWindow? {
+        window.map { effectiveSource.resolvedWindow(matching: $0) }
+    }
+    private var recordedAt: Double? { effectiveWindow?.recordedAt ?? effectiveSource.recordedAt }
+    private var endAt: Double? { effectiveWindow?.endAt ?? recordedAt }
+    private var summary: String? { effectiveWindow?.summary ?? effectiveSource.summary }
     private var documentID: String { "\(source.id)|\(window?.id ?? "full")" }
     private var playableSpanIDs: Set<String> {
         guard !audioPlayer.timeline.isEmpty else { return [] }
@@ -2025,16 +2037,16 @@ struct DesktopSourceReader: View {
         return h.finalize()
     }
     private var composeTriggerKey: String {
-        "\(documentID)|\(source.revision)|\(spans.count)|\(text.utf8.count)|\(speakerSignature)|\(audioPlayer.chunksRevision)"
+        "\(documentID)|\(effectiveSource.revision)|\(spans.count)|\(text.utf8.count)|\(speakerSignature)|\(audioPlayer.chunksRevision)"
     }
     private var hasMore: Bool {
         guard let page else { return true }
         guard let next = page.nextOffset else { return false }
-        return next < endOffset
+        return next < effectiveSource.readBounds(for: effectiveWindow).end
     }
 
     private var sourceTimeZone: TimeZone {
-        window?.displayTimeZone() ?? .current
+        effectiveWindow?.displayTimeZone() ?? .current
     }
 
     private var sourceCalendar: Calendar {
@@ -2046,7 +2058,7 @@ struct DesktopSourceReader: View {
     private var headerDateLabel: String? {
         guard let timestamp = recordedAt else { return nil }
         let date = Date(timeIntervalSince1970: timestamp)
-        return window?.naturalDay ?? DesktopTranscriptSnapshot.dayKey(for: date, calendar: sourceCalendar)
+        return effectiveWindow?.naturalDay ?? DesktopTranscriptSnapshot.dayKey(for: date, calendar: sourceCalendar)
     }
 
     private var headerTimeLabel: String? {
@@ -2171,7 +2183,7 @@ struct DesktopSourceReader: View {
                 }
             }
 
-            if let chapters = window?.chapters, !chapters.isEmpty {
+            if let chapters = effectiveWindow?.chapters, !chapters.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 7) {
                         ForEach(Array(chapters.enumerated()), id: \.offset) { _, chapter in
@@ -2223,7 +2235,7 @@ struct DesktopSourceReader: View {
                             model: model,
                             sourceID: source.id,
                             span: target,
-                            onCommitted: { banner in
+                            onCommitted: { banner, mutation in
                                 if let banner {
                                     speakerBanner = banner
                                     speakerBannerTask?.cancel()
@@ -2233,7 +2245,22 @@ struct DesktopSourceReader: View {
                                         speakerBanner = nil
                                     }
                                 }
-                                Task { await more(replacing: true) }
+                                spans = spans.map { sp in
+                                    switch mutation {
+                                    case let .bound(spanID, clusterKey, previousSpeaker, targetName, isOwner, profileID, applyToCluster):
+                                        let trimmedPrev = previousSpeaker?.trimmingCharacters(in: .whitespacesAndNewlines)
+                                        let matches = sp.id == spanID || (
+                                            applyToCluster && (
+                                                (clusterKey != nil && sp.clusterKey == clusterKey)
+                                                || (trimmedPrev?.isEmpty == false && sp.speaker?.trimmingCharacters(in: .whitespacesAndNewlines) == trimmedPrev)
+                                            )
+                                        )
+                                        return matches ? sp.replacingSpeaker(targetName, isOwner: isOwner, voiceProfileId: profileID) : sp
+                                    case let .rejected(spanID, clusterKey):
+                                        let matches = sp.id == spanID || (clusterKey != nil && sp.clusterKey == clusterKey)
+                                        return matches ? sp.replacingSpeaker(nil, isOwner: false, voiceProfileId: nil) : sp
+                                    }
+                                }
                             },
                             onClose: closePopover
                         )
@@ -2250,7 +2277,8 @@ struct DesktopSourceReader: View {
                     }
                     Spacer(minLength: 0)
                     Button(error == nil ? "继续读取原文" : "重试读取") {
-                        Task { await more(replacing: error != nil) }
+                        let retryingAfterError = error != nil
+                        Task { await more(replacing: retryingAfterError, refreshRevisionFirst: retryingAfterError) }
                     }
                     .buttonStyle(.plain)
                     .disabled(loading)
@@ -2270,7 +2298,7 @@ struct DesktopSourceReader: View {
                 ) {
                     guard let store = model.taskStore else { return }
                     do {
-                        let attachment = try source.recordingAttachment(spans: spans, title: String(localized: "录音引用"))
+                        let attachment = try effectiveSource.recordingAttachment(spans: spans, title: String(localized: "录音引用"))
                         try store.setRecordingAttachment(attachment)
                         model.selection = "chat"
                         onDiscuss?()
@@ -2287,7 +2315,7 @@ struct DesktopSourceReader: View {
         }
         .task(id: composeTriggerKey) {
             let docID = documentID
-            let rev = source.revision
+            let rev = effectiveSource.revision
             let dLabel = headerDateLabel
             let tLabel = headerTimeLabel
             let sum = summary
@@ -2326,26 +2354,32 @@ struct DesktopSourceReader: View {
             composedDocument = built
         }
         .task(id: "\(documentID)|\(source.revision)|\(audioRetry)") {
-            let document = "\(documentID)|\(source.revision)"
-            audioLookup = .loading
+            let document = "\(documentID)|\(effectiveSource.revision)"
+            let switchingDocument = loadedDocumentID != documentID
+            if switchingDocument || audioLookup != .available {
+                audioLookup = .loading
+            }
             if loadedDocument != document {
-                audioPlayer.load(sourceID: source.id, chunks: [])
+                if switchingDocument {
+                    audioPlayer.load(sourceID: effectiveSource.id, chunks: [])
+                }
                 await more(replacing: true)
                 guard !Task.isCancelled else { return }
-                loadedDocument = document
             }
             do {
-                let chunks = try await model.sourceAudioChunks(sourceID: source.id)
+                let activeSource = effectiveSource
+                let activeWindow = effectiveWindow
+                let chunks = try await model.sourceAudioChunks(sourceID: activeSource.id)
                 try Task.checkCancellation()
                 let intervals = spanAudioIntervals
-                let bounds = window.map { current in
-                    let nextStart = source.windows?.filter { $0.offset >= current.end && $0.id != current.id }
+                let bounds = activeWindow.map { current in
+                    let nextStart = activeSource.windows?.filter { $0.offset >= current.end && $0.id != current.id }
                         .compactMap(\.recordedAt).min()
                     return DesktopAudioTimeline.windowBounds(current, spans: intervals, chunks: chunks, nextWindowStart: nextStart)
                 }
                 audioPlayer.load(
-                    sourceID: source.id,
-                    chunks: window == nil || (bounds?.start != nil && bounds?.end != nil) ? chunks : [],
+                    sourceID: activeSource.id,
+                    chunks: activeWindow == nil || (bounds?.start != nil && bounds?.end != nil) ? chunks : [],
                     windowStart: bounds?.start,
                     windowEnd: bounds?.end,
                     spans: intervals
@@ -2365,45 +2399,40 @@ struct DesktopSourceReader: View {
         }
     }
 
-    private func more(replacing: Bool = false) async {
-        guard replacing || (!loading && hasMore) else { return }
+    private func more(replacing: Bool = false, refreshRevisionFirst: Bool = false) async {
+        guard replacing || refreshRevisionFirst || (!loading && hasMore) else { return }
         let request = UUID()
         readRequest = request
         loading = true
         defer { if readRequest == request { loading = false } }
-        var nextPage = replacing ? nil : page
-        var nextText = replacing ? "" : text
-        var nextSpans = replacing ? [] : spans
-        var seenSpanIDs = Set(nextSpans.map(\.id))
-        var pagesFetched = 0
+        let initialSource = effectiveSource
+        let initialWindow = window
+        var applyRefreshedSources: (@MainActor () async -> Void)?
         do {
-            while nextPage == nil || (nextPage?.nextOffset.map { $0 < endOffset } ?? false) {
-                let currentOffset = nextPage?.nextOffset ?? startOffset
-                let pageLimit = min(16_000, max(1, endOffset - currentOffset))
-                let next = try await model.readSource(source, offset: currentOffset, limit: pageLimit)
-                try Task.checkCancellation()
-                guard next.end > currentOffset || next.nextOffset == nil else { throw URLError(.cannotParseResponse) }
-                if !nextText.isEmpty && !next.text.isEmpty && !nextText.hasSuffix("\n") {
-                    nextText += "\n"
-                }
-                nextText += next.text
-                if let incomingSpans = next.spans {
-                    for span in incomingSpans where seenSpanIDs.insert(span.id).inserted {
-                        nextSpans.append(span)
-                    }
-                }
-                nextPage = next
-                pagesFetched += 1
-                let isLastPage = !(next.nextOffset.map { $0 < endOffset } ?? false)
-                // Commit first page immediately for instant paint, then commit once when complete (eliminates O(N^2) intermediate relayouts).
-                if pagesFetched == 1 || isLastPage {
+            let result = try await ContextSource.readTranscriptPages(
+                source: initialSource,
+                window: initialWindow,
+                existingPage: replacing ? nil : page,
+                existingText: replacing ? "" : text,
+                existingSpans: replacing ? [] : spans,
+                refreshRevisionFirst: refreshRevisionFirst,
+                fetchLatestSource: {
+                    let fetched = try await model.fetchLatestSource(id: initialSource.id)
+                    applyRefreshedSources = fetched.apply
+                    return fetched.source
+                },
+                fetchPage: { currentSource, offset, limit in
+                    try await model.readSource(currentSource, offset: offset, limit: limit)
+                },
+                onCommit: { snapshot, isLastPage in
                     guard readRequest == request else { return }
-                    text = nextText
-                    spans = nextSpans
-                    page = nextPage
+                    overrideSource = snapshot.source.revision == source.revision ? nil : (source.revision, snapshot.source)
+                    text = snapshot.text
+                    spans = snapshot.spans
+                    page = snapshot.page
                     error = nil
                     if let targetAt = pendingChapterAt {
-                        let readable = nextSpans.filter { !($0.text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) }
+                        let readable = snapshot.spans.filter { !($0.text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) }
                         if let target = readable.first(where: { ($0.recordedAt ?? 0) >= targetAt - 1.0 }) {
                             pendingChapterAt = nil
                             pendingScrollSpanID = target.id
@@ -2413,7 +2442,12 @@ struct DesktopSourceReader: View {
                         }
                     }
                 }
-            }
+            )
+            guard readRequest == request else { return }
+            overrideSource = result.source.revision == source.revision ? nil : (source.revision, result.source)
+            loadedDocument = "\(documentID)|\(result.source.revision)"
+            loadedDocumentID = documentID
+            await applyRefreshedSources?()
         } catch is CancellationError {} catch {
             if readRequest == request { self.error = error.localizedDescription }
         }

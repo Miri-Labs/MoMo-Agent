@@ -157,4 +157,112 @@ final class VoiceprintClientTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(dismissReq?.url?.path, "/v1/voiceprints/guests/dismiss")
         XCTAssertTrue(dismissReq?.value(forHTTPHeaderField: "Idempotency-Key")?.hasPrefix("dismiss-guest-") == true)
     }
+
+    func testBindAndClaimEncodeAsyncRematchAndDecodeScheduledFlag() async throws {
+        let bindJSON = """
+        {
+          "success": true,
+          "source_id": "lib/s1",
+          "profile_id": "p-9",
+          "target_name": "尚童",
+          "is_owner": false,
+          "enrolled_voiceprint": true,
+          "enrolled_samples": 2,
+          "updated_span_count": 4,
+          "rematch": null,
+          "rematch_scheduled": true
+        }
+        """
+        let bindTransport = CaptureTransport(responseJSON: bindJSON)
+        let bindClient = try makeClient(transport: bindTransport)
+        let bound = try await bindClient.bindTranscriptSpeaker(
+            sourceID: "lib/s1",
+            spanIDs: ["sp-1"],
+            clusterKey: "w1:S01",
+            targetName: "尚童",
+            enrollVoiceprint: true,
+            rematchHistory: true,
+            asyncRematch: true,
+            scope: "cluster"
+        )
+        XCTAssertTrue(bound.success)
+        XCTAssertEqual(bound.rematchScheduled, true)
+        XCTAssertNil(bound.rematch)
+
+        let bindReq = await bindTransport.lastRequest
+        let bindBody = try XCTUnwrap(bindReq?.httpBody)
+        let bindPayload = try XCTUnwrap(JSONSerialization.jsonObject(with: bindBody) as? [String: Any])
+        XCTAssertEqual(bindPayload["async_rematch"] as? Bool, true)
+        XCTAssertEqual(bindPayload["rematch_history"] as? Bool, true)
+        XCTAssertEqual(bindPayload["enroll_voiceprint"] as? Bool, true)
+
+        let claimJSON = """
+        {
+          "success": true,
+          "profile_id": "p-9",
+          "target_name": "尚童",
+          "is_owner": false,
+          "claimed_clusters": 2,
+          "enrolled_samples": 2,
+          "updated_span_count": 6,
+          "touched_sources": ["lib/s1", "lib/s2"],
+          "rematch": null,
+          "rematch_scheduled": true
+        }
+        """
+        let claimTransport = CaptureTransport(responseJSON: claimJSON)
+        let claimClient = try makeClient(transport: claimTransport)
+        let refs = [VoiceprintGuestClusterRef(sourceId: "lib/s1", clusterKey: "w1:S01", spanIds: ["sp-1"])]
+        let claimed = try await claimClient.claimUnclaimedGuest(
+            clusters: refs,
+            targetName: "尚童",
+            enrollVoiceprint: true,
+            rematchHistory: true,
+            asyncRematch: true
+        )
+        XCTAssertEqual(claimed.rematchScheduled, true)
+        XCTAssertNil(claimed.rematch)
+
+        let claimReq = await claimTransport.lastRequest
+        let claimBody = try XCTUnwrap(claimReq?.httpBody)
+        let claimPayload = try XCTUnwrap(JSONSerialization.jsonObject(with: claimBody) as? [String: Any])
+        XCTAssertEqual(claimPayload["async_rematch"] as? Bool, true)
+        XCTAssertEqual(claimPayload["rematch_history"] as? Bool, true)
+    }
+
+    func testSourceTextSpanReplacingSpeakerPreservesMetadata() throws {
+        let json = """
+        {
+          "id": "sp-42",
+          "recorded_at": 1760300001.5,
+          "end_at": 1760300005.0,
+          "timezone_offset": 28800,
+          "text": "[说话人 1] 你好",
+          "citation_url": "momoagent://source/s1/sp-42",
+          "speaker": "说话人 1",
+          "is_owner": false,
+          "cluster_key": "w1:S01",
+          "voice_profile_id": null
+        }
+        """
+        let dec = JSONDecoder()
+        dec.keyDecodingStrategy = .convertFromSnakeCase
+        let original = try dec.decode(SourceTextSpan.self, from: Data(json.utf8))
+        let updated = original.replacingSpeaker("尚童", isOwner: false, voiceProfileId: "p-9")
+        XCTAssertEqual(updated.id, original.id)
+        XCTAssertEqual(updated.recordedAt, original.recordedAt)
+        XCTAssertEqual(updated.endAt, original.endAt)
+        XCTAssertEqual(updated.timezoneOffset, original.timezoneOffset)
+        XCTAssertEqual(updated.text, "[尚童] 你好")
+        XCTAssertEqual(updated.citationUrl, original.citationUrl)
+        XCTAssertEqual(updated.clusterKey, original.clusterKey)
+        XCTAssertEqual(updated.speaker, "尚童")
+        XCTAssertEqual(updated.isOwner, false)
+        XCTAssertEqual(updated.voiceProfileId, "p-9")
+
+        let rejected = updated.replacingSpeaker(nil, isOwner: false, voiceProfileId: nil)
+        XCTAssertEqual(rejected.text, "你好")
+        XCTAssertNil(rejected.speaker)
+        XCTAssertNil(rejected.voiceProfileId)
+    }
 }

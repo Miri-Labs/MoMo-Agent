@@ -1049,8 +1049,8 @@ extension ArchiveStore {
                 INSERT INTO chunks(
                     id, session_id, epoch_id, manifest, manifest_hash, audio_hash, relative_path,
                     start_frame, end_frame, byte_count, retention, sealed_at, wall_clock_anchor,
-                    timezone_offset, timebase_hz
-                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'expired', ?, ?, ?, ?)
+                    timezone_offset, timebase_hz, is_remote_placeholder
+                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'expired', ?, ?, ?, ?, 1)
                 """, [
                 .text(item.chunkID.uuidString),
                 .text(sessionID.uuidString),
@@ -1259,65 +1259,30 @@ extension ArchiveStore {
                 """, [.text(epochID.uuidString), .text(epochID.uuidString), .text(epochID.uuidString)])
 
             if let existingDoc, !existingDoc.spans.isEmpty {
-                struct NewChunkAnchor {
-                    let chunkID: UUID
-                    let startDate: Date
-                    let frames: FrameRange
-                }
                 let anchors = planned.map {
-                    NewChunkAnchor(
+                    SessionChunkAnchor(
                         chunkID: $0.chunkID,
-                        startDate: epochAnchor.addingTimeInterval(Double($0.frames.start) / timebaseHz),
+                        epochID: epochID,
+                        chunkStartDate: epochAnchor.addingTimeInterval(Double($0.frames.start) / timebaseHz),
+                        timebaseHz: timebaseHz,
                         frames: $0.frames
                     )
                 }
-                let firstAnchor = anchors[0]
-                var remappedSpans: [TranscriptSpan] = []
-                remappedSpans.reserveCapacity(existingDoc.spans.count)
-                for span in existingDoc.spans {
+                let remappedSpans = try existingDoc.spans.map { span -> TranscriptSpan in
                     let recordedAt = oldAnchor.addingTimeInterval(Double(span.frames.start) / oldHz)
                     let durSec = max(0.2, Double(span.frames.count) / oldHz)
-                    var lo = 0
-                    var hi = anchors.count
-                    while lo < hi {
-                        let mid = (lo + hi) >> 1
-                        if anchors[mid].startDate <= recordedAt {
-                            lo = mid + 1
-                        } else {
-                            hi = mid
-                        }
-                    }
-                    let anchor = lo > 0 ? anchors[lo - 1] : firstAnchor
-                    let offsetSec = max(0.0, recordedAt.timeIntervalSince(anchor.startDate))
-                    let maxStartOffset = max(0, anchor.frames.count - 1)
-                    let startOffset = min(maxStartOffset, Int64((offsetSec * timebaseHz).rounded()))
-                    let startFrame = anchor.frames.start + startOffset
-                    let remaining = max(1, anchor.frames.end - startFrame)
-                    let countFrames = min(remaining, max(1_600, Int64((durSec * timebaseHz).rounded())))
-                    let range = try FrameRange(start: startFrame, count: max(1, countFrames))
-                    remappedSpans.append(TranscriptSpan(
-                        id: span.id,
-                        chunkID: anchor.chunkID,
-                        frames: range,
-                        text: span.text,
-                        speaker: span.speaker,
-                        sourceRanges: [TranscriptAudioRange(chunkID: anchor.chunkID, frames: range)],
-                        attribution: span.attribution,
-                        startsNewSpeakerTurn: span.startsNewSpeakerTurn
-                    ))
+                    let anchor = Self.anchorContaining(recordedAt, in: anchors)
+                    let range = try Self.mapWallClockRange(
+                        startDate: recordedAt, durationSeconds: durSec, minimumFrames: 1_600,
+                        onto: anchor.chunkStartDate, frames: anchor.frames, timebaseHz: anchor.timebaseHz
+                    )
+                    return TranscriptSpan(
+                        id: span.id, chunkID: anchor.chunkID, frames: range, text: span.text,
+                        speaker: span.speaker, sourceRanges: [TranscriptAudioRange(chunkID: anchor.chunkID, frames: range)],
+                        attribution: span.attribution, startsNewSpeakerTurn: span.startsNewSpeakerTurn
+                    )
                 }
-                let remappedDoc = TranscriptDocument(
-                    sessionID: existingDoc.sessionID,
-                    version: existingDoc.version,
-                    generation: existingDoc.generation,
-                    spans: remappedSpans,
-                    updatedAt: Date()
-                )
-                try database.execute(
-                    "DELETE FROM transcript_versions WHERE session_id = ? AND version >= ?",
-                    [.text(sessionID.uuidString), .integer(existingDoc.version)]
-                )
-                _ = try storeDocument(remappedDoc, invalidatesExistingSources: false)
+                try rewriteTranscriptSpansInPlace(sessionID: sessionID, previous: existingDoc, spans: remappedSpans)
             }
         }
         return true
@@ -1404,8 +1369,8 @@ extension ArchiveStore {
                 return
             }
             try database.execute("""
-                INSERT INTO sessions(id, source_device, recorded_at, generation, source_kind, document_directory)
-                VALUES(?, ?, ?, ?, 'watch', NULL)
+                INSERT INTO sessions(id, source_device, recorded_at, generation, source_kind, document_directory, source_device_unbound)
+                VALUES(?, ?, ?, ?, 'watch', NULL, 1)
                 """, [
                 .text(sessionID.uuidString),
                 .text(receiverDeviceID.uuidString),
@@ -1470,15 +1435,17 @@ extension ArchiveStore {
     private func loadSessionChunkAnchors(sessionID: UUID) throws -> [SessionChunkAnchor] {
         // Read pre-indexed numeric columns via chunks_session without SQL TEMP B-TREE or manifest JSON decoding.
         let chunkRows = try database.rows("""
-            SELECT id, epoch_id, wall_clock_anchor, start_frame, end_frame, timebase_hz
+            SELECT id, epoch_id, wall_clock_anchor, start_frame, end_frame, timebase_hz, is_remote_placeholder
             FROM chunks
             WHERE session_id = ?
             """, [.text(sessionID.uuidString)])
+        let hasRealChunks = chunkRows.contains { $0.integer(6) == 0 }
         var anchors: [SessionChunkAnchor] = []
         anchors.reserveCapacity(chunkRows.count)
         var isMonotonic = true
         for r in chunkRows {
             guard let cid = try? r.requireUUID(0),
+                  !(hasRealChunks && cid == sessionID && r.integer(6) == 1),
                   let eid = try? r.requireUUID(1),
                   let anchorSec = r.double(2),
                   let startFrame = r.integer(3),
@@ -1501,43 +1468,69 @@ extension ArchiveStore {
         return anchors
     }
 
-    private func mapMacRemoteSpans(_ spans: [MacRemoteTranscriptSpanInput], anchors: [SessionChunkAnchor]) throws -> [TranscriptSpan] {
-        guard let firstAnchor = anchors.first, !spans.isEmpty else { return [] }
-        var out: [TranscriptSpan] = []
-        out.reserveCapacity(spans.count)
-        for sp in spans {
-            var lo = 0
-            var hi = anchors.count
-            while lo < hi {
-                let mid = (lo + hi) >> 1
-                if anchors[mid].chunkStartDate <= sp.recordedAt {
-                    lo = mid + 1
-                } else {
-                    hi = mid
-                }
-            }
-            let anchor = lo > 0 ? anchors[lo - 1] : firstAnchor
-            let offsetSec = max(0.0, sp.recordedAt.timeIntervalSince(anchor.chunkStartDate))
-            let durSec = max(0.2, (sp.endAt ?? sp.recordedAt.addingTimeInterval(1.5)).timeIntervalSince(sp.recordedAt))
-            let hz = anchor.timebaseHz
-            let maxStartOffset = max(0, anchor.frames.count - 1)
-            let startOffset = min(maxStartOffset, Int64((offsetSec * hz).rounded()))
-            let startFrame = anchor.frames.start + startOffset
-            let remaining = max(1, anchor.frames.end - startFrame)
-            let countFrames = min(remaining, max(1600, Int64((durSec * hz).rounded())))
-            let range = try FrameRange(start: startFrame, count: max(1, countFrames))
-            out.append(TranscriptSpan(
-                id: sp.id,
-                chunkID: anchor.chunkID,
-                frames: range,
-                text: sp.text,
-                speaker: sp.speaker,
-                sourceRanges: [TranscriptAudioRange(chunkID: anchor.chunkID, frames: range)],
-                attribution: nil,
-                startsNewSpeakerTurn: false
-            ))
+    private static func anchorContaining(_ date: Date, in anchors: [SessionChunkAnchor]) -> SessionChunkAnchor {
+        var lo = 0, hi = anchors.count
+        while lo < hi {
+            let mid = (lo + hi) >> 1
+            if anchors[mid].chunkStartDate <= date { lo = mid + 1 } else { hi = mid }
         }
-        return out
+        return lo > 0 ? anchors[lo - 1] : anchors[0]
+    }
+
+    private static func mapWallClockRange(
+        startDate: Date,
+        durationSeconds: Double,
+        minimumFrames: Int64,
+        onto chunkStartDate: Date,
+        frames: FrameRange,
+        timebaseHz: Double
+    ) throws -> FrameRange {
+        let offsetSec = max(0.0, startDate.timeIntervalSince(chunkStartDate))
+        let startFrame = frames.start + min(max(0, frames.count - 1), Int64((offsetSec * timebaseHz).rounded()))
+        let countFrames = min(max(1, frames.end - startFrame), max(minimumFrames, Int64((durationSeconds * timebaseHz).rounded())))
+        return try FrameRange(start: startFrame, count: max(1, countFrames))
+    }
+
+    private func rewriteTranscriptSpansInPlace(
+        sessionID: UUID,
+        previous: TranscriptDocument,
+        spans: [TranscriptSpan]
+    ) throws {
+        transcriptBlockPrefixCache.removeValue(forKey: sessionID)
+        let remappedDoc = TranscriptDocument(
+            sessionID: previous.sessionID,
+            version: previous.version,
+            generation: previous.generation,
+            spans: spans,
+            updatedAt: Date()
+        )
+        try database.execute(
+            "DELETE FROM transcript_versions WHERE session_id = ? AND version >= ?",
+            [.text(sessionID.uuidString), .integer(previous.version)]
+        )
+        _ = try storeDocument(
+            remappedDoc,
+            invalidatesExistingSources: false,
+            knownPrevious: .some(previous),
+            searchDelta: (upserted: [], deletedIDs: [])
+        )
+    }
+
+    private func mapMacRemoteSpans(_ spans: [MacRemoteTranscriptSpanInput], anchors: [SessionChunkAnchor]) throws -> [TranscriptSpan] {
+        guard !anchors.isEmpty, !spans.isEmpty else { return [] }
+        return try spans.map { sp in
+            let anchor = Self.anchorContaining(sp.recordedAt, in: anchors)
+            let durSec = max(0.2, (sp.endAt ?? sp.recordedAt.addingTimeInterval(1.5)).timeIntervalSince(sp.recordedAt))
+            let range = try Self.mapWallClockRange(
+                startDate: sp.recordedAt, durationSeconds: durSec, minimumFrames: 1_600,
+                onto: anchor.chunkStartDate, frames: anchor.frames, timebaseHz: anchor.timebaseHz
+            )
+            return TranscriptSpan(
+                id: sp.id, chunkID: anchor.chunkID, frames: range, text: sp.text,
+                speaker: sp.speaker, sourceRanges: [TranscriptAudioRange(chunkID: anchor.chunkID, frames: range)],
+                attribution: nil, startsNewSpeakerTurn: false
+            )
+        }
     }
 
     private static func recomputeSpeakerTurns(_ spans: [TranscriptSpan]) -> [TranscriptSpan] {
@@ -1834,5 +1827,148 @@ extension ArchiveStore {
             macGeneration: macGeneration,
             macVersion: macVersion
         )
+    }
+
+    enum SessionOwnershipMatch {
+        case absent
+        case owned
+        case unboundRemoteRestore
+        case mismatch
+    }
+
+    enum ExistingChunkMatch {
+        case absent
+        case remotePlaceholder(ChunkManifest)
+        case identical(retention: String, relativePath: String)
+        case conflict
+    }
+
+    @discardableResult
+    func validateSessionOwnership(
+        sessionID: UUID,
+        sourceDeviceID: UUID,
+        requiredKind: SourceKind? = nil,
+        adoptIfUnbound: Bool = false
+    ) throws -> SessionOwnershipMatch {
+        guard let row = try database.rows(
+            "SELECT source_device, source_kind, deleted, source_device_unbound FROM sessions WHERE id = ?",
+            [.text(sessionID.uuidString)]
+        ).first else { return .absent }
+        if let requiredKind, row.string(1) != requiredKind.rawValue { return .mismatch }
+        if row.integer(3) == 0 {
+            return row.string(0) == sourceDeviceID.uuidString ? .owned : .mismatch
+        }
+        guard row.integer(2) == 0,
+              row.string(1) == SourceKind.watch.rawValue,
+              sourceDeviceID != receiverDeviceID else { return .mismatch }
+        if adoptIfUnbound {
+            try database.execute(
+                "UPDATE sessions SET source_device = ?, source_device_unbound = 0 WHERE id = ? AND source_device_unbound = 1 AND deleted = 0 AND source_kind = 'watch'",
+                [.text(sourceDeviceID.uuidString), .text(sessionID.uuidString)]
+            )
+            return .owned
+        }
+        return .unboundRemoteRestore
+    }
+
+    func inspectExistingChunk(envelope: ManifestEnvelope) throws -> ExistingChunkMatch {
+        let manifest = envelope.manifest
+        guard let row = try database.rows(
+            "SELECT audio_hash, manifest_hash, relative_path, retention, session_id, manifest, is_remote_placeholder FROM chunks WHERE id=?",
+            [.text(manifest.chunkID.uuidString)]
+        ).first else { return .absent }
+        guard row.string(4) == manifest.sessionID.uuidString else { return .conflict }
+        if row.integer(6) == 1, manifest.sourceKind == .watch,
+           let data = row.data(5),
+           let oldManifest = try? WireJSON.decode(ChunkManifest.self, from: data) {
+            return .remotePlaceholder(oldManifest)
+        }
+        guard row.string(0) == manifest.audioSHA256,
+              row.string(1) == envelope.manifestSHA256,
+              row.data(5) == envelope.manifestData else {
+            return .conflict
+        }
+        return .identical(retention: try row.requireString(3), relativePath: try row.requireString(2))
+    }
+
+    /// Returns an existing durable receipt when `envelope.manifest.chunkID` is already validly stored on disk,
+    /// or `nil` when the incoming chunk should proceed (new chunk, repairable missing file, or a real Watch
+    /// chunk replacing a Mac-restored remote placeholder).
+    func existingValidReceiptOrValidateIncomingChunk(envelope: ManifestEnvelope) throws -> Receipt? {
+        switch try inspectExistingChunk(envelope: envelope) {
+        case .absent, .remotePlaceholder:
+            return nil
+        case .conflict:
+            throw ArchiveError.conflictingChunk(envelope.manifest.chunkID)
+        case .identical(let retention, let relativePath):
+            if retention == "expired" || retention == "expiry_pending" {
+                throw ArchiveError.staleSource
+            }
+            if retention == "present",
+               try validStoredAudio(rootURL.appendingPathComponent(relativePath), envelope: envelope) {
+                let receipt = try receiptForChunk(envelope.manifest.chunkID)
+                try database.execute("UPDATE receipt_outbox SET sent=0 WHERE chunk_id=?", [.text(envelope.manifest.chunkID.uuidString)])
+                return receipt
+            }
+            return nil
+        }
+    }
+
+    /// Finalizes replacing a Mac-restored placeholder chunk with the real Watch original.
+    /// Returns `true` when transcription/upload should be queued (i.e. Mac does not already hold playable audio).
+    func finalizePlaceholderUpgrade(oldPlaceholder: ChunkManifest, newManifest: ChunkManifest) throws -> Bool {
+        if oldPlaceholder.epochID != newManifest.epochID {
+            let oldEpoch = SQLValue.text(oldPlaceholder.epochID.uuidString)
+            // Recompute bounds for remaining placeholders, or render an emptied synthetic epoch inert
+            // without deleting the row (preserving FK-referenced speaker_feedback_anchors).
+            try database.execute("""
+                UPDATE epochs SET
+                  min_chunk_rowid = (SELECT rowid FROM chunks WHERE epoch_id=? ORDER BY start_frame ASC, rowid ASC LIMIT 1),
+                  max_received_end_frame = COALESCE((SELECT MAX(end_frame) FROM chunks WHERE epoch_id=?), 0),
+                  wall_clock_anchor = CASE WHEN EXISTS(SELECT 1 FROM chunks WHERE epoch_id=?) THEN wall_clock_anchor ELSE NULL END
+                WHERE id=?
+                """, [oldEpoch, oldEpoch, oldEpoch, oldEpoch])
+        }
+        try remapTranscriptSpansForUpgradedChunk(sessionID: newManifest.sessionID, oldManifest: oldPlaceholder, newManifest: newManifest)
+        let chunkKey = SQLValue.text(newManifest.chunkID.uuidString)
+        let playableOnMac = !(try database.rows(
+            "SELECT 1 FROM mac_audio_uploads WHERE chunk_id=? AND upload_state='uploaded' AND COALESCE(remote_sha256,'')<>'' LIMIT 1",
+            [chunkKey]
+        ).isEmpty)
+        if !playableOnMac { try database.execute("DELETE FROM mac_audio_uploads WHERE chunk_id=?", [chunkKey]) }
+        try database.execute("DELETE FROM receipt_outbox WHERE chunk_id=?", [chunkKey])
+        return !playableOnMac
+    }
+
+    private func remapTranscriptSpansForUpgradedChunk(
+        sessionID: UUID,
+        oldManifest: ChunkManifest,
+        newManifest: ChunkManifest
+    ) throws {
+        guard let doc = try currentTranscriptOrNil(sessionID: sessionID), !doc.spans.isEmpty else { return }
+        let targetID = newManifest.chunkID
+        let oldHz = oldManifest.timebaseHz > 0 ? oldManifest.timebaseHz : 16_000.0
+        let newHz = newManifest.timebaseHz > 0 ? newManifest.timebaseHz : 16_000.0
+        let sameSpace = oldManifest.wallClockAnchor == newManifest.wallClockAnchor
+            && oldManifest.frames.start == newManifest.frames.start && oldHz == newHz
+        let newStartDate = newManifest.wallClockAnchor.addingTimeInterval(Double(newManifest.frames.start) / newHz)
+        let remap: (FrameRange) throws -> FrameRange = { range in
+            if sameSpace && newManifest.frames.contains(range) { return range }
+            return try Self.mapWallClockRange(
+                startDate: oldManifest.wallClockAnchor.addingTimeInterval(Double(range.start) / oldHz),
+                durationSeconds: max(0.05, Double(range.count) / oldHz), minimumFrames: 1,
+                onto: newStartDate, frames: newManifest.frames, timebaseHz: newHz)
+        }
+        var changed = false
+        let updated = try doc.spans.map { span -> TranscriptSpan in
+            guard span.chunkID == targetID || span.sourceRanges.contains(where: { $0.chunkID == targetID }) else { return span }
+            let primary = span.chunkID == targetID ? try remap(span.frames) : span.frames
+            let sources = try span.sourceRanges.map { $0.chunkID == targetID ? TranscriptAudioRange(chunkID: $0.chunkID, frames: try remap($0.frames)) : $0 }
+            guard primary != span.frames || sources != span.sourceRanges else { return span }
+            changed = true
+            return TranscriptSpan(id: span.id, chunkID: span.chunkID, frames: primary, text: span.text, speaker: span.speaker,
+                                  sourceRanges: sources, attribution: span.attribution, startsNewSpeakerTurn: span.startsNewSpeakerTurn)
+        }
+        if changed { try rewriteTranscriptSpansInPlace(sessionID: sessionID, previous: doc, spans: updated) }
     }
 }

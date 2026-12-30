@@ -20,10 +20,11 @@ from pathlib import Path
 import re
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
-from typing import Any, TypeVar
+from typing import Any, NoReturn, TypeVar
 
 from .policies import (
     CHAT_ROUTER_MCP_TOOLS,
@@ -44,6 +45,23 @@ from .policies import (
 DEFAULT_AGY_CLI_DIR_NAME = "momo-agent-acp"
 DEFAULT_COLD_START_RETRIES = 2
 DEFAULT_COLD_START_BACKOFFS: tuple[float, ...] = (0.5, 1.5)
+DEFAULT_LIVENESS_POLL_INTERVAL = 5.0
+DEFAULT_MAX_SILENT_MULTIPLIER = 6.0
+_LOG_PROGRESS_READ_CHUNK_BYTES = 262_144
+_LOG_PROGRESS_PARTIAL_MAX_CHARS = 4096
+# Execution-only markers written by `agy acp` during real parent/subagent turns.
+# Periodic background housekeeping (`loadCodeAssist`, `fetchAvailableModels`,
+# `listExperiments`, `fetchConfig`, `[RemoteControl]`, `token refreshed`) is
+# intentionally excluded so a truly wedged session still trips `idle_timeout`.
+_ACTIVE_ACP_LOG_MARKERS: tuple[str, ...] = (
+    ":streamGenerateContent",
+    ":generateContent",
+    "Created conversation ",
+    "Sending user message to conversation ",
+    "Tool confirmation for conversation ",
+    "SEND_USER_CASCADE_MESSAGE_LATENCY",
+)
+_ACTIVE_ACP_LOG_MARKERS_BYTES: tuple[bytes, ...] = tuple(m.encode("ascii") for m in _ACTIVE_ACP_LOG_MARKERS)
 _T = TypeVar("_T")
 _log = logging.getLogger("momo.agy_acp")
 
@@ -189,6 +207,186 @@ def _cap_timeout(cap: float | None, rem: float | None) -> float | None:
     return max(0.5, min(vals)) if vals else None
 
 
+def _extract_cli_log_file_arg(args: Sequence[str]) -> Path | None:
+    """Return the path configured by `--cli_log_file` or `--log-file` in `args`, if any."""
+    it = iter(args)
+    for tok in it:
+        flag, sep, val = tok.partition("=")
+        if flag in ("--cli_log_file", "--log-file"):
+            raw = (val if sep else next(it, "")).strip()
+            return Path(raw) if raw else None
+    return None
+
+
+def _is_active_acp_log_line(line: str) -> bool:
+    """Return True iff an `agy acp` log line proves real inference or cascade execution."""
+    return any(marker in line for marker in _ACTIVE_ACP_LOG_MARKERS)
+
+
+class _AcpLogProgressTracker:
+    """Incrementally tails an `agy acp` log file from the start of a single turn."""
+
+    def __init__(self, path: Path) -> None:
+        self._path = Path(path)
+        self._inode: int | None = None
+        self._offset = 0
+        self._partial = b""
+        with contextlib.suppress(OSError):
+            st = os.stat(self._path)
+            self._inode = st.st_ino
+            self._offset = st.st_size
+
+    def has_progress(self) -> bool:
+        try:
+            st = os.stat(self._path)
+        except OSError:
+            return False
+        if self._inode == st.st_ino and st.st_size == self._offset:
+            return False
+        found = False
+        try:
+            with open(self._path, "rb") as fh:
+                fst = os.fstat(fh.fileno())
+                if self._inode != fst.st_ino or fst.st_size < self._offset:
+                    self._inode = fst.st_ino
+                    self._offset = 0
+                    self._partial = b""
+                remaining = fst.st_size - self._offset
+                if remaining <= 0:
+                    return False
+                fh.seek(self._offset)
+                while remaining > 0:
+                    chunk = fh.read(min(_LOG_PROGRESS_READ_CHUNK_BYTES, remaining))
+                    if not chunk:
+                        break
+                    self._offset += len(chunk)
+                    remaining -= len(chunk)
+                    lines = (self._partial + chunk).split(b"\n")
+                    self._partial = lines.pop()[-_LOG_PROGRESS_PARTIAL_MAX_CHARS:]
+                    if not found and any(m in line for line in lines for m in _ACTIVE_ACP_LOG_MARKERS_BYTES):
+                        found = True
+        except OSError:
+            return False
+        return found
+
+
+def _collect_descendants(
+    children_by_ppid: dict[int, list[tuple[int, str, str]]],
+    root_pid: int,
+) -> tuple[tuple[int, str], ...]:
+    descendants: list[tuple[int, str]] = []
+    visited: set[int] = {root_pid}
+    queue: deque[int] = deque([root_pid])
+    while queue:
+        cur = queue.popleft()
+        for child_pid, stat, cputime in children_by_ppid.get(cur, ()):
+            if child_pid in visited:
+                continue
+            visited.add(child_pid)
+            queue.append(child_pid)
+            if not stat.startswith(("Z", "X")):
+                descendants.append((child_pid, cputime))
+    descendants.sort()
+    return tuple(descendants)
+
+
+def _parse_ps_descendants(ps_output: str, root_pid: int) -> tuple[tuple[int, str], ...]:
+    """Parse `ps -axo pid=,ppid=,stat=,time=` into sorted `(pid, cputime)` for non-zombie descendants."""
+    if root_pid <= 0:
+        return ()
+    children_by_ppid: dict[int, list[tuple[int, str, str]]] = {}
+    for raw_line in ps_output.splitlines():
+        parts = raw_line.split(None, 3)
+        if len(parts) < 4:
+            continue
+        try:
+            pid = int(parts[0])
+            ppid = int(parts[1])
+        except ValueError:
+            continue
+        children_by_ppid.setdefault(ppid, []).append((pid, parts[2], parts[3].strip()))
+    return _collect_descendants(children_by_ppid, root_pid)
+
+
+def _parse_proc_stat_entry(raw: str) -> tuple[int, int, str, str] | None:
+    """Parse one Linux `/proc/<pid>/stat` line into `(pid, ppid, state, cpu_ticks)`."""
+    lparen = raw.find("(")
+    rparen = raw.rfind(")")
+    if lparen <= 0 or rparen <= lparen:
+        return None
+    fields = raw[rparen + 1 :].split()
+    if len(fields) < 13:
+        return None
+    try:
+        pid = int(raw[:lparen].strip())
+        state = fields[0]
+        ppid = int(fields[1])
+        cpu_ticks = int(fields[11]) + int(fields[12])
+    except ValueError:
+        return None
+    return (pid, ppid, state, str(cpu_ticks))
+
+
+def _snapshot_proc_descendants(
+    root_pid: int,
+    proc_root: Path = Path("/proc"),
+) -> tuple[tuple[int, str], ...] | None:
+    """Read Linux `/proc/<pid>/stat` for clock-tick (sub-second) descendant CPU accounting."""
+    if root_pid <= 0:
+        return ()
+    children_by_ppid: dict[int, list[tuple[int, str, str]]] = {}
+    try:
+        with os.scandir(proc_root) as entries:
+            for entry in entries:
+                if not entry.name.isdigit():
+                    continue
+                try:
+                    with open(os.path.join(entry.path, "stat"), "r", encoding="ascii", errors="replace") as fh:
+                        parsed = _parse_proc_stat_entry(fh.read())
+                except OSError:
+                    continue
+                if parsed is not None:
+                    pid, ppid, state, cpu_ticks = parsed
+                    children_by_ppid.setdefault(ppid, []).append((pid, state, cpu_ticks))
+    except OSError:
+        return None
+    return _collect_descendants(children_by_ppid, root_pid)
+
+
+def _snapshot_descendant_processes(root_pid: int) -> tuple[tuple[int, str], ...] | None:
+    """Return sorted `(pid, cputime)` of non-zombie descendants, or `None` on probe failure."""
+    if root_pid <= 0:
+        return ()
+    if sys.platform.startswith("linux"):
+        return _snapshot_proc_descendants(root_pid)
+    try:
+        res = subprocess.run(
+            ["ps", "-axo", "pid=,ppid=,stat=,time="],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if res.returncode != 0:
+        return None
+    return _parse_ps_descendants(res.stdout, root_pid)
+
+
+def _signal_detached_pids(pids: Sequence[int], sig: int) -> list[int]:
+    """Signal detached descendant PIDs (or probe liveness when `sig == 0`); return still-alive PIDs."""
+    alive: list[int] = []
+    for pid in pids:
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+            if sig != 0 and os.getpgid(pid) == pid:
+                os.killpg(pid, sig)
+            else:
+                os.kill(pid, sig)
+            alive.append(pid)
+    return alive
+
+
 def call_with_optional_stop(
     fn: Callable[..., _T],
     *args: Any,
@@ -251,10 +449,12 @@ def is_transient_acp_error(exc: Exception) -> bool:
 def is_transient_resume_error(exc: Exception) -> bool:
     """Return True when `session/resume` failed due to a process/network/cold-start fault.
 
-    Distinguishes transient transport/boot failures (which should reset the poisoned ACP
-    process and retry resuming the same session ID) from missing/corrupt session errors
-    (e.g. `-32602`/`-32000`/`-32603` with `not found` or `corrupt`), which must fall back
-    to `session/new` so a dead persisted session ID can never brick future turns.
+    Treats transport/process/timeout failures, cold-start `-32000` auth EOFs, and RPC
+    messages matching `_TRANSIENT_RPC_TOKENS` as transient (retry and preserve session ID).
+    Generic `-32603` storage/read/load failures without transient markers return False so
+    the caller falls back to `session/new` immediately; if the ACP server itself is down,
+    `session/new` also fails and is retried by the outer cold-start loop without dropping
+    the persisted session ID.
     """
     if not is_transient_acp_error(exc):
         return False
@@ -264,7 +464,7 @@ def is_transient_resume_error(exc: Exception) -> bool:
         msg = str(exc.rpc_message or "").lower()
         if any(tok in msg for tok in _MISSING_SESSION_TOKENS):
             return False
-        if exc.code in (-32000, -32603):
+        if exc.code == -32000:
             return True
         return any(tok in msg for tok in _TRANSIENT_RPC_TOKENS)
     return False
@@ -403,6 +603,7 @@ class AgyAcpClient:
         cli_dir_name: str | None = DEFAULT_AGY_CLI_DIR_NAME,
         add_dirs: Sequence[Path] = (),
         dangerously_skip_permissions: bool = True,
+        cli_log_file: Path | str | None = None,
         on_stderr_line: Callable[[str], None] | None = None,
     ) -> None:
         self._binary = binary
@@ -413,6 +614,9 @@ class AgyAcpClient:
         self._cli_dir_name = cli_dir_name
         self._add_dirs = tuple(Path(d) for d in add_dirs)
         self._dangerously_skip_permissions = bool(dangerously_skip_permissions)
+        self._explicit_cli_log_file = Path(cli_log_file) if cli_log_file is not None else None
+        self._active_log_file: Path | None = None
+        self._owns_log_file = False
         self._on_stderr_line = on_stderr_line
         self._proc: subprocess.Popen[str] | None = None
         self._req_counter = itertools.count(1)
@@ -475,8 +679,28 @@ class AgyAcpClient:
             resolved = Path(extra_dir).expanduser().resolve()
             if resolved.exists():
                 cmd.extend(["--add-dir", str(resolved)])
+        log_path = self._active_log_file or self._explicit_cli_log_file
+        if log_path is not None and _extract_cli_log_file_arg(self._extra_args) is None:
+            cmd.extend(["--cli_log_file", str(log_path)])
         cmd.extend(self._extra_args)
         return cmd
+
+    def _prepare_log_file(self) -> None:
+        if self._cmd_override is not None:
+            self._active_log_file = self._explicit_cli_log_file or _extract_cli_log_file_arg(self._cmd_override)
+            self._owns_log_file = False
+            return
+        configured = _extract_cli_log_file_arg(self._extra_args) or self._explicit_cli_log_file
+        if configured is not None:
+            self._active_log_file = configured
+            self._owns_log_file = False
+            return
+        fd, tmp_log = tempfile.mkstemp(prefix="momo-agy-acp-", suffix=".log")
+        os.close(fd)
+        with contextlib.suppress(OSError):
+            os.chmod(tmp_log, 0o600)
+        self._active_log_file = Path(tmp_log)
+        self._owns_log_file = True
 
     def start(
         self,
@@ -493,22 +717,23 @@ class AgyAcpClient:
             self.close()
             self._closed = False
             self._cwd.mkdir(parents=True, exist_ok=True)
-            cmd = self._build_command()
-            proc = subprocess.Popen(
-                cmd,
-                cwd=str(self._cwd),
-                env=self._env,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                bufsize=1,
-                start_new_session=True,
-            )
-            self._proc = proc
-            threading.Thread(target=self._read_stdout_loop, args=(proc,), name="agy-acp-stdout", daemon=True).start()
-            threading.Thread(target=self._read_stderr_loop, args=(proc,), name="agy-acp-stderr", daemon=True).start()
             try:
+                self._prepare_log_file()
+                cmd = self._build_command()
+                proc = subprocess.Popen(
+                    cmd,
+                    cwd=str(self._cwd),
+                    env=self._env,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    bufsize=1,
+                    start_new_session=True,
+                )
+                self._proc = proc
+                threading.Thread(target=self._read_stdout_loop, args=(proc,), name="agy-acp-stdout", daemon=True).start()
+                threading.Thread(target=self._read_stderr_loop, args=(proc,), name="agy-acp-stderr", daemon=True).start()
                 result = self._rpc(
                     "initialize",
                     {
@@ -666,12 +891,19 @@ class AgyAcpClient:
         *,
         timeout: float | None = 45.0,
         idle_timeout: float | None = None,
+        max_silent_timeout: float | None = None,
         activity_session_id: str | None = None,
         stop: threading.Event | None = None,
         cancel_session_id: str | None = None,
         owner_proc: subprocess.Popen[str] | None = None,
     ) -> dict[str, Any]:
         proc = owner_proc or self._proc
+        idle_limit = float(idle_timeout) if idle_timeout is not None else None
+        log_tracker = (
+            _AcpLogProgressTracker(self._active_log_file)
+            if idle_limit is not None and self._active_log_file is not None
+            else None
+        )
         rid = next(self._req_counter)
         ev = threading.Event()
         box: dict[str, Any] = {}
@@ -684,11 +916,48 @@ class AgyAcpClient:
                 self._pending.pop(rid, None)
             raise
 
+        def _raise_timeout(message: str, *, reason: str) -> NoReturn:
+            with self._state_lock:
+                self._pending.pop(rid, None)
+            if cancel_session_id:
+                with contextlib.suppress(Exception):
+                    self.cancel(cancel_session_id)
+            raise AcpTimeoutError(message, reason=reason)
+
         start_mono = time.monotonic()
         hard_deadline = (start_mono + float(timeout)) if timeout is not None else None
-        idle_limit = float(idle_timeout) if idle_timeout is not None else None
+        silent_cap = (
+            max(idle_limit, float(max_silent_timeout))
+            if max_silent_timeout is not None
+            else idle_limit * DEFAULT_MAX_SILENT_MULTIPLIER
+        ) if idle_limit is not None else None
+        probe_interval = (
+            max(0.05, min(DEFAULT_LIVENESS_POLL_INTERVAL, idle_limit / 4.0))
+            if idle_limit is not None
+            else None
+        )
+        prev_child_snapshot: tuple[tuple[int, str], ...] | None = None
+        last_probe_ts = start_mono
+        last_probe_activity_ts = start_mono
+        last_probe_source = ""
         cancel_deadline: float | None = None
         cancel_sent = False
+
+        def _probe_external_liveness() -> None:
+            nonlocal last_probe_ts, last_probe_activity_ts, last_probe_source, prev_child_snapshot
+            progressed_source = "acp_log" if (log_tracker is not None and log_tracker.has_progress()) else ""
+            if proc is not None and proc.poll() is None:
+                snap = _snapshot_descendant_processes(proc.pid)
+                if snap is not None:
+                    if prev_child_snapshot is not None and snap and snap != prev_child_snapshot:
+                        progressed_source = progressed_source or "child_process"
+                    prev_child_snapshot = snap
+            probe_done = time.monotonic()
+            last_probe_ts = probe_done
+            if progressed_source:
+                last_probe_activity_ts = probe_done
+                last_probe_source = progressed_source
+
         while True:
             if ev.is_set():
                 break
@@ -708,48 +977,58 @@ class AgyAcpClient:
                 if cancel_session_id:
                     with contextlib.suppress(Exception):
                         self.cancel(cancel_session_id)
-                    cancel_deadline = now + 5.0
-                    if hard_deadline is not None:
-                        cancel_deadline = min(cancel_deadline, hard_deadline)
-                    continue
+                    cancel_deadline = min(now + 5.0, hard_deadline) if hard_deadline is not None else now + 5.0
+                    if cancel_deadline > now:
+                        continue
                 with self._state_lock:
                     self._pending.pop(rid, None)
                 raise AcpTimeoutError(f"ACP {method} cancelled", reason="cancelled")
 
             hard_remaining = (hard_deadline - now) if hard_deadline is not None else None
-            idle_remaining: float | None = None
-            if idle_limit is not None:
-                with self._state_lock:
-                    last_act = self._session_activity_ts.get(activity_session_id or "", start_mono)
-                idle_remaining = (last_act + idle_limit) - now
-
             if hard_remaining is not None and hard_remaining <= 0:
-                with self._state_lock:
-                    self._pending.pop(rid, None)
-                if cancel_session_id:
-                    with contextlib.suppress(Exception):
-                        self.cancel(cancel_session_id)
-                raise AcpTimeoutError(
-                    f"ACP {method} timed out after {float(timeout):.1f}s",
-                    reason="total_timeout",
-                )
-            if idle_remaining is not None and idle_remaining <= 0:
-                with self._state_lock:
-                    self._pending.pop(rid, None)
-                if cancel_session_id:
-                    with contextlib.suppress(Exception):
-                        self.cancel(cancel_session_id)
-                raise AcpTimeoutError(
-                    f"ACP {method} stalled with no activity for {idle_limit:.1f}s",
-                    reason="idle_timeout",
-                )
+                _raise_timeout(f"ACP {method} timed out after {float(timeout):.1f}s", reason="total_timeout")
 
-            candidates = [r for r in (hard_remaining, idle_remaining) if r is not None]
-            if candidates:
-                min_rem = min(candidates)
-                wait_step: float | None = min(min_rem, 0.2) if stop is not None else min_rem
-            else:
-                wait_step = 0.2 if stop is not None else None
+            wait_bounds: list[float] = [hard_remaining] if hard_remaining is not None else []
+            if idle_limit is not None:
+                assert silent_cap is not None and probe_interval is not None
+                with self._state_lock:
+                    last_stdout_ts = self._session_activity_ts.get(activity_session_id or "", start_mono)
+                if last_stdout_ts > last_probe_ts:
+                    prev_child_snapshot = None
+                silent_remaining = (last_stdout_ts + silent_cap) - now
+                if silent_remaining <= 0:
+                    _log.warning(
+                        "ACP %s max_silent_timeout after %.1fs without session output (last_signal=%s)",
+                        method,
+                        silent_cap,
+                        last_probe_source or "none",
+                    )
+                    _raise_timeout(
+                        f"ACP {method} exceeded max silent duration ({silent_cap:.1f}s) without session output",
+                        reason="idle_timeout",
+                    )
+                idle_deadline = max(last_stdout_ts, last_probe_activity_ts) + idle_limit
+                next_probe_at = max(last_stdout_ts, last_probe_ts) + probe_interval
+                if now >= next_probe_at or (now >= idle_deadline and last_probe_ts < idle_deadline):
+                    _probe_external_liveness()
+                    continue
+                idle_remaining = idle_deadline - now
+                if idle_remaining <= 0:
+                    _log.warning(
+                        "ACP %s idle_timeout after %.1fs (stdout_silent=%.1fs, last_signal=%s)",
+                        method,
+                        idle_limit,
+                        max(0.0, now - last_stdout_ts),
+                        last_probe_source or "stdout",
+                    )
+                    _raise_timeout(
+                        f"ACP {method} stalled with no activity for {idle_limit:.1f}s",
+                        reason="idle_timeout",
+                    )
+                wait_bounds.extend((idle_remaining, silent_remaining, next_probe_at - now))
+
+            min_rem = min(wait_bounds) if wait_bounds else None
+            wait_step = (min(min_rem, 0.2) if min_rem is not None else 0.2) if stop is not None else min_rem
             if ev.wait(timeout=wait_step):
                 break
 
@@ -842,11 +1121,19 @@ class AgyAcpClient:
             "cwd": str((cwd or self._cwd).resolve()),
             "mcpServers": list(mcp_servers),
         }
+        deadline = time.monotonic() + float(timeout)
         try:
             return self._rpc("session/resume", params, timeout=timeout, stop=stop)
         except AcpRpcError as exc:
-            if exc.code == -32601:
-                return self._rpc("session/load", params, timeout=timeout, stop=stop)
+            msg = str(exc.rpc_message or "").lower()
+            if exc.code == -32601 or (exc.code == -32603 and "session/load" in msg):
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    raise AcpTimeoutError(
+                        f"ACP resume_session budget exhausted before session/load ({timeout:.1f}s)",
+                        reason="total_timeout",
+                    ) from exc
+                return self._rpc("session/load", params, timeout=rem, stop=stop)
             raise
 
     def set_model(
@@ -920,14 +1207,17 @@ class AgyAcpClient:
         policy: PermissionPolicy | None = None,
         timeout: float | None = 180.0,
         idle_timeout: float | None = None,
+        max_silent_timeout: float | None = None,
         stop: threading.Event | None = None,
         on_update: Callable[[dict[str, Any]], None] | None = None,
     ) -> AcpTurnResult:
         """Execute one `session/prompt` turn.
 
         When `timeout` is `None`, no hard wall-clock ceiling is enforced; pair with
-        `idle_timeout` to abort only if the ACP server goes completely silent (no
-        `session/update` notifications or server requests for `session_id`).
+        `idle_timeout` to abort when neither ACP session frames nor underlying
+        execution probes (`--cli_log_file` inference markers / active child
+        process progress) advance within `idle_timeout`, bounded by
+        `max_silent_timeout` during continuous stdout silence.
         """
         if isinstance(content, str):
             blocks: list[dict[str, Any]] = [{"type": "text", "text": content}]
@@ -964,6 +1254,7 @@ class AgyAcpClient:
                 {"sessionId": session_id, "prompt": blocks},
                 timeout=timeout,
                 idle_timeout=idle_timeout,
+                max_silent_timeout=max_silent_timeout,
                 activity_session_id=session_id if idle_timeout is not None else None,
                 stop=stop,
                 cancel_session_id=session_id,
@@ -996,32 +1287,51 @@ class AgyAcpClient:
             self._rpc("session/close", {"sessionId": session_id}, timeout=timeout)
 
     def close(self) -> None:
-        """Terminate and reap the ACP subprocess group so zero zombie processes remain."""
+        """Terminate and reap the ACP subprocess group and owned temp log file."""
         with self._lifecycle_lock:
             self._closed = True
             self._initialized = False
             proc = self._proc
             self._proc = None
-        if proc is None:
-            return
-        with contextlib.suppress(Exception):
-            if proc.stdin and not proc.stdin.closed:
-                proc.stdin.close()
-        if proc.poll() is None:
-            with contextlib.suppress(ProcessLookupError, OSError):
-                os.killpg(proc.pid, signal.SIGTERM)
-            try:
-                proc.wait(timeout=2.0)
-            except subprocess.TimeoutExpired:
+            log_to_unlink = self._active_log_file if self._owns_log_file else None
+            self._active_log_file = None
+            self._owns_log_file = False
+        if proc is not None:
+            with contextlib.suppress(Exception):
+                if proc.stdin and not proc.stdin.closed:
+                    proc.stdin.close()
+            if proc.poll() is None:
+                detached: list[int] = []
+                for pid, _ in _snapshot_descendant_processes(proc.pid) or ():
+                    with contextlib.suppress(OSError):
+                        if os.getpgid(pid) != proc.pid:
+                            detached.append(pid)
                 with contextlib.suppress(ProcessLookupError, OSError):
-                    os.killpg(proc.pid, signal.SIGKILL)
-                with contextlib.suppress(Exception):
+                    os.killpg(proc.pid, signal.SIGTERM)
+                detached = _signal_detached_pids(detached, signal.SIGTERM)
+                try:
                     proc.wait(timeout=2.0)
-        for stream in (proc.stdout, proc.stderr):
-            if stream is not None:
-                with contextlib.suppress(Exception):
-                    stream.close()
-        self._fail_pending_for_proc(proc, AcpProcessExitedError("ACP client closed"))
+                except subprocess.TimeoutExpired:
+                    with contextlib.suppress(ProcessLookupError, OSError):
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    with contextlib.suppress(Exception):
+                        proc.wait(timeout=2.0)
+                if detached:
+                    grace_end = time.monotonic() + 0.3
+                    while detached:
+                        detached = _signal_detached_pids(detached, 0)
+                        if not detached or time.monotonic() >= grace_end:
+                            break
+                        time.sleep(0.05)
+                    _signal_detached_pids(detached, signal.SIGKILL)
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    with contextlib.suppress(Exception):
+                        stream.close()
+            self._fail_pending_for_proc(proc, AcpProcessExitedError("ACP client closed"))
+        if log_to_unlink is not None:
+            with contextlib.suppress(OSError):
+                log_to_unlink.unlink()
 
 
 __all__ = [

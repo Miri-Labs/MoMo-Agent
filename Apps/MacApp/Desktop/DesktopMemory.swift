@@ -227,6 +227,7 @@ struct DesktopMemory: View {
         HStack(spacing: 0) {
             mainStagePane(tree: tree, activeID: inspectorActiveID, colors: colors, v2: v2)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .sandInsetStage(cornerRadius: 16, fill: v2.canvas)
 
             DesktopRightInspectorContainer(isOpen: $detailOpen, width: $inspectorWidth) {
                 documentWorkspacePane(
@@ -241,7 +242,6 @@ struct DesktopMemory: View {
                 )
             }
         }
-        .background(v2.canvas)
         .task(id: isActive) {
             guard isActive else { return }
             await model.loadContextIfStale(maxAge: 8)

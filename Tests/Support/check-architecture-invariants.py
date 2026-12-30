@@ -6,12 +6,14 @@ Runs in <100ms with zero external dependencies. Intended for local verification 
 from __future__ import annotations
 
 import ast
+from collections import Counter
 import json
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
+import textwrap
 import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -1237,17 +1239,395 @@ def _find_workflow_yaml_and_shell_violations(
 
 
 _SCHEMA_HELPER_NAME_RE = re.compile(r"^(?:ensure|init)_[a-z0-9_]*_schema$")
+_ANY_SCHEMA_HELPER_NAME_RE = re.compile(r"^_?(?:ensure|init)(?:_[a-z0-9_]+)?_schema(?:_[a-z0-9_]+)?$")
+_SQLITE_PER_CONN_PRAGMA_RE = re.compile(
+    r"(?i)\bPRAGMA\s+(?:[a-z_]+\.)?(synchronous|busy_timeout|foreign_keys|temp_store|cache_size|query_only)\s*(?:=|\()"
+)
+_SCHEMA_READY_IDENT_RE = re.compile(r"schema_ready", re.IGNORECASE)
+_SCHEMA_CACHE_GUARD_RE = re.compile(r"(?:schema_ready|initialized_[a-z0-9_]*db|needs_init)", re.IGNORECASE)
+_SET_MUTATING_METHODS = frozenset({"add", "update", "discard", "remove", "pop", "clear"})
 _FENCE_TOKEN_IN_REGEX_RE = re.compile(r"(?:```|`\{3|~\{3|\[`~\]|\[~`\])")
 _MULTILINE_BODY_IN_REGEX_RE = re.compile(r"(?:\\s\\S|\[\\s\\S\]|\.\*\?|\.\+\?|\[\^`\]|\\1)")
 
 
-def _ast_has_schema_ready_cache(node: ast.AST) -> bool:
+def _iter_macapp_python_asts(macapp_root: Path):
+    for sub in ("Context", "Runtime", "Access"):
+        sub_dir = macapp_root / sub
+        if not sub_dir.is_dir():
+            continue
+        for path in sorted(sub_dir.rglob("*.py")):
+            if "__pycache__" in path.parts or path.name.startswith("test_"):
+                continue
+            try:
+                tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            except SyntaxError:
+                continue
+            yield path, tree
+
+
+def _is_type_checking_guard(test: ast.AST) -> bool:
+    return (isinstance(test, ast.Name) and test.id == "TYPE_CHECKING") or (
+        isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING"
+    )
+
+
+def _iter_child_stmt_blocks(stmt: ast.stmt, *, skip_type_checking: bool = False):
+    if isinstance(stmt, ast.If):
+        if not (skip_type_checking and _is_type_checking_guard(stmt.test)):
+            yield stmt.body
+        if stmt.orelse:
+            yield stmt.orelse
+    elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+        yield stmt.body
+    elif isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
+        yield stmt.body
+        if stmt.orelse:
+            yield stmt.orelse
+    elif isinstance(stmt, ast.Try):
+        yield stmt.body
+        for handler in stmt.handlers:
+            yield handler.body
+        if stmt.orelse:
+            yield stmt.orelse
+        if stmt.finalbody:
+            yield stmt.finalbody
+
+
+def _iter_name_assignments(stmt: ast.stmt):
+    if isinstance(stmt, ast.Assign):
+        for target in stmt.targets:
+            if isinstance(target, ast.Name):
+                yield target.id, stmt.value
+    elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is not None:
+        yield stmt.target.id, stmt.value
+
+
+def _ast_matches_ident(node: ast.AST, pattern: re.Pattern[str]) -> bool:
     for sub in ast.walk(node):
-        if isinstance(sub, ast.Name) and "schema_ready" in sub.id.lower():
+        if isinstance(sub, ast.Name) and pattern.search(sub.id):
             return True
-        if isinstance(sub, ast.Attribute) and "schema_ready" in sub.attr.lower():
+        if isinstance(sub, ast.Attribute) and pattern.search(sub.attr):
             return True
     return False
+
+
+def _ast_has_schema_ready_cache(node: ast.AST) -> bool:
+    return _ast_matches_ident(node, _SCHEMA_READY_IDENT_RE)
+
+
+def _walk_without_nested_defs(node: ast.AST):
+    yield node
+    for child in ast.iter_child_nodes(node):
+        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        yield from _walk_without_nested_defs(child)
+
+
+def _ast_stmts_always_return(stmts: list[ast.stmt]) -> bool:
+    for stmt in stmts:
+        if isinstance(stmt, ast.Return):
+            return True
+        if isinstance(stmt, (ast.With, ast.AsyncWith)) and _ast_stmts_always_return(stmt.body):
+            return True
+        if (
+            isinstance(stmt, ast.If)
+            and stmt.orelse
+            and _ast_stmts_always_return(stmt.body)
+            and _ast_stmts_always_return(stmt.orelse)
+        ):
+            return True
+    return False
+
+
+def _sql_literal_text(expr: ast.AST) -> str | None:
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+        return expr.value
+    if isinstance(expr, ast.JoinedStr):
+        return "".join(
+            part.value if isinstance(part, ast.Constant) and isinstance(part.value, str) else "{}"
+            for part in expr.values
+        )
+    return None
+
+
+def _find_per_conn_pragmas_in_node(node: ast.AST) -> list[tuple[int, str]]:
+    found: list[tuple[int, str]] = []
+    for sub in _walk_without_nested_defs(node):
+        if not isinstance(sub, ast.Call):
+            continue
+        _, name = _ast_call_name(sub)
+        if name not in ("execute", "executescript") or not sub.args:
+            continue
+        sql_text = _sql_literal_text(sub.args[0])
+        if sql_text:
+            for match in _SQLITE_PER_CONN_PRAGMA_RE.finditer(sql_text):
+                found.append((sub.lineno, match.group(1).lower()))
+    return found
+
+
+def _find_sqlite_cached_per_connection_pragma_violations(macapp_root: Path) -> list[str]:
+    """Flag per-connection SQLite PRAGMAs trapped inside schema-ready caches or schema-init helpers.
+
+    Unlike `PRAGMA journal_mode=WAL` (persisted in the database header), `synchronous`,
+    `busy_timeout`, `foreign_keys`, `temp_store`, `cache_size`, and `query_only` apply per
+    connection and silently revert to defaults on cached 2nd+ connections when placed inside
+    `*_SCHEMA_READY*` guards or schema-init helpers.
+    """
+    violations: list[str] = []
+    for path, tree in _iter_macapp_python_asts(macapp_root):
+        rel = str(path.relative_to(macapp_root))
+        reported: set[tuple[int, str]] = set()
+
+        def _record(lineno: int, pragma: str, context: str) -> None:
+            key = (lineno, pragma)
+            if key in reported:
+                return
+            reported.add(key)
+            violations.append(
+                f"{rel}:{lineno}: per-connection `PRAGMA {pragma}` runs inside {context}; "
+                "execute connection-scoped PRAGMAs on every connection outside schema-ready cache guards "
+                "(CODING_STANDARDS.md §2)"
+            )
+
+        def _scan_stmts(stmts: list[ast.stmt], *, in_schema_guard: bool, fn_name: str) -> bool:
+            after_cache_return = in_schema_guard
+            for stmt in stmts:
+                if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    continue
+                if after_cache_return:
+                    for lineno, pragma in _find_per_conn_pragmas_in_node(stmt):
+                        _record(lineno, pragma, f"schema-cached path in {fn_name}()")
+                    continue
+                if isinstance(stmt, ast.If) and _ast_matches_ident(stmt.test, _SCHEMA_CACHE_GUARD_RE):
+                    _scan_stmts(stmt.body, in_schema_guard=True, fn_name=fn_name)
+                    _scan_stmts(stmt.orelse, in_schema_guard=True, fn_name=fn_name)
+                    if _ast_stmts_always_return(stmt.body) or _ast_stmts_always_return(stmt.orelse):
+                        after_cache_return = True
+                    continue
+                if isinstance(stmt, (ast.With, ast.AsyncWith)):
+                    if _scan_stmts(stmt.body, in_schema_guard=False, fn_name=fn_name):
+                        after_cache_return = True
+                elif isinstance(stmt, ast.Try):
+                    body_cached = _scan_stmts(stmt.body, in_schema_guard=False, fn_name=fn_name)
+                    for handler in stmt.handlers:
+                        _scan_stmts(handler.body, in_schema_guard=False, fn_name=fn_name)
+                    _scan_stmts(stmt.orelse, in_schema_guard=body_cached, fn_name=fn_name)
+                    _scan_stmts(stmt.finalbody, in_schema_guard=False, fn_name=fn_name)
+                    if body_cached:
+                        after_cache_return = True
+                else:
+                    for block in _iter_child_stmt_blocks(stmt):
+                        _scan_stmts(block, in_schema_guard=False, fn_name=fn_name)
+            return after_cache_return
+
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            if _ANY_SCHEMA_HELPER_NAME_RE.match(node.name):
+                for lineno, pragma in _find_per_conn_pragmas_in_node(node):
+                    _record(lineno, pragma, f"schema-init helper {node.name}()")
+            else:
+                _scan_stmts(node.body, in_schema_guard=False, fn_name=node.name)
+    return violations
+
+
+def _find_python_module_all_export_violations(macapp_root: Path) -> list[str]:
+    """Verify Python `__all__` integrity and relative re-export <-> submodule `__all__` symmetry."""
+    parsed = list(_iter_macapp_python_asts(macapp_root))
+    mod_all_sets: dict[Path, set[str]] = {}
+    mod_records: list[tuple[Path, ast.Module, str, set[str], list[str], bool, list[tuple[int, str | None]]]] = []
+    violations: list[str] = []
+
+    def _resolve_relative_import(path: Path, level: int, module: str | None) -> Path | None:
+        if level < 1 or level > len(path.parents):
+            return None
+        base = path.parents[level - 1]
+        parts = module.split(".") if module else []
+        candidates = (
+            [base.joinpath(*parts).with_suffix(".py"), base.joinpath(*parts, "__init__.py")]
+            if parts
+            else [base / "__init__.py"]
+        )
+        return next((cand for cand in candidates if cand in mod_all_sets), None)
+
+    def _extract_getattr_guarded_names(fn: ast.FunctionDef) -> set[str]:
+        if not fn.args.args:
+            return set()
+        param = fn.args.args[0].arg
+        names: set[str] = set()
+        for sub in ast.walk(fn):
+            if not isinstance(sub, ast.Compare) or not (isinstance(sub.left, ast.Name) and sub.left.id == param):
+                continue
+            for op, comp in zip(sub.ops, sub.comparators):
+                if isinstance(op, ast.Eq) and isinstance(comp, ast.Constant) and isinstance(comp.value, str):
+                    names.add(comp.value)
+                elif isinstance(op, ast.In) and isinstance(comp, (ast.Tuple, ast.List, ast.Set)):
+                    for elt in comp.elts:
+                        if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                            names.add(elt.value)
+        return names
+
+    def _extract_all_literal(expr: ast.AST | None) -> tuple[list[str] | None, bool]:
+        if isinstance(expr, ast.Call):
+            owner, cname = _ast_call_name(expr)
+            if owner is None and cname in ("list", "tuple", "set", "frozenset") and not expr.keywords:
+                if not expr.args:
+                    return [], False
+                if len(expr.args) == 1:
+                    expr = expr.args[0]
+        if not isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+            return None, False
+        items: list[str] = []
+        for elt in expr.elts:
+            if not (isinstance(elt, ast.Constant) and isinstance(elt.value, str)):
+                return None, True
+            items.append(elt.value)
+        return items, False
+
+    def _collect_runtime_defs_and_imports(
+        stmts: list[ast.stmt],
+        defs: set[str],
+        rel_imports: list[ast.ImportFrom],
+        star_imports: list[tuple[int, str | None]],
+    ) -> bool:
+        has_external_star = False
+        for stmt in stmts:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                defs.add(stmt.name)
+            elif isinstance(stmt, ast.Assign):
+                for tgt in stmt.targets:
+                    defs.update(_extract_assigned_names(tgt))
+            elif isinstance(stmt, ast.AnnAssign):
+                defs.update(_extract_assigned_names(stmt.target))
+            elif isinstance(stmt, ast.Import):
+                for alias in stmt.names:
+                    defs.add(alias.asname or alias.name.split(".")[0])
+            elif isinstance(stmt, ast.ImportFrom):
+                if stmt.level >= 1:
+                    rel_imports.append(stmt)
+                for alias in stmt.names:
+                    if alias.name == "*":
+                        if stmt.level >= 1:
+                            star_imports.append((stmt.level, stmt.module))
+                        else:
+                            has_external_star = True
+                    else:
+                        defs.add(alias.asname or alias.name)
+            else:
+                for block in _iter_child_stmt_blocks(stmt, skip_type_checking=True):
+                    if _collect_runtime_defs_and_imports(block, defs, rel_imports, star_imports):
+                        has_external_star = True
+        return has_external_star
+
+    rel_imports_by_path: dict[Path, list[ast.ImportFrom]] = {}
+    for path, tree in parsed:
+        rel = str(path.relative_to(macapp_root))
+        defs: set[str] = set()
+        rel_imports: list[ast.ImportFrom] = []
+        star_imports: list[tuple[int, str | None]] = []
+        has_external_star = _collect_runtime_defs_and_imports(tree.body, defs, rel_imports, star_imports)
+        rel_imports_by_path[path] = rel_imports
+
+        getattr_fn = next(
+            (stmt for stmt in tree.body if isinstance(stmt, ast.FunctionDef) and stmt.name == "__getattr__"),
+            None,
+        )
+        skip_undef_check = has_external_star
+        if getattr_fn is not None:
+            lazy_names = _extract_getattr_guarded_names(getattr_fn)
+            if lazy_names:
+                defs.update(lazy_names)
+            else:
+                skip_undef_check = True
+
+        all_items: list[str] | None = None
+        for stmt in tree.body:
+            for name, val in _iter_name_assignments(stmt):
+                if name != "__all__":
+                    continue
+                extracted, bad_elt = _extract_all_literal(val)
+                if bad_elt:
+                    violations.append(f"{rel}: __all__ contains non-string literal entry")
+                all_items = extracted
+            if (
+                isinstance(stmt, ast.AugAssign)
+                and isinstance(stmt.target, ast.Name)
+                and stmt.target.id == "__all__"
+            ):
+                if isinstance(stmt.op, ast.Add) and all_items is not None:
+                    extra, bad_elt = _extract_all_literal(stmt.value)
+                    if bad_elt:
+                        violations.append(f"{rel}: __all__ += contains non-string literal entry")
+                        all_items = None
+                    elif extra is None:
+                        all_items = None
+                    else:
+                        all_items.extend(extra)
+                else:
+                    all_items = None
+
+        if all_items is None:
+            continue
+        dups = sorted(name for name, count in Counter(all_items).items() if count > 1)
+        if dups:
+            violations.append(f"{rel}: duplicate entries in __all__: {dups}")
+        mod_all_sets[path] = set(all_items)
+        mod_records.append((path, tree, rel, defs, all_items, skip_undef_check, star_imports))
+
+    for path, _tree, rel, defs, all_items, skip_undef_check, star_imports in mod_records:
+        all_set = mod_all_sets[path]
+        effective_defs = set(defs)
+        unresolved_star = skip_undef_check
+        for level, module in star_imports:
+            target = _resolve_relative_import(path, level, module)
+            if target is not None:
+                effective_defs.update(mod_all_sets[target])
+            else:
+                unresolved_star = True
+        if not unresolved_star:
+            missing = sorted(name for name in all_set if name not in effective_defs)
+            if missing:
+                violations.append(f"{rel}: __all__ exports undefined symbol(s): {missing}")
+
+        for stmt in rel_imports_by_path[path]:
+            target_path = _resolve_relative_import(path, stmt.level, stmt.module)
+            if target_path is None:
+                continue
+            sub_all = mod_all_sets[target_path]
+            sub_rel = str(target_path.relative_to(macapp_root))
+            for alias in stmt.names:
+                if alias.name == "*":
+                    continue
+                exported_as = alias.asname or alias.name
+                if exported_as in all_set and alias.name not in sub_all:
+                    violations.append(
+                        f"{rel}: re-exports `{alias.name}` in __all__ from `{sub_rel}`, "
+                        f"but `{alias.name}` is missing from `{sub_rel}:__all__`"
+                    )
+    return violations
+
+
+def _find_superagent_upstream_manifest_violations(
+    manifest_text: str, rel_path: str = "Vendor/SuperAgent.UPSTREAM.json"
+) -> list[str]:
+    """Validate `Vendor/SuperAgent.UPSTREAM.json` structure and non-empty string `local_patches` entries."""
+    try:
+        data = json.loads(manifest_text)
+    except json.JSONDecodeError as exc:
+        return [f"{rel_path}: invalid JSON: {exc}"]
+    patches = data.get("local_patches") if isinstance(data, dict) else None
+    if not isinstance(patches, list) or not patches:
+        return [f"{rel_path}: must be a JSON object with a non-empty `local_patches` list"]
+    violations: list[str] = []
+    for idx, entry in enumerate(patches):
+        if not isinstance(entry, dict):
+            violations.append(f"{rel_path}: local_patches[{idx}] must be an object")
+            continue
+        for field in ("file", "reason"):
+            val = entry.get(field)
+            if not (isinstance(val, str) and val.strip()):
+                violations.append(f"{rel_path}: local_patches[{idx}] missing non-empty string `{field}`")
+    return violations
 
 
 def _ast_call_name(call: ast.Call) -> tuple[str | None, str | None]:
@@ -1262,24 +1642,9 @@ def _ast_call_name(call: ast.Call) -> tuple[str | None, str | None]:
 
 def _find_uncached_per_request_sqlite_ddl_violations(macapp_root: Path) -> list[str]:
     """Flag non-`__init__` Python helpers that open `sqlite3.connect` and run DDL without a schema cache."""
-    py_files: list[Path] = []
-    for sub in ("Context", "Runtime", "Access"):
-        sub_dir = macapp_root / sub
-        if not sub_dir.is_dir():
-            continue
-        for path in sorted(sub_dir.rglob("*.py")):
-            if "__pycache__" in path.parts or path.name.startswith("test_"):
-                continue
-            py_files.append(path)
-
-    parsed: list[tuple[Path, ast.AST]] = []
+    parsed = list(_iter_macapp_python_asts(macapp_root))
     cached_schema_helpers: set[str] = set()
-    for path in py_files:
-        try:
-            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        except SyntaxError:
-            continue
-        parsed.append((path, tree))
+    for _path, tree in parsed:
         for node in ast.walk(tree):
             if (
                 isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
@@ -1915,6 +2280,81 @@ def _walk_without_nested_stmts(node: ast.AST):
         yield from _walk_without_nested_stmts(child)
 
 
+def _ast_extract_module_string_sets(
+    tree: ast.Module,
+    names: set[str] | frozenset[str],
+) -> dict[str, set[str] | None]:
+    """Strictly extract module-level string-set definitions for `names`.
+
+    Supports plain set/list/tuple literals, `frozenset(...)`/`set(...)`/`tuple(...)`/`list(...)`,
+    `|` unions, chained assignments, and top-level `|=` updates. Any missing, unparseable,
+    dynamically computed, conditionally reassigned, or in-place mutated symbol maps to `None`
+    (never silently defaulting to `set()`).
+    """
+    resolved: dict[str, set[str] | None] = {}
+
+    def _eval_set_expr(expr: ast.AST | None) -> set[str] | None:
+        if expr is None:
+            return None
+        if isinstance(expr, (ast.Set, ast.List, ast.Tuple)):
+            out: set[str] = set()
+            for elt in expr.elts:
+                if not (isinstance(elt, ast.Constant) and isinstance(elt.value, str)):
+                    return None
+                out.add(elt.value)
+            return out
+        if isinstance(expr, ast.Call):
+            owner, cname = _ast_call_name(expr)
+            if owner is not None or cname not in ("frozenset", "set", "tuple", "list") or expr.keywords:
+                return None
+            return set() if not expr.args else (_eval_set_expr(expr.args[0]) if len(expr.args) == 1 else None)
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.BitOr):
+            left, right = _eval_set_expr(expr.left), _eval_set_expr(expr.right)
+            return None if left is None or right is None else (left | right)
+        if isinstance(expr, ast.Name) and resolved.get(expr.id) is not None:
+            return set(resolved[expr.id])
+        return None
+
+    def _invalidate_nested_mutations(stmts: list[ast.stmt]) -> None:
+        for stmt in stmts:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            for name, _ in _iter_name_assignments(stmt):
+                resolved[name] = None
+            if isinstance(stmt, ast.AugAssign) and isinstance(stmt.target, ast.Name):
+                resolved[stmt.target.id] = None
+            for sub in _walk_without_nested_defs(stmt):
+                if isinstance(sub, ast.Call):
+                    owner, method = _ast_call_name(sub)
+                    if owner is not None and method in _SET_MUTATING_METHODS:
+                        resolved[owner] = None
+            for block in _iter_child_stmt_blocks(stmt):
+                _invalidate_nested_mutations(block)
+
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        assigned = list(_iter_name_assignments(node))
+        if assigned:
+            val = _eval_set_expr(assigned[0][1])
+            for target_name, _ in assigned:
+                resolved[target_name] = None if val is None else set(val)
+        elif isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
+            cur = resolved.get(node.target.id)
+            rhs = _eval_set_expr(node.value) if isinstance(node.op, ast.BitOr) else None
+            resolved[node.target.id] = (cur | rhs) if cur is not None and rhs is not None else None
+        else:
+            for sub in _walk_without_nested_defs(node):
+                if isinstance(sub, ast.Call):
+                    owner, method = _ast_call_name(sub)
+                    if owner is not None and method in _SET_MUTATING_METHODS:
+                        resolved[owner] = None
+            for block in _iter_child_stmt_blocks(node):
+                _invalidate_nested_mutations(block)
+
+    return {name: resolved.get(name) for name in names}
+
+
 def _find_agy_chat_router_isolation_violations(
     gateway_src: str,
     policies_src: str,
@@ -1929,39 +2369,34 @@ def _find_agy_chat_router_isolation_violations(
     except SyntaxError as exc:
         return [f"AGY chat router isolation syntax error: {exc}"]
 
-    # 1. policies.py: CHAT_ROUTER_MCP_TOOLS must exist and stay strictly disjoint from all execution/read/write/Dream tools.
-    router_tools_val: set[str] | None = None
-    non_router_tools_val: set[str] = set()
+    # 1. policies.py: CHAT_ROUTER_MCP_TOOLS, WORKER_MCP_TOOLS, and every non-router capability set must be explicitly
+    #    parsed as non-empty string sets (never silently defaulted to `set()`) and stay strictly disjoint.
     _non_router_sets = {
         "MOMO_MCP_WRITE_TOOLS",
         "MOMO_MCP_READONLY_TOOLS",
         "MOMO_MCP_NETWORK_READ_TOOLS",
         "DREAM_MCP_READ_TOOLS",
     }
-    for node in pol_ast.body:
-        target_name = None
-        value_node = None
-        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-            target_name = node.target.id
-            value_node = node.value
-        elif isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-            target_name = node.targets[0].id
-            value_node = node.value
-        if target_name in ({"CHAT_ROUTER_MCP_TOOLS"} | _non_router_sets) and isinstance(value_node, ast.Call):
-            extracted: set[str] = set()
-            for arg in value_node.args:
-                if isinstance(arg, (ast.Set, ast.List, ast.Tuple)):
-                    for elt in arg.elts:
-                        if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
-                            extracted.add(elt.value)
-            if target_name == "CHAT_ROUTER_MCP_TOOLS":
-                router_tools_val = extracted
-            else:
-                non_router_tools_val |= extracted
+    extracted_sets = _ast_extract_module_string_sets(
+        pol_ast, {"CHAT_ROUTER_MCP_TOOLS", "WORKER_MCP_TOOLS"} | _non_router_sets
+    )
+    router_tools_val = extracted_sets["CHAT_ROUTER_MCP_TOOLS"]
+    worker_tools_val = extracted_sets["WORKER_MCP_TOOLS"]
+    missing_non_router = sorted(name for name in _non_router_sets if not extracted_sets.get(name))
     if not router_tools_val or not {"momo_dispatch_worker", "momo_attach_worker", "momo_manage_worker"}.issubset(router_tools_val):
         violations.append("backends/agy/policies.py: CHAT_ROUTER_MCP_TOOLS must declare momo_dispatch_worker, momo_attach_worker, and momo_manage_worker")
-    elif router_tools_val & non_router_tools_val:
-        violations.append("backends/agy/policies.py: CHAT_ROUTER_MCP_TOOLS must remain strictly disjoint from read/write/network/Dream tools")
+    if not worker_tools_val or "momo_complete_task" not in worker_tools_val:
+        violations.append("backends/agy/policies.py: WORKER_MCP_TOOLS must declare momo_complete_task as a non-empty literal string set")
+    if missing_non_router:
+        violations.append(
+            f"backends/agy/policies.py: non-router capability tool sets must be declared as non-empty literal string sets (missing/empty: {missing_non_router})"
+        )
+    else:
+        non_router_tools_val: set[str] = set().union(*(extracted_sets[name] or set() for name in _non_router_sets))
+        if router_tools_val and (router_tools_val & (non_router_tools_val | (worker_tools_val or set()))):
+            violations.append("backends/agy/policies.py: CHAT_ROUTER_MCP_TOOLS must remain strictly disjoint from read/write/network/Dream/worker tools")
+        if worker_tools_val and (worker_tools_val & non_router_tools_val):
+            violations.append("backends/agy/policies.py: WORKER_MCP_TOOLS must remain strictly disjoint from generic read/write/network/Dream tools")
 
     # 2. gateway.py: warm Chat Router client must disable --dangerously-skip-permissions.
     fn_warm_chat = _find_func_ast(gw_ast, "_ensure_warm_chat_client", class_name="AgyGateway")
@@ -2025,13 +2460,26 @@ def _find_agy_chat_router_isolation_violations(
             "backends/agy/gateway.py: _mcp_attach_chat_worker must immediately deliver 'acknowledgement' via _deliver_outbound"
         )
 
-    # 5. gateway.py: _run_chat_worker must use dedicated _chat_worker_sem and worktree-scoped deliverable resolution.
+    # 5. gateway.py: _run_chat_worker must use dedicated _chat_worker_sem, route completions through Main Agent Handoff
+    #    (_process_worker_handoff under _main_session_lock with DenyAllPolicy), and preserve isolated worktree scoping.
     fn_chat_worker = _find_func_ast(gw_ast, "_run_chat_worker", class_name="AgyGateway")
+    fn_handoff = _find_func_ast(gw_ast, "_process_worker_handoff", class_name="AgyGateway")
     fn_deliver_segmented = _find_func_ast(gw_ast, "_deliver_segmented_reply", class_name="AgyGateway")
+    has_handoff_delivery = bool(
+        fn_handoff is not None
+        and _ast_references_ident(fn_handoff, "_main_session_lock")
+        and _ast_has_call(fn_handoff, "DenyAllPolicy")
+        and _ast_has_call(fn_handoff, "_deliver_segmented_reply", attr_only=True)
+        and not _ast_has_call(fn_handoff, "_deliver_segmented_reply", required_kw_names={"delivery_cwd"}, attr_only=True)
+        and fn_deliver_segmented is not None
+        and _ast_has_call(fn_deliver_segmented, "_deliver_outbound", attr_only=True)
+    )
     has_chat_worker_delivery = bool(
         fn_chat_worker is not None
         and (
             _ast_has_call(fn_chat_worker, "_deliver_outbound", attr_only=True)
+            or _ast_has_call(fn_chat_worker, "_enqueue_worker_handoff", attr_only=True)
+            or _ast_has_call(fn_chat_worker, "_process_worker_handoff", attr_only=True)
             or (
                 _ast_has_call(fn_chat_worker, "_deliver_segmented_reply", attr_only=True)
                 and fn_deliver_segmented is not None
@@ -2043,11 +2491,12 @@ def _find_agy_chat_router_isolation_violations(
         fn_chat_worker is None
         or not _ast_references_ident(fn_chat_worker, "_chat_worker_sem")
         or not has_chat_worker_delivery
+        or not has_handoff_delivery
         or _ast_has_call(fn_chat_worker, "_deliver_outbound", required_kw_names={"delivery_cwd"}, attr_only=True)
         or _ast_has_call(fn_chat_worker, "_deliver_segmented_reply", required_kw_names={"delivery_cwd"}, attr_only=True)
     ):
         violations.append(
-            "backends/agy/gateway.py: _run_chat_worker must guard concurrency with _chat_worker_sem and call _deliver_outbound/_deliver_segmented_reply without delivery_cwd (preserving isolated worktree scoping)"
+            "backends/agy/gateway.py: _run_chat_worker must guard concurrency with _chat_worker_sem, route completions through _process_worker_handoff (under _main_session_lock + DenyAllPolicy), and preserve isolated worktree scoping without delivery_cwd"
         )
 
     # 6. mcp_bridge.py: handle_mcp_jsonrpc must conditionally gate CHAT_ROUTER_MCP_TOOLS and router dispatch behind `if router_only:`.
@@ -2509,61 +2958,9 @@ def _find_relay_host_parity_violations(
     swift_client_relay: str | None = None,
     android_client_relay: str | None = None,
 ) -> list[str]:
-    """Verify Python RelayTunnel, Swift NativeRelayHost, and client RelayTransports enforce identical allowlists and limits."""
+    """Verify Swift NativeRelayHost and client RelayTransports (iOS + Android) enforce identical limits and required headers."""
+    _ = relay_access_py
     violations: list[str] = []
-    try:
-        py_tree = ast.parse(relay_access_py, filename="relay_access.py")
-    except SyntaxError as exc:
-        return [f"relay_access.py: SyntaxError ({exc})"]
-
-    relay_cls = next(
-        (n for n in py_tree.body if isinstance(n, ast.ClassDef) and n.name == "RelayTunnel"),
-        None,
-    )
-    if relay_cls is None:
-        return ["relay_access.py: missing class RelayTunnel"]
-
-    py_limits: dict[str, int] = {}
-    py_forward: ast.FunctionDef | ast.AsyncFunctionDef | None = None
-    for child in relay_cls.body:
-        if isinstance(child, ast.Assign):
-            val = _eval_int_ast(child.value)
-            if val is not None:
-                for tgt in child.targets:
-                    if isinstance(tgt, ast.Name):
-                        py_limits[tgt.id] = val
-        elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) and child.name == "forward":
-            py_forward = child
-
-    if py_forward is None:
-        return ["relay_access.py: missing RelayTunnel.forward"]
-
-    py_req_headers: set[str] | None = None
-    py_res_headers: set[str] | None = None
-    for node in ast.walk(py_forward):
-        if isinstance(node, ast.Assign) and any(
-            isinstance(t, ast.Name) and t.id == "allowed" for t in node.targets
-        ):
-            extracted = _extract_str_literal_collection(node.value)
-            if extracted is not None:
-                py_req_headers = extracted
-        elif isinstance(node, ast.Assign) and any(
-            isinstance(t, ast.Name) and t.id == "outgoing" for t in node.targets
-        ):
-            if isinstance(node.value, ast.DictComp):
-                for gen in node.value.generators:
-                    for cond in gen.ifs:
-                        if isinstance(cond, ast.Compare) and any(isinstance(op, ast.In) for op in cond.ops):
-                            for comp in cond.comparators:
-                                extracted = _extract_str_literal_collection(comp)
-                                if extracted is not None:
-                                    py_res_headers = extracted
-
-    if py_req_headers is None:
-        violations.append("relay_access.py: could not extract RelayTunnel.forward request header allowlist `allowed`")
-    if py_res_headers is None:
-        violations.append("relay_access.py: could not extract RelayTunnel.forward response header allowlist `outgoing`")
-
     swift_clean = _strip_c_comments(native_relay_swift)
 
     def _extract_swift_str_set(ident: str) -> set[str] | None:
@@ -2573,7 +2970,7 @@ def _find_relay_host_parity_violations(
         return {s.lower() for s in re.findall(r'"([^"]+)"', m.group(1))}
 
     def _extract_swift_int(ident: str, src: str = swift_clean) -> int | None:
-        m = re.search(rf"\b(?:public\s+|internal\s+|private\s+|fileprivate\s+)?static\s+let\s+{re.escape(ident)}\b[^=\n]*=\s*([^\n]+)", src)
+        m = re.search(rf"\b(?:public\s+|internal\s+|private\s+|fileprivate\s+)?static\s+let\s+{re.escape(ident)}\b[^=\n]*=\s*([^,\n]+)", src)
         if not m:
             return None
         expr_text = m.group(1).strip().replace("_", "")
@@ -2601,76 +2998,37 @@ def _find_relay_host_parity_violations(
     if sw_res_headers is None:
         violations.append("NativeRelayHost.swift: missing `static let allowedResponseHeaders`")
 
-    if py_req_headers is not None and sw_req_headers is not None and py_req_headers != sw_req_headers:
-        only_py = sorted(py_req_headers - sw_req_headers)
-        only_sw = sorted(sw_req_headers - py_req_headers)
-        violations.append(
-            f"Relay request header allowlist drift between relay_access.py and NativeRelayHost.swift "
-            f"(only_in_python={only_py}, only_in_swift={only_sw})"
-        )
-    if py_res_headers is not None and sw_res_headers is not None and py_res_headers != sw_res_headers:
-        only_py = sorted(py_res_headers - sw_res_headers)
-        only_sw = sorted(sw_res_headers - py_res_headers)
-        violations.append(
-            f"Relay response header allowlist drift between relay_access.py and NativeRelayHost.swift "
-            f"(only_in_python={only_py}, only_in_swift={only_sw})"
-        )
-
-    for py_name, sw_name in (
-        ("MAX_REQUEST_BODY_BYTES", "maxRequestBodyBytes"),
-        ("MAX_ATTACHMENT_REQUEST_BODY_BYTES", "maxAttachmentRequestBodyBytes"),
-        ("MAX_REQUEST_CHUNK_BYTES", "maxRequestChunkBytes"),
-        ("MAX_PENDING_UPLOADS_PER_ROOM", "maxPendingUploadsPerRoom"),
-    ):
-        py_val = py_limits.get(py_name)
-        sw_val = _extract_swift_int(sw_name)
-        if py_val is None or sw_val is None:
-            violations.append(
-                f"Relay limit extraction failed for {py_name}={py_val!r} vs {sw_name}={sw_val!r}"
-            )
-        elif py_val != sw_val:
-            violations.append(
-                f"Relay limit drift: relay_access.py {py_name}={py_val} != NativeRelayHost.swift {sw_name}={sw_val}"
-            )
+    host_limits: dict[str, int] = {}
+    for sw_name in ("maxRequestBodyBytes", "maxAttachmentRequestBodyBytes", "maxRequestChunkBytes", "maxPendingUploadsPerRoom"):
+        val = _extract_swift_int(sw_name)
+        if val is None:
+            violations.append(f"NativeRelayHost.swift: missing or unparseable `{sw_name}`")
+        else:
+            host_limits[sw_name] = val
 
     if swift_client_relay is not None:
         sw_client_clean = _strip_c_comments(swift_client_relay)
-        for py_name, sw_name in (
-            ("MAX_REQUEST_BODY_BYTES", "maxRequestBodyBytes"),
-            ("MAX_ATTACHMENT_REQUEST_BODY_BYTES", "maxAttachmentRequestBodyBytes"),
-        ):
-            py_val = py_limits.get(py_name)
+        for sw_name in ("maxRequestBodyBytes", "maxAttachmentRequestBodyBytes"):
+            host_val = host_limits.get(sw_name)
             cl_val = _extract_swift_int(sw_name, sw_client_clean)
-            if py_val is None or cl_val is None:
-                violations.append(
-                    f"Relay client limit extraction failed for {py_name}={py_val!r} vs RelayTransport.swift {sw_name}={cl_val!r}"
-                )
-            elif py_val != cl_val:
-                violations.append(
-                    f"Relay client limit drift: relay_access.py {py_name}={py_val} != RelayTransport.swift {sw_name}={cl_val}"
-                )
+            if host_val is None or cl_val is None:
+                violations.append(f"Relay client limit extraction failed for {sw_name}: host={host_val!r} vs RelayTransport.swift={cl_val!r}")
+            elif host_val != cl_val:
+                violations.append(f"Relay client limit drift: NativeRelayHost.swift {sw_name}={host_val} != RelayTransport.swift {sw_name}={cl_val}")
         if '"/momo/v1/conversation/attachments"' not in sw_client_clean:
-            violations.append(
-                "RelayTransport.swift: missing /momo/v1/conversation/attachments exception for maxAttachmentRequestBodyBytes"
-            )
+            violations.append("RelayTransport.swift: missing /momo/v1/conversation/attachments exception for maxAttachmentRequestBodyBytes")
 
     if android_client_relay is not None:
         kt_client_clean = _strip_c_comments(android_client_relay)
-        for py_name in ("MAX_REQUEST_BODY_BYTES", "MAX_ATTACHMENT_REQUEST_BODY_BYTES"):
-            py_val = py_limits.get(py_name)
-            kt_val = _extract_kotlin_int(py_name, kt_client_clean)
-            if py_val is None or kt_val is None:
-                violations.append(
-                    f"Relay client limit extraction failed for {py_name}={py_val!r} vs RelayTransport.kt {py_name}={kt_val!r}"
-                )
-            elif py_val != kt_val:
-                violations.append(
-                    f"Relay client limit drift: relay_access.py {py_name}={py_val} != RelayTransport.kt {py_name}={kt_val}"
-                )
+        for kt_name, sw_name in (("MAX_REQUEST_BODY_BYTES", "maxRequestBodyBytes"), ("MAX_ATTACHMENT_REQUEST_BODY_BYTES", "maxAttachmentRequestBodyBytes")):
+            host_val = host_limits.get(sw_name)
+            kt_val = _extract_kotlin_int(kt_name, kt_client_clean)
+            if host_val is None or kt_val is None:
+                violations.append(f"Relay client limit extraction failed for {kt_name}: host={host_val!r} vs RelayTransport.kt={kt_val!r}")
+            elif host_val != kt_val:
+                violations.append(f"Relay client limit drift: NativeRelayHost.swift {sw_name}={host_val} != RelayTransport.kt {kt_name}={kt_val}")
         if '"/momo/v1/conversation/attachments"' not in kt_client_clean:
-            violations.append(
-                "RelayTransport.kt: missing /momo/v1/conversation/attachments exception for MAX_ATTACHMENT_REQUEST_BODY_BYTES"
-            )
+            violations.append("RelayTransport.kt: missing /momo/v1/conversation/attachments exception for MAX_ATTACHMENT_REQUEST_BODY_BYTES")
 
     return violations
 
@@ -3587,16 +3945,16 @@ def _find_chat_outbox_recovery_violations(
         violations.append("PhoneRemoteAgent.swift: missing foreground()")
     else:
         fg_clean = _strip_swift_comments_and_strings(fg_body)
-        wake_pos = fg_clean.find("prepareForLongForegroundWake(")
+        wake_pos = fg_clean.find("resumeForForeground(")
         store_fg_pos = fg_clean.find("store.foreground(")
         if wake_pos == -1 or store_fg_pos == -1 or wake_pos >= store_fg_pos:
             violations.append(
-                "PhoneRemoteAgent.swift: foreground() must call prepareForLongForegroundWake(...) BEFORE store.foreground()"
+                "PhoneRemoteAgent.swift: foreground() must call resumeForForeground(...) BEFORE store.foreground()"
             )
-        if not _has_swift_call_site(fg_body, "noteTransportRecovery"):
-            violations.append(
-                "PhoneRemoteAgent.swift: foreground() must call store?.noteTransportRecovery() when prepareForLongForegroundWake arms a fresh breakDERP"
-            )
+    if not _has_swift_call_site(phone_remote_src, "noteTransportRecovery") or "onTransportReset" not in _strip_swift_comments_and_strings(phone_remote_src):
+        violations.append(
+            "PhoneRemoteAgent.swift: must wire tailnet.onTransportReset to store?.noteTransportRecovery()"
+        )
 
     bg_refresh_body = phone_funcs.get("refreshInboxInBackground")
     if not bg_refresh_body or not _has_swift_call_site(bg_refresh_body, "deliverPendingInBackground"):
@@ -3614,18 +3972,119 @@ def _find_chat_outbox_recovery_violations(
         )
 
     tailnet_funcs = {name: body for name, _, body in _extract_swift_functions(embedded_tailnet_src)}
-    if "prepareForLongForegroundWake" not in tailnet_funcs:
-        violations.append("EmbeddedTailnet.swift: missing prepareForLongForegroundWake(peer:)")
-    ensure_fg_body = tailnet_funcs.get("ensureForegroundReady", "")
-    if not re.search(r"\bwakeBreakDERP\b", _strip_swift_comments_and_strings(ensure_fg_body)):
+    if "resumeForForeground" not in tailnet_funcs or "recoverTransport" not in tailnet_funcs:
+        violations.append("EmbeddedTailnet.swift: missing resumeForForeground(peer:) or recoverTransport(peer:)")
+    recover_body = tailnet_funcs.get("recoverTransport", "")
+    if "activeWake" not in _strip_swift_comments_and_strings(recover_body) or "transportResetEpoch" not in _strip_swift_comments_and_strings(recover_body):
         violations.append(
-            "EmbeddedTailnet.swift: ensureForegroundReady() must coalesce with already-armed pending wakeBreakDERP"
+            "EmbeddedTailnet.swift: recoverTransport() must coalesce concurrent wakes via activeWake and fence retries with transportResetEpoch"
         )
 
     if not _has_swift_call_site(settings_view_src, "outboxDiagnosticsSummary"):
         violations.append("SettingsView.swift: iOS diagnostics upload must merge store.outboxDiagnosticsSummary()")
     if not _has_swift_call_site(desktop_conn_src, "outboxDiagnosticsSummary"):
         violations.append("DesktopModelConnection.swift: macOS diagnostics upload must merge store.outboxDiagnosticsSummary()")
+
+    return violations
+
+
+def _find_mobile_chat_delivery_fundamentals_violations(
+    momo_bridge_go: str,
+    embedded_tailnet_swift: str,
+    tailnet_transport_swift: str,
+    relay_transport_swift: str,
+    priority_gate_swift: str,
+    phone_runtime_swift: str,
+    context_server_py: str,
+    momo_memory_py: str,
+    diagnostics_bundle_py: str,
+    tailnet_diag_swift: str,
+) -> list[str]:
+    """Falsifiable structural checks for fundamental mobile chat delivery architecture."""
+    violations: list[str] = []
+
+    # 1. Go TsnetMoMoWake must dispatch UDP STUN (`restun`) asynchronously, and dead loopback proxy / sync FFI must stay deleted.
+    if "func runMoMoWakeActions(" not in momo_bridge_go or "go func()" not in momo_bridge_go:
+        violations.append(
+            "momo_client_bridge.go: TsnetMoMoWake must delegate to runMoMoWakeActions with async restun goroutine"
+        )
+    for forbidden_go in ("TsnetMoMoEnsureClientProxy", "TsnetMoMoPing", "httputil.ReverseProxy", "TsnetMoMoStreamOpenWithID", "TsnetMoMoResetLane"):
+        if forbidden_go in momo_bridge_go:
+            violations.append(
+                f"momo_client_bridge.go: dead legacy symbol `{forbidden_go}` must remain deleted"
+            )
+
+    # 2. Single direct-FFI EmbeddedTailnet path: no dead legacy URLSession/TailnetChunkStream loopback bridge,
+    #    no external URLSession HomeDERPHealthPolicy poller, and unified wake + idle 1.5s optimistic hedge.
+    clean_tailnet = _strip_swift_comments_and_strings(embedded_tailnet_swift)
+    clean_transport = _strip_swift_comments_and_strings(tailnet_transport_swift)
+    for forbidden in ("connectedSession", "makeFreshProbeRequest", "TailnetChunkStream", "HomeDERPHealthPolicy", "checkHomeDERPHealthOnce"):
+        if re.search(rf"\b{forbidden}\b", clean_tailnet) or re.search(rf"\b{forbidden}\b", clean_transport):
+            violations.append(
+                f"EmbeddedTailnet/Transport: dead legacy symbol `{forbidden}` must remain deleted"
+            )
+    if "openWithHedge(" not in clean_tailnet or "idleHedgeThreshold" not in clean_tailnet:
+        violations.append(
+            "EmbeddedTailnet.swift: must implement unified wake + idle 1.5s optimistic hedge (openWithHedge + idleHedgeThreshold)"
+        )
+
+    # 3. Unbypassable TransportPriorityGate wired into EmbeddedTailnetTransport, RelayTransport, and PhoneRuntime.
+    if "public actor TransportPriorityGate" not in priority_gate_swift:
+        violations.append("TransportPriorityGate.swift: missing public actor TransportPriorityGate")
+    if "waitForBackgroundSlot()" not in clean_transport or "waitForBackgroundSlot()" not in _strip_swift_comments_and_strings(relay_transport_swift):
+        violations.append(
+            "EmbeddedTailnetTransport.swift & RelayTransport.swift: both transports must enforce TransportPriorityGate.waitForBackgroundSlot()"
+        )
+    if "remoteAgent?.active == true && remoteAgent?.store?.hasPendingForegroundChatSync == true" not in _strip_swift_comments_and_strings(phone_runtime_swift):
+        violations.append(
+            "PhoneRuntime.swift: AudioUploadCoordinator shouldYieldForPriorityTransfer must gate hasPendingForegroundChatSync on remoteAgent?.active == true"
+        )
+
+    # 4. Strict CQRS pure-read GET /v1/life-illustrations/*: never run illustrations.reconcile(store) on GET.
+    try:
+        ctx_ast = ast.parse(context_server_py)
+    except SyntaxError as exc:
+        violations.append(f"context_server.py: syntax error: {exc}")
+    else:
+        for node in ast.walk(ctx_ast):
+            if isinstance(node, ast.If) and isinstance(node.test, ast.Call):
+                call = node.test
+                if (
+                    isinstance(call.func, ast.Attribute)
+                    and call.func.attr == "startswith"
+                    and call.args
+                    and isinstance(call.args[0], ast.Constant)
+                    and call.args[0].value == "/v1/life-illustrations/"
+                ):
+                    for stmt in node.body:
+                        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+                            if isinstance(stmt.value.func, ast.Attribute) and stmt.value.func.attr == "reconcile":
+                                violations.append(
+                                    "context_server.py: GET /v1/life-illustrations/* must be a pure read without synchronous illustrations.reconcile(store)"
+                                )
+                        if isinstance(stmt, ast.If):
+                            for sub in stmt.orelse:
+                                for inner in ast.walk(sub):
+                                    if isinstance(inner, ast.Call) and isinstance(inner.func, ast.Attribute) and inner.func.attr == "reconcile":
+                                        violations.append(
+                                            "context_server.py: read-only GET branch under /v1/life-illustrations/ must never invoke reconcile()"
+                                        )
+
+    # 5. Persisted memory delta manifests (.memory-revision-index.json) without full-cache .clear() cliff.
+    if ".memory-revision-index.json" not in momo_memory_py or "_MEMORY_LIST_CACHE.clear()" in momo_memory_py:
+        violations.append(
+            "momo_memory.py: must persist bounded memory revision manifests to .memory-revision-index.json without _MEMORY_LIST_CACHE.clear()"
+        )
+
+    # 6. Dual-side Tailnet route/link/wake observability in diagnostics bundles.
+    if '"recent_links"' not in diagnostics_bundle_py or '"recent_routes"' not in diagnostics_bundle_py:
+        violations.append(
+            "diagnostics_bundle.py: network-timing-summary.json must export redacted recent_links and recent_routes"
+        )
+    if "func compactSummary()" not in tailnet_diag_swift:
+        violations.append(
+            "TailnetDiagnostics.swift: must expose compactSummary() for client-diagnostics upload"
+        )
 
     return violations
 
@@ -4331,16 +4790,14 @@ def _find_resumable_attachment_and_fg_delivery_violations(
         if hdr not in access_py:
             violations.append(f"access_server.py: missing passthrough header {hdr!r}")
         lower = hdr.lower()
-        if lower not in relay_access_py:
-            violations.append(f"relay_access.py: missing allowed header {lower!r}")
         if lower not in native_relay_swift:
             violations.append(f"NativeRelayHost.swift: missing allowedRequestHeaders entry {lower!r}")
 
     phone_funcs = {name: body for name, _, body in _extract_swift_functions(phone_remote_swift)}
-    ancillary_body = _strip_swift_comments_and_strings(phone_funcs.get("startAncillaryConnectedServicesNow", ""))
-    if "contextDelivery.request" in ancillary_body:
+    ancillary_body = _strip_swift_comments_and_strings(phone_funcs.get("startConnectedServices", ""))
+    if not ancillary_body or "contextDelivery.request" in ancillary_body:
         violations.append(
-            "PhoneRemoteAgent.swift: startAncillaryConnectedServicesNow() must not invoke 25s background "
+            "PhoneRemoteAgent.swift: startConnectedServices() must exist and must not invoke 25s background "
             "contextDelivery.request() in foreground (use requestForegroundContextSync())"
         )
     fg_body = _strip_swift_comments_and_strings(phone_funcs.get("foreground", ""))
@@ -5056,6 +5513,129 @@ def _find_gateway_shutdown_hygiene_violations(
     return violations
 
 
+def _find_voiceprint_async_rematch_and_per_source_txn_violations(
+    context_store_py: str,
+    voiceprint_store_py: str,
+    context_server_py: str,
+    desktop_model_swift: str,
+    desktop_audio_player_swift: str,
+    desktop_voiceprints_swift: str,
+    iphone_speaker_menu_swift: str,
+    iphone_speaker_profiles_swift: str,
+) -> list[str]:
+    """Guard against blocking Mac/iPhone speaker tagging on synchronous full-DB voiceprint rematch
+    and against holding a single SQLite write transaction across multi-recording speaker refreshes."""
+    violations: list[str] = []
+
+    def _is_write_with(node: ast.AST) -> bool:
+        return isinstance(node, ast.With) and any(
+            isinstance(call, ast.Call)
+            and isinstance(call.func, ast.Attribute)
+            and call.func.attr == "write"
+            for item in node.items
+            for call in ast.walk(item.context_expr)
+        )
+
+    def _check_per_source_txn(rel_path: str, src: str, class_name: str, fn_name: str, loop_vars: set[str]) -> None:
+        fn_src = _extract_python_function(src, fn_name, class_name=class_name)
+        if not fn_src:
+            violations.append(f"{rel_path}: missing {class_name}.{fn_name}")
+            return
+        try:
+            fn_node = ast.parse(textwrap.dedent(fn_src)).body[0]
+        except SyntaxError:
+            violations.append(f"{rel_path}: failed to parse {fn_name}")
+            return
+        loop_with_write = False
+        outer_write_wrapping_loop = False
+        for node in ast.walk(fn_node):
+            if _is_write_with(node) and any(
+                isinstance(child, ast.For)
+                and isinstance(child.target, ast.Name)
+                and child.target.id in loop_vars
+                for child in ast.walk(node)
+            ):
+                outer_write_wrapping_loop = True
+            if (
+                isinstance(node, ast.For)
+                and isinstance(node.target, ast.Name)
+                and node.target.id in loop_vars
+                and any(_is_write_with(child) for child in ast.walk(node))
+            ):
+                loop_with_write = True
+        if outer_write_wrapping_loop or not loop_with_write:
+            violations.append(
+                f"{rel_path}: {fn_name} must open a short per-source write() transaction inside its per-source loop (never one monolithic transaction across recordings)"
+            )
+
+    _check_per_source_txn("context_store.py", context_store_py, "ContextStore", "refresh_mac_source_speakers", {"source_id"})
+    _check_per_source_txn("voiceprint_store.py", voiceprint_store_py, "VoiceprintStore", "rematch_history", {"src_id", "source_id"})
+
+    init_fn = _extract_python_function(context_server_py, "__init__", class_name="ContextService")
+    if not init_fn or "_voiceprint_rematch_lock" not in init_fn:
+        violations.append(
+            "context_server.py: ContextService.__init__ must eagerly initialize _voiceprint_rematch_lock (avoid lazy lock creation race)"
+        )
+
+    # Every interactive Mac/iPhone speaker bind or guest claim call site must pass `asyncRematch:` (and never hardcoded `false`).
+    swift_call_checks = [
+        ("Apps/MacApp/Desktop/DesktopModel.swift", desktop_model_swift, "bindTranscriptSpeaker"),
+        ("Apps/MacApp/Desktop/DesktopModel.swift", desktop_model_swift, "claimUnclaimedGuest"),
+        ("Apps/MacApp/Desktop/DesktopAudioPlayer.swift", desktop_audio_player_swift, "bindTranscriptSpeaker"),
+        ("Apps/MacApp/Desktop/DesktopVoiceprints.swift", desktop_voiceprints_swift, "claimUnclaimedGuest"),
+        ("Apps/iPhoneApp/Features/RecordingDetail/SpeakerFeedbackMenu.swift", iphone_speaker_menu_swift, "bindTranscriptSpeaker"),
+        ("Apps/iPhoneApp/Features/Settings/SpeakerProfilesView.swift", iphone_speaker_profiles_swift, "claimUnclaimedGuest"),
+    ]
+    for rel_path, src, method in swift_call_checks:
+        cleaned = _strip_swift_comments_and_strings(src)
+        pattern = re.compile(rf"(?<![\w$]){re.escape(method)}\s*\(")
+        found_call = False
+        for match in pattern.finditer(cleaned):
+            if re.search(r"\bfunc\s+$", cleaned[: match.start()]):
+                continue
+            found_call = True
+            depth, idx = 1, match.end()
+            while idx < len(cleaned) and depth > 0:
+                depth += 1 if cleaned[idx] == "(" else (-1 if cleaned[idx] == ")" else 0)
+                idx += 1
+            call_args = cleaned[match.end() : idx - 1]
+            if not re.search(r"\basyncRematch\s*:", call_args) or re.search(r"\basyncRematch\s*:\s*false\b", call_args):
+                violations.append(
+                    f"{rel_path}: call to {method}(...) must pass non-false asyncRematch: to avoid blocking UI on synchronous full-DB voiceprint rematch"
+                )
+        if not found_call:
+            violations.append(f"{rel_path}: expected call site to {method}(...)")
+
+    def _strip_task_blocks(swift_body: str) -> str:
+        out: list[str] = []
+        pos = 0
+        for m in re.finditer(r"\bTask(?:\.detached)?\s*(?:\([^)]*\))?\s*\{", swift_body):
+            if m.start() < pos:
+                continue
+            out.append(swift_body[pos : m.start()])
+            depth, idx = 1, m.end()
+            while idx < len(swift_body) and depth > 0:
+                depth += 1 if swift_body[idx] == "{" else (-1 if swift_body[idx] == "}" else 0)
+                idx += 1
+            pos = idx
+        out.append(swift_body[pos:])
+        return "".join(out)
+
+    # DesktopModel speaker mutations must not synchronously block popover/sheet dismissal on inline await loadContext(...).
+    for fn_name in ("bindTranscriptSpeaker", "claimUnclaimedGuest", "rejectSpeakerMatch"):
+        matched_fns = [body for name, _, body in _extract_swift_functions(desktop_model_swift) if name == fn_name]
+        if not matched_fns:
+            violations.append(f"Apps/MacApp/Desktop/DesktopModel.swift: missing func {fn_name}")
+        else:
+            outside_task = _strip_task_blocks(_strip_swift_comments_and_strings(matched_fns[0]))
+            if re.search(r"\bawait\s+(?:self\??\.)?loadContext\s*\(", outside_task):
+                violations.append(
+                    f"Apps/MacApp/Desktop/DesktopModel.swift: {fn_name} must trigger loadContext asynchronously instead of blocking caller with inline `await loadContext(...)`"
+                )
+
+    return violations
+
+
 def main() -> int:
     # 1. HTTP/1.1 keep-alive & explicit Content-Length on 416 in context_server.py
     ctx = read("Apps/MacApp/Context/context_server.py")
@@ -5134,15 +5714,12 @@ def main() -> int:
           and "CloseAll()" in momo_proxy,
           "momo_proxy.go: must serve h2c via h2c.NewHandler with ResponseHeaderTimeout >= 310s, DisableCompression, and CloseAll()")
     momo_bridge = read("Vendor/TailscaleKit/momo_client_bridge.go")
-    for sym in ("func TsnetMoMoEnsureClientProxy(", "func TsnetMoMoWake(", "func TsnetMoMoPing(", "func TsnetMoMoLoginInteractive("):
+    for sym in ("func TsnetMoMoWake(", "func TsnetMoMoLoginInteractive("):
         check(sym in momo_bridge, f"momo_client_bridge.go: missing {sym}")
     embedded_tailnet = read("Apps/ClientUI/Network/EmbeddedTailnet.swift")
-    check("node.ensureClientProxy(" in embedded_tailnet
-          and "configuration.connectionProxyDictionary = [:]" in embedded_tailnet
-          and "configuration.proxyConfigurations = []" in embedded_tailnet
-          and "X-MoMo-Lane" in embedded_tailnet
-          and "interactiveConsecutiveTimeouts" in embedded_tailnet,
-          "EmbeddedTailnet.swift: must use direct 127.0.0.1 per-lane h2c bridge and preserve interactiveSession on single timeout")
+    check("openDirectByteStream(" in embedded_tailnet
+          and "openWithHedge(" in embedded_tailnet,
+          "EmbeddedTailnet.swift: must route traffic through direct in-memory FFI lanes with unified optimistic wake/idle hedge")
     shared_conv = read("Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/SharedConversation.swift")
     m_submit = re.search(r"public func submitMessage\([\s\S]{0,1400}", shared_conv)
     check(bool(m_submit and "operationID: operationID" in m_submit.group(0) and "32 * 1024" in m_submit.group(0)),
@@ -5198,12 +5775,12 @@ def main() -> int:
 
     # 8b. Dynamic bijection: every exact static route in TailnetDiagnostics.category(_:) must match
     #     access_server.py public_application routes (and vice versa), preventing one-sided observability drift.
-    m_diag_cat = re.search(r"static func category\(_ url: URL\?\) -> String\? \{([\s\S]*?)^\s*default:", diag, re.M)
+    m_diag_cat = re.search(r"exactCategories:\s*\[String:\s*String\]\s*=\s*\[([\s\S]*?)\n\s*\]", diag)
     m_access_routes = re.search(r"routes = \{([\s\S]*?)\}", access)
     check(bool(m_diag_cat and m_access_routes),
           "TailnetDiagnostics.swift / access_server.py: could not locate route observability allowlists")
     if m_diag_cat and m_access_routes:
-        diag_exact = set(re.findall(r'case "(/[^"]+)":', m_diag_cat.group(1)))
+        diag_exact = set(re.findall(r'"(/[^"]+)":', m_diag_cat.group(1)))
         access_exact = set(re.findall(r"""['"](/[^'"]+)['"]""", m_access_routes.group(1)))
         check(len(diag_exact) >= 20 and diag_exact == access_exact,
               f"TailnetDiagnostics.swift vs access_server.py route observability mismatch: "
@@ -5225,25 +5802,25 @@ def main() -> int:
 
     # 10. Connection Manager T3/Orca invariants & persistent multiplexed Relay
     conn_mgr = read("Apps/iPhoneApp/Features/RemoteAgent/PhoneMacConnectionManager.swift")
-    check("case longForeground" in conn_mgr
-          and "func reportUnansweredRequest(" in conn_mgr
-          and "backoffResetAfter" in conn_mgr
+    check("backoffResetAfter" in conn_mgr
           and "isProbingLiveSession" in conn_mgr
-          and "case liveness" in conn_mgr
-          and "func recordRuntimeEpoch(" in conn_mgr,
-          "PhoneMacConnectionManager.swift: must implement long-resume fast probe, silent-socket check, stability window, non-disruptive live probe, liveness lease, and runtime_epoch tracking")
+          and "func recordRuntimeEpoch(" in conn_mgr
+          and "case silentSocket" not in conn_mgr
+          and "case liveness" not in conn_mgr
+          and "case longForeground" not in conn_mgr,
+          "PhoneMacConnectionManager.swift: must keep stability window, non-disruptive live probe, and runtime_epoch tracking while omitting obsolete silentSocket/liveness/longForeground workarounds")
     relay_transport = read("Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/RelayTransport.swift")
     check("private actor RelaySessionPool" in relay_transport
           and "t: \"hcancel\"" in relay_transport
           and "struct RelayPingPolicy" in relay_transport
           and "poolGeneration" in relay_transport
-          and "func probeFresh(" in relay_transport,
-          "RelayTransport.swift: must multiplex concurrent streams with hcancel, 2-strike traffic-aware ping policy, poolGeneration fencing, and probeFresh")
-    relay_py = read("Apps/MacApp/Access/relay_access.py")
-    check("STABILITY_RESET_SECONDS" in relay_py
-          and "IDLE_ROOM_SECONDS" in relay_py
-          and "CONTROL_SEND_TIMEOUT_SECONDS" in relay_py,
-          "relay_access.py: must enforce stability-window backoff reset, idle room reaping, and bounded control writes")
+          and "func markNeedsReset(" in relay_transport,
+          "RelayTransport.swift: must multiplex concurrent streams with hcancel, 2-strike traffic-aware ping policy, poolGeneration fencing, and self-contained markNeedsReset()")
+    native_relay_host_src = read("Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/NativeRelayHost.swift")
+    check("stabilityResetSeconds" in native_relay_host_src
+          and "idleRoomSeconds" in native_relay_host_src
+          and "controlSendTimeoutSeconds" in native_relay_host_src,
+          "NativeRelayHost.swift: must enforce stability-window backoff reset, idle room reaping, and bounded control writes")
     check("runtime_epoch" in access_py,
           "access_server.py: must emit runtime_epoch in connection_metadata for stale-handle detection")
 
@@ -5274,7 +5851,7 @@ def main() -> int:
     # 12. Connection robustness overhaul invariants (Direct in-memory FFI, smart auto proxy,
     #     chunked 8 MiB E2EE relay + wake, active multi-route failover, silent-recovery grace UI)
     direct_go = read("Vendor/TailscaleKit/momo_direct_http.go")
-    for sym in ("func TsnetMoMoStreamAlloc(", "func TsnetMoMoStreamOpenWithID(", "func TsnetMoMoStreamOpen(", "func TsnetMoMoStreamRead(", "func TsnetMoMoStreamClose(", "func TsnetMoMoResetLane("):
+    for sym in ("func TsnetMoMoStreamAlloc(", "func TsnetMoMoStreamOpenAsync(", "func TsnetMoMoStreamReadAsync(", "func TsnetMoMoStreamClose("):
         check(sym in direct_go, f"momo_direct_http.go: missing {sym}")
     proxy_go = read("Vendor/TailscaleKit/momo_proxy_apple.go")
     check('policy.mode == "auto"' in proxy_go and "clearAutoDirectCache" in proxy_go and "isDirectPublicIP" in proxy_go,
@@ -5282,7 +5859,7 @@ def main() -> int:
     proxy_swift = read("Apps/ClientUI/Network/TailnetProxySettings.swift")
     check("case auto" in proxy_swift and "mode: Mode = .auto" in proxy_swift,
           "TailnetProxySettings.swift: must default to smart direct-first .auto proxy mode")
-    check("openDirectByteStream(" in embedded_tailnet and "usesDirectInMemoryStream" in embedded_tailnet and "controlPlaneHealthy" in embedded_tailnet,
+    check("openDirectByteStream(" in embedded_tailnet and "controlPlaneHealthy" in embedded_tailnet,
           "EmbeddedTailnet.swift: must support direct in-memory FFI streaming and control-plane health self-healing")
     check("openDirectByteStream(" in transport,
           "EmbeddedTailnetTransport.swift: must route production traffic through direct in-memory FFI")
@@ -5290,8 +5867,8 @@ def main() -> int:
           "PhoneMacConnectionManager.swift: must expose isSilentRecovering grace window for 1st automatic retry")
     check("hreq_start" in relay_transport and "hreq_chunk" in relay_transport and "hreq_end" in relay_transport,
           "RelayTransport.swift: must support chunked encrypted request streaming (>256 KiB up to 8 MiB)")
-    check("hreq_start" in relay_py and "async def wake(" in relay_py,
-          "relay_access.py: must reassemble chunked uploads and support immediate wake() reconnect")
+    check("hreq_start" in native_relay_host_src and "public func wake(" in native_relay_host_src,
+          "NativeRelayHost.swift: must reassemble chunked uploads and support immediate wake() reconnect")
     check("'/tunnel/wake'" in access_py and "'/tunnel/backup-relay'" in access_py,
           "access_server.py: must expose /tunnel/wake and /tunnel/backup-relay control routes")
     phone_remote = read("Apps/iPhoneApp/Features/RemoteAgent/PhoneRemoteAgent.swift")
@@ -5300,12 +5877,14 @@ def main() -> int:
 
     # 13. Red-team hardening invariants (no ping deadlock, OS-routed netns-disabled tsnet + PAC/SOCKS5,
     #     route catalog reconciliation/failover backoff, backupRelay UI diff, native macOS Swift relay host)
-    check("PingRaceState" in relay_transport,
-          "RelayTransport.swift: ping timeout must use one-shot PingRaceState instead of blocking TaskGroup")
+    relay_cipher = read("Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/RelayCipher.swift")
+    check("PingRaceState" in relay_cipher and "relaySendWebSocketPing(" in relay_transport,
+          "RelayTransport.swift + RelayCipher.swift: ping timeout must use shared one-shot PingRaceState instead of blocking TaskGroup")
     socks_go = read("Vendor/TailscaleKit/momo_socks_bridge.go")
     check("netns.SetEnabled(false)" in proxy_go
           and "makePhysicalBoundDialer" not in proxy_go
-          and "autoDirectInFlight" in proxy_go
+          and "ttlSingleFlight" in proxy_go
+          and "autoDirectCache" in proxy_go
           and "momo_eval_pac_script" in proxy_go
           and "socksBridgeURL" in proxy_go
           and "func socksBridgeURL(" in socks_go,
@@ -5320,9 +5899,8 @@ def main() -> int:
           and "handleNetworkPathChange(" in phone_remote,
           "Native Relay stack: Mac must run NativeRelayHost via URLSessionWebSocketTask (--native-relay) and iPhone RelayTransport must reset on NWPathMonitor route changes")
     check("struct NetworkPathChangeEvaluator" in embedded_tailnet
-          and "primaryBypassProxy = (settings.mode == .direct)" in embedded_tailnet
           and '"startup-auto-wake-break-derp"' in embedded_tailnet,
-          "EmbeddedTailnet.swift: must detect VPN/TUN toggles via NetworkPathChangeEvaluator, probe DERP via OS stack in .auto mode, and self-heal NoState control-plane stalls")
+          "EmbeddedTailnet.swift: must detect VPN/TUN toggles via NetworkPathChangeEvaluator and self-heal NoState control-plane stalls")
     routes_swift = read("Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/ConnectionRoutes.swift")
     check("func eligibleFailoverRoutes(" in routes_swift and "func promoting(" in routes_swift,
           "ConnectionRoutes.swift: must provide backoff-aware eligibleFailoverRoutes and history-preserving promoting")
@@ -5352,10 +5930,10 @@ def main() -> int:
 
     # 15. Source-revision/job consistency, non-blocking local-first tab appear, and idle foreground polling budgets
     ctx_store = read("Apps/MacApp/Context/context_store.py")
-    m_speaker_refresh = re.search(r"def refresh_mac_source_speakers\([\s\S]{0,6000}?return updated_count", ctx_store)
-    check(bool(m_speaker_refresh
-               and "UPDATE jobs SET state='superseded'" in m_speaker_refresh.group(0)
-               and "INSERT OR IGNORE INTO jobs" in m_speaker_refresh.group(0)),
+    fn_speaker_refresh = _extract_python_function(ctx_store, "refresh_mac_source_speakers", class_name="ContextStore") or ""
+    check(bool(fn_speaker_refresh
+               and "UPDATE jobs SET state='superseded'" in fn_speaker_refresh
+               and "INSERT OR IGNORE INTO jobs" in fn_speaker_refresh),
           "context_store.py: refresh_mac_source_speakers must supersede old unadmitted jobs and enqueue the new revision")
     daily_py = read("Apps/MacApp/Context/daily_review.py")
     check("def _reconcile_pending_source_jobs_in_transaction(" in daily_py
@@ -5486,10 +6064,11 @@ def main() -> int:
     check("NonFocusableAvatarWKWebView" in personal_agent_brand
           and "override var canBecomeFirstResponder: Bool { false }" in personal_agent_brand,
           "PersonalAgentBrand.swift: iOS Avatar WKWebView must refuse firstResponder so it never competes with ComposerUITextView")
+    coalesced_writer = read("Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/CoalescedJSONWriter.swift")
     check("draftExternalRevision" in remote_store
-          and "private let stateLock = NSLock()" in remote_store
-          and "private let ioLock = NSLock()" in remote_store
-          and "func scheduleBackgroundDrain(" in remote_store,
+          and "private let stateLock = NSLock()" in coalesced_writer
+          and "private let ioLock = NSLock()" in coalesced_writer
+          and "func scheduleBackgroundDrain(" in coalesced_writer,
           "RemoteTaskStore.swift: must track draftExternalRevision separately from user typing and separate JournalWriter stateLock from disk ioLock to avoid MainActor priority inversion")
     check("struct PhoneTranscriptHost" in phone_remote_view
           and "struct PhoneHomeSuggestionsHost" in phone_remote_view
@@ -5672,16 +6251,16 @@ def main() -> int:
           "TailnetDiagnostics.swift: recordChat must use non-blocking queue.async instead of queue.sync on MainActor")
     check("recordParsedStatus(" in diag and "recordParsedStatus(" in embedded_tailnet,
           "EmbeddedTailnet & TailnetDiagnostics: must pass pre-parsed status summary instead of double-parsing statusJSON")
-    check("statusRefreshTask" in embedded_tailnet and "readinessPollTask" in embedded_tailnet,
-          "EmbeddedTailnet.swift: must single-flight refreshStatus and share one readinessPollTask across concurrent waiters")
+    check("statusRefreshTask" in embedded_tailnet and "func pollStatusUntil(" in embedded_tailnet,
+          "EmbeddedTailnet.swift: must single-flight refreshStatus and share one unified pollStatusUntil helper across readiness/login waits")
     check('"context-meta.json"' in phone_ctx_sync
-          and "private actor ContextDiskWriter" in phone_ctx_sync
-          and "private actor MemoryCacheWriter" in phone_ctx_sync,
+          and "diskWriter = AtomicJSONDiskWriter()" in phone_ctx_sync
+          and "memoryWriter = AtomicJSONDiskWriter()" in phone_ctx_sync,
           "PhoneContextSync.swift: must persist tiny metadata to context-meta.json and write multi-MB caches off MainActor")
     rec_summaries = read("Apps/iPhoneApp/Features/RemoteAgent/PhoneRecordingSummaries.swift")
     check("strippedLegacyWindow" in rec_summaries
           and "rawData.count > 256 * 1024" not in rec_summaries
-          and "private actor SummaryDiskWriter" in rec_summaries,
+          and "diskWriter = AtomicJSONDiskWriter()" in rec_summaries,
           "PhoneRecordingSummaries.swift: must only compact legacy terminal windows and write recording-summaries.json off MainActor")
     m_sub_failed = re.search(r"failed:\s*\{\s*\[weak self\] error in[\s\S]{0,1400}?recordConnectionFailure", remote_store)
     check(bool(m_sub_failed and "self.flushPendingPersistence()" not in m_sub_failed.group(0)),
@@ -5712,11 +6291,11 @@ def main() -> int:
           and "private struct WordmarkShimmerSweep: View" in personal_brand
           and "case present, listening, thinking, working, speaking, settled, concerned, greeting, connecting" in personal_brand,
           "Mac-as-Backend UI contract: Chat & Local-First tabs must stay calm without transient '正在连接 Mac'/'正在连接中' overlays while keeping actionable outage recovery in RemoteTaskRecoveryView")
-    check("breakDERP: Bool = false" in embedded_tailnet
-          and "breakDERP: trigger == .longForeground || trigger == .manual" in phone_remote
+    check("openWithHedge(" in embedded_tailnet
+          and "resumeForForeground(" in phone_remote
           and "!Task.isCancelled && AgentTransportFailure.isCancelled(mapped)" in embedded_tailnet
           and "!Task.isCancelled && AgentTransportFailure.isCancelled(error)" in phone_remote,
-          "EmbeddedTailnet & PhoneRemoteAgent: must break half-open DERP on long resume/manual and remap uncancelled internal CancellationError to link loss")
+          "EmbeddedTailnet & PhoneRemoteAgent: must use non-blocking resumeForForeground + unified optimistic wake/idle hedge and remap uncancelled internal CancellationError to link loss")
     check("defaultMaxRetryBackoff: TimeInterval = 20.0" in conn_mgr
           and "func wakeIfBackedOff()" in conn_mgr
           and "wakeIfBackedOff()" in phone_remote_view
@@ -5758,9 +6337,8 @@ def main() -> int:
           and _phone_notifications_open_restores_final_target(phone_notifications),
           "PhoneNotifications.swift: must relax settled foreground push polling to 300s and call restoreTarget() for kind == \"final\" taps too")
     check("private actor HealthDiskWriter" in health_sync_swift
-          and "private actor SourcesDiskWriter" in sources_sync_swift
-          and "private actor TelemetryDiskWriter" in sources_sync_swift
-          and "private actor VoiceprintCacheWriter" in phone_remote,
+          and sources_sync_swift.count("diskWriter = AtomicJSONDiskWriter()") >= 2
+          and "voiceprintCacheWriter = AtomicJSONDiskWriter()" in phone_remote,
           "PhoneHealthSync, PhoneSourcesSync & PhoneRemoteAgent: must encode and write JSON state caches off MainActor")
     check("private struct RemoteWatchBadgeHost: View" in phone_remote_view
           and "private struct PhoneTodayTabHost: View" in phone_root
@@ -5942,11 +6520,13 @@ def main() -> int:
 
     remote_task_store = read("Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/RemoteTaskStore.swift")
     check(
-        "final class DraftWriter" in remote_task_store
+        "final class CoalescedJSONWriter" in coalesced_writer
+        and "CoalescedJSONWriter(" in remote_task_store
+        and 'appendingPathExtension("draft")' in remote_task_store
         and "persistDraftInBackground()" in remote_task_store
         and "private func resolveTaskActivity()" in remote_task_store
         and "public private(set) var isEmpty" in remote_task_store,
-        "RemoteTaskStore.swift: must persist typing drafts via tiny DraftWriter sidecar (not multi-MB tasks.json), cache O(N) waitingForReply/hasActiveTask, and store isEmpty",
+        "RemoteTaskStore.swift: must persist typing drafts via tiny CoalescedJSONWriter draft sidecar (not multi-MB tasks.json), cache O(N) waitingForReply/hasActiveTask, and store isEmpty",
     )
 
     phone_remote_view = read("Apps/iPhoneApp/Features/RemoteAgent/PhoneRemoteView.swift")
@@ -6194,7 +6774,7 @@ def main() -> int:
     )
     wc_transport_swift = (ROOT / "Packages/MoMoAgentKit/Sources/MoMoLink/WatchConnectivity/WatchConnectivityTransport.swift").read_text()
     watch_status_view_swift = (ROOT / "Apps/iPhoneApp/Features/Library/WatchStatusView.swift").read_text()
-    reconcile_section_idx = watch_runtime_swift.find("if linkActivated, pendingReceiver == nil")
+    reconcile_section_idx = watch_runtime_swift.find("if linkActivated, !connectivityGrant || !grantSubmitted")
     reconcile_section = watch_runtime_swift[reconcile_section_idx:reconcile_section_idx + 1500] if reconcile_section_idx != -1 else ""
     reconcile_bulk_idx = reconcile_section.find("startLocalBulkSyncIfPossible()")
     reconcile_file_idx = reconcile_section.find("try await submitFileBatch(")
@@ -6238,10 +6818,10 @@ def main() -> int:
         "PhoneSourcesReader.swift: must execute synchronous EventKit calendar reads and CoreMotion queries strictly off MainActor",
     )
     check(
-        "struct HomeDERPHealthPolicy" in embedded_tailnet
-        and "func checkHomeDERPHealthOnce(" in embedded_tailnet
-        and '"brownout-break-derp"' in embedded_tailnet,
-        "EmbeddedTailnet.swift: must monitor Home DERP silent brownouts on macOS with anti-thrashing HomeDERPHealthPolicy and wake(breakDERP: true)",
+        "HomeDERPHealthPolicy" not in embedded_tailnet
+        and "checkHomeDERPHealthOnce" not in embedded_tailnet
+        and '"auto-wake-break-derp"' in embedded_tailnet,
+        "EmbeddedTailnet.swift: must rely on real tsnet Status.Health instead of an external URLSession HomeDERPHealthPolicy poller",
     )
 
     # 30. Pure UIKit ChatKeyboardDockedContainer, zero toxic IME watchdogs, off-main Swift 6 callbacks, and WC cancel hygiene
@@ -6334,16 +6914,15 @@ def main() -> int:
         "RemoteTaskStore.swift: must allow independent plain-text shared messages to submit concurrently without single-slot isSubmitting head-of-line blocking",
     )
     check(
-        "public func prewarm()" in relay_transport
-        and "func prewarm() async" in relay_transport,
-        "RelayTransport.swift: must expose single-flight prewarm() so launch/foreground/compose can warm E2EE WebSocket ahead of send",
+        "public func markNeedsReset()" in relay_transport
+        and "resetSignal" in relay_transport,
+        "RelayTransport.swift: must handle stale post-background socket reset internally via synchronous markNeedsReset()",
     )
     check(
-        "func prewarmForCompose()" in phone_remote_agent_swift
-        and "reusedTransport: (any AgentTransport)? = nil" in phone_remote_agent_swift
-        and "relayTransport?.prewarm()" in phone_remote_agent_swift
-        and "agent.prewarmForCompose()" in phone_remote_view,
-        "PhoneRemoteAgent.swift + PhoneRemoteView.swift: must prewarm Relay/Tailnet on launch/compose, start store.foreground() in parallel, and reuse verified transports across switchRoute/connect",
+        "reusedTransport: (any AgentTransport)? = nil" in phone_remote_agent_swift
+        and "relayTransport?.markNeedsReset()" in phone_remote_agent_swift
+        and "scheduleDeferredAncillarySync" not in phone_remote_agent_swift,
+        "PhoneRemoteAgent.swift: must reuse verified transports, delegate Relay reset to RelayTransport.markNeedsReset(), and drop 3s deferred-ancillary sleep hacks",
     )
     check(
         "def publish_ephemeral(" in conv_events
@@ -6380,20 +6959,20 @@ def main() -> int:
         "PhoneContextSync + PhoneRecordingSummaries + PhoneRemoteAgent: must defer multi-MB context.json/memories-cache/recording-summaries disk decoding off MainActor on cold launch",
     )
     check(
-        "private final class OutboxWriter:" in remote_store
+        "final class CoalescedJSONWriter" in coalesced_writer
+        and "CoalescedJSONWriter(" in remote_store
         and "private func persistOutbox(" in remote_store
         and "outboxCursorBlockedGeneration" in remote_store
-        and 'journalFile.appendingPathExtension("outbox")' in remote_store,
-        "RemoteTaskStore.swift: must persist send/submit/SSE mutations via tiny OutboxWriter WAL sidecar with cursor-safety barrier instead of synchronously re-encoding multi-MB tasks.json on MainActor",
+        and 'appendingPathExtension("outbox")' in remote_store,
+        "RemoteTaskStore.swift: must persist send/submit/SSE mutations via tiny CoalescedJSONWriter outbox WAL sidecar with cursor-safety barrier instead of synchronously re-encoding multi-MB tasks.json on MainActor",
     )
     check(
         "func setActiveTabIsChat(_ active: Bool)" in phone_runtime
         and "scheduleDeferredForegroundLibraryWork()" in phone_runtime
-        and "scheduleDeferredAncillaryStart()" in phone_remote_agent_swift
-        and "func ensureAncillaryServicesStarted()" in phone_remote_agent_swift
+        and "TransportPriorityGate" in transport
         and "snapshot.messages.suffix(25)" in chat_renderer
         and "PersonalAgentActorColdMountGate" in brand_swift,
-        "Cold-launch Chat isolation: must defer non-Chat Library/ancillary sync storms, slice transient plainTranscript to 25 tail messages, and defer cold Avatar WKWebView mount behind MoMoStill",
+        "Cold-launch Chat isolation: must defer non-Chat Library work, gate background lanes via TransportPriorityGate, slice transient plainTranscript to 25 tail messages, and defer cold Avatar WKWebView mount behind MoMoStill",
     )
     chat_snapshot = read("Apps/ClientUI/ChatRenderSnapshot.swift")
     desktop_views = read("Apps/MacApp/Desktop/DesktopViews.swift")
@@ -6547,6 +7126,16 @@ def main() -> int:
                     or (
                         _ast_has_call(gw_run_worker, "_deliver_segmented_reply", attr_only=True)
                         and not _ast_has_call(gw_run_worker, "_deliver_segmented_reply", required_kw_names={"delivery_cwd"}, attr_only=True)
+                        and gw_deliver_segmented is not None
+                        and _ast_has_call(gw_deliver_segmented, "_deliver_outbound", attr_only=True)
+                    )
+                    or (
+                        (
+                            _ast_has_call(gw_run_worker, "_enqueue_worker_handoff", attr_only=True)
+                            or _ast_has_call(gw_run_worker, "_process_worker_handoff", attr_only=True)
+                        )
+                        and _ast_has_call(gw_run_worker, "_materialize_worker_deliverables", attr_only=True)
+                        and not _ast_has_call(gw_run_worker, "_deliver_outbound", required_kw_names={"delivery_cwd"}, attr_only=True)
                         and gw_deliver_segmented is not None
                         and _ast_has_call(gw_deliver_segmented, "_deliver_outbound", attr_only=True)
                     )
@@ -6920,9 +7509,16 @@ def main() -> int:
         "WatchRuntime.swift: connectivityGrant must skip historical ledger pruning, bound file scans to 32, refresh pendingChunkCount+pendingBytes together, memoize completed maintenance, and cancel foreground maintenance in both setPresentationActive and beginConnectivityGrant",
     )
 
-    # 40. Repo-wide per-request SQLite DDL caching (§2) & runtime momo-choices parser-differential guard (§6)
+    # 40. Repo-wide per-request SQLite DDL & per-connection PRAGMA caching (§2), Python `__all__` symmetry,
+    #     SuperAgent upstream patch manifest sanity, and runtime momo-choices parser-differential guard (§6)
     for violation in _find_uncached_per_request_sqlite_ddl_violations(ROOT / "Apps/MacApp"):
         FAILURES.append(f"SQLite DDL cache hygiene: {violation}")
+    for violation in _find_sqlite_cached_per_connection_pragma_violations(ROOT / "Apps/MacApp"):
+        FAILURES.append(f"SQLite per-connection PRAGMA hygiene: {violation}")
+    for violation in _find_python_module_all_export_violations(ROOT / "Apps/MacApp"):
+        FAILURES.append(f"Python __all__ export integrity: {violation}")
+    for violation in _find_superagent_upstream_manifest_violations(read("Vendor/SuperAgent.UPSTREAM.json")):
+        FAILURES.append(f"SuperAgent UPSTREAM manifest: {violation}")
     for violation in _find_runtime_momo_choices_flat_regex_violations(ROOT / "Apps/MacApp/Runtime"):
         FAILURES.append(f"Runtime momo-choices parser hygiene: {violation}")
 
@@ -7134,7 +7730,7 @@ def main() -> int:
     ts_ver_match = re.search(r"^\s*tailscale\.com\s+v(\d+)\.(\d+)\.(\d+)", tailscale_go_mod, re.MULTILINE)
     ts_ver = tuple(int(x) for x in ts_ver_match.groups()) if ts_ver_match else (0, 0, 0)
     crash_log_go = read("Vendor/TailscaleKit/momo_crash_log.go")
-    suspend_body = embedded_tailnet.split("func suspendSessions() {", 1)[1].split("func prewarm(", 1)[0]
+    suspend_body = embedded_tailnet.split("func suspendSessions() {", 1)[1].split("func prepareForSystemWake(", 1)[0]
     check(
         ts_ver >= (1, 106, 6)
         and "type momoCallbackQueue struct" in direct_go
@@ -7150,8 +7746,8 @@ def main() -> int:
         and "static func summarizeGoCrashLog(" in diag
         and "isSuspended = true" in suspend_body
         and "statusRefreshTask?.cancel()" in suspend_body
-        and "readinessPollTask?.cancel()" in suspend_body
-        and "path.status == .satisfied && !self.isSuspended" in embedded_tailnet,
+        and "activeWake?.cancel()" in suspend_body
+        and "pendingPathResetOnResume = true" in embedded_tailnet,
         f"TailscaleKit / EmbeddedTailnet: must keep tailscale.com >= v1.106.6 (got v{'.'.join(map(str, ts_ver))}), bounded cgo callback/proxy/DNS concurrency, debug.SetCrashOutput capture, and suspended NWPathMonitor gating",
     )
 
@@ -7196,34 +7792,31 @@ def main() -> int:
     for violation in cursor_format_violations:
         FAILURES.append(f"Timestamp cursor precision: {violation}")
 
-    # 49. iPhone notification-tap fast catch-up: Pass-1 breakDERP/stale-Relay wake hygiene,
-    #     superseding hung pre-wake snapshots on verified recovery without aborting post-recovery
-    #     snapshots or killing fresh SSE #1, bounded self-healing notification retry, non-final
-    #     notification snapshot catch-up, and warm-foreground silent-socket watchdog:
+    # 49. iPhone notification-tap fast catch-up: non-blocking Pass-1 resume with optimistic wake hedge,
+    #     stale-Relay wake hygiene, superseding hung pre-wake snapshots on verified recovery without
+    #     aborting post-recovery snapshots or killing fresh SSE #1, bounded self-healing notification retry,
+    #     and non-final notification snapshot catch-up:
     check(
         "prepareForNotificationOpen()" in phone_notifications
-        and "armNotificationSilentSocketWatchdog()" in phone_notifications
         and "requestNotificationSnapshotCatchUp" in phone_notifications
         and "supersedeInFlight: true" in phone_remote
         and "markCurrentSubscriptionStale()" in phone_remote
         and "noteTransportRecovery()" in phone_remote
         and "onProbeConfirmed:" in phone_remote
-        and "permitsSilentSocketCheck" in conn_mgr
         and "onProbeConfirmed" in conn_mgr
-        and "func prepareForNotificationWake(" in embedded_tailnet
-        and "activeProxyCheckWakeLevel" in embedded_tailnet
-        and "lastBreakDERPCompletedAt" in embedded_tailnet
-        and "pathSnapshotStaleFromSuspension" in embedded_tailnet
-        and "inNotificationSnapshotConfirmation" in remote_store
+        and "func resumeForForeground(" in embedded_tailnet
+        and "func openWithHedge(" in embedded_tailnet
+        and "transportResetEpoch" in embedded_tailnet
+        and "confirmingSnapshot" in remote_store
+        and "activeInboxSync" in remote_store
         and "onNotificationCatchUpLinkFailure" in remote_store
         and "supersedeInFlight: Bool = false" in remote_store
         and "func noteTransportRecovery()" in remote_store
         and "func markCurrentSubscriptionStale()" in remote_store
         and "func requestNotificationSnapshotCatchUp(" in remote_store
         and "schedulePendingNotificationRetry(" in remote_store
-        and "await relayTransport?.resetConnection()" in phone_remote
-        and "breakDERP: true" in phone_remote.split("func refreshInboxInBackground()", 1)[1].split("private func suspendTransportIfIdle()", 1)[0],
-        "Notification-tap chat delivery: must arm Pass-1 breakDERP/stale-Relay wake, coalesce post-suspension breakDERP without racing lane resets, protect fresh post-recovery SSE/snapshots while superseding pre-recovery hangs, auto-retry transient failures, use snapshots for non-final pushes, and cover warm-resume silent sockets",
+        and "await relayTransport?.resetConnection()" in phone_remote,
+        "Notification-tap chat delivery: must arm non-blocking Pass-1 resume with unified wake/idle hedge and Relay markNeedsReset hygiene, unify inbox/notification sync via activeInboxSync, protect fresh post-recovery SSE/snapshots while superseding pre-recovery hangs, auto-retry transient failures, and use snapshots for non-final pushes",
     )
 
     # 50. General multi-provider quota/plan-limit classification & honest app-owned chat failure receipts
@@ -7494,6 +8087,49 @@ def main() -> int:
     # 70. Gateway shutdown lifecycle hygiene (cancel every tracked _*_task, signal _*_stop, lock-guard shared to_thread state)
     for violation in _find_gateway_shutdown_hygiene_violations(gateway_py, agy_gw_py):
         FAILURES.append(f"Gateway shutdown hygiene: {violation}")
+
+    # 71. Fundamental mobile chat delivery invariants:
+    #     - Go TsnetMoMoWake runs STUN (restun) async and never blocks soft wake
+    #     - Single direct-FFI EmbeddedTailnet (no dead TailnetChunkStream/connectedSession loopback bridge,
+    #       no external URLSession HomeDERPHealthPolicy poller), unified 1.5s wake/idle hedge, and TransportPriorityGate
+    #     - Strict CQRS pure-read GET /v1/life-illustrations/manifest (zero synchronous reconcile on GET)
+    #     - Persisted memory delta manifests (.memory-revision-index.json) without full-cache wipe
+    #     - Dual-side Tailnet route/link/wake observability in diagnostics bundles
+    momo_memory_py = read("Apps/MacApp/Context/momo_memory.py")
+    diag_bundle_py = read("Apps/MacApp/Runtime/diagnostics_bundle.py")
+    priority_gate_swift = read("Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/TransportPriorityGate.swift")
+    for violation in _find_mobile_chat_delivery_fundamentals_violations(
+        momo_bridge,
+        embedded_tailnet,
+        tailnet_transport_swift,
+        relay_transport,
+        priority_gate_swift,
+        phone_runtime,
+        ctx,
+        momo_memory_py,
+        diag_bundle_py,
+        diag,
+    ):
+        FAILURES.append(f"Mobile chat delivery fundamentals: {violation}")
+
+    # 72. Interactive speaker tagging & guest claim async rematch parity + per-source refresh transactions
+    vp_store_py = read("Apps/MacApp/Context/voiceprint_store.py")
+    desktop_model_swift = read("Apps/MacApp/Desktop/DesktopModel.swift")
+    desktop_audio_player_swift = read("Apps/MacApp/Desktop/DesktopAudioPlayer.swift")
+    desktop_voiceprints_swift = read("Apps/MacApp/Desktop/DesktopVoiceprints.swift")
+    iphone_speaker_menu_swift = read("Apps/iPhoneApp/Features/RecordingDetail/SpeakerFeedbackMenu.swift")
+    iphone_speaker_profiles_swift = read("Apps/iPhoneApp/Features/Settings/SpeakerProfilesView.swift")
+    for violation in _find_voiceprint_async_rematch_and_per_source_txn_violations(
+        ctx_store,
+        vp_store_py,
+        ctx,
+        desktop_model_swift,
+        desktop_audio_player_swift,
+        desktop_voiceprints_swift,
+        iphone_speaker_menu_swift,
+        iphone_speaker_profiles_swift,
+    ):
+        FAILURES.append(f"Voiceprint async rematch & per-source transaction hygiene: {violation}")
 
     if FAILURES:
         print(f"FAIL: {len(FAILURES)} architecture invariant(s) violated:", file=sys.stderr)

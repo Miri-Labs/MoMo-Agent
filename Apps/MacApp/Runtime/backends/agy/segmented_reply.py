@@ -24,8 +24,8 @@ Implements:
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, replace
 import math
 import os
 from pathlib import Path
@@ -40,15 +40,16 @@ SEGMENTED_REPLY_WAIT_REASON = "segmented_reply"
 SEGMENTED_REPLY_PROMPT_HINT = (
     "## 微信活人感与分段节奏\n"
     "- **显式换气 `<message_break/>`**：普通换行只管单个气泡内的段落间距；当你像真人一样想分 2–3 条气泡说"
-    "（例如「先接情绪/一句结论 → 展开补充或附件/HTML 活窗 → 轻巧补一句追问或 `momo-choices` 选择卡」），"
+    "（例如「先接情绪/一句结论 → 展开补充（含同气泡末尾的附件/HTML 活窗） → 轻巧补一句追问或 `momo-choices` 选择卡」），"
     "在换泡处放 `<message_break/>`。正文后附 `momo-choices` 选择卡时，也在卡片前放 `<message_break/>` 让它独立成卡；"
-    "单句寒暄或极短答复保持 1 条气泡，不要硬拆。\n"
+    "不要在摘要正文与 `附件：` 行之间放 `<message_break/>`（避免拆出空泡）；单句寒暄或极短答复保持 1 条气泡，不要硬拆。\n"
     "- **结构保护**：禁止把引子句与紧随其后的 Markdown 列表拆开；附件、图片、链接或 `momo-choices` 前的句子"
     "必须以句号完整收尾，严禁留悬空冒号（如“如下：”）。\n"
     "- **精炼只管文字，不压查证**：该深挖的查实做透，发给主人的日常聊天力求一屏看完；避免电报体碎片"
     "（不要“大概率行；看情况，先核对”，要说“大概率没问题，不过动手前我建议先核对一件事”）。\n"
     "- **去 AI 排版 3 禁**：日常聊天正文禁用 `#` 标题、少用长破折号、默认不加粗（提到人名、日期或价格本身"
-    "不需要加粗，仅在信息密集回复中对少数扫读锚点短词加粗）；长方案、正式报告或代码说明仍保持工整清晰。"
+    "不需要加粗，仅在信息密集回复中对少数扫读锚点短词加粗）；长方案、正式报告、排障细节或代码拆解写入 `.md` 附件保持工整排版，"
+    "聊天框只留 2–4 句短摘要并在同气泡末尾附 `附件：[标题](<文件名.md>)`。"
 )
 
 _TRUE_STRINGS = frozenset({"1", "true", "yes", "on"})
@@ -125,6 +126,21 @@ def _parse_float(raw: Any, default: float) -> float:
         return default
 
 
+_CONFIG_SPECS: tuple[tuple[str, str, Callable[[Any, Any], Any], Any, float, float], ...] = (
+    ("max_bubbles", "MOMO_AGY_SEGMENTED_MAX_BUBBLES", _parse_int, 4, 1, 6),
+    ("min_first_chars", "MOMO_AGY_SEGMENTED_MIN_FIRST_CHARS", _parse_int, 3, 1, 100),
+    ("min_bubble_chars", "MOMO_AGY_SEGMENTED_MIN_BUBBLE_CHARS", _parse_int, 10, 1, 200),
+    ("min_total_chars_for_split", "MOMO_AGY_SEGMENTED_MIN_TOTAL_SPLIT_CHARS", _parse_int, 24, 0, 500),
+    ("max_total_chars", "MOMO_AGY_SEGMENTED_MAX_TOTAL_CHARS", _parse_int, 600, 80, 4000),
+    ("min_delay_s", "MOMO_AGY_SEGMENTED_MIN_DELAY_S", _parse_float, 0.70, 0.0, 5.0),
+    ("max_delay_s", "MOMO_AGY_SEGMENTED_MAX_DELAY_S", _parse_float, 1.55, 0.0, 5.0),
+    ("jitter_s", "MOMO_AGY_SEGMENTED_JITTER_S", _parse_float, 0.22, 0.0, 1.0),
+    ("delay_scale", "MOMO_AGY_SEGMENTED_DELAY_SCALE", _parse_float, 1.0, 0.0, 3.0),
+    ("poll_interval_s", "MOMO_AGY_SEGMENTED_POLL_INTERVAL_S", _parse_float, 0.04, 0.01, 0.25),
+    ("lookahead_chars", "MOMO_AGY_SEGMENTED_LOOKAHEAD_CHARS", _parse_int, 8, 0, 64),
+)
+
+
 @dataclass(frozen=True)
 class SegmentedReplyConfig:
     enabled: bool = True
@@ -141,30 +157,11 @@ class SegmentedReplyConfig:
     lookahead_chars: int = 8
 
     def __post_init__(self) -> None:
-        max_bubbles = max(1, min(6, _parse_int(self.max_bubbles, 4)))
-        min_first = max(1, min(100, _parse_int(self.min_first_chars, 3)))
-        min_bubble = max(1, min(200, _parse_int(self.min_bubble_chars, 10)))
-        min_total_split = max(0, min(500, _parse_int(self.min_total_chars_for_split, 24)))
-        max_total = max(80, min(4000, _parse_int(self.max_total_chars, 600)))
-        min_delay = max(0.0, min(5.0, _parse_float(self.min_delay_s, 0.70)))
-        max_delay = max(min_delay, min(5.0, _parse_float(self.max_delay_s, 1.55)))
-        jitter = max(0.0, min(1.0, _parse_float(self.jitter_s, 0.22)))
-        delay_scale = max(0.0, min(3.0, _parse_float(self.delay_scale, 1.0)))
-        poll_interval = max(0.01, min(0.25, _parse_float(self.poll_interval_s, 0.04)))
-        lookahead = max(0, min(64, _parse_int(self.lookahead_chars, 8)))
-
         object.__setattr__(self, "enabled", bool(self.enabled))
-        object.__setattr__(self, "max_bubbles", max_bubbles)
-        object.__setattr__(self, "min_first_chars", min_first)
-        object.__setattr__(self, "min_bubble_chars", min_bubble)
-        object.__setattr__(self, "min_total_chars_for_split", min_total_split)
-        object.__setattr__(self, "max_total_chars", max_total)
-        object.__setattr__(self, "min_delay_s", min_delay)
-        object.__setattr__(self, "max_delay_s", max_delay)
-        object.__setattr__(self, "jitter_s", jitter)
-        object.__setattr__(self, "delay_scale", delay_scale)
-        object.__setattr__(self, "poll_interval_s", poll_interval)
-        object.__setattr__(self, "lookahead_chars", lookahead)
+        for name, _, parser, default, lo, hi in _CONFIG_SPECS:
+            val = parser(getattr(self, name), default)
+            floor = self.min_delay_s if name == "max_delay_s" else lo
+            object.__setattr__(self, name, max(floor, min(hi, val)))
 
     @classmethod
     def from_mapping(
@@ -177,38 +174,13 @@ class SegmentedReplyConfig:
         if raw is None:
             return ref
         if isinstance(raw, bool):
-            return cls(
-                enabled=raw,
-                max_bubbles=ref.max_bubbles,
-                min_first_chars=ref.min_first_chars,
-                min_bubble_chars=ref.min_bubble_chars,
-                min_total_chars_for_split=ref.min_total_chars_for_split,
-                max_total_chars=ref.max_total_chars,
-                min_delay_s=ref.min_delay_s,
-                max_delay_s=ref.max_delay_s,
-                jitter_s=ref.jitter_s,
-                delay_scale=ref.delay_scale,
-                poll_interval_s=ref.poll_interval_s,
-                lookahead_chars=ref.lookahead_chars,
-            )
+            return replace(ref, enabled=raw)
         if not isinstance(raw, Mapping):
             return ref
         parsed_enabled = _parse_bool(raw.get("enabled"))
         return cls(
             enabled=ref.enabled if parsed_enabled is None else parsed_enabled,
-            max_bubbles=_parse_int(raw.get("max_bubbles"), ref.max_bubbles),
-            min_first_chars=_parse_int(raw.get("min_first_chars"), ref.min_first_chars),
-            min_bubble_chars=_parse_int(raw.get("min_bubble_chars"), ref.min_bubble_chars),
-            min_total_chars_for_split=_parse_int(
-                raw.get("min_total_chars_for_split"), ref.min_total_chars_for_split
-            ),
-            max_total_chars=_parse_int(raw.get("max_total_chars"), ref.max_total_chars),
-            min_delay_s=_parse_float(raw.get("min_delay_s"), ref.min_delay_s),
-            max_delay_s=_parse_float(raw.get("max_delay_s"), ref.max_delay_s),
-            jitter_s=_parse_float(raw.get("jitter_s"), ref.jitter_s),
-            delay_scale=_parse_float(raw.get("delay_scale"), ref.delay_scale),
-            poll_interval_s=_parse_float(raw.get("poll_interval_s"), ref.poll_interval_s),
-            lookahead_chars=_parse_int(raw.get("lookahead_chars"), ref.lookahead_chars),
+            **{name: parser(raw.get(name), getattr(ref, name)) for name, _, parser, *_ in _CONFIG_SPECS},
         )
 
     @classmethod
@@ -223,19 +195,7 @@ class SegmentedReplyConfig:
         parsed_enabled = _parse_bool(source.get(SEGMENTED_REPLY_ENV))
         return cls(
             enabled=ref.enabled if parsed_enabled is None else parsed_enabled,
-            max_bubbles=_parse_int(source.get("MOMO_AGY_SEGMENTED_MAX_BUBBLES"), ref.max_bubbles),
-            min_first_chars=_parse_int(source.get("MOMO_AGY_SEGMENTED_MIN_FIRST_CHARS"), ref.min_first_chars),
-            min_bubble_chars=_parse_int(source.get("MOMO_AGY_SEGMENTED_MIN_BUBBLE_CHARS"), ref.min_bubble_chars),
-            min_total_chars_for_split=_parse_int(
-                source.get("MOMO_AGY_SEGMENTED_MIN_TOTAL_SPLIT_CHARS"), ref.min_total_chars_for_split
-            ),
-            max_total_chars=_parse_int(source.get("MOMO_AGY_SEGMENTED_MAX_TOTAL_CHARS"), ref.max_total_chars),
-            min_delay_s=_parse_float(source.get("MOMO_AGY_SEGMENTED_MIN_DELAY_S"), ref.min_delay_s),
-            max_delay_s=_parse_float(source.get("MOMO_AGY_SEGMENTED_MAX_DELAY_S"), ref.max_delay_s),
-            jitter_s=_parse_float(source.get("MOMO_AGY_SEGMENTED_JITTER_S"), ref.jitter_s),
-            delay_scale=_parse_float(source.get("MOMO_AGY_SEGMENTED_DELAY_SCALE"), ref.delay_scale),
-            poll_interval_s=_parse_float(source.get("MOMO_AGY_SEGMENTED_POLL_INTERVAL_S"), ref.poll_interval_s),
-            lookahead_chars=_parse_int(source.get("MOMO_AGY_SEGMENTED_LOOKAHEAD_CHARS"), ref.lookahead_chars),
+            **{name: parser(source.get(env_key), getattr(ref, name)) for name, env_key, parser, *_ in _CONFIG_SPECS},
         )
 
 
@@ -532,6 +492,29 @@ def _split_explicit_parts(normalized: str, spans: list[tuple[int, int]]) -> list
     return parts
 
 
+def _fold_lead_in_parts(raw_parts: Sequence[str]) -> list[str]:
+    """Glue any lead-in colon paragraph ("如下：" / "原因如下：") onto the following part."""
+    folded: list[str] = []
+    idx = 0
+    while idx < len(raw_parts):
+        piece = raw_parts[idx].strip()
+        idx += 1
+        if not piece:
+            continue
+        while is_lead_in_paragraph(piece) and idx < len(raw_parts):
+            if nxt := raw_parts[idx].strip():
+                piece = f"{piece}\n\n{nxt}"
+            idx += 1
+        folded.append(piece)
+    return folded
+
+
+def _cap_bubbles(merged: list[str], limit: int) -> list[str]:
+    if len(merged) > limit:
+        merged = [*merged[: limit - 1], "\n\n".join(merged[limit - 1 :])]
+    return [item.strip() for item in merged if item.strip()]
+
+
 def split_into_bubbles(
     text: str,
     config: SegmentedReplyConfig | None = None,
@@ -562,55 +545,29 @@ def split_into_bubbles(
 
     if explicit_spans:
         raw_parts = _split_explicit_parts(normalized, explicit_spans)
-        if not raw_parts:
-            return []
-        if len(raw_parts) == 1:
+        if len(raw_parts) <= 1:
             return raw_parts
-
+        folded = _fold_lead_in_parts(raw_parts)
         merged: list[str] = []
         idx = 0
-        while idx < len(raw_parts):
-            piece = raw_parts[idx].strip()
+        while idx < len(folded):
+            piece = folded[idx]
             idx += 1
-            if not piece:
-                continue
-            # Never leave a lead-in colon paragraph ("如下：" / "原因如下：") dangling as its own bubble.
-            while is_lead_in_paragraph(piece) and idx < len(raw_parts):
-                nxt = raw_parts[idx].strip()
-                idx += 1
-                if nxt:
-                    piece = f"{piece}\n\n{nxt}"
-            # Avoid emitting a 1-2 char stray plain-text fragment as an orphan bubble.
             if not merged:
-                while (
-                    len(piece) < cfg.min_first_chars
-                    and not _is_standalone_card_or_attachment(piece)
-                    and idx < len(raw_parts)
-                ):
-                    nxt = raw_parts[idx].strip()
+                while len(piece) < cfg.min_first_chars and not _is_standalone_card_or_attachment(piece) and idx < len(folded):
+                    piece = f"{piece}\n\n{folded[idx]}"
                     idx += 1
-                    if nxt:
-                        piece = f"{piece}\n\n{nxt}"
                 merged.append(piece)
-                continue
-            if len(piece) < cfg.min_first_chars and not _is_standalone_card_or_attachment(piece):
+            elif len(piece) < cfg.min_first_chars and not _is_standalone_card_or_attachment(piece):
                 merged[-1] = f"{merged[-1]}\n\n{piece}"
             else:
                 merged.append(piece)
-
-        if len(merged) > limit:
-            head = merged[: limit - 1]
-            tail = "\n\n".join(merged[limit - 1 :])
-            merged = [*head, tail]
-
-        return [item.strip() for item in merged if item.strip()]
+        return _cap_bubbles(merged, limit)
 
     # Fallback mode (no explicit break tags): protect structured content & short replies globally.
-    if is_structured_block(normalized):
-        return [normalized]
-    if allow_leading_bypass and should_bypass_segmentation(normalized, cfg):
-        return [normalized]
-    if not allow_leading_bypass and len(normalized) > cfg.max_total_chars:
+    if is_structured_block(normalized) or (
+        should_bypass_segmentation(normalized, cfg) if allow_leading_bypass else len(normalized) > cfg.max_total_chars
+    ):
         return [normalized]
 
     raw_parts = _split_outside_fences(normalized)
@@ -618,33 +575,16 @@ def split_into_bubbles(
         return [normalized]
 
     merged = []
-    idx = 0
-    while idx < len(raw_parts):
-        piece = raw_parts[idx].strip()
-        idx += 1
-        if not piece:
-            continue
-        while is_lead_in_paragraph(piece) and idx < len(raw_parts):
-            nxt = raw_parts[idx].strip()
-            idx += 1
-            if nxt:
-                piece = f"{piece}\n\n{nxt}"
+    for piece in _fold_lead_in_parts(raw_parts):
         if not merged:
             merged.append(piece)
-            continue
-        if len(piece) < cfg.min_bubble_chars and not _CHOICE_CARD_RE.search(piece):
+        elif len(piece) < cfg.min_bubble_chars and not _CHOICE_CARD_RE.search(piece):
             merged[-1] = f"{merged[-1]}\n\n{piece}"
         elif len(merged) == 1 and len(merged[0]) < cfg.min_first_chars:
             merged[0] = f"{merged[0]}\n\n{piece}"
         else:
             merged.append(piece)
-
-    if len(merged) > limit:
-        head = merged[: limit - 1]
-        tail = "\n\n".join(merged[limit - 1 :])
-        merged = [*head, tail]
-
-    return [item.strip() for item in merged if item.strip()]
+    return _cap_bubbles(merged, limit)
 
 
 def _split_outside_fences(text: str) -> list[str]:
@@ -896,37 +836,19 @@ class StreamingBubbleChunker:
 
         if self._hard_disabled:
             cleaned = sanitize_message_breaks(raw).strip()
-            if not cleaned:
-                return []
-            self._emitted_count += 1
-            return [cleaned]
-
-        if self._explicit_mode or has_explicit_break(raw):
+            bubbles = [cleaned] if cleaned else []
+        elif self._explicit_mode or has_explicit_break(raw):
             self._explicit_mode = True
-            remaining_slots = max(1, self.config.max_bubbles - self._emitted_count)
             bubbles = split_into_bubbles(
-                raw,
-                self.config,
-                max_bubbles_override=remaining_slots,
-                allow_leading_bypass=False,
+                raw, self.config, max_bubbles_override=max(1, self.config.max_bubbles - self._emitted_count), allow_leading_bypass=False,
             )
-            self._emitted_count += len(bubbles)
-            return bubbles
-
-        if self._fallback_bypass:
+        elif self._fallback_bypass:
             cleaned = sanitize_message_breaks(raw).strip()
-            if not cleaned:
-                return []
-            self._emitted_count += 1
-            return [cleaned]
-
-        remaining_slots = max(1, self.config.max_bubbles - self._emitted_count)
-        bubbles = split_into_bubbles(
-            raw,
-            self.config,
-            max_bubbles_override=remaining_slots,
-            allow_leading_bypass=(self._emitted_count == 0),
-        )
+            bubbles = [cleaned] if cleaned else []
+        else:
+            bubbles = split_into_bubbles(
+                raw, self.config, max_bubbles_override=max(1, self.config.max_bubbles - self._emitted_count), allow_leading_bypass=(self._emitted_count == 0),
+            )
         self._emitted_count += len(bubbles)
         return bubbles
 

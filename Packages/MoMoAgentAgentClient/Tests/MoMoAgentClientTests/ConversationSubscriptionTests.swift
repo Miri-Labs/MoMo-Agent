@@ -2009,6 +2009,8 @@ import XCTest
 
     func testHasPendingForegroundChatSyncTracksInitialStaleNotificationAndPreviewAttachments() async throws {
         let (wire, store, _, _) = try fixture()
+        var syncTransitions: [Bool] = []
+        store.onForegroundChatSyncChanged = { syncTransitions.append($0) }
         XCTAssertTrue(store.hasPendingForegroundChatSync, "Cold store before initial sync must prioritize chat")
 
         store.foreground()
@@ -2016,12 +2018,19 @@ import XCTest
         try await eventually {
             store.initialMessagesSynced && !store.hasPendingForegroundChatSync
         }
+        XCTAssertEqual(
+            syncTransitions.last,
+            false,
+            "onForegroundChatSyncChanged must immediately publish false when SSE subscription marks connected"
+        )
 
         // Warm foreground while observation stayed alive: marking subscription stale must re-arm chat priority.
         store.markCurrentSubscriptionStale()
         XCTAssertTrue(store.hasPendingForegroundChatSync)
+        XCTAssertEqual(syncTransitions.last, true)
         await store.retryConnection(ifNeeded: true)
         try await eventually { !store.hasPendingForegroundChatSync }
+        XCTAssertEqual(syncTransitions.last, false)
 
         // Incoming assistant image message with preview + asset_sha256 (no inline data) persists off MainActor,
         // AND the immediate follow-up `run.updated` while that binary message is still dirty ALSO stays off MainActor.

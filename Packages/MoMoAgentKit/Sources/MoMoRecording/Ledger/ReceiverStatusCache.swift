@@ -18,18 +18,12 @@ public struct ReceiverStatusCache: Sendable {
     }
     private var snapshots: [StatusSnapshot] = []
     private var bound: Key?
-    private var candidate: Key?
     public init() {}
     public var count: Int { snapshots.count }
     public var boundStatus: StatusSnapshot? { snapshots.first { Key($0) == bound } }
 
     public mutating func bind(deviceID: UUID, libraryInstanceID: UUID) {
         bound = Key(deviceID: deviceID, libraryInstanceID: libraryInstanceID)
-        candidate = nil
-    }
-
-    public mutating func expectReceiver(deviceID: UUID, libraryInstanceID: UUID) {
-        candidate = Key(deviceID: deviceID, libraryInstanceID: libraryInstanceID)
     }
 
     public mutating func receive(_ snapshot: StatusSnapshot) throws {
@@ -47,7 +41,7 @@ public struct ReceiverStatusCache: Sendable {
         }
         snapshots.append(snapshot)
         if snapshots.count > Self.maximumSnapshots,
-           let removable = snapshots.firstIndex(where: { Key($0) != bound && Key($0) != candidate }) {
+           let removable = snapshots.firstIndex(where: { Key($0) != bound }) {
             snapshots.remove(at: removable)
         }
     }

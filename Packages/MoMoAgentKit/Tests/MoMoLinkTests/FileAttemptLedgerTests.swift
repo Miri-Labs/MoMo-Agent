@@ -4,47 +4,6 @@ import MoMoContracts
 @testable import MoMoLink
 
 struct FileAttemptLedgerTests {
-    @Test func anUnretryableOldestCopyDoesNotHideHealthyStalledCopies() throws {
-        let start = Date(timeIntervalSince1970: 1_000)
-        let files = try (0..<4).map { _ in try envelope() }
-        var journal = FileAttemptLedger()
-        for (index, file) in files.enumerated() {
-            _ = try journal.begin(file, now: start.addingTimeInterval(Double(index)))
-        }
-        let now = start.addingTimeInterval(1_000)
-        let candidates = journal.stalledCandidates(now: now, limit: 4)
-        #expect(candidates.map(\.chunkID) == files.map { $0.manifest.chunkID })
-        // The owner cannot validate the oldest original, so its SDK copy must stay intact.
-        for candidate in candidates.dropFirst() {
-            let cancelled = journal.requestCancellation(candidate, now: now)
-            #expect(cancelled)
-        }
-        #expect(journal.attempts[files[0].manifest.chunkID]?.cancellationRequestedAt == nil)
-        #expect(journal.attempts.values.allSatisfy { $0.outstanding })
-        #expect(journal.stalledCandidates(now: now, limit: 4).map(\.chunkID) == [files[0].manifest.chunkID])
-    }
-
-    @Test func stalledSnapshotHonorsBudgetEligibilityAndRevalidatesProgressBeforeCancellation() throws {
-        let start = Date(timeIntervalSince1970: 1_000)
-        let files = try (0..<4).map { _ in try envelope() }
-        var journal = FileAttemptLedger()
-        for (index, file) in files.enumerated() {
-            _ = try journal.begin(file, now: start.addingTimeInterval(Double(index)))
-        }
-        let now = start.addingTimeInterval(1_000)
-        let eligible = Set(files.dropFirst().map { $0.manifest.chunkID })
-        let candidates = journal.stalledCandidates(now: now, limit: 2, eligibleChunkIDs: eligible)
-        #expect(candidates.map(\.chunkID) == files.dropFirst().prefix(2).map { $0.manifest.chunkID })
-        #expect(journal.stalledCandidates(now: now, limit: 0).isEmpty)
-        let advanced = try #require(candidates.first)
-        try journal.observe(envelope: files[1], attemptID: advanced.attemptID, completedUnits: 1, now: now)
-        let cancelledAdvanced = journal.requestCancellation(advanced, now: now)
-        let cancelledStalled = journal.requestCancellation(try #require(candidates.last), now: now)
-        #expect(!cancelledAdvanced)
-        #expect(cancelledStalled)
-        #expect(journal.attempts[files[1].manifest.chunkID]?.cancellationRequestedAt == nil)
-    }
-
     @Test func SDKSnapshotAdoptsADifferentRealAttemptWhenTheJournalAttemptHasExited() throws {
         let file = try envelope(), start = Date(timeIntervalSince1970: 1_000), actualID = UUID()
         var journal = FileAttemptLedger()
@@ -55,9 +14,10 @@ struct FileAttemptLedgerTests {
         let actual = try #require(journal.attempts[file.manifest.chunkID])
         #expect(actual.outstanding && actual.attemptID == actualID)
         #expect(actual.startedAt == now && actual.lastProgressAt == now && actual.completedUnits == 3)
-        #expect(journal.stalledCandidate(now: now) == nil)
-        #expect(journal.stalledCandidate(now: now.addingTimeInterval(901))?.attemptID == actualID)
+        #expect(!journal.hasStalledOutstanding(olderThan: FileAttemptLedger.lease, now: now))
+        #expect(journal.hasStalledOutstanding(olderThan: FileAttemptLedger.lease, now: now.addingTimeInterval(901)))
         #expect(!journal.acceptsFileCallback(chunkID: file.manifest.chunkID, attemptID: absentID))
+        #expect(journal.acceptsFileCallback(chunkID: file.manifest.chunkID, attemptID: actualID))
     }
 
     @Test func duplicateSDKCopiesKeepTheCurrentAttemptAcrossSnapshotOrderChanges() throws {
@@ -71,7 +31,7 @@ struct FileAttemptLedgerTests {
             try journal.reconcileSnapshot(snapshot, now: start.addingTimeInterval(second))
             #expect(journal.attempts[file.manifest.chunkID]?.attemptID == current)
         }
-        #expect(journal.stalledCandidate(now: start.addingTimeInterval(901))?.attemptID == current)
+        #expect(journal.hasStalledOutstanding(olderThan: FileAttemptLedger.lease, now: start.addingTimeInterval(901)))
         #expect(!journal.acceptsFileCallback(chunkID: file.manifest.chunkID, attemptID: other))
     }
 
@@ -88,79 +48,22 @@ struct FileAttemptLedgerTests {
         #expect(!journal.acceptsFileCallback(chunkID: file.manifest.chunkID, attemptID: unsubmitted))
     }
 
-    @Test func blockRecoveryRequiresStallCancellationAndActualSystemExit() throws {
-        let file = try envelope(), id = file.manifest.chunkID, start = Date(timeIntervalSince1970: 1_000)
+    @Test func singleStallLeaseDetectsZeroProgressAndConfirmedReceiptRetiresStalledSlot() throws {
+        let first = try envelope(), second = try envelope(), start = Date(timeIntervalSince1970: 1_000)
         var journal = FileAttemptLedger()
-        #expect(!journal.allowsAudioBlockRecovery(chunkID: id))
-        let attempt = try journal.begin(file, now: start)
-        #expect(!journal.allowsAudioBlockRecovery(chunkID: id))
-        let candidate = try #require(journal.stalledCandidate(now: start.addingTimeInterval(901)))
-        let cancelled = journal.requestCancellation(candidate, now: start.addingTimeInterval(901))
-        #expect(cancelled)
-        #expect(!journal.allowsAudioBlockRecovery(chunkID: id), "cancel() alone does not stop the old route")
-        journal.finish(chunkID: id, attemptID: attempt)
-        #expect(journal.allowsAudioBlockRecovery(chunkID: id))
-        journal = try JSONDecoder().decode(FileAttemptLedger.self, from: JSONEncoder().encode(journal))
-        #expect(journal.allowsAudioBlockRecovery(chunkID: id))
-        journal.reconcileOutstanding([], now: start.addingTimeInterval(2_000), preservingAudioBlockChunkID: id)
-        #expect(journal.allowsAudioBlockRecovery(chunkID: id), "Active AudioBlock recovery survives cooldown sweep")
-        journal.confirm(chunkID: id)
-        #expect(!journal.allowsAudioBlockRecovery(chunkID: id))
-    }
+        let firstID = try journal.begin(first, now: start)
+        let secondID = try journal.begin(second, now: start.addingTimeInterval(5))
+        #expect(!journal.hasStalledOutstanding(olderThan: FileAttemptLedger.lease, now: start.addingTimeInterval(FileAttemptLedger.lease - 1)))
+        #expect(journal.hasStalledOutstanding(olderThan: FileAttemptLedger.lease, now: start.addingTimeInterval(FileAttemptLedger.lease)))
 
-    @Test func interactiveZeroProgressLeaseRetiresOnlyUnstartedCopiesWithoutTouchingProgressingOnes() throws {
-        let stuck = try envelope(), moving = try envelope(), start = Date(timeIntervalSince1970: 1_000)
-        var journal = FileAttemptLedger()
-        let stuckID = try journal.begin(stuck, now: start)
-        let movingID = try journal.begin(moving, now: start)
-        try journal.observe(envelope: moving, attemptID: movingID, completedUnits: 1, now: start.addingTimeInterval(5))
-        let at91 = start.addingTimeInterval(91)
-        #expect(journal.stalledCandidate(now: at91) == nil)
-        let fastCandidate = try #require(journal.stalledCandidate(
-            now: at91, interactiveZeroProgressLease: FileAttemptLedger.interactiveZeroProgressLease))
-        #expect(fastCandidate.attemptID == stuckID)
-        let cancelled = journal.requestCancellation(
-            fastCandidate, now: at91, interactiveZeroProgressLease: FileAttemptLedger.interactiveZeroProgressLease)
-        #expect(cancelled)
-        #expect(journal.stalledCandidate(now: start.addingTimeInterval(500),
-                                         interactiveZeroProgressLease: FileAttemptLedger.interactiveZeroProgressLease) == nil)
-    }
+        // Actual byte progress on any slot keeps the queue healthy.
+        try journal.observe(envelope: second, attemptID: secondID, completedUnits: 512, now: start.addingTimeInterval(FileAttemptLedger.lease))
+        #expect(!journal.hasStalledOutstanding(olderThan: FileAttemptLedger.lease, now: start.addingTimeInterval(FileAttemptLedger.lease + 60)))
 
-    @Test func backgroundLeasePreservesUnreachableQueueUntilLongWatchdogOrReachableFastPath() throws {
-        let queued = try envelope(), start = Date(timeIntervalSince1970: 1_000)
-        var journal = FileAttemptLedger()
-        let attemptID = try journal.begin(queued, now: start)
-
-        // Discretionary watchOS background transfers routinely sit unstarted past 15 minutes while recording.
-        let at20Minutes = start.addingTimeInterval(20 * 60)
-        #expect(journal.stalledCandidate(now: at20Minutes, stallLease: FileAttemptLedger.backgroundLease) == nil)
-
-        // Raising the wrist / opening the app immediately unlocks the 90s interactive AudioBlock handover.
-        let fastCandidate = try #require(journal.stalledCandidate(
-            now: at20Minutes,
-            stallLease: FileAttemptLedger.lease,
-            interactiveZeroProgressLease: FileAttemptLedger.interactiveZeroProgressLease))
-        #expect(fastCandidate.attemptID == attemptID)
-        let prematureCancel = journal.requestCancellation(
-            fastCandidate, now: at20Minutes, stallLease: FileAttemptLedger.backgroundLease)
-        #expect(!prematureCancel)
-
-        // If the Watch stays unreachable for the full background watchdog window, a wedged slot still self-heals.
-        let at6Hours = start.addingTimeInterval(FileAttemptLedger.backgroundLease + 1)
-        let backgroundCandidate = try #require(journal.stalledCandidate(
-            now: at6Hours,
-            stallLease: FileAttemptLedger.backgroundLease))
-        #expect(backgroundCandidate.attemptID == attemptID)
-        let watchdogCancel = journal.requestCancellation(
-            backgroundCandidate, now: at6Hours, stallLease: FileAttemptLedger.backgroundLease)
-        #expect(watchdogCancel)
-    }
-
-    private func envelope() throws -> ManifestEnvelope {
-        try ManifestEnvelope(manifest: ChunkManifest(sessionID: UUID(), epochID: UUID(), sourceDeviceID: UUID(),
-            sourceBuild: "lease-tests", sequence: 0, frames: FrameRange(start: 0, count: 8), timebaseHz: 16_000,
-            wallClockAnchor: Date(), timezoneOffset: 0, codec: .pcmInt16, sampleRate: 16_000, channels: 1,
-            decodedFrameCount: 8, byteCount: 16, audioSHA256: ContentHash.sha256(Data(repeating: 0, count: 16)), sourceKind: .fixture))
+        // Direct AudioBlock/LocalSync confirmation removes the stalled attempt cleanly without waiting for cancel cooldown.
+        journal.confirm(chunkID: first.manifest.chunkID)
+        #expect(journal.attempts[first.manifest.chunkID] == nil)
+        #expect(!journal.acceptsFileCallback(chunkID: first.manifest.chunkID, attemptID: firstID))
     }
 
     @Test func legacyAdoptionAndRepeatedReachabilityDoNotRenewThePersistedLease() throws {
@@ -171,66 +74,71 @@ struct FileAttemptLedgerTests {
             try journal.observe(envelope: envelope, attemptID: nil, completedUnits: 0, now: start.addingTimeInterval(second))
         }
         journal = try JSONDecoder().decode(FileAttemptLedger.self, from: JSONEncoder().encode(journal))
-        #expect(journal.stalledCandidate(now: start.addingTimeInterval(899)) == nil)
-        #expect(journal.stalledCandidate(now: start.addingTimeInterval(901))?.lastProgressAt == start)
-        #expect(journal.stalledCandidate(now: start.addingTimeInterval(-1)) == nil)
+        #expect(!journal.hasStalledOutstanding(olderThan: FileAttemptLedger.lease, now: start.addingTimeInterval(899)))
+        #expect(journal.hasStalledOutstanding(olderThan: FileAttemptLedger.lease, now: start.addingTimeInterval(901)))
+        #expect(journal.attempts[envelope.manifest.chunkID]?.lastProgressAt == start)
     }
 
-    @Test func realByteProgressInvalidatesAPreviouslySelectedCancellation() throws {
-        let envelope = try envelope(), start = Date(timeIntervalSince1970: 1_000)
-        var journal = FileAttemptLedger()
-        let attemptID = try journal.begin(envelope, now: start)
-        let stale = try #require(journal.stalledCandidate(now: start.addingTimeInterval(901)))
-        try journal.observe(envelope: envelope, attemptID: attemptID, completedUnits: 1, now: start.addingTimeInterval(902))
-        let cancelledWhileProgressing = journal.requestCancellation(stale, now: start.addingTimeInterval(903))
-        #expect(!cancelledWhileProgressing)
-        #expect(journal.stalledCandidate(now: start.addingTimeInterval(1_500)) == nil)
-        #expect(journal.stalledCandidate(now: start.addingTimeInterval(1_803))?.completedUnits == 1)
-    }
-
-    @Test func cancellationWaitsForActualSDKExitThenRotatesAndRejectsLateCallbacks() throws {
-        let original = try envelope(), nextFile = try envelope(), start = Date(timeIntervalSince1970: 1_000)
-        var journal = FileAttemptLedger()
-        let oldID = try journal.begin(original, now: start)
+    @Test func legacyPersistedCancellationFieldsAndSixSlotUpgradeQueueRemainBackwardCompatible() throws {
+        let start = Date(timeIntervalSince1970: 10_000)
+        let cancelling = try envelope()
+        let zombies = try (0..<6).map { _ in try envelope() }
+        let cancellingAttemptID = UUID()
         let cancelledAt = start.addingTimeInterval(901)
-        let candidate = try #require(journal.stalledCandidate(now: cancelledAt))
-        let cancelled = journal.requestCancellation(candidate, now: cancelledAt)
-        #expect(cancelled)
-        journal = try JSONDecoder().decode(FileAttemptLedger.self, from: JSONEncoder().encode(journal))
-        #expect(!journal.acceptsFileCallback(chunkID: original.manifest.chunkID, attemptID: oldID))
-        #expect(try !journal.canAdmit(original, now: start.addingTimeInterval(2_000)), "Cancel does not free a live SDK slot.")
-        journal.reconcileOutstanding([], now: cancelledAt)
-        #expect(try !journal.canAdmit(original, now: cancelledAt.addingTimeInterval(299)))
-        #expect(try journal.canAdmit(nextFile, now: cancelledAt))
-        let newID = try journal.begin(original, now: cancelledAt.addingTimeInterval(301))
-        #expect(newID != oldID)
-        journal.finish(chunkID: original.manifest.chunkID, attemptID: newID)
-        journal.reconcileOutstanding([], now: cancelledAt.addingTimeInterval(302))
-        #expect(!journal.acceptsFileCallback(chunkID: original.manifest.chunkID, attemptID: oldID))
-        #expect(journal.acceptsFileCallback(chunkID: original.manifest.chunkID, attemptID: newID))
-        journal.confirm(chunkID: original.manifest.chunkID)
-        #expect(!journal.acceptsFileCallback(chunkID: original.manifest.chunkID, attemptID: newID))
-        #expect(!journal.acceptsFileCallback(chunkID: original.manifest.chunkID, attemptID: nil))
-    }
+        let retryNotBefore = cancelledAt.addingTimeInterval(300)
 
-    @Test func fourStalledSDKCopiesCannotBeReplacedBeforeAnActualSlotExits() throws {
-        let files = try (0..<5).map { _ in try envelope() }, start = Date(timeIntervalSince1970: 1_000)
-        var state = LinkSubmissionState(), journal = FileAttemptLedger()
-        state.update(activation: .activated, isReachable: false)
-        for file in files.prefix(4) {
-            #expect(try state.reserve(file, now: 0) == .submitted)
-            _ = try journal.begin(file, now: start)
+        var legacyAttempts: [UUID: FileTransferAttempt] = [
+            cancelling.manifest.chunkID: FileTransferAttempt(
+                chunkID: cancelling.manifest.chunkID,
+                manifestSHA256: cancelling.manifestSHA256,
+                attemptID: cancellingAttemptID,
+                startedAt: start,
+                lastProgressAt: start,
+                completedUnits: 0,
+                outstanding: true,
+                cancellationRequestedAt: cancelledAt,
+                retryNotBefore: retryNotBefore
+            )
+        ]
+        for zombie in zombies {
+            legacyAttempts[zombie.manifest.chunkID] = FileTransferAttempt(
+                chunkID: zombie.manifest.chunkID,
+                manifestSHA256: zombie.manifestSHA256,
+                attemptID: UUID(),
+                startedAt: start,
+                lastProgressAt: start,
+                completedUnits: 0,
+                outstanding: true
+            )
         }
-        let candidate = try #require(journal.stalledCandidate(now: start.addingTimeInterval(901)))
-        let cancelled = journal.requestCancellation(candidate, now: start.addingTimeInterval(901))
-        #expect(cancelled)
-        state.retireFileAttempt(chunkID: candidate.chunkID)
-        try state.reconcile(Array(files.prefix(4)), now: 901)
-        #expect(try state.reserve(files[4], now: 901) == .deferred)
-        let remaining = files.prefix(4).filter { $0.manifest.chunkID != candidate.chunkID }
-        try state.reconcile(remaining, now: 902)
-        #expect(try state.reserve(files[4], now: 902) == .submitted)
-        #expect(!journal.acceptsFileCallback(chunkID: candidate.chunkID, attemptID: candidate.attemptID))
+        struct LegacyPayload: Encodable {
+            let controlGeneration = UUID()
+            let acceptsLegacyControlCallbacks = true
+            let controlScopeID: UUID? = nil
+            let attempts: [UUID: FileTransferAttempt]
+        }
+        let encoded = try JSONEncoder().encode(LegacyPayload(attempts: legacyAttempts))
+        var journal = try JSONDecoder().decode(FileAttemptLedger.self, from: encoded)
+
+        // Persisted cancellation entry rejects late callbacks and blocks re-admission until SDK exit + retryNotBefore.
+        #expect(!journal.acceptsFileCallback(chunkID: cancelling.manifest.chunkID, attemptID: cancellingAttemptID))
+        #expect(try !journal.canAdmit(cancelling, now: retryNotBefore.addingTimeInterval(600)))
+
+        // All 6 legacy zombie slots are tracked and detected as stalled; confirming them clears every slot cleanly.
+        #expect(journal.hasStalledOutstanding(olderThan: FileAttemptLedger.lease, now: cancelledAt))
+        for zombie in zombies {
+            #expect(try journal.allowsInteractiveAudioBlock(for: zombie))
+            journal.confirm(chunkID: zombie.manifest.chunkID)
+        }
+        // Only the pre-existing cancelling entry remains, so hasStalledOutstanding is false.
+        #expect(!journal.hasStalledOutstanding(olderThan: FileAttemptLedger.lease, now: cancelledAt))
+
+        // Once SDK drops the cancelling copy, cooldown still holds until retryNotBefore, then clears cleanly.
+        journal.reconcileOutstanding([], now: cancelledAt)
+        #expect(try !journal.canAdmit(cancelling, now: retryNotBefore.addingTimeInterval(-1)))
+        journal.reconcileOutstanding([], now: retryNotBefore)
+        #expect(journal.attempts[cancelling.manifest.chunkID] == nil)
+        #expect(try journal.canAdmit(cancelling, now: retryNotBefore))
     }
 
     @Test func peerEpochSurvivesRestartAndOldBackgroundCallbacksCannotReenterANewLibrary() throws {
@@ -286,74 +194,7 @@ struct FileAttemptLedgerTests {
         var journal = loaded.ledger
         let file = try envelope(), now = Date()
         try journal.observe(envelope: file, attemptID: nil, completedUnits: 0, now: now)
-        #expect(journal.stalledCandidate(now: now.addingTimeInterval(1)) == nil)
-    }
-
-    @Test func interactiveStallLeaseRetiresWedgedNonZeroProgressCopies() throws {
-        let wedged79 = try envelope(), wedged100 = try envelope(), fresh = try envelope()
-        let start = Date(timeIntervalSince1970: 1_000)
-        var journal = FileAttemptLedger()
-        let id79 = try journal.begin(wedged79, now: start)
-        let id100 = try journal.begin(wedged100, now: start.addingTimeInterval(1))
-        let idFresh = try journal.begin(fresh, now: start.addingTimeInterval(2))
-        try journal.observe(envelope: wedged79, attemptID: id79, completedUnits: 79, now: start.addingTimeInterval(3))
-        try journal.observe(envelope: wedged100, attemptID: id100, completedUnits: 100, now: start.addingTimeInterval(4))
-        try journal.observe(envelope: fresh, attemptID: idFresh, completedUnits: 50, now: start.addingTimeInterval(40))
-
-        let at50 = start.addingTimeInterval(50)
-        // Without interactiveStallLease, non-zero completedUnits wait for the 900s base lease.
-        #expect(journal.stalledCandidates(
-            now: at50,
-            limit: 4,
-            interactiveZeroProgressLease: FileAttemptLedger.interactiveZeroProgressLease
-        ).isEmpty)
-
-        // With interactiveStallLease, wedged 79% and 100% copies retire within one Watch wake window.
-        let candidates = journal.stalledCandidates(
-            now: at50,
-            limit: 4,
-            interactiveZeroProgressLease: FileAttemptLedger.interactiveZeroProgressLease,
-            interactiveStallLease: FileAttemptLedger.interactiveStallLease
-        )
-        #expect(candidates.map(\.chunkID) == [wedged79.manifest.chunkID, wedged100.manifest.chunkID])
-        for candidate in candidates {
-            let cancelled = journal.requestCancellation(
-                candidate,
-                now: at50,
-                interactiveZeroProgressLease: FileAttemptLedger.interactiveZeroProgressLease,
-                interactiveStallLease: FileAttemptLedger.interactiveStallLease
-            )
-            #expect(cancelled)
-        }
-        #expect(journal.attempts[fresh.manifest.chunkID]?.cancellationRequestedAt == nil)
-    }
-
-    @Test func combinedInteractiveLeasesKeepNinetySecondFloorForZeroProgressCopies() throws {
-        let queuedZero = try envelope(), wedgedPartial = try envelope()
-        let start = Date(timeIntervalSince1970: 1_000)
-        var journal = FileAttemptLedger()
-        let zeroID = try journal.begin(queuedZero, now: start)
-        let partialID = try journal.begin(wedgedPartial, now: start)
-        try journal.observe(envelope: wedgedPartial, attemptID: partialID, completedUnits: 35, now: start.addingTimeInterval(2))
-
-        let at50 = start.addingTimeInterval(50)
-        let at50Candidates = journal.stalledCandidates(
-            now: at50,
-            limit: 4,
-            interactiveZeroProgressLease: FileAttemptLedger.interactiveZeroProgressLease,
-            interactiveStallLease: FileAttemptLedger.interactiveStallLease
-        )
-        #expect(at50Candidates.map(\.attemptID) == [partialID])
-        #expect(!journal.hasRecentProgress(within: FileAttemptLedger.interactiveStallLease, now: at50))
-
-        let at91 = start.addingTimeInterval(91)
-        let at91Candidates = journal.stalledCandidates(
-            now: at91,
-            limit: 4,
-            interactiveZeroProgressLease: FileAttemptLedger.interactiveZeroProgressLease,
-            interactiveStallLease: FileAttemptLedger.interactiveStallLease
-        )
-        #expect(Set(at91Candidates.compactMap(\.attemptID)) == Set([zeroID, partialID]))
+        #expect(!journal.hasStalledOutstanding(olderThan: FileAttemptLedger.lease, now: now.addingTimeInterval(1)))
     }
 
     @Test func interactiveAudioBlockEligibilityAllowsActiveQueueAndRejectsConfirmedOrConflictingChunks() throws {
@@ -411,13 +252,12 @@ struct FileAttemptLedgerTests {
         try journal.observe(envelope: second, attemptID: secondID, completedUnits: 1_024, now: start.addingTimeInterval(32 * 60))
         #expect(!journal.hasStalledOutstanding(olderThan: threshold, now: start.addingTimeInterval(35 * 60)))
         #expect(journal.hasStalledOutstanding(olderThan: threshold, now: start.addingTimeInterval(62 * 60)))
+    }
 
-        // Cancelling outstanding attempts clears the active stalled state once none remain uncancelled.
-        let atWatchdog = start.addingTimeInterval(FileAttemptLedger.backgroundLease + 62 * 60)
-        for candidate in journal.stalledCandidates(now: atWatchdog, limit: 4, stallLease: FileAttemptLedger.backgroundLease) {
-            let cancelled = journal.requestCancellation(candidate, now: atWatchdog, stallLease: FileAttemptLedger.backgroundLease)
-            #expect(cancelled)
-        }
-        #expect(!journal.hasStalledOutstanding(olderThan: threshold, now: atWatchdog))
+    private func envelope() throws -> ManifestEnvelope {
+        try ManifestEnvelope(manifest: ChunkManifest(sessionID: UUID(), epochID: UUID(), sourceDeviceID: UUID(),
+            sourceBuild: "lease-tests", sequence: 0, frames: FrameRange(start: 0, count: 8), timebaseHz: 16_000,
+            wallClockAnchor: Date(), timezoneOffset: 0, codec: .pcmInt16, sampleRate: 16_000, channels: 1,
+            decodedFrameCount: 8, byteCount: 16, audioSHA256: ContentHash.sha256(Data(repeating: 0, count: 16)), sourceKind: .fixture))
     }
 }

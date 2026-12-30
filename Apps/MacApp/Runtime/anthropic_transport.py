@@ -223,23 +223,23 @@ def _decode_keychain_attr(match: re.Match[str] | None) -> str:
     return match.group("text") or ""
 
 
-def _read_keychain_payload() -> dict[str, Any] | None:
+def _run_security_find(flag: str) -> subprocess.CompletedProcess[str] | None:
     if platform.system() != "Darwin":
         return None
     try:
         res = subprocess.run(
-            ["security", "find-generic-password", "-s", _CLAUDE_CODE_KEYCHAIN_SERVICE, "-w"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=5,
-            stdin=subprocess.DEVNULL,
-            check=False,
+            ["security", "find-generic-password", "-s", _CLAUDE_CODE_KEYCHAIN_SERVICE, flag],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=5, stdin=subprocess.DEVNULL, check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
-    if res.returncode != 0 or not res.stdout.strip():
+    return res if res.returncode == 0 else None
+
+
+def _read_keychain_payload() -> dict[str, Any] | None:
+    res = _run_security_find("-w")
+    if res is None or not res.stdout.strip():
         return None
     try:
         parsed = json.loads(res.stdout.strip())
@@ -249,22 +249,8 @@ def _read_keychain_payload() -> dict[str, Any] | None:
 
 
 def _find_keychain_item() -> tuple[str, dict[str, Any]] | None:
-    if platform.system() != "Darwin":
-        return None
-    try:
-        res = subprocess.run(
-            ["security", "find-generic-password", "-s", _CLAUDE_CODE_KEYCHAIN_SERVICE, "-g"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=5,
-            stdin=subprocess.DEVNULL,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    if res.returncode != 0:
+    res = _run_security_find("-g")
+    if res is None:
         return None
     account = _decode_keychain_attr(re.search(r'^\s*"acct"<blob>=' + _KEYCHAIN_ATTR + r"\s*$", res.stdout, re.MULTILINE))
     raw = _decode_keychain_attr(re.search(r"^password: " + _KEYCHAIN_ATTR + r"\s*$", res.stderr, re.MULTILINE))

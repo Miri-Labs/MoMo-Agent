@@ -1,7 +1,6 @@
 """Unit tests for Mac backend four-language (zh-Hans, en, ja, ko) propagation and prompt adaptation."""
 from __future__ import annotations
 
-import asyncio
 import json
 import os
 from pathlib import Path
@@ -119,8 +118,6 @@ class AppLanguageTests(unittest.TestCase):
 
     def test_access_and_rtc_header_allowlists_include_language(self) -> None:
         import access_server
-        import relay_access
-        import rtc_transport
 
         access_src = Path(access_server.__file__).read_text(encoding="utf-8")
         self.assertIn("'X-MoMo-Language'", access_src)
@@ -128,74 +125,10 @@ class AppLanguageTests(unittest.TestCase):
         stream_idx = access_src.index("async def stream(")
         self.assertIn("X-MoMo-Language", access_src[stream_idx : stream_idx + 400])
 
-        relay_src = Path(relay_access.__file__).read_text(encoding="utf-8")
-        self.assertIn("'x-momo-language'", relay_src)
-
-        # WebRTC forwarder accepts X-MoMo-Language and still rejects unknown headers
-        rtc_src = Path(rtc_transport.__file__).read_text(encoding="utf-8")
-        self.assertIn("'X-MoMo-Language'", rtc_src)
-        peer = rtc_transport.Peer.__new__(rtc_transport.Peer)
-        sent: list[dict] = []
-        upstream_seen: list[dict] = []
-
-        async def fake_send(val):
-            sent.append(val)
-
-        class FakeUpstreamResp:
-            status = 200
-            content_type = "application/json"
-            headers: dict[str, str] = {}
-            class FakeContent:
-                async def iter_chunked(self, _n):
-                    yield b"{}"
-            content = FakeContent()
-            async def __aenter__(self): return self
-            async def __aexit__(self, *args): return False
-
-        class FakeOwner:
-            class FakeService:
-                class FakeTunnel:
-                    enabled = True
-                class FakeStore:
-                    @staticmethod
-                    def authorized(_):
-                        return True
-                    @staticmethod
-                    def device_id(_):
-                        return "dev-1"
-                tunnel = FakeTunnel()
-                store = FakeStore()
-                async def upstream(self, method, target, body, context, headers, streaming=False):
-                    upstream_seen.append(dict(headers))
-                    return FakeUpstreamResp()
-            service = FakeService()
-
-        peer.owner = FakeOwner()
-        peer.token = "tok"
-        peer.requests = {}
-        peer.send = fake_send
-
-        # Allowed X-MoMo-Language header passes validation and reaches upstream
-        asyncio.run(
-            peer.forward(
-                "req-ok",
-                {"method": "GET", "path": "/momo/v1/conversation", "headers": {"X-MoMo-Language": "ja"}, "body": ""},
-            )
-        )
-        self.assertEqual(sent[0]["kind"], "head")
-        self.assertEqual(sent[0]["status"], 200)
-        self.assertEqual(upstream_seen[-1].get("X-MoMo-Language"), "ja")
-
-        # Unknown header rejected
-        asyncio.run(
-            peer.forward(
-                "req-bad",
-                {"method": "GET", "path": "/momo/v1/conversation", "headers": {"X-Unknown-Header": "1"}, "body": ""},
-            )
-        )
-        self.assertEqual(sent[-1]["kind"], "error")
-        self.assertEqual(sent[-1]["id"], "req-bad")
-        self.assertEqual(len(upstream_seen), 1)
+        native_relay_src = (
+            ROOT / "Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/NativeRelayHost.swift"
+        ).read_text(encoding="utf-8")
+        self.assertIn('"x-momo-language"', native_relay_src)
 
     def test_morning_briefing_headings_and_directives(self) -> None:
         bundle = {

@@ -2,72 +2,45 @@ import BackgroundTasks
 import OSLog
 import UIKit
 
-/// One bounded upload owns the transport until its receipt, failure, or OS expiration.
+/// One bounded background upload pass owns the transport until receipt, failure, or OS expiration.
 @MainActor final class PhoneContextDelivery {
     typealias Begin = PhoneReplyContinuation.Begin
-    private let begin: Begin
-    private let end: @MainActor (UIBackgroundTaskIdentifier) -> Void
-    private let needsDelivery: @MainActor () -> Bool
-    private let deliver: @MainActor () async throws -> Void
-    private let prepare: @MainActor () -> Void
-    private let suspend: @MainActor () -> Void
-    private let cancel: @MainActor () -> Void
-    private let schedule: @MainActor (Bool) -> Void
+    private let begin: Begin, end: @MainActor (UIBackgroundTaskIdentifier) -> Void
+    private let needsDelivery: @MainActor () -> Bool, deliver: @MainActor () async throws -> Void
+    private let prepare: @MainActor () -> Void, suspend: @MainActor () -> Void
+    private let cancel: @MainActor () -> Void, schedule: @MainActor (Bool) -> Void
     private let budget: Duration
-    private var identifier: UIBackgroundTaskIdentifier = .invalid
-    private var generation = UUID()
-    private var task: Task<Void, Never>?
-    private var timeout: Task<Void, Never>?
-    private var requested = false
+    private var identifier: UIBackgroundTaskIdentifier = .invalid, generation = UUID()
+    private var task: Task<Void, Never>?, timeout: Task<Void, Never>?, requested = false
     private var systemCompletions: [UUID: (Bool) -> Void] = [:]
     private(set) var isActive = false
     private(set) var currentPassDeadline: ContinuousClock.Instant?
 
-    convenience init(needsDelivery: @escaping @MainActor () -> Bool,
-                     deliver: @escaping @MainActor () async throws -> Void,
+    convenience init(needsDelivery: @escaping @MainActor () -> Bool, deliver: @escaping @MainActor () async throws -> Void,
                      prepare: @escaping @MainActor () -> Void, suspend: @escaping @MainActor () -> Void,
                      cancel: @escaping @MainActor () -> Void, schedule: @escaping @MainActor (Bool) -> Void,
                      budget: Duration = .seconds(25)) {
-        self.init(
-            needsDelivery: needsDelivery, deliver: deliver, prepare: prepare, suspend: suspend,
-            cancel: cancel, schedule: schedule,
-            begin: { UIApplication.shared.beginBackgroundTask(withName: "Deliver recordings to Mac", expirationHandler: $0) },
-            end: { UIApplication.shared.endBackgroundTask($0) },
-            budget: budget
-        )
+        self.init(needsDelivery: needsDelivery, deliver: deliver, prepare: prepare, suspend: suspend, cancel: cancel, schedule: schedule,
+                  begin: { UIApplication.shared.beginBackgroundTask(withName: "Deliver recordings to Mac", expirationHandler: $0) },
+                  end: { UIApplication.shared.endBackgroundTask($0) }, budget: budget)
     }
 
-    init(needsDelivery: @escaping @MainActor () -> Bool,
-         deliver: @escaping @MainActor () async throws -> Void,
+    init(needsDelivery: @escaping @MainActor () -> Bool, deliver: @escaping @MainActor () async throws -> Void,
          prepare: @escaping @MainActor () -> Void, suspend: @escaping @MainActor () -> Void,
          cancel: @escaping @MainActor () -> Void, schedule: @escaping @MainActor (Bool) -> Void,
-         begin: @escaping Begin,
-         end: @escaping @MainActor (UIBackgroundTaskIdentifier) -> Void,
-         budget: Duration = .seconds(25)) {
-        self.needsDelivery = needsDelivery; self.deliver = deliver
-        self.prepare = prepare; self.suspend = suspend; self.cancel = cancel
-        self.begin = begin; self.end = end; self.schedule = schedule; self.budget = budget
+         begin: @escaping Begin, end: @escaping @MainActor (UIBackgroundTaskIdentifier) -> Void, budget: Duration = .seconds(25)) {
+        self.needsDelivery = needsDelivery; self.deliver = deliver; self.prepare = prepare; self.suspend = suspend
+        self.cancel = cancel; self.begin = begin; self.end = end; self.schedule = schedule; self.budget = budget
     }
 
     func request() { request(systemID: nil, completion: nil) }
+    func requestWithSystemGrant(id: UUID, completion: @escaping (Bool) -> Void) { request(systemID: id, completion: completion) }
+    func expireSystemGrant(id: UUID) { if systemCompletions[id] != nil { expire() } }
 
     func runSystemTask(_ systemTask: BGTask) {
         let id = UUID()
-        systemTask.expirationHandler = { @Sendable [weak self] in
-            Task { @MainActor in
-                self?.expireSystemGrant(id: id)
-            }
-        }
+        systemTask.expirationHandler = { @Sendable [weak self] in Task { @MainActor in self?.expireSystemGrant(id: id) } }
         requestWithSystemGrant(id: id) { systemTask.setTaskCompleted(success: $0) }
-    }
-
-    func requestWithSystemGrant(id: UUID, completion: @escaping (Bool) -> Void) {
-        request(systemID: id, completion: completion)
-    }
-
-    func expireSystemGrant(id: UUID) {
-        guard systemCompletions[id] != nil else { return }
-        expire()
     }
 
     private func request(systemID: UUID?, completion: ((Bool) -> Void)?) {
@@ -78,77 +51,48 @@ import UIKit
         let owner = UUID(); generation = owner; isActive = true
         currentPassDeadline = ContinuousClock.now.advanced(by: budget)
         if systemID == nil {
-            let id = begin { [weak self] in
-                guard let self, self.generation == owner else { return }
-                self.expire()
-            }
+            let id = begin { [weak self] in if self?.generation == owner { self?.expire() } }
             guard isActive else { if id != .invalid { end(id) }; return }
             identifier = id
-            guard id != .invalid else { finish(owner: owner, success: false); return }
+            guard id != .invalid else { completePass(owner: owner, success: false, shouldSuspend: true); return }
         }
-        // Persist a scheduler request before networking; suspension/crash must not strand the outbox.
-        schedule(true)
-        prepare()
+        schedule(true); prepare()
         task = Task { [weak self] in
             guard let self else { return }
             do {
-                repeat {
-                    try Task.checkCancellation()
-                    self.requested = false
-                    try await self.deliver()
-                    try Task.checkCancellation()
-                } while self.requested
-                self.finish(owner: owner, success: true)
-            } catch { self.finish(owner: owner, success: false) }
+                repeat { try Task.checkCancellation(); self.requested = false; try await self.deliver(); try Task.checkCancellation() } while self.requested
+                self.completePass(owner: owner, success: true, shouldSuspend: true)
+            } catch { self.completePass(owner: owner, success: false, shouldSuspend: true) }
         }
-        timeout = Task { [weak self, budget = self.budget] in
-            do { try await Task.sleep(for: budget) } catch { return }
-            guard let self, self.generation == owner else { return }
-            self.expire()
+        timeout = Task { [weak self, budget] in
+            guard (try? await Task.sleep(for: budget)) != nil, self?.generation == owner else { return }
+            self?.expire()
         }
     }
 
     func expire() {
         guard isActive else { return }
-        task?.cancel()
-        cancel()
-        // Release the OS grant synchronously; cancellation of network work may finish later.
-        finish(owner: generation, success: false)
+        task?.cancel(); cancel()
+        completePass(owner: generation, success: false, shouldSuspend: true)
     }
 
-    /// Releases an in-flight background execution grant when the app returns to the foreground,
-    /// cancelling the 25s background deadline without cancelling an in-flight upload chunk or
-    /// suspending the shared Tailscale/Relay transport. Rotating `generation` ensures that when
-    /// any detached background `deliver()` task finishes winding down, it cannot call `suspend()`.
     func handOffToForeground() {
         guard isActive else { return }
+        let owner = generation
         generation = UUID()
-        isActive = false
         requested = false
-        currentPassDeadline = nil
-        task = nil
-        timeout?.cancel(); timeout = nil
-        let id = identifier; identifier = .invalid
-        if id != .invalid { end(id) }
-        let completions = Array(systemCompletions.values)
-        systemCompletions = [:]
-        schedule(needsDelivery())
-        for completion in completions { completion(true) }
+        completePass(owner: owner, success: true, shouldSuspend: false, ignoreOwnerCheck: true)
     }
 
-    private func finish(owner: UUID, success: Bool) {
-        guard isActive, generation == owner else { return }
-        isActive = false
-        currentPassDeadline = nil
-        task = nil; timeout?.cancel(); timeout = nil
+    private func completePass(owner: UUID, success: Bool, shouldSuspend: Bool, ignoreOwnerCheck: Bool = false) {
+        guard isActive, ignoreOwnerCheck || generation == owner else { return }
+        isActive = false; currentPassDeadline = nil; task = nil; timeout?.cancel(); timeout = nil
         let id = identifier; identifier = .invalid
         if id != .invalid { end(id) }
-        let completions = Array(systemCompletions.values)
-        systemCompletions = [:]
+        let completions = Array(systemCompletions.values); systemCompletions = [:]
         schedule(needsDelivery())
-        suspend()
-        // A successful pass may schedule future Mac results; that is not a failed OS task.
-        for completion in completions { completion(success) }
+        if shouldSuspend { suspend() }
+        completions.forEach { $0(success) }
     }
 }
 
@@ -158,43 +102,28 @@ import UIKit
     private static var scheduleRevision = 0
 
     static func register(bootstrap: PhoneBootstrap) {
-        let registered = BGTaskScheduler.shared.register(forTaskWithIdentifier: identifier, using: .main) { task in
+        let ok = BGTaskScheduler.shared.register(forTaskWithIdentifier: identifier, using: .main) { task in
             Task { @MainActor in
                 bootstrap.initialize()
-                guard let agent = bootstrap.runtime?.remoteAgent else {
-                    schedule(pending: true)
-                    task.setTaskCompleted(success: false); return
-                }
+                guard let agent = bootstrap.runtime?.remoteAgent else { schedule(pending: true); task.setTaskCompleted(success: false); return }
                 agent.contextDelivery.runSystemTask(task)
             }
         }
-        if !registered { logger.error("Background context delivery registration failed") }
+        if !ok { logger.error("Background context delivery registration failed") }
     }
 
     static func schedule(pending: Bool, minimumDelay: TimeInterval = 5 * 60) {
-        scheduleRevision += 1
-        let revision = scheduleRevision
-        guard pending else {
-            BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: identifier)
-            return
-        }
-        let identifier = Self.identifier
-        let earliest = Date().addingTimeInterval(minimumDelay)
+        scheduleRevision += 1; let rev = scheduleRevision
+        guard pending else { BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: identifier); return }
+        let id = identifier, earliest = Date().addingTimeInterval(minimumDelay)
         BGTaskScheduler.shared.getPendingTaskRequests { @Sendable requests in
-            let existing = requests.first { $0.identifier == identifier }
-            let hasExisting = existing != nil
-            let existingDate = existing?.earliestBeginDate
+            let existing = requests.first { $0.identifier == id }, existingDate = existing?.earliestBeginDate, hasExisting = existing != nil
             Task { @MainActor in
-                guard revision == scheduleRevision else { return }
-                // Continuous recording must not keep pushing an existing retry farther into the future.
-                if hasExisting {
-                    guard let existingDate, existingDate > earliest else { return }
-                    BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: identifier)
-                }
-                let request = BGProcessingTaskRequest(identifier: identifier)
-                request.requiresNetworkConnectivity = true
-                request.earliestBeginDate = earliest
-                do { try BGTaskScheduler.shared.submit(request) }
+                guard rev == scheduleRevision else { return }
+                if hasExisting { guard let existingDate, existingDate > earliest else { return }; BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: id) }
+                let req = BGProcessingTaskRequest(identifier: id)
+                req.requiresNetworkConnectivity = true; req.earliestBeginDate = earliest
+                do { try BGTaskScheduler.shared.submit(req) }
                 catch { logger.error("Background context delivery scheduling failed: \(String(describing: type(of: error)), privacy: .public)") }
             }
         }

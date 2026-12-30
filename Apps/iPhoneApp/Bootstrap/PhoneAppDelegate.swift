@@ -20,9 +20,6 @@ final class PhoneAppDelegate: NSObject, UIApplicationDelegate, UNUserNotificatio
         bootstrap.launch()
         if bootstrap.runtime?.remoteAgent.connection != nil { PhoneInboxRefresh.schedule() }
         bootstrap.runtime?.remoteAgent.notifications.start()
-        if application.applicationState != .background {
-            bootstrap.runtime?.remoteAgent.prewarmForLaunch()
-        }
         return true
     }
     // Use explicit completion-handler delegate signatures instead of Swift 6 `nonisolated async`
@@ -286,9 +283,9 @@ enum PhoneConnectivityTask {
         defer { grant.finish() }
         do {
             return try await archive.receiveAudioBlock(block)
-        } catch ArchiveReconciliationError.receiverMismatch, ArchiveError.staleSource {
-            throw AudioBlockTransferError.rejected
-        } catch ArchiveError.sessionDeleted {
+        } catch ArchiveReconciliationError.receiverMismatch {
+            throw AudioBlockTransferError.receiverMismatch
+        } catch ArchiveError.staleSource, ArchiveError.sessionDeleted {
             throw AudioBlockTransferError.rejected
         }
     }

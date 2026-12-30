@@ -21,6 +21,9 @@
   let hasUserScrolled = false, lastHeaderInset = null;
   let loadingOlder = false, loadingOlderTimer = null, loadOlderDebounce = null;
   let pendingPrependAnchor = null;
+  let lastViewportWidth = window.innerWidth;
+  let viewportAnchor = null;
+  let pendingWidthRestore = false;
   let internalScrollDepth = 0;
   const nativeScrollTo = window.scrollTo.bind(window);
   function internalScrollTo(top) {
@@ -40,6 +43,8 @@
       const near = Math.ceil(window.scrollY + window.innerHeight) >= Math.floor(height - 8);
       pin.pinned = near;
       pin.top = window.scrollY;
+      if (pin.pinned) viewportAnchor = null;
+      else captureViewportAnchor();
     }
     return result;
   };
@@ -498,25 +503,32 @@
     if (!stack || !wrap) return;
     const wrapRect = wrap.getBoundingClientRect();
     const stackRect = stack.getBoundingClientRect();
-    const pillWidth = Math.max(196, stackRect.width || 0);
-    const stackHeight = Math.max(92, stackRect.height || 0);
-    stack.classList.toggle('align-left', (wrapRect.right - 6 - pillWidth) < 12);
+    const hasPill = Boolean(stack.querySelector?.('.momo-pill-bar'));
+    const itemCount = stack.querySelectorAll?.('.momo-action-card .menu-item')?.length
+      || (stack.querySelector?.('.momo-action-card') ? 1 : 0);
+    const pillWidth = Math.max(!hasPill && itemCount ? 132 : 196, stack.offsetWidth || 0, stackRect.width || 0);
+    const measuredHeight = Math.max(stack.offsetHeight || 0, stackRect.height || 0);
+    const fallbackHeight = (hasPill ? 42 : 0) + (itemCount ? (hasPill ? 6 : 0) + 8 + itemCount * 32 : 0) || 44;
+    const stackHeight = measuredHeight > 0 ? measuredHeight : fallbackHeight;
+    stack.classList.toggle('align-left', (wrapRect.right - 8 - pillWidth) < 12);
     const visBottom = visibleViewportBottom();
     const visTop = headerInset() + 8;
-    const spaceBelow = visBottom - (wrapRect.bottom - 10);
-    const spaceAbove = (wrapRect.top + 10) - visTop;
-    if (spaceBelow < stackHeight + 10 && spaceAbove >= spaceBelow) {
-      stack.classList.add('flip-up');
-      if (wrapRect.bottom > visBottom - 8) {
-        const extraBottom = Math.min(Math.max(8, wrapRect.height - 44), Math.round(wrapRect.bottom - visBottom + 14));
-        stack.style.bottom = `${extraBottom}px`;
-      } else {
-        stack.style.bottom = '';
-      }
-    } else {
+    const safeBottom = visBottom - 10;
+    const downTop = wrapRect.bottom - 10;
+    const downBottom = downTop + stackHeight;
+    if (downBottom <= safeBottom && downTop >= visTop) {
       stack.classList.remove('flip-up');
       stack.style.bottom = '';
+      return;
     }
+    stack.classList.add('flip-up');
+    // `.flip-up` anchors the stack upward from `wrapRect.bottom - bottomOffset`, not above `wrapRect.top`.
+    const minBottom = Math.ceil(wrapRect.bottom - safeBottom);
+    const maxBottom = Math.floor(wrapRect.bottom - visTop - stackHeight);
+    const targetBottom = minBottom <= maxBottom
+      ? Math.min(maxBottom, Math.max(minBottom, 8))
+      : maxBottom;
+    stack.style.bottom = targetBottom === 8 ? '' : `${targetBottom}px`;
   }
   function syncOpenPopoverSelection(messageID, currentReaction) {
     if (!openReactionPopover || openReactionPopover.messageID !== messageID) return;
@@ -1159,6 +1171,10 @@
             }
           }
         }
+        const workRefRow = turnNode.querySelector(':scope > .work-ref-row');
+        if (workRefRow) {
+          entries.push({ kind: 'break' });
+        }
         const actions = turnNode.querySelector(':scope > .actions');
         if (actions && !actions.hidden) {
           entries.push({ kind: 'break' });
@@ -1297,7 +1313,7 @@
         if (!view.assistantAttachments) {
           view.assistantAttachments = element('div','assistant-attachments');
           view.assistantAttachments.setAttribute('data-markdown-copy','exclude');
-          view.node.insertBefore(view.assistantAttachments, view.actions || null);
+          view.node.insertBefore(view.assistantAttachments, view.workRefRow || view.actions || null);
         }
         const cards = turn.attachments.map(item => buildAssistantAttachmentCard(item, view.node));
         view.assistantAttachments.replaceChildren(...cards);
@@ -1307,6 +1323,39 @@
       view.assistantAttachments.remove();
       view.assistantAttachments = null;
       view.attachmentSignature = null;
+    }
+    const workRef = turn.workRef && turn.workRef.id ? turn.workRef : null;
+    if (workRef && turn.state !== 'streaming') {
+      const wrSteps = Number(workRef.step_count ?? workRef.stepCount ?? 0) || 0;
+      const wrTitle = String(workRef.title || '').trim() || t('子任务详情');
+      const wrLocale = globalThis.MoMoChatLocalization?.locale || '';
+      const workRefSig = JSON.stringify([workRef.id, wrTitle, wrSteps, workRef.status || '', wrLocale]);
+      if (view.workRefSignature !== workRefSig) {
+        view.workRefSignature = workRefSig;
+        if (!view.workRefRow) {
+          view.workRefRow = element('div', 'work-ref-row');
+          view.workRefRow.setAttribute('data-markdown-copy', 'exclude');
+          view.node.insertBefore(view.workRefRow, view.actions || null);
+        }
+        const chip = element('button', 'work-ref-chip');
+        chip.type = 'button';
+        chip.dataset.action = 'openWorkDetail';
+        chip.dataset.workId = String(workRef.id);
+        chip.setAttribute('aria-label', `${wrTitle} · ${t('查看详情')}`);
+        const mark = element('span', 'work-ref-mark', '✦');
+        mark.setAttribute('aria-hidden', 'true');
+        const titleEl = element('span', 'work-ref-title', wrTitle);
+        const metaText = wrSteps > 0 ? `· ${t('{0} 步', wrSteps)} · ${t('查看详情')}` : `· ${t('查看详情')}`;
+        const metaEl = element('span', 'work-ref-meta', metaText);
+        const chev = element('span', 'work-ref-chevron', '›');
+        chev.setAttribute('aria-hidden', 'true');
+        chip.append(mark, titleEl, metaEl, chev);
+        view.workRefRow.replaceChildren(chip);
+      }
+    } else if (view.workRefRow) {
+      view.workRefRow.remove();
+      view.workRefRow = null;
+      view.workRefSignature = null;
     }
     if (!view.actions) {
       view.actions = element('div','actions');
@@ -1448,6 +1497,8 @@
     if (frame !== null) return;
     frame = requestAnimationFrame(now => {
       frame = null;
+      const shouldRestoreWidth = pendingWidthRestore;
+      pendingWidthRestore = false;
       cachedScrollHeight = document.documentElement.scrollHeight;
       if (restoring && !userScrolling && !wheelScrolling) {
         restoreReadingPosition();
@@ -1473,6 +1524,8 @@
               post('syncEntryScroll', { top: window.scrollY, maximum, epoch: guard.epoch });
             }
             entryGuard = null;
+            if (pin.pinned) viewportAnchor = null;
+            else captureViewportAnchor();
             updateJump();
             saveReadingPosition();
             syncBubbleRegions();
@@ -1511,7 +1564,10 @@
         internalScrollTo(top);
         pin.top = window.scrollY;
         if (jumpMotion) { follow(); return; }
+      } else if (shouldRestoreWidth && !pin.pinned && !userScrolling && !wheelScrolling) {
+        restoreViewportAnchor();
       }
+      if (openReactionPopover) positionReactionPopover(openReactionPopover.node, openReactionPopover.wrap);
       updateJump();
       scheduleReadingPosition();
       syncBubbleRegions();
@@ -1531,6 +1587,7 @@
       internalScrollTo(maximumScrollTop());
       pin.top = window.scrollY;
     }
+    if (openReactionPopover) positionReactionPopover(openReactionPopover.node, openReactionPopover.wrap);
     updateJump();
   }
   function currentScrollHeight() {
@@ -1552,6 +1609,41 @@
     internalScrollTo(Math.max(0,Math.min(maximum,top)));
     pin.pinned = restoring.following;
     pin.top = scrollY;
+    if (pin.pinned) viewportAnchor = null;
+    else captureViewportAnchor();
+  }
+  function captureViewportAnchor() {
+    if (pin.pinned || !root.children.length) {
+      viewportAnchor = null;
+      return;
+    }
+    if (scrollY < 0 || scrollY > maximumScrollTop()) return;
+    const minBottom = headerInset();
+    const startIdx = firstVisibleTurnIndex(root.children, minBottom);
+    const node = startIdx < root.children.length ? root.children[startIdx] : root.children[root.children.length - 1];
+    if (!node) {
+      viewportAnchor = null;
+      return;
+    }
+    const rect = node.getBoundingClientRect();
+    const offset = rect.top - minBottom;
+    const ratio = offset < 0 && rect.height > 0 ? Math.max(0, Math.min(1, (minBottom - rect.top) / rect.height)) : 0;
+    viewportAnchor = { node, offset, ratio };
+  }
+  function restoreViewportAnchor() {
+    if (pin.pinned || !viewportAnchor?.node?.isConnected) return false;
+    const minBottom = headerInset();
+    const rect = viewportAnchor.node.getBoundingClientRect();
+    const targetTop = viewportAnchor.offset >= 0
+      ? minBottom + viewportAnchor.offset
+      : minBottom - viewportAnchor.ratio * rect.height;
+    const drift = rect.top - targetTop;
+    if (Math.abs(drift) >= 0.5) {
+      const maximum = maximumScrollTop(true);
+      internalScrollTo(Math.max(0, Math.min(maximum, scrollY + drift)));
+      pin.top = window.scrollY;
+    }
+    return true;
   }
   function cancelScrollIntent() {
     restoring = null; restoreEpoch++;
@@ -1626,7 +1718,8 @@
     const instant = reduced || motionPreference.matches;
     nativeScrollTo({ top: desiredTop, behavior: instant ? 'auto' : 'smooth' });
     pin.top = desiredTop;
-    if (maximumScrollTop() - desiredTop <= 8) pin.pinned = true;
+    if (maximumScrollTop() - desiredTop <= 8) { pin.pinned = true; viewportAnchor = null; }
+    else if (instant) captureViewportAnchor();
     if (instant || Math.abs(desiredTop - scrollY) <= 4) {
       flashQuoteHighlight(anchor);
     } else {
@@ -1656,7 +1749,8 @@
     }
     internalScrollTo(Math.max(0,Math.min(maximumScrollTop(),scrollY + anchor.getBoundingClientRect().top - headerInset() - 16)));
     pin.top = scrollY;
-    if (maximumScrollTop() - scrollY <= 8) pin.pinned = true;
+    if (maximumScrollTop() - scrollY <= 8) { pin.pinned = true; viewportAnchor = null; }
+    else captureViewportAnchor();
     scheduleReadingPosition();
     return true;
   }
@@ -1795,6 +1889,9 @@
       loadingOlder = false; clearTimeout(loadingOlderTimer); loadingOlderTimer = null;
       clearTimeout(loadOlderDebounce); loadOlderDebounce = null;
       pendingPrependAnchor = null;
+      viewportAnchor = null;
+      pendingWidthRestore = false;
+      lastViewportWidth = window.innerWidth;
       closeReactionPopover();
       session = snapshot.sessionID; views.clear(); root.replaceChildren(); pin.reset(); first = true; focusedRequest = null;
       choiceSpecs.clear(); choiceUiStates.clear(); choiceCardContext.clear(); optimisticReactions.clear();
@@ -2459,6 +2556,11 @@
       if (targetID) jumpToQuotedMessage(targetID);
       return;
     }
+    if (action.dataset.action === 'openWorkDetail') {
+      const workID = String(action.dataset.workId || '').trim();
+      if (workID) post('openWorkDetail', { sessionID: session, workID });
+      return;
+    }
     if (action.dataset.action === 'popoverCopy') {
       const value = action.dataset.copyText || '';
       if (value) post('copy', value);
@@ -2638,6 +2740,8 @@
     openingChat = false;
     cancelScrollIntent();
     pin.pinned = true;
+    viewportAnchor = null;
+    pendingWidthRestore = false;
     const distance = maximumScrollTop() - scrollY;
     if (animate && !reduced && !motionPreference.matches && distance > 8) {
       jumpMotion = { from:scrollY, start:null, duration:Math.min(460,220 + distance / 10) };
@@ -2673,6 +2777,11 @@
   }
   window.addEventListener('scroll',() => {
     if (internalScrollDepth > 0 || restoring || jumpMotion) return;
+    if (window.innerWidth > 0 && lastViewportWidth > 0 && Math.abs(window.innerWidth - lastViewportWidth) > 0.5) {
+      handleViewportResize();
+      return;
+    }
+    if (pendingWidthRestore) return;
     if (openReactionPopover) closeReactionPopover();
     if (entryGuard) {
       if (!userScrolling && !wheelScrolling) follow();
@@ -2687,16 +2796,24 @@
     // requested bottom. Observe both directions so reaching that bottom restores
     // following; upward movement away from it still releases the reading position.
     pin.observe(window.scrollY,window.innerHeight,currentScrollHeight());
+    if (pin.pinned) viewportAnchor = null;
+    else captureViewportAnchor();
     updateJump();
     scheduleReadingPosition();
     scheduleLoadOlderIfNeeded();
   },{ passive:true });
-  window.addEventListener('scrollend',() => { cachedScrollHeight = document.documentElement.scrollHeight; saveReadingPosition(); syncBubbleRegions(); },{ passive:true });
-  window.addEventListener('wheel',() => { closeReactionPopover(); closeCardMenus(); pendingPrependAnchor = null; hasUserScrolled = true; openingChat = false; cancelScrollIntent(); wheelScrolling = true; clearTimeout(wheelTimer); wheelTimer = setTimeout(() => { wheelScrolling = false; },300); },{ passive:true });
-  window.addEventListener('touchstart',() => { pendingPrependAnchor = null; hasUserScrolled = true; openingChat = false; cancelScrollIntent(); userScrolling = true; },{ passive:true });
+  window.addEventListener('scrollend',() => {
+    cachedScrollHeight = document.documentElement.scrollHeight;
+    if (pin.pinned) viewportAnchor = null;
+    else if (!pendingWidthRestore && (window.innerWidth <= 0 || Math.abs(window.innerWidth - lastViewportWidth) <= 0.5)) captureViewportAnchor();
+    saveReadingPosition();
+    syncBubbleRegions();
+  },{ passive:true });
+  window.addEventListener('wheel',() => { closeReactionPopover(); closeCardMenus(); pendingPrependAnchor = null; pendingWidthRestore = false; hasUserScrolled = true; openingChat = false; cancelScrollIntent(); wheelScrolling = true; clearTimeout(wheelTimer); wheelTimer = setTimeout(() => { wheelScrolling = false; },300); },{ passive:true });
+  window.addEventListener('touchstart',() => { pendingPrependAnchor = null; pendingWidthRestore = false; hasUserScrolled = true; openingChat = false; cancelScrollIntent(); userScrolling = true; },{ passive:true });
   window.addEventListener('keydown',event => {
     if (event.target instanceof HTMLElement && event.target.closest('input,textarea,[contenteditable]')) return;
-    pendingPrependAnchor = null; hasUserScrolled = true; openingChat = false; cancelScrollIntent();
+    pendingPrependAnchor = null; pendingWidthRestore = false; hasUserScrolled = true; openingChat = false; cancelScrollIntent();
   });
   const finishTouch = () => { userScrolling = false; };
   window.addEventListener('touchend',finishTouch,{ passive:true });
@@ -2714,15 +2831,40 @@
     }
   });
   function handleViewportResize() {
+    const nextWidth = window.innerWidth;
+    if (nextWidth <= 0) return;
+    const widthChanged = lastViewportWidth > 0 && Math.abs(nextWidth - lastViewportWidth) > 0.5;
+    if (lastViewportWidth <= 0) lastViewportWidth = nextWidth;
+    if (widthChanged) {
+      lastViewportWidth = nextWidth;
+      pendingWidthRestore = true;
+    }
     cachedScrollHeight = 0;
+    if (!userScrolling && !restoring && !entryGuard && !jumpMotion) {
+      if (pin.pinned) {
+        cachedScrollHeight = document.documentElement.scrollHeight;
+        internalScrollTo(maximumScrollTop());
+        pin.top = window.scrollY;
+      } else if (widthChanged) {
+        restoreViewportAnchor();
+      }
+    }
+    if (openReactionPopover) positionReactionPopover(openReactionPopover.node, openReactionPopover.wrap);
     if (frame === null) {
       frame = requestAnimationFrame(() => {
         frame = null;
+        const shouldRestoreWidth = pendingWidthRestore;
+        pendingWidthRestore = false;
         cachedScrollHeight = document.documentElement.scrollHeight;
-        if (pin.pinned && !userScrolling && !restoring && !entryGuard) {
-          internalScrollTo(maximumScrollTop());
-          pin.top = window.scrollY;
+        if (!userScrolling && !restoring && !entryGuard && !jumpMotion) {
+          if (pin.pinned) {
+            internalScrollTo(maximumScrollTop());
+            pin.top = window.scrollY;
+          } else if (shouldRestoreWidth) {
+            restoreViewportAnchor();
+          }
         }
+        if (openReactionPopover) positionReactionPopover(openReactionPopover.node, openReactionPopover.wrap);
         updateJump();
         scheduleReadingPosition();
         // Coalesce bubble-region IPC until keyboard animation settles instead of posting every frame.
@@ -2730,7 +2872,14 @@
       });
     }
   }
-  new ResizeObserver(() => { cachedScrollHeight = 0; follow(); }).observe(document.body);
+  new ResizeObserver(() => {
+    if (window.innerWidth > 0 && lastViewportWidth > 0 && Math.abs(window.innerWidth - lastViewportWidth) > 0.5) {
+      handleViewportResize();
+      return;
+    }
+    cachedScrollHeight = 0;
+    follow();
+  }).observe(document.body);
   // A growing native composer/keyboard resizes the viewport, not necessarily the body.
   window.addEventListener('resize', handleViewportResize);
   window.visualViewport?.addEventListener('resize', handleViewportResize);

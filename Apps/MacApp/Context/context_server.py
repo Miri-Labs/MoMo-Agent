@@ -59,6 +59,10 @@ class ContextService:
         self._connector_sync_lock = threading.Lock()
         self._pending_connectors: set[str] = set()
         self._connector_wake = threading.Event()
+        self._voiceprint_rematch_lock = threading.Lock()
+        self._voiceprint_rematch_pending: set[str] = set()
+        self._voiceprint_rematch_all = False
+        self._voiceprint_rematch_running = False
         self.illustration_wake = threading.Event()
         self.illustration_manual = threading.Event()
         self.audio_vad_wake = threading.Event()
@@ -191,7 +195,6 @@ class ContextService:
                     limit = int(query.get("limit", ["100"])[0])
                     if url.path.startswith('/v1/life-illustrations/'):
                         illustrations = LifeIllustrations(service.data)
-                        illustrations.reconcile(store)
                         suffix = url.path.removeprefix('/v1/life-illustrations/')
                         if suffix in ('settings', 'retry', 'regenerate'):
                             from life_illustration_generator import create_illustration_generator
@@ -208,11 +211,13 @@ class ContextService:
                             elif suffix == 'retry':
                                 if not isinstance(body, dict) or body:
                                     raise ValueError('retry takes no parameters')
+                                illustrations.reconcile(store)
                                 result = illustrations.retry_incomplete(store, availability)
                                 service.illustration_wake.set()
                             elif suffix == 'regenerate':
                                 if not isinstance(body, dict) or set(body) != {'id'}:
                                     raise ValueError('regenerate requires exact {"id": "<slot_id>"}')
+                                illustrations.reconcile(store)
                                 result = illustrations.regenerate(body['id'], store, availability)
                                 service.illustration_manual.set()
                                 service.illustration_wake.set()
@@ -223,6 +228,7 @@ class ContextService:
                         elif suffix == 'settings':
                             result = illustrations.settings(availability)
                         elif suffix == 'manifest':
+                            # Strict CQRS pure read: never run reconcile(store) on HTTP GET.
                             result = illustrations.manifest(query.get('cursor', ['0'])[0], limit)
                         elif suffix.startswith('assets/'):
                             raw = illustrations.asset(suffix.removeprefix('assets/'))
@@ -481,6 +487,7 @@ class ContextService:
                         body = json.loads(self.rfile.read(size))
                         if url.path == "/v1/sources":
                             result = store.sync_source(body)
+                            service.illustration_wake.set()
                             if body["spans"]:
                                 try:
                                     service.request("/momo/v1/proactive/ingest",
@@ -520,6 +527,8 @@ class ContextService:
                             service.maybe_emit_life_pulse(store)
                         elif url.path == "/v1/phone-sources":
                             result = sync_phone_source(store, body)
+                            if isinstance(body, dict) and body.get("kind") == "visits":
+                                service.illustration_wake.set()
                             service.maybe_emit_life_pulse(store)
                         elif url.path == "/v1/timeline-day-context":
                             result = sync_timeline_day_contexts(store, body)
@@ -754,14 +763,10 @@ class ContextService:
     def schedule_voiceprint_rematch(self, profile_id: str | None = None) -> None:
         """Runs historical voiceprint rematch asynchronously with profile coalescing so
         interactive speaker binding HTTP requests return immediately without blocking UI."""
-        lock = getattr(self, "_voiceprint_rematch_lock", None)
-        if lock is None:
-            self._voiceprint_rematch_lock = threading.Lock()
-            self._voiceprint_rematch_pending: set[str] = set()
-            self._voiceprint_rematch_all = False
-            self._voiceprint_rematch_running = False
-            lock = self._voiceprint_rematch_lock
+        lock = self._voiceprint_rematch_lock
         with lock:
+            if self.stopped.is_set():
+                return
             if profile_id:
                 self._voiceprint_rematch_pending.add(str(profile_id))
             else:
@@ -771,36 +776,46 @@ class ContextService:
             self._voiceprint_rematch_running = True
 
         def _run():
-            while not self.stopped.is_set():
-                with lock:
-                    if not self._voiceprint_rematch_all and not self._voiceprint_rematch_pending:
+            released = False
+            try:
+                while not self.stopped.is_set():
+                    with lock:
+                        if not self._voiceprint_rematch_all and not self._voiceprint_rematch_pending:
+                            self._voiceprint_rematch_running = False
+                            released = True
+                            return
+                        run_all = self._voiceprint_rematch_all
+                        pids = None if run_all else sorted(self._voiceprint_rematch_pending)
+                        self._voiceprint_rematch_all = False
+                        self._voiceprint_rematch_pending.clear()
+                    store = None
+                    try:
+                        store = ContextStore(self.directory)
+                        pipeline = AudioPipeline(store, data_dir=self.data)
+                        settings = pipeline.read_settings()
+                        pipeline.voiceprints.rematch_history(
+                            profile_ids=pids,
+                            threshold=float(settings.get("speaker_lock_threshold", 0.56)),
+                            margin=float(settings.get("speaker_lock_margin", 0.08)),
+                        )
+                        self.notify_domain_changed("voiceprints")
+                        self.notify_domain_changed("transcripts")
+                    except Exception as exc:
+                        logging.warning("Background voiceprint rematch failed: %s", exc)
+                    finally:
+                        if store is not None:
+                            store.close()
+            finally:
+                if not released:
+                    with lock:
                         self._voiceprint_rematch_running = False
-                        return
-                    run_all = self._voiceprint_rematch_all
-                    pids = None if run_all else sorted(self._voiceprint_rematch_pending)
-                    self._voiceprint_rematch_all = False
-                    self._voiceprint_rematch_pending.clear()
-                store = None
-                try:
-                    store = ContextStore(self.directory)
-                    pipeline = AudioPipeline(store, data_dir=self.data)
-                    settings = pipeline.read_settings()
-                    pipeline.voiceprints.rematch_history(
-                        profile_ids=pids,
-                        threshold=float(settings.get("speaker_lock_threshold", 0.56)),
-                        margin=float(settings.get("speaker_lock_margin", 0.08)),
-                    )
-                    self.notify_domain_changed("voiceprints")
-                    self.notify_domain_changed("transcripts")
-                except Exception as exc:
-                    logging.warning("Background voiceprint rematch failed: %s", exc)
-                finally:
-                    if store is not None:
-                        store.close()
+
+        try:
+            threading.Thread(target=_run, daemon=True, name="momo-voiceprint-rematch").start()
+        except Exception:
             with lock:
                 self._voiceprint_rematch_running = False
-
-        threading.Thread(target=_run, daemon=True, name="momo-voiceprint-rematch").start()
+            raise
 
     def trigger_connector_sync(self, connector: str = "all") -> None:
         # An OAuth callback can arrive while periodic sync is reading the previous
@@ -1185,11 +1200,15 @@ class ContextService:
             self.illustration_wake.clear()
             if self.stopped.is_set():
                 break
-            if self.background_provider_paused(time.time()):
-                continue
             store = ContextStore(self.directory)
             illustrations = LifeIllustrations(self.data)
             try:
+                # Reconcile deletions, recording clock metadata, and geography asynchronously
+                # even if LLM background generation is paused (zero LLM calls).
+                if illustrations.reconcile(store):
+                    self.notify_domain_changed("illustrations")
+                if self.background_provider_paused(time.time()):
+                    continue
                 from life_illustration_generator import create_illustration_generator
                 generator = create_illustration_generator(self.data)
                 if generator.availability()['supported']:
@@ -1202,8 +1221,6 @@ class ContextService:
                         if not illustrations.advance(generator, store):
                             break
                         self.notify_domain_changed("illustrations")
-                else:
-                    illustrations.reconcile(store)
             except Exception as error:
                 logging.error('MoMo illustration dispatch failed: %s', type(error).__name__)
             finally:
@@ -1217,128 +1234,121 @@ class ContextService:
         return ((job["first_attempt"] and now - job["first_attempt"] > 420)
                 or (job["replay_before"] and now >= job["replay_before"]))
 
-    def advance_job(self, store, job):
+    def _advance_durable_job(
+        self,
+        store,
+        job,
+        *,
+        table: str,
+        session_prefix: str,
+        label: str,
+        admit_fn,
+        finish_fn,
+        check_running_timeout: bool = False,
+    ) -> None:
+        session = session_prefix + job["id"]
         try:
             if not job["run_id"] and self.background_provider_paused(time.time()):
                 return
             if job["run_id"]:
                 snapshot = self.request("/v1/runs/" + urllib.parse.quote(job["run_id"], safe=""))
             else:
-                batch = transcript_ingestion.prepare(store, job)
-                if not batch["passages"]:
-                    transcript_ingestion.finish(store, job)
+                admitted = admit_fn(job)
+                if admitted is None:
                     return
-                first, deadline = job["first_attempt"], job["replay_before"]
-                if first is None:
-                    guarantee = self.request("/v1/capabilities")["features"]["runs_idempotency"]
-                    if not guarantee.get("durable") or not guarantee.get("supported") or guarantee.get("retention_seconds", 0) <= 120:
-                        raise Conflict("Gateway lacks durable transcript admission")
-                    first = time.time(); deadline = first + guarantee["retention_seconds"] - 60
-                    claimed = store.db.execute("UPDATE jobs SET first_attempt=?,replay_before=? WHERE id=? AND state='pending'",
-                                               (first, deadline, job["id"])).rowcount
-                    if not claimed:
-                        return  # A source update superseded this unadmitted batch.
-                if time.time() >= deadline:
-                    raise Conflict("Memory admission receipt expired; inspect the original run")
-                prompt = transcript_ingestion.prompt(batch)
-                snapshot = self.request("/v1/runs", {"input": prompt, "session_id": "momo-transcript-" + job["id"]}, job["id"])
-                store.db.execute("UPDATE jobs SET run_id=?,state='running',error=NULL WHERE id=? AND state='pending'",
-                                 (snapshot["run_id"], job["id"]))
+                prompt, job = admitted
+                snapshot = self.request("/v1/runs", {"input": prompt, "session_id": session}, job["id"])
+                where_extra = " AND state='pending'" if table == "jobs" else ""
+                store.db.execute(f"UPDATE {table} SET run_id=?,state='running',error=NULL WHERE id=?{where_extra}", (snapshot["run_id"], job["id"]))
                 snapshot = self.request("/v1/runs/" + urllib.parse.quote(snapshot["run_id"], safe=""))
-            if snapshot.get("session_id") != "momo-transcript-" + job["id"] or not snapshot.get("run_id") or (job["run_id"] and snapshot["run_id"] != job["run_id"]):
-                raise Conflict("Memory task identity mismatch")
+            if snapshot.get("session_id") != session or not snapshot.get("run_id") or (job["run_id"] and snapshot["run_id"] != job["run_id"]):
+                raise Conflict(f"{label} identity mismatch")
             if job["state"] == "waiting_provider" and snapshot["status"] != "failed":
-                store.db.execute("UPDATE jobs SET state='running',error=NULL WHERE id=? AND state='waiting_provider'", (job["id"],))
+                store.db.execute(f"UPDATE {table} SET state='running',error=NULL WHERE id=? AND state='waiting_provider'", (job["id"],))
             status = snapshot["status"]
             if status == "completed":
-                receipt = memory_review.outcome(memory_home(self.data), snapshot['session_id'], snapshot.get('output'))
-                transcript_ingestion.finish(store, job, receipt)
+                receipt = memory_review.outcome(memory_home(self.data), session, snapshot.get("output"))
+                finish_fn(job, receipt)
                 self.notify_domain_changed("memories")
-            elif status == 'failed':
-                if not self.reconcile_provider_failure(store, 'jobs', snapshot, job):
-                    memory_review.handle_failed_run(store, 'jobs', job, snapshot)
+            elif status == "failed":
+                if not self.reconcile_provider_failure(store, table, snapshot, job):
+                    memory_review.handle_failed_run(store, table, job, snapshot)
             elif status in {"started", "queued", "running", "stopping"}:
-                now_ts = time.time()
-                if self.review_timed_out(job, snapshot, now_ts):
-                    if memory_review.retry_completed(store, 'jobs', job, 'Memory run timed out'):
+                if check_running_timeout and self.review_timed_out(job, snapshot, time.time()):
+                    if memory_review.retry_completed(store, table, job, "Memory run timed out"):
                         return
                     raise Conflict("Memory execution timed out")
             else:
-                raise Conflict("Memory execution needs review: " + status)
+                raise Conflict(f"{label} execution needs review: " + status)
         except Exception as error:
             from provider_notice import provider_refusal
             if provider_refusal(error):
-                store.db.execute("""UPDATE jobs SET first_attempt=NULL,replay_before=NULL
-                    WHERE id=? AND state='pending' AND run_id IS NULL""", (job['id'],))
+                store.db.execute(f"UPDATE {table} SET first_attempt=NULL,replay_before=NULL WHERE id=? AND state='pending' AND run_id IS NULL", (job["id"],))
                 return
             if isinstance(error, urllib.error.HTTPError) and error.code == 404 and job["run_id"]:
-                if memory_review.retry_completed(store, 'jobs', job, 'Memory run missing'):
+                if memory_review.retry_completed(store, table, job, f"{label} run missing"):
                     return
-            review = isinstance(error, Conflict) or isinstance(error, urllib.error.HTTPError) and error.code in {400, 403, 404, 409, 410, 422}
-            # Keep the same admission key after a transient failure or lost acknowledgement.
-            store.db.execute("UPDATE jobs SET state=CASE WHEN ? THEN 'needs_review' ELSE state END,error=? WHERE id=? AND state IN ('pending','running','waiting_provider')",
-                             (int(review), str(error)[:500], job["id"]))
+            review = isinstance(error, Conflict) or (isinstance(error, urllib.error.HTTPError) and error.code in {400, 403, 404, 409, 410, 422})
+            store.db.execute(
+                f"UPDATE {table} SET state=CASE WHEN ? THEN 'needs_review' ELSE state END,error=? WHERE id=? AND state IN ('pending','running','waiting_provider')",
+                (int(review), str(error)[:500], job["id"]),
+            )
+
+    def _claim_idempotency_deadline(self, label: str) -> tuple[float, float]:
+        guarantee = self.request("/v1/capabilities")["features"]["runs_idempotency"]
+        if not guarantee.get("durable") or not guarantee.get("supported") or guarantee.get("retention_seconds", 0) <= 120:
+            raise Conflict(f"Gateway lacks durable {label} admission")
+        first = time.time()
+        return first, first + guarantee["retention_seconds"] - 60
+
+    def advance_job(self, store, job):
+        def _admit(j):
+            batch = transcript_ingestion.prepare(store, j)
+            if not batch["passages"]:
+                transcript_ingestion.finish(store, j)
+                return None
+            first, deadline = j["first_attempt"], j["replay_before"]
+            if first is None:
+                first, deadline = self._claim_idempotency_deadline("transcript")
+                if not store.db.execute("UPDATE jobs SET first_attempt=?,replay_before=? WHERE id=? AND state='pending'", (first, deadline, j["id"])).rowcount:
+                    return None
+            if time.time() >= deadline:
+                raise Conflict("Memory admission receipt expired; inspect the original run")
+            return transcript_ingestion.prompt(batch), j
+
+        self._advance_durable_job(
+            store, job, table="jobs", session_prefix="momo-transcript-", label="Memory task",
+            admit_fn=_admit, finish_fn=lambda j, receipt: transcript_ingestion.finish(store, j, receipt),
+            check_running_timeout=True,
+        )
 
     def advance_review(self, store, job):
-        session = 'momo-review-' + job['id']
-        try:
-            if not job["run_id"] and self.background_provider_paused(time.time()):
-                return
-            if job['run_id']:
-                snapshot = self.request('/v1/runs/' + urllib.parse.quote(job['run_id'], safe=''))
-            else:
-                deadline = job['replay_before']
-                if job['first_attempt'] is None:
-                    guarantee = self.request('/v1/capabilities')['features']['runs_idempotency']
-                    if not guarantee.get('durable') or not guarantee.get('supported') or guarantee.get('retention_seconds', 0) <= 120:
-                        raise Conflict('Gateway lacks durable memory admission')
-                    first = time.time(); deadline = first + guarantee['retention_seconds'] - 60
-                    with store.write():
-                        job = store.db.execute("""UPDATE memory_reviews SET first_attempt=?,replay_before=?
-                            WHERE id=? AND state='pending' AND first_attempt IS NULL RETURNING *""",
-                            (first, deadline, job['id'])).fetchone()
-                        if job is None:
-                            return
-                        if json.loads(job['input']).get('daily'):
-                            job = daily_review.skip_superseded_in_transaction(store, job)
-                if time.time() >= deadline:
-                    raise Conflict('Memory review admission receipt expired; inspect the original run')
-                from app_language import resolve_app_language
-                app_lang = resolve_app_language(data_dir=self.data)
-                prompt = (
-                    daily_review.prompt(store, job, language=app_lang)
-                    if json.loads(job['input']).get('daily')
-                    else memory_review.prompt(job, language=app_lang)
-                )
-                snapshot = self.request('/v1/runs', {'input': prompt, 'session_id': session}, job['id'])
-                store.db.execute("UPDATE memory_reviews SET run_id=?,state='running',error=NULL WHERE id=?", (snapshot['run_id'],job['id']))
-                snapshot = self.request('/v1/runs/' + urllib.parse.quote(snapshot['run_id'], safe=''))
-            if snapshot.get('session_id') != session or not snapshot.get('run_id') or (job['run_id'] and snapshot['run_id'] != job['run_id']):
-                raise Conflict('Memory review identity mismatch')
-            if job["state"] == "waiting_provider" and snapshot["status"] != "failed":
-                store.db.execute("UPDATE memory_reviews SET state='running',error=NULL WHERE id=? AND state='waiting_provider'", (job["id"],))
-            if snapshot['status'] == 'completed':
-                receipt = memory_review.outcome(memory_home(self.data), session, snapshot.get('output'))
-                memory_review.finish(store, job, receipt, memory_home(self.data))
-                self.notify_domain_changed("memories")
-            elif snapshot['status'] == 'failed':
-                if not self.reconcile_provider_failure(store, 'memory_reviews', snapshot, job):
-                    memory_review.handle_failed_run(store, 'memory_reviews', job, snapshot)
-            elif snapshot['status'] in {'started','queued','running','stopping'}:
-                # The gateway owns the idle timeout. Only it can say a worker
-                # has stopped writing; polling a stale heartbeat cannot.
-                return
-            else:
-                raise Conflict('Memory review execution needs review: ' + snapshot['status'])
-        except Exception as error:
-            from provider_notice import provider_refusal
-            if provider_refusal(error):
-                store.db.execute("""UPDATE memory_reviews SET first_attempt=NULL,replay_before=NULL
-                    WHERE id=? AND state='pending' AND run_id IS NULL""", (job['id'],))
-                return
-            if isinstance(error, urllib.error.HTTPError) and error.code == 404 and job['run_id']:
-                if memory_review.retry_completed(store, 'memory_reviews', job, 'Memory review run missing'):
-                    return
-            review = isinstance(error, Conflict) or isinstance(error, urllib.error.HTTPError) and error.code in {400,403,404,409,410,422}
-            store.db.execute("UPDATE memory_reviews SET state=CASE WHEN ? THEN 'needs_review' ELSE state END,error=? WHERE id=? AND state IN ('pending','running','waiting_provider')",
-                             (int(review),str(error)[:500],job['id']))
+        def _admit(j):
+            deadline = j["replay_before"]
+            if j["first_attempt"] is None:
+                first, deadline = self._claim_idempotency_deadline("memory")
+                with store.write():
+                    j = store.db.execute(
+                        "UPDATE memory_reviews SET first_attempt=?,replay_before=? WHERE id=? AND state='pending' AND first_attempt IS NULL RETURNING *",
+                        (first, deadline, j["id"]),
+                    ).fetchone()
+                    if j is None:
+                        return None
+                    if json.loads(j["input"]).get("daily"):
+                        j = daily_review.skip_superseded_in_transaction(store, j)
+            if time.time() >= deadline:
+                raise Conflict("Memory review admission receipt expired; inspect the original run")
+            from app_language import resolve_app_language
+            app_lang = resolve_app_language(data_dir=self.data)
+            prompt = (
+                daily_review.prompt(store, j, language=app_lang)
+                if json.loads(j["input"]).get("daily")
+                else memory_review.prompt(j, language=app_lang)
+            )
+            return prompt, j
+
+        self._advance_durable_job(
+            store, job, table="memory_reviews", session_prefix="momo-review-", label="Memory review",
+            admit_fn=_admit, finish_fn=lambda j, receipt: memory_review.finish(store, j, receipt, memory_home(self.data)),
+            check_running_timeout=False,
+        )

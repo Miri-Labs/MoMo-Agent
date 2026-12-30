@@ -23,6 +23,7 @@ from .policies import (
     DREAM_MCP_READ_TOOLS,
     MOMO_MCP_NETWORK_READ_TOOLS,
     MOMO_MCP_READONLY_TOOLS,
+    WORKER_MCP_TOOLS,
 )
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
@@ -30,243 +31,132 @@ MCP_PROTOCOL_VERSION = "2024-11-05"
 _PIM_READ_OPS = sorted(PIM_OPS - set(PIM_WRITE_OPS))
 _PIM_WRITE_OPS = sorted(PIM_WRITE_OPS)
 
+def _p(kind: str, **kw: Any) -> dict[str, Any]:
+    return {"type": kind, **kw}
+
+
+def _spec(
+    name: str,
+    description: str,
+    properties: dict[str, Any] | None = None,
+    required: Sequence[str] = (),
+) -> dict[str, Any]:
+    schema: dict[str, Any] = {"type": "object", "properties": properties or {}}
+    if required:
+        schema["required"] = list(required)
+    return {"name": name, "description": description, "inputSchema": schema}
+
+
 MOMO_MCP_TOOL_SPECS: list[dict[str, Any]] = [
-    {
-        "name": "momo_situation",
-        "description": "Read a live overview of the user's current local time, recent recordings, memory summary, connectors, and today todos.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "hours": {"type": "number", "description": "Lookback hours for recent recordings (default 24)."},
-            },
+    _spec(
+        "momo_situation",
+        "Read a live overview of the user's current local time, recent recordings, memory summary, connectors, and today todos.",
+        {"hours": _p("number", description="Lookback hours for recent recordings (default 24).")},
+    ),
+    _spec(
+        "momo_list_recordings",
+        "List synchronized phone/watch audio transcript recordings newest-first.",
+        {"since": _p("string"), "until": _p("string"), "after": _p("string"), "limit": _p("integer", default=20)},
+    ),
+    _spec(
+        "momo_read_recording",
+        "Read full transcript spans of a recording by source_id (character-based offset & limit pagination, default 12000 chars, max 24000).",
+        {
+            "source_id": _p("string"),
+            "source_revision": _p("string"),
+            "offset": _p("integer", default=0, description="Character offset into the recording transcript."),
+            "limit": _p("integer", default=12000, description="Max characters to return (1..24000, default 12000)."),
+            "location_offset": _p("integer", default=0),
         },
-    },
-    {
-        "name": "momo_list_recordings",
-        "description": "List synchronized phone/watch audio transcript recordings newest-first.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "since": {"type": "string"},
-                "until": {"type": "string"},
-                "after": {"type": "string"},
-                "limit": {"type": "integer", "default": 20},
-            },
+        ("source_id",),
+    ),
+    _spec(
+        "momo_search_recordings",
+        "Full-text search across synchronized recording transcripts.",
+        {"query": _p("string"), "alternative_queries": _p("array", items=_p("string")), "limit": _p("integer", default=15)},
+        ("query",),
+    ),
+    _spec(
+        "momo_search_memory",
+        "Search across personal memories, recordings, notebooks, and connector history.",
+        {"query": _p("string"), "alternative_queries": _p("array", items=_p("string")), "kind": _p("string"), "limit": _p("integer", default=15)},
+        ("query",),
+    ),
+    _spec(
+        "momo_read_memory_evidence",
+        "Read full evidence text by evidence id and revision returned from momo_search_memory or momo_list_connector_activity (character-based pagination, default 12000 chars).",
+        {
+            "id": _p("string"),
+            "revision": _p("string", description="Required evidence revision returned by momo_search_memory."),
+            "offset": _p("integer", default=0, description="Character offset into the evidence text."),
+            "limit": _p("integer", default=12000, description="Max characters to return (1..24000, default 12000)."),
         },
-    },
-    {
-        "name": "momo_read_recording",
-        "description": "Read full transcript spans of a recording by source_id (character-based offset & limit pagination, default 12000 chars, max 24000).",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "source_id": {"type": "string"},
-                "source_revision": {"type": "string"},
-                "offset": {"type": "integer", "default": 0, "description": "Character offset into the recording transcript."},
-                "limit": {"type": "integer", "default": 12000, "description": "Max characters to return (1..24000, default 12000)."},
-                "location_offset": {"type": "integer", "default": 0},
-            },
-            "required": ["source_id"],
+        ("id", "revision"),
+    ),
+    _spec(
+        "momo_list_notebooks",
+        "List structured personal memory Markdown notebooks under memories/.",
+        {"category": _p("string"), "path": _p("string")},
+    ),
+    _spec(
+        "momo_read_notebook",
+        "Read a personal memory Markdown notebook by relative path or category/slug.",
+        {"path": _p("string"), "category": _p("string"), "slug": _p("string")},
+    ),
+    _spec(
+        "momo_list_connector_activity",
+        "Browse synchronized Feishu messages/docs and Emails grouped by thread.",
+        {"since": _p("string"), "until": _p("string"), "connector": _p("string", enum=["all", "feishu", "email"]), "sender": _p("string"), "limit": _p("integer", default=25)},
+    ),
+    _spec(
+        "momo_list_people_roster",
+        "Inspect confirmed voiceprints, recent collaborators, and people dossiers.",
+        {"days": _p("integer", default=14)},
+    ),
+    _spec(
+        "momo_session_search",
+        "Search or list MoMo conversation messages for context. Pass `query` for ranked keyword recall, or `since`/`until` (YYYY-MM-DD or ISO-8601) with empty query to browse messages in a time window.",
+        {"query": _p("string"), "since": _p("string"), "until": _p("string"), "alternative_queries": _p("array", items=_p("string")), "limit": _p("integer", default=15)},
+    ),
+    _spec(
+        "momo_read_daily_evidence",
+        "Fetch the next Dream daily evidence page while next_page is not null. Pass completed_page to persist progress.",
+        {"review_id": _p("string"), "page": _p("integer"), "completed_page": _p("integer", minimum=1)},
+        ("review_id", "page"),
+    ),
+    _spec(
+        "momo_phone_context",
+        "Read synced iPhone context. Pass kind='all' for visits/calendar/reminders, or explicitly kind='health' or kind='motion' for HealthKit/motion data.",
+        {
+            "kind": _p("string", enum=["all", "visits", "calendar", "reminders", "motion", "health"], default="all"),
+            "after": _p("string", description="Optional pagination cursor for a single specific kind."),
         },
-    },
-    {
-        "name": "momo_search_recordings",
-        "description": "Full-text search across synchronized recording transcripts.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "query": {"type": "string"},
-                "alternative_queries": {"type": "array", "items": {"type": "string"}},
-                "limit": {"type": "integer", "default": 15},
-            },
-            "required": ["query"],
-        },
-    },
-    {
-        "name": "momo_search_memory",
-        "description": "Search across personal memories, recordings, notebooks, and connector history.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "query": {"type": "string"},
-                "alternative_queries": {"type": "array", "items": {"type": "string"}},
-                "kind": {"type": "string"},
-                "limit": {"type": "integer", "default": 15},
-            },
-            "required": ["query"],
-        },
-    },
-    {
-        "name": "momo_read_memory_evidence",
-        "description": "Read full evidence text by evidence id and revision returned from momo_search_memory or momo_list_connector_activity (character-based pagination, default 12000 chars).",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "id": {"type": "string"},
-                "revision": {"type": "string", "description": "Required evidence revision returned by momo_search_memory."},
-                "offset": {"type": "integer", "default": 0, "description": "Character offset into the evidence text."},
-                "limit": {"type": "integer", "default": 12000, "description": "Max characters to return (1..24000, default 12000)."},
-            },
-            "required": ["id", "revision"],
-        },
-    },
-    {
-        "name": "momo_list_notebooks",
-        "description": "List structured personal memory Markdown notebooks under memories/.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "category": {"type": "string"},
-                "path": {"type": "string"},
-            },
-        },
-    },
-    {
-        "name": "momo_read_notebook",
-        "description": "Read a personal memory Markdown notebook by relative path or category/slug.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "path": {"type": "string"},
-                "category": {"type": "string"},
-                "slug": {"type": "string"},
-            },
-        },
-    },
-    {
-        "name": "momo_list_connector_activity",
-        "description": "Browse synchronized Feishu messages/docs and Emails grouped by thread.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "since": {"type": "string"},
-                "until": {"type": "string"},
-                "connector": {"type": "string", "enum": ["all", "feishu", "email"]},
-                "sender": {"type": "string"},
-                "limit": {"type": "integer", "default": 25},
-            },
-        },
-    },
-    {
-        "name": "momo_list_people_roster",
-        "description": "Inspect confirmed voiceprints, recent collaborators, and people dossiers.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {"days": {"type": "integer", "default": 14}},
-        },
-    },
-    {
-        "name": "momo_session_search",
-        "description": "Search or list MoMo conversation messages for context. Pass `query` for ranked keyword recall, or `since`/`until` (YYYY-MM-DD or ISO-8601) with empty query to browse messages in a time window.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "query": {"type": "string"},
-                "since": {"type": "string"},
-                "until": {"type": "string"},
-                "alternative_queries": {"type": "array", "items": {"type": "string"}},
-                "limit": {"type": "integer", "default": 15},
-            },
-        },
-    },
-    {
-        "name": "momo_read_daily_evidence",
-        "description": "Fetch the next Dream daily evidence page while next_page is not null. Pass completed_page to persist progress.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "review_id": {"type": "string"},
-                "page": {"type": "integer"},
-                "completed_page": {"type": "integer", "minimum": 1},
-            },
-            "required": ["review_id", "page"],
-        },
-    },
-    {
-        "name": "momo_phone_context",
-        "description": "Read synced iPhone context. Pass kind='all' for visits/calendar/reminders, or explicitly kind='health' or kind='motion' for HealthKit/motion data.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "kind": {
-                    "type": "string",
-                    "enum": ["all", "visits", "calendar", "reminders", "motion", "health"],
-                    "default": "all",
-                },
-                "after": {"type": "string", "description": "Optional pagination cursor for a single specific kind."},
-            },
-        },
-    },
-    {
-        "name": "momo_recording_reference",
-        "description": "Read transcript spans attached via a user-selected recording reference operation_id.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "operation_id": {"type": "string"},
-                "offset": {"type": "integer", "default": 0},
-                "limit": {"type": "integer", "default": 80},
-            },
-            "required": ["operation_id"],
-        },
-    },
-    {
-        "name": "momo_list_today_todos",
-        "description": "List Today todos (work & life).",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "day": {"type": "string"},
-                "category": {"type": "string", "enum": ["all", "work", "life"]},
-                "include_completed": {"type": "boolean", "default": True},
-                "include_dismissed": {"type": "boolean", "default": False},
-            },
-        },
-    },
-    {
-        "name": "momo_list_scheduled_tasks",
-        "description": "List user-defined recurring/one-shot scheduled MoMo tasks.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {},
-        },
-    },
-    {
-        "name": "momo_pim_read",
-        "description": f"Read local Apple Calendar, Reminders, or Notes. Allowed ops: {', '.join(_PIM_READ_OPS)}.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "op": {"type": "string", "enum": _PIM_READ_OPS},
-                "args": {"type": "object", "default": {}},
-            },
-            "required": ["op"],
-        },
-    },
-    {
-        "name": "momo_web_search",
-        "description": "Search the public web via MoMo host search engine.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "query": {"type": "string"},
-                "limit": {"type": "integer", "default": 6},
-            },
-            "required": ["query"],
-        },
-    },
-    {
-        "name": "momo_web_extract",
-        "description": "Extract clean text from one or more public web URLs via MoMo host.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "urls": {"type": "array", "items": {"type": "string"}},
-                "char_limit": {"type": "integer", "default": 6000},
-            },
-            "required": ["urls"],
-        },
-    },
+    ),
+    _spec(
+        "momo_recording_reference",
+        "Read transcript spans attached via a user-selected recording reference operation_id.",
+        {"operation_id": _p("string"), "offset": _p("integer", default=0), "limit": _p("integer", default=80)},
+        ("operation_id",),
+    ),
+    _spec(
+        "momo_list_today_todos",
+        "List Today todos (work & life).",
+        {"day": _p("string"), "category": _p("string", enum=["all", "work", "life"]), "include_completed": _p("boolean", default=True), "include_dismissed": _p("boolean", default=False)},
+    ),
+    _spec("momo_list_scheduled_tasks", "List user-defined recurring/one-shot scheduled MoMo tasks."),
+    _spec(
+        "momo_pim_read",
+        f"Read local Apple Calendar, Reminders, or Notes. Allowed ops: {', '.join(_PIM_READ_OPS)}.",
+        {"op": _p("string", enum=_PIM_READ_OPS), "args": _p("object", default={})},
+        ("op",),
+    ),
+    _spec("momo_web_search", "Search the public web via MoMo host search engine.", {"query": _p("string"), "limit": _p("integer", default=6)}, ("query",)),
+    _spec(
+        "momo_web_extract",
+        "Extract clean text from one or more public web URLs via MoMo host.",
+        {"urls": _p("array", items=_p("string")), "char_limit": _p("integer", default=6000)},
+        ("urls",),
+    ),
     {
         "name": "momo_update_core_memory",
         "description": (
@@ -303,220 +193,160 @@ MOMO_MCP_TOOL_SPECS: list[dict[str, Any]] = [
             "required": ["target"],
         },
     },
-    {
-        "name": "momo_write_notebook",
-        "description": "Write or append pure Markdown to a personal notebook under memories/.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "path": {"type": "string"},
-                "category": {"type": "string"},
-                "slug": {"type": "string"},
-                "title": {"type": "string"},
-                "content": {"type": "string"},
-                "mode": {"type": "string", "enum": ["replace", "append"], "default": "replace"},
-            },
-            "required": ["content"],
+    _spec(
+        "momo_write_notebook",
+        "Write or append pure Markdown to a personal notebook under memories/.",
+        {"path": _p("string"), "category": _p("string"), "slug": _p("string"), "title": _p("string"), "content": _p("string"), "mode": _p("string", enum=["replace", "append"], default="replace")},
+        ("content",),
+    ),
+    _spec(
+        "momo_move_notebook",
+        "Move or rename a personal memory notebook under memories/.",
+        {"path": _p("string"), "to_path": _p("string"), "overwrite": _p("boolean", default=False)},
+        ("path", "to_path"),
+    ),
+    _spec(
+        "momo_remove_notebook",
+        "Remove a personal memory notebook under memories/.",
+        {"path": _p("string"), "category": _p("string"), "slug": _p("string")},
+    ),
+    _spec(
+        "momo_relabel_speakers",
+        "Propose speaker relabeling on a recording (creates user consent proposal). Use scope='cluster' with from_speaker, or scope='selection' with explicit span_ids.",
+        {
+            "source_id": _p("string"),
+            "target_speaker": _p("string"),
+            "from_speaker": _p("string"),
+            "span_ids": _p("array", items=_p("string")),
+            "scope": _p("string", enum=["cluster", "selection"], default="cluster"),
+            "is_owner": _p("boolean", default=False),
+            "reason": _p("string"),
+            "importance": _p("string", enum=["incidental", "recurring", "task"], default="incidental"),
+            "benefit": _p("string"),
+            "supporting_source_ids": _p("array", items=_p("string")),
         },
-    },
-    {
-        "name": "momo_move_notebook",
-        "description": "Move or rename a personal memory notebook under memories/.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "path": {"type": "string"},
-                "to_path": {"type": "string"},
-                "overwrite": {"type": "boolean", "default": False},
-            },
-            "required": ["path", "to_path"],
+        ("source_id", "target_speaker", "reason"),
+    ),
+    _spec(
+        "momo_manage_today_todo",
+        "Create, update, complete, dismiss, renew, or refresh Today todos.",
+        {
+            "op": _p("string", enum=["create_today_todo", "update_today_todo", "complete_today_todo", "dismiss_today_todo", "renew_today_todo", "refresh_today_todos"]),
+            "args": _p("object", default={}),
         },
-    },
-    {
-        "name": "momo_remove_notebook",
-        "description": "Remove a personal memory notebook under memories/.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "path": {"type": "string"},
-                "category": {"type": "string"},
-                "slug": {"type": "string"},
-            },
+        ("op",),
+    ),
+    _spec(
+        "momo_manage_scheduled_task",
+        "Create, update, pause/resume (toggle), delete, or immediately run a user-defined scheduled MoMo task. For update/toggle/delete/run, call momo_list_scheduled_tasks first to locate task_id.",
+        {
+            "op": _p("string", enum=["create", "update", "toggle", "delete", "run"]),
+            "task_id": _p("string", description="Required for update/toggle/delete/run."),
+            "title": _p("string", description="Short descriptive title (e.g. 每日承诺与思考复盘)."),
+            "prompt": _p("string", description="Full natural-language prompt executed on schedule with MoMo's full tools."),
+            "schedule_kind": _p("string", enum=["daily", "weekdays", "weekly", "once"], default="daily"),
+            "time": _p("string", description="Local 24-hour HH:MM trigger time (e.g. 22:00)."),
+            "weekdays": _p("array", items=_p("integer", minimum=0, maximum=6), description="Required for schedule_kind='weekly' (0=Mon .. 6=Sun)."),
+            "once_date": _p("string", description="YYYY-MM-DD, required for schedule_kind='once'."),
+            "enabled": _p("boolean", default=True),
         },
-    },
-    {
-        "name": "momo_relabel_speakers",
-        "description": "Propose speaker relabeling on a recording (creates user consent proposal). Use scope='cluster' with from_speaker, or scope='selection' with explicit span_ids.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "source_id": {"type": "string"},
-                "target_speaker": {"type": "string"},
-                "from_speaker": {"type": "string"},
-                "span_ids": {"type": "array", "items": {"type": "string"}},
-                "scope": {"type": "string", "enum": ["cluster", "selection"], "default": "cluster"},
-                "is_owner": {"type": "boolean", "default": False},
-                "reason": {"type": "string"},
-                "importance": {"type": "string", "enum": ["incidental", "recurring", "task"], "default": "incidental"},
-                "benefit": {"type": "string"},
-                "supporting_source_ids": {"type": "array", "items": {"type": "string"}},
-            },
-            "required": ["source_id", "target_speaker", "reason"],
-        },
-    },
-    {
-        "name": "momo_manage_today_todo",
-        "description": "Create, update, complete, dismiss, renew, or refresh Today todos.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "op": {
-                    "type": "string",
-                    "enum": [
-                        "create_today_todo",
-                        "update_today_todo",
-                        "complete_today_todo",
-                        "dismiss_today_todo",
-                        "renew_today_todo",
-                        "refresh_today_todos",
-                    ],
-                },
-                "args": {"type": "object", "default": {}},
-            },
-            "required": ["op"],
-        },
-    },
-    {
-        "name": "momo_manage_scheduled_task",
-        "description": (
-            "Create, update, pause/resume (toggle), delete, or immediately run a user-defined scheduled MoMo task. "
-            "For update/toggle/delete/run, call momo_list_scheduled_tasks first to locate task_id."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "op": {
-                    "type": "string",
-                    "enum": ["create", "update", "toggle", "delete", "run"],
-                },
-                "task_id": {"type": "string", "description": "Required for update/toggle/delete/run."},
-                "title": {"type": "string", "description": "Short descriptive title (e.g. 每日承诺与思考复盘)."},
-                "prompt": {"type": "string", "description": "Full natural-language prompt executed on schedule with MoMo's full tools."},
-                "schedule_kind": {
-                    "type": "string",
-                    "enum": ["daily", "weekdays", "weekly", "once"],
-                    "default": "daily",
-                },
-                "time": {"type": "string", "description": "Local 24-hour HH:MM trigger time (e.g. 22:00)."},
-                "weekdays": {
-                    "type": "array",
-                    "items": {"type": "integer", "minimum": 0, "maximum": 6},
-                    "description": "Required for schedule_kind='weekly' (0=Mon .. 6=Sun).",
-                },
-                "once_date": {"type": "string", "description": "YYYY-MM-DD, required for schedule_kind='once'."},
-                "enabled": {"type": "boolean", "default": True},
-            },
-            "required": ["op"],
-        },
-    },
-    {
-        "name": "momo_pim_write",
-        "description": f"Modify local Apple Calendar, Reminders, or Notes. Allowed ops: {', '.join(_PIM_WRITE_OPS)}.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "op": {"type": "string", "enum": _PIM_WRITE_OPS},
-                "args": {"type": "object", "default": {}},
-            },
-            "required": ["op"],
-        },
-    },
+        ("op",),
+    ),
+    _spec(
+        "momo_pim_write",
+        f"Modify local Apple Calendar, Reminders, or Notes. Allowed ops: {', '.join(_PIM_WRITE_OPS)}.",
+        {"op": _p("string", enum=_PIM_WRITE_OPS), "args": _p("object", default={})},
+        ("op",),
+    ),
 ]
 
 # Orchestration-only MCP tools exposed strictly on the Chat Router capability scope.
 CHAT_ROUTER_MCP_TOOL_SPECS: list[dict[str, Any]] = [
-    {
-        "name": "momo_dispatch_worker",
-        "description": (
+    _spec(
+        "momo_dispatch_worker",
+        (
             "Dispatch an isolated background Worker (with full local CLI, files, memory, recordings, "
             "Today todos, Apple PIM, scheduled tasks, and web tools) to carry out a user request, "
             "and immediately send a warm, specific acknowledgement bubble to the user."
         ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "title": {
-                    "type": "string",
-                    "description": "Short task title faithfully summarizing the user's request (<= 64 chars, no implementation plan).",
-                },
-                "scope": {
-                    "type": "string",
-                    "description": "Clear execution scope for the background Worker (goal, targets, expected deliverable).",
-                },
-                "acknowledgement": {
-                    "type": "string",
-                    "description": (
-                        "One warm, concrete sentence in the user's language (<= 80 chars) naming what you are "
-                        "about to check or do (sent immediately to chat). Avoid generic '收到，正在处理'."
-                    ),
-                },
-                "supersedes_ticket_ids": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "Optional active worker ticket IDs superseded and stopped by this replacement task.",
-                },
-            },
-            "required": ["title", "scope", "acknowledgement"],
+        {
+            "title": _p("string", description="Short task title faithfully summarizing the user's request (<= 64 chars, no implementation plan)."),
+            "scope": _p("string", description="Clear execution scope for the background Worker (goal, targets, expected deliverable)."),
+            "acknowledgement": _p("string", description="One warm, concrete sentence in the user's language (<= 80 chars) naming what you are about to check or do (sent immediately to chat). Avoid generic '收到，正在处理'."),
+            "supersedes_ticket_ids": _p("array", items=_p("string"), description="Optional active worker ticket IDs superseded and stopped by this replacement task."),
         },
-    },
-    {
-        "name": "momo_attach_worker",
-        "description": (
+        ("title", "scope", "acknowledgement"),
+    ),
+    _spec(
+        "momo_attach_worker",
+        (
             "Attach a user follow-up, correction, or extra constraint onto an actively running Worker "
             "(keeping its worktree and session progress), and immediately send a brief acknowledgement to chat."
         ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "ticket_id": {
-                    "type": "string",
-                    "description": "Active worker ticket ID from the current Active Workers Board.",
-                },
-                "acknowledgement": {
-                    "type": "string",
-                    "description": "One brief warm sentence confirming the follow-up is being applied to the running task.",
-                },
-                "note": {
-                    "type": "string",
-                    "description": "Concise summary of the user's follow-up instruction or correction for the Worker.",
-                },
-            },
-            "required": ["ticket_id", "acknowledgement"],
+        {
+            "ticket_id": _p("string", description="Active worker ticket ID from the current Active Workers Board."),
+            "acknowledgement": _p("string", description="One brief warm sentence confirming the follow-up is being applied to the running task."),
+            "note": _p("string", description="Concise summary of the user's follow-up instruction or correction for the Worker."),
         },
-    },
-    {
-        "name": "momo_manage_worker",
-        "description": "Inspect live progress/steps of an active or recent Worker, or stop a running Worker on user request.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "op": {
-                    "type": "string",
-                    "enum": ["inspect", "stop"],
-                    "description": "'inspect' reads live progress/activities; 'stop' cancels a running worker.",
-                },
-                "ticket_id": {
-                    "type": "string",
-                    "description": "Target worker ticket ID (optional for 'inspect' to list all active workers).",
-                },
-                "reason": {
-                    "type": "string",
-                    "description": "Optional reason when op='stop'.",
-                },
-            },
-            "required": ["op"],
+        ("ticket_id", "acknowledgement"),
+    ),
+    _spec(
+        "momo_manage_worker",
+        "Inspect live progress/steps of an active or recent Worker, or stop a running Worker on user request.",
+        {
+            "op": _p("string", enum=["inspect", "stop"], description="'inspect' reads live progress/activities; 'stop' cancels a running worker."),
+            "ticket_id": _p("string", description="Target worker ticket ID (optional for 'inspect' to list all active workers)."),
+            "reason": _p("string", description="Optional reason when op='stop'."),
         },
-    },
+        ("op",),
+    ),
+]
+
+# Completion-only MCP tool scoped strictly to active background Worker sessions.
+WORKER_MCP_TOOL_SPECS: list[dict[str, Any]] = [
+    _spec(
+        "momo_complete_task",
+        (
+            "Submit the structured completion package (or silent proactive outcome) for this background Worker task "
+            "once all tool calls, subagent reviews, verification, and file writes are complete. "
+            "The Main Agent will craft the concise user-facing reply from your summary while the host attaches "
+            "deliverables, choices, and full_report deterministically."
+        ),
+        {
+            "status": _p(
+                "string",
+                enum=["completed", "deposited", "dropped", "blocked"],
+                default="completed",
+                description=(
+                    "Use 'completed' when done, 'blocked' when awaiting user decision/permission; "
+                    "for proactive tasks only, use 'deposited' or 'dropped' to settle silently without waking the Main Agent."
+                ),
+            ),
+            "summary": _p(
+                "string",
+                description=(
+                    "Concise factual summary (<= 1200 chars) for the Main Agent: key conclusions, numbers, "
+                    "and exact titles/parameters of any user-visible changes executed. Required for 'completed'/'blocked'."
+                ),
+            ),
+            "full_report": _p(
+                "string",
+                description=(
+                    "Optional detailed Markdown report displayed in the sub-thread detail view "
+                    "(root cause, comparisons, batch details, verification evidence). Defaults to summary if omitted."
+                ),
+            ),
+            "deliverables": _p(
+                "array",
+                items=_p("string"),
+                description="Optional relative file paths created in this task worktree (e.g. ['报告.md', '原型.html']) to attach to the chat bubble.",
+            ),
+            "choices": _p(
+                "object",
+                description="Optional structured momo-choices interactive card object (host validates and attaches deterministically).",
+            ),
+        },
+    ),
 ]
 
 _MEMORY_OP_MAP: dict[str, str] = {
@@ -584,6 +414,7 @@ async def _execute_mcp_tool(
     arguments: dict[str, Any],
     *,
     session_id: str = "",
+    worker_ticket_id: str = "",
 ) -> Any:
     args = dict(arguments) if isinstance(arguments, dict) else {}
     if name in _MEMORY_OP_MAP:
@@ -702,6 +533,19 @@ async def _execute_mcp_tool(
         char_limit = max(500, min(int(args.get("char_limit") or 6000), 24000))
         return await asyncio.to_thread(momo_cli.run_host_web_extract, gateway.data, urls, char_limit)
 
+    if name == "momo_complete_task":
+        channels = getattr(gateway, "_worker_reply_channels", None)
+        channel = channels.get(worker_ticket_id) if isinstance(channels, dict) and worker_ticket_id else None
+        if channel is None:
+            raise PermissionError("No active worker completion channel for this session")
+        return channel.submit(
+            status=args.get("status", "completed"),
+            summary=args.get("summary", ""),
+            full_report=args.get("full_report", ""),
+            deliverables=args.get("deliverables"),
+            choices=args.get("choices"),
+        )
+
     raise ValueError(f"Unknown MoMo MCP tool: {name}")
 
 
@@ -761,6 +605,7 @@ async def handle_mcp_jsonrpc(
     read_only: bool = False,
     router_only: bool = False,
     session_id: str = "",
+    worker_ticket_id: str = "",
 ) -> dict[str, Any] | None:
     """Process one JSON-RPC 2.0 MCP HTTP request with server-side capability scoping.
 
@@ -769,6 +614,8 @@ async def handle_mcp_jsonrpc(
       scoped to `CHAT_ROUTER_MCP_TOOLS` (`momo_dispatch_worker`, `momo_attach_worker`,
       `momo_manage_worker`); all execution, PIM, memory, and web tools are omitted and rejected.
     - On non-router tokens (`ro` and `rw`), `CHAT_ROUTER_MCP_TOOLS` are never exposed or callable.
+    - `momo_complete_task` (`WORKER_MCP_TOOLS`) is ONLY exposed/callable on RW tokens bound to an
+      active `worker_ticket_id` (`X-MoMo-Worker-Ticket`); otherwise omitted and rejected with `-32003`.
     - `momo_read_daily_evidence` is ONLY exposed/callable when `session_id.startswith("momo-review-")`
       (on both RO and RW tokens); otherwise omitted from `tools/list` and rejected with `-32003`.
     - When `read_only=True` and a valid `momo-review-*` memory review session is active, server-side
@@ -795,13 +642,18 @@ async def handle_mcp_jsonrpc(
                 allowed_tools = DREAM_MCP_READ_TOOLS - {"momo_read_daily_evidence"}
             else:
                 allowed_tools = MOMO_MCP_READONLY_TOOLS | MOMO_MCP_NETWORK_READ_TOOLS
+            scoped_specs = [s for s in MOMO_MCP_TOOL_SPECS if s["name"] in allowed_tools]
         else:
             allowed_tools = frozenset(
                 s["name"]
                 for s in MOMO_MCP_TOOL_SPECS
                 if s["name"] != "momo_read_daily_evidence" or is_review_session
             )
-        scoped_specs = [s for s in MOMO_MCP_TOOL_SPECS if s["name"] in allowed_tools]
+            scoped_specs = [s for s in MOMO_MCP_TOOL_SPECS if s["name"] in allowed_tools]
+            active_channels = getattr(gateway, "_worker_reply_channels", None)
+            if worker_ticket_id and not session_id and isinstance(active_channels, dict) and worker_ticket_id in active_channels:
+                allowed_tools = allowed_tools | WORKER_MCP_TOOLS
+                scoped_specs = scoped_specs + list(WORKER_MCP_TOOL_SPECS)
 
     handled, static_reply = _mcp_static_reply(
         method,
@@ -825,7 +677,13 @@ async def handle_mcp_jsonrpc(
             if router_only:
                 res = await gateway._execute_router_mcp_tool(tool_name, tool_args)
             else:
-                res = await _execute_mcp_tool(gateway, tool_name, tool_args, session_id=session_id)
+                res = await _execute_mcp_tool(
+                    gateway,
+                    tool_name,
+                    tool_args,
+                    session_id=session_id,
+                    worker_ticket_id=worker_ticket_id,
+                )
             return _mcp_tool_result_reply(req_id, res, is_error=False)
         except Exception as exc:
             return _mcp_tool_result_reply(req_id, {"error": str(exc)}, is_error=True)

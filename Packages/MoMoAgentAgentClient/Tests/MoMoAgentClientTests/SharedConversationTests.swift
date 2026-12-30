@@ -1170,6 +1170,111 @@ import XCTest
         XCTAssertNotNil(upgraded.tasks.first(where: { $0.id == m1 })?.admittedAt)
         XCTAssertNotNil(upgraded.tasks.first(where: { $0.id == m2 })?.admittedAt)
     }
+
+    func testConversationMessageWorkRefAndWorkDetailFullReportDecodeAndBackwardCompat() throws {
+        let messageJSON = """
+        {
+          "id": "assistant-1",
+          "seq": 42,
+          "role": "assistant",
+          "content": "核验完啦，42 项单测全绿。",
+          "created_at": 1767037200.0,
+          "operation_id": null,
+          "run_id": "run_1",
+          "work_ref": {
+            "id": "superagent:agy-chat-abc123",
+            "ticket_id": "agy-chat-abc123",
+            "title": "核验主 Agent Handoff",
+            "status": "completed",
+            "step_count": 14,
+            "duration_s": 62
+          }
+        }
+        """.data(using: .utf8)!
+        let decodedMsg = try JSONDecoder().decode(ConversationMessage.self, from: messageJSON)
+        let ref = try XCTUnwrap(decodedMsg.workRef)
+        XCTAssertEqual(ref.id, "superagent:agy-chat-abc123")
+        XCTAssertEqual(ref.ticketID, "agy-chat-abc123")
+        XCTAssertEqual(ref.title, "核验主 Agent Handoff")
+        XCTAssertEqual(ref.status, "completed")
+        XCTAssertEqual(ref.stepCount, 14)
+        XCTAssertEqual(ref.durationSeconds, 62)
+        XCTAssertTrue(ref.isValid)
+
+        let legacyMessageJSON = """
+        {
+          "id": "assistant-legacy",
+          "seq": 41,
+          "role": "assistant",
+          "content": "普通回复",
+          "created_at": 1767037100.0,
+          "operation_id": null,
+          "run_id": "run_0"
+        }
+        """.data(using: .utf8)!
+        let legacyMsg = try JSONDecoder().decode(ConversationMessage.self, from: legacyMessageJSON)
+        XCTAssertNil(legacyMsg.workRef)
+
+        let detailJSON = """
+        {
+          "id": "superagent:agy-chat-abc123",
+          "ticket_id": "agy-chat-abc123",
+          "title": "核验主 Agent Handoff",
+          "status": "completed",
+          "status_label": "已完成",
+          "origin_kind": "chat",
+          "origin_label": "对话派发",
+          "summary": "简短摘要",
+          "full_report": "# 完整报告\\n\\n- 42/42 全绿",
+          "cancellable": false,
+          "turn_count": 2,
+          "step_count": 14,
+          "todos": [],
+          "activities": [],
+          "attachments": []
+        }
+        """.data(using: .utf8)!
+        let detail = try JSONDecoder().decode(ConversationWorkDetail.self, from: detailJSON)
+        XCTAssertEqual(detail.summary, "简短摘要")
+        XCTAssertEqual(detail.fullReport, "# 完整报告\n\n- 42/42 全绿")
+        XCTAssertEqual(detail.stepCount, 14)
+
+        let invalidRef = ChatWorkReference(id: "   ", title: "空白ID")
+        XCTAssertFalse(invalidRef.isValid)
+    }
+
+    @MainActor
+    func testRemoteTaskStoreMergePreservesAndUpdatesWorkRef() async throws {
+        let (_, connection, client, folder) = try fixture()
+        let workRef = ChatWorkReference(
+            id: "superagent:agy-chat-merge-1",
+            ticketID: "agy-chat-merge-1",
+            title: "边界验证",
+            status: "completed",
+            stepCount: 5,
+            durationSeconds: 18
+        )
+        let msgWithoutRef = ConversationMessage(
+            id: "assistant-merge-1", seq: 1, role: "assistant", content: "核验完毕。", createdAt: 100.0, operationID: nil, runID: "run-merge-1"
+        )
+        var msgWithRef = msgWithoutRef
+        msgWithRef.workRef = workRef
+
+        let store = try RemoteTaskStore(file: folder.appendingPathComponent("workref-merge.json"), connection: connection, client: client)
+        try store.mergeConversationMessages([msgWithoutRef], fromHistory: true)
+        XCTAssertNil(store.messages.first?.workRef)
+
+        // Later update carrying workRef populates it and bumps displayMessagesRevision.
+        let revBefore = store.displayMessagesRevision
+        try store.mergeConversationMessages([msgWithRef], fromHistory: false)
+        XCTAssertEqual(store.messages.first?.workRef, workRef)
+        XCTAssertGreaterThan(store.displayMessagesRevision, revBefore)
+
+        // Subsequent update omitting workRef must NOT wipe existing workRef.
+        try store.mergeConversationMessages([msgWithoutRef], fromHistory: false)
+        XCTAssertEqual(store.messages.first?.workRef, workRef)
+        store.background()
+    }
 }
 
 private actor SharedWire: AgentTransport {

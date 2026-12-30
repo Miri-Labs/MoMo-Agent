@@ -159,6 +159,65 @@ def _http_error_message(http_status: int) -> str:
     return "暂时无法获取额度信息，请稍后重试。"
 
 
+def _ok_window_snapshot(
+    provider: str,
+    provider_label: str,
+    plan_type: str,
+    buckets: list[QuotaBucket] | tuple[QuotaBucket, ...],
+    *,
+    balance_text: str = "",
+    now: float,
+) -> QuotaSnapshot:
+    btuple = tuple(buckets)
+    return QuotaSnapshot(
+        provider=provider,
+        provider_label=provider_label,
+        plan_type=plan_type,
+        buckets=btuple,
+        summary=_format_window_summary(btuple, balance_text),
+        balance_text=balance_text,
+        exhausted=bool(btuple) and any(b.remaining_fraction <= 0.0001 for b in btuple),
+        supported=True,
+        status="ok",
+        fetched_at=now,
+    )
+
+
+def _fetch_json_quota(
+    provider: str,
+    label: str,
+    url: str,
+    headers: dict[str, str],
+    *,
+    requester: QuotaRequester,
+    timeout: float,
+    now: float,
+    parse: Callable[[dict[str, Any]], QuotaSnapshot | None],
+    empty_error: str = "",
+    empty_status: str = "unavailable",
+    service_kind: str = "额度",
+) -> QuotaSnapshot:
+    try:
+        http_status, body = requester(url, headers, timeout)
+    except Exception:
+        return _error_snapshot(provider, label, error=f"暂时无法连接 {label} {service_kind}服务。", now=now)
+    if http_status != 200:
+        return _error_snapshot(provider, label, error=_http_error_message(http_status), now=now)
+    payload = _decode_json_object(body)
+    if payload is None:
+        return _error_snapshot(provider, label, error=f"{label} {service_kind}响应格式异常。", now=now)
+    snap = parse(payload)
+    if snap is None:
+        return _error_snapshot(
+            provider,
+            label,
+            error=empty_error or f"{label} {service_kind}响应格式异常。",
+            status=empty_status,
+            now=now,
+        )
+    return snap
+
+
 def _decode_json_object(body: bytes) -> dict[str, Any] | None:
     try:
         parsed = json.loads(body.decode("utf-8", errors="replace"))
@@ -319,20 +378,7 @@ def parse_codex_usage_payload(payload: dict[str, Any], *, fetched_at: float | No
 
     if not buckets and not balance_text:
         return None
-    btuple = tuple(buckets)
-    exhausted = bool(btuple) and any(b.remaining_fraction <= 0.0001 for b in btuple)
-    return QuotaSnapshot(
-        provider="openai-codex",
-        provider_label="Codex",
-        plan_type=plan_type,
-        buckets=btuple,
-        summary=_format_window_summary(btuple, balance_text),
-        balance_text=balance_text,
-        exhausted=exhausted,
-        supported=True,
-        status="ok",
-        fetched_at=now,
-    )
+    return _ok_window_snapshot("openai-codex", "Codex", plan_type, buckets, balance_text=balance_text, now=now)
 
 
 def fetch_codex_quota(
@@ -358,22 +404,19 @@ def fetch_codex_quota(
         "User-Agent": "MoMoAgent",
         "OpenAI-Beta": "codex-1",
         "originator": "momo-agent",
+        **({"ChatGPT-Account-Id": account_id} if account_id else {}),
     }
-    if account_id:
-        headers["ChatGPT-Account-Id"] = account_id
-    try:
-        http_status, body = requester(CODEX_USAGE_URL, headers, timeout)
-    except Exception:
-        return _error_snapshot("openai-codex", "Codex", error="暂时无法连接 Codex 额度服务。", now=ref_now)
-    if http_status != 200:
-        return _error_snapshot("openai-codex", "Codex", error=_http_error_message(http_status), now=ref_now)
-    payload = _decode_json_object(body)
-    if payload is None:
-        return _error_snapshot("openai-codex", "Codex", error="Codex 额度响应格式异常。", now=ref_now)
-    snap = parse_codex_usage_payload(payload, fetched_at=ref_now)
-    if snap is None:
-        return _error_snapshot("openai-codex", "Codex", error="当前账号未返回可用额度窗口。", status="unavailable", now=ref_now)
-    return snap
+    return _fetch_json_quota(
+        "openai-codex",
+        "Codex",
+        CODEX_USAGE_URL,
+        headers,
+        requester=requester,
+        timeout=timeout,
+        now=ref_now,
+        parse=lambda p: parse_codex_usage_payload(p, fetched_at=ref_now),
+        empty_error="当前账号未返回可用额度窗口。",
+    )
 
 
 # ── Claude (Claude Code OAuth) ────────────────────────────────────────────────
@@ -427,20 +470,7 @@ def parse_claude_usage_payload(payload: dict[str, Any], *, fetched_at: float | N
 
     if not buckets and not balance_text:
         return None
-    btuple = tuple(buckets)
-    exhausted = bool(btuple) and any(b.remaining_fraction <= 0.0001 for b in btuple)
-    return QuotaSnapshot(
-        provider="anthropic",
-        provider_label="Claude",
-        plan_type="Subscription",
-        buckets=btuple,
-        summary=_format_window_summary(btuple, balance_text),
-        balance_text=balance_text,
-        exhausted=exhausted,
-        supported=True,
-        status="ok",
-        fetched_at=now,
-    )
+    return _ok_window_snapshot("anthropic", "Claude", "Subscription", buckets, balance_text=balance_text, now=now)
 
 
 def fetch_claude_quota(
@@ -459,19 +489,17 @@ def fetch_claude_quota(
         "anthropic-beta": "oauth-2025-04-20",
         "User-Agent": "claude-code/2.1.0",
     }
-    try:
-        http_status, body = requester(CLAUDE_USAGE_URL, headers, timeout)
-    except Exception:
-        return _error_snapshot("anthropic", "Claude", error="暂时无法连接 Claude 额度服务。", now=ref_now)
-    if http_status != 200:
-        return _error_snapshot("anthropic", "Claude", error=_http_error_message(http_status), now=ref_now)
-    payload = _decode_json_object(body)
-    if payload is None:
-        return _error_snapshot("anthropic", "Claude", error="Claude 额度响应格式异常。", now=ref_now)
-    snap = parse_claude_usage_payload(payload, fetched_at=ref_now)
-    if snap is None:
-        return _error_snapshot("anthropic", "Claude", error="当前账号未返回可用额度窗口。", status="unavailable", now=ref_now)
-    return snap
+    return _fetch_json_quota(
+        "anthropic",
+        "Claude",
+        CLAUDE_USAGE_URL,
+        headers,
+        requester=requester,
+        timeout=timeout,
+        now=ref_now,
+        parse=lambda p: parse_claude_usage_payload(p, fetched_at=ref_now),
+        empty_error="当前账号未返回可用额度窗口。",
+    )
 
 
 # ── MiniMax Token Plan / Coding Plan ──────────────────────────────────────────
@@ -534,60 +562,23 @@ def parse_minimax_usage_payload(
         return _error_snapshot("custom", "MiniMax", error="未找到当前模型的 Token Plan 额度信息。", status="unavailable", now=now)
 
     buckets: list[QuotaBucket] = []
-    rem_5h = _as_float(selected.get("current_interval_remaining_percent"))
-    if rem_5h is None:
-        total_cnt = _as_float(selected.get("current_interval_total_count"))
-        usage_cnt = _as_float(selected.get("current_interval_usage_count"))
-        if total_cnt is not None and total_cnt > 0 and usage_cnt is not None:
-            rem_5h = max(0.0, min(100.0, (usage_cnt / total_cnt) * 100.0))
-    if rem_5h is not None:
-        reset_5h = _epoch_to_iso(selected.get("end_time")) or _duration_ms_to_iso(selected.get("remains_time"), now)
-        buckets.append(
-            QuotaBucket(
-                id="session",
-                name="5h 限额",
-                window="5h",
-                remaining_fraction=_clamp_fraction(rem_5h / 100.0),
-                reset_time=reset_5h,
-            )
-        )
-
-    rem_week = _as_float(selected.get("current_weekly_remaining_percent"))
-    if rem_week is None:
-        w_total = _as_float(selected.get("current_weekly_total_count"))
-        w_usage = _as_float(selected.get("current_weekly_usage_count"))
-        if w_total is not None and w_total > 0 and w_usage is not None:
-            rem_week = max(0.0, min(100.0, (w_usage / w_total) * 100.0))
-    if rem_week is not None:
-        reset_week = _epoch_to_iso(selected.get("weekly_end_time")) or _duration_ms_to_iso(
-            selected.get("weekly_remains_time"), now
-        )
-        buckets.append(
-            QuotaBucket(
-                id="weekly",
-                name="周限额",
-                window="7d",
-                remaining_fraction=_clamp_fraction(rem_week / 100.0),
-                reset_time=reset_week,
-            )
-        )
+    for prefix, bid, name, win, end_key, rem_key in (
+        ("current_interval", "session", "5h 限额", "5h", "end_time", "remains_time"),
+        ("current_weekly", "weekly", "周限额", "7d", "weekly_end_time", "weekly_remains_time"),
+    ):
+        rem_pct = _as_float(selected.get(f"{prefix}_remaining_percent"))
+        if rem_pct is None:
+            total_cnt = _as_float(selected.get(f"{prefix}_total_count"))
+            usage_cnt = _as_float(selected.get(f"{prefix}_usage_count"))
+            if total_cnt is not None and total_cnt > 0 and usage_cnt is not None:
+                rem_pct = max(0.0, min(100.0, (usage_cnt / total_cnt) * 100.0))
+        if rem_pct is not None:
+            reset = _epoch_to_iso(selected.get(end_key)) or _duration_ms_to_iso(selected.get(rem_key), now)
+            buckets.append(QuotaBucket(id=bid, name=name, window=win, remaining_fraction=_clamp_fraction(rem_pct / 100.0), reset_time=reset))
 
     if not buckets:
         return _error_snapshot("custom", "MiniMax", error="MiniMax 额度响应缺少有效配额窗口。", status="unavailable", now=now)
-
-    btuple = tuple(buckets)
-    exhausted = any(b.remaining_fraction <= 0.0001 for b in btuple)
-    return QuotaSnapshot(
-        provider="custom",
-        provider_label="MiniMax",
-        plan_type="Token Plan",
-        buckets=btuple,
-        summary=_format_window_summary(btuple),
-        exhausted=exhausted,
-        supported=True,
-        status="ok",
-        fetched_at=now,
-    )
+    return _ok_window_snapshot("custom", "MiniMax", "Token Plan", buckets, now=now)
 
 
 def fetch_minimax_quota(
@@ -604,17 +595,16 @@ def fetch_minimax_quota(
     endpoint = _minimax_usage_url(host)
     if not endpoint or not api_key.strip():
         return _error_snapshot("custom", "MiniMax", error="", status="unavailable", supported=False, now=ref_now)
-    headers = {"Authorization": f"Bearer {api_key.strip()}", "Accept": "application/json"}
-    try:
-        http_status, body = requester(endpoint, headers, timeout)
-    except Exception:
-        return _error_snapshot("custom", "MiniMax", error="暂时无法连接 MiniMax 额度服务。", now=ref_now)
-    if http_status != 200:
-        return _error_snapshot("custom", "MiniMax", error=_http_error_message(http_status), now=ref_now)
-    payload = _decode_json_object(body)
-    if payload is None:
-        return _error_snapshot("custom", "MiniMax", error="MiniMax 额度响应格式异常。", now=ref_now)
-    return parse_minimax_usage_payload(payload, model_id=model_id, fetched_at=ref_now)
+    return _fetch_json_quota(
+        "custom",
+        "MiniMax",
+        endpoint,
+        {"Authorization": f"Bearer {api_key.strip()}", "Accept": "application/json"},
+        requester=requester,
+        timeout=timeout,
+        now=ref_now,
+        parse=lambda p: parse_minimax_usage_payload(p, model_id=model_id, fetched_at=ref_now),
+    )
 
 
 # ── DeepSeek Prepaid Balance ──────────────────────────────────────────────────
@@ -670,20 +660,18 @@ def fetch_deepseek_quota(
     ref_now = float(now if now is not None else time.time())
     if not api_key.strip():
         return _error_snapshot("custom", "DeepSeek", error="", status="unavailable", supported=False, now=ref_now)
-    headers = {"Authorization": f"Bearer {api_key.strip()}", "Accept": "application/json"}
-    try:
-        http_status, body = requester(DEEPSEEK_BALANCE_URL, headers, timeout)
-    except Exception:
-        return _error_snapshot("custom", "DeepSeek", error="暂时无法连接 DeepSeek 余额服务。", now=ref_now)
-    if http_status != 200:
-        return _error_snapshot("custom", "DeepSeek", error=_http_error_message(http_status), now=ref_now)
-    payload = _decode_json_object(body)
-    if payload is None:
-        return _error_snapshot("custom", "DeepSeek", error="DeepSeek 余额响应格式异常。", now=ref_now)
-    snap = parse_deepseek_balance_payload(payload, fetched_at=ref_now)
-    if snap is None:
-        return _error_snapshot("custom", "DeepSeek", error="DeepSeek 余额响应格式异常。", now=ref_now)
-    return snap
+    return _fetch_json_quota(
+        "custom",
+        "DeepSeek",
+        DEEPSEEK_BALANCE_URL,
+        {"Authorization": f"Bearer {api_key.strip()}", "Accept": "application/json"},
+        requester=requester,
+        timeout=timeout,
+        now=ref_now,
+        parse=lambda p: parse_deepseek_balance_payload(p, fetched_at=ref_now),
+        empty_status="error",
+        service_kind="余额",
+    )
 
 
 # ── Zhipu / Z.ai Coding Plan ──────────────────────────────────────────────────
@@ -755,17 +743,7 @@ def parse_zhipu_quota_payload(
     if not ordered:
         return None
     plan = _prettify_plan(data.get("level") if isinstance(data, dict) else "") or "Coding Plan"
-    return QuotaSnapshot(
-        provider="custom",
-        provider_label=label,
-        plan_type=plan,
-        buckets=ordered,
-        summary=_format_window_summary(ordered),
-        exhausted=any(b.remaining_fraction <= 0.0001 for b in ordered),
-        supported=True,
-        status="ok",
-        fetched_at=now,
-    )
+    return _ok_window_snapshot("custom", label, plan, ordered, now=now)
 
 
 def fetch_zhipu_quota(
@@ -782,21 +760,17 @@ def fetch_zhipu_quota(
     label = "Z.ai" if host == "api.z.ai" else "智谱 GLM"
     if parsed.scheme != "https" or host not in ZHIPU_SUPPORTED_HOSTS or (parsed.port not in (None, 443)) or not api_key.strip():
         return _error_snapshot("custom", label, error="", status="unavailable", supported=False, now=ref_now)
-    endpoint = f"https://{host}/api/monitor/usage/quota/limit"
-    headers = {"Authorization": api_key.strip(), "Accept": "application/json", "Content-Type": "application/json"}
-    try:
-        http_status, body = requester(endpoint, headers, timeout)
-    except Exception:
-        return _error_snapshot("custom", label, error=f"暂时无法连接 {label} 额度服务。", now=ref_now)
-    if http_status != 200:
-        return _error_snapshot("custom", label, error=_http_error_message(http_status), now=ref_now)
-    payload = _decode_json_object(body)
-    if payload is None:
-        return _error_snapshot("custom", label, error=f"{label} 额度响应格式异常。", now=ref_now)
-    snap = parse_zhipu_quota_payload(payload, host=host, fetched_at=ref_now)
-    if snap is None:
-        return _error_snapshot("custom", label, error="未找到 Coding Plan 配额信息。", status="unavailable", now=ref_now)
-    return snap
+    return _fetch_json_quota(
+        "custom",
+        label,
+        f"https://{host}/api/monitor/usage/quota/limit",
+        {"Authorization": api_key.strip(), "Accept": "application/json", "Content-Type": "application/json"},
+        requester=requester,
+        timeout=timeout,
+        now=ref_now,
+        parse=lambda p: parse_zhipu_quota_payload(p, host=host, fetched_at=ref_now),
+        empty_error="未找到 Coding Plan 配额信息。",
+    )
 
 
 # ── Kimi Coding Plan ──────────────────────────────────────────────────────────
@@ -881,18 +855,7 @@ def parse_kimi_usage_payload(payload: dict[str, Any], *, fetched_at: float | Non
 
     if not buckets:
         return None
-    btuple = tuple(buckets)
-    return QuotaSnapshot(
-        provider="custom",
-        provider_label="Kimi",
-        plan_type="Coding Plan",
-        buckets=btuple,
-        summary=_format_window_summary(btuple),
-        exhausted=any(b.remaining_fraction <= 0.0001 for b in btuple),
-        supported=True,
-        status="ok",
-        fetched_at=now,
-    )
+    return _ok_window_snapshot("custom", "Kimi", "Coding Plan", buckets, now=now)
 
 
 def fetch_kimi_quota(
@@ -908,21 +871,17 @@ def fetch_kimi_quota(
     host = (parsed.hostname or "").lower()
     if parsed.scheme != "https" or host != "api.kimi.com" or "/coding" not in parsed.path.lower() or not api_key.strip():
         return _error_snapshot("custom", "Kimi", error="", status="unavailable", supported=False, now=ref_now)
-    endpoint = base_url.rstrip("/") + "/usages"
-    headers = {"Authorization": f"Bearer {api_key.strip()}", "Accept": "application/json"}
-    try:
-        http_status, body = requester(endpoint, headers, timeout)
-    except Exception:
-        return _error_snapshot("custom", "Kimi", error="暂时无法连接 Kimi 额度服务。", now=ref_now)
-    if http_status != 200:
-        return _error_snapshot("custom", "Kimi", error=_http_error_message(http_status), now=ref_now)
-    payload = _decode_json_object(body)
-    if payload is None:
-        return _error_snapshot("custom", "Kimi", error="Kimi 额度响应格式异常。", now=ref_now)
-    snap = parse_kimi_usage_payload(payload, fetched_at=ref_now)
-    if snap is None:
-        return _error_snapshot("custom", "Kimi", error="未找到 Kimi Coding Plan 配额信息。", status="unavailable", now=ref_now)
-    return snap
+    return _fetch_json_quota(
+        "custom",
+        "Kimi",
+        base_url.rstrip("/") + "/usages",
+        {"Authorization": f"Bearer {api_key.strip()}", "Accept": "application/json"},
+        requester=requester,
+        timeout=timeout,
+        now=ref_now,
+        parse=lambda p: parse_kimi_usage_payload(p, fetched_at=ref_now),
+        empty_error="未找到 Kimi Coding Plan 配额信息。",
+    )
 
 
 # ── Active Provider Dispatch & Cache ──────────────────────────────────────────

@@ -143,16 +143,18 @@ struct DesktopNotchQuotaRing: View {
 }
 
 struct DesktopCompanionCard: View {
+    private static let maxTodoListHeight: CGFloat = 264
+
     let model: DesktopModel
     let undo: DesktopCompanionDismissUndo
     let openChat: () -> Void
     let openToday: () -> Void
     let dispatchTodo: (TodayTodoItem) -> Void
-    let pin: () -> Void
+    var onInteract: () -> Void = {}
+    var drawsBackground: Bool = true
     @Environment(\.accessibilityReduceMotion) private var reduced
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @AppStorage(ModelQuotaDisplayMode.storageKey) private var quotaDisplayModeRaw = ModelQuotaDisplayMode.used.rawValue
-    @State private var showAll = false
 
     private var quotaDisplayMode: ModelQuotaDisplayMode {
         ModelQuotaDisplayMode(rawValue: quotaDisplayModeRaw) ?? .used
@@ -161,19 +163,6 @@ struct DesktopCompanionCard: View {
     private func statusColor(for state: DesktopCompanionState) -> Color {
         if !state.prepared || !state.online { return .white.opacity(0.32) }
         return .white.opacity(0.82)
-    }
-
-    private func foldLabel(for state: DesktopCompanionState) -> String {
-        if showAll { return String(localized: "收起 ▴") }
-        let hidden = state.hiddenOpenCount()
-        var parts: [String] = []
-        if hidden > 0 {
-            parts.append(String(localized: "还有 \(hidden) 项"))
-        }
-        if state.completedCount > 0 {
-            parts.append(String(localized: "已完成 \(state.completedCount)"))
-        }
-        return parts.joined(separator: " · ") + " ▾"
     }
 
     var body: some View {
@@ -249,14 +238,7 @@ struct DesktopCompanionCard: View {
                 HStack(alignment: .center) {
                     CompanionQuietLinkButton(title: String(localized: "今日 ↗"), action: openToday)
                         .accessibilityIdentifier("companion.openToday")
-                    Spacer(minLength: 8)
-                    if state.hasOverflowOrCompleted() {
-                        CompanionQuietLinkButton(title: foldLabel(for: state)) {
-                            pin()
-                            showAll.toggle()
-                        }
-                        .accessibilityIdentifier("companion.todos.toggleAll")
-                    }
+                    Spacer(minLength: 0)
                 }
                 .padding(.horizontal, 20)
                 .padding(.top, 6)
@@ -276,29 +258,30 @@ struct DesktopCompanionCard: View {
         .frame(maxWidth: .infinity)
         .foregroundStyle(.white)
         .background {
-            if reduceTransparency {
-                Color(red: 0.08, green: 0.08, blue: 0.085)
-            } else {
-                ZStack {
-                    LinearGradient(
-                        colors: [
-                            Color(red: 0.025, green: 0.025, blue: 0.03),
-                            Color(red: 0.075, green: 0.075, blue: 0.088)
-                        ],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                    RadialGradient(
-                        colors: [.white.opacity(0.04), .clear],
-                        center: .topLeading,
-                        startRadius: 4,
-                        endRadius: 220
-                    )
+            if drawsBackground {
+                if reduceTransparency {
+                    Color(red: 0.08, green: 0.08, blue: 0.085)
+                } else {
+                    ZStack {
+                        LinearGradient(
+                            colors: [
+                                Color(red: 0.025, green: 0.025, blue: 0.03),
+                                Color(red: 0.075, green: 0.075, blue: 0.088)
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                        RadialGradient(
+                            colors: [.white.opacity(0.04), .clear],
+                            center: .topLeading,
+                            startRadius: 4,
+                            endRadius: 220
+                        )
+                    }
                 }
             }
         }
         .environment(\.colorScheme, .dark)
-        .animation(reduced ? nil : .easeOut(duration: 0.16), value: showAll)
         .animation(reduced ? nil : .easeOut(duration: 0.16), value: undo.pendingItem?.id)
     }
 
@@ -322,64 +305,25 @@ struct DesktopCompanionCard: View {
                 .frame(maxWidth: .infinity)
                 .padding(.horizontal, 20)
                 .padding(.vertical, 16)
-        } else if state.openCount == 0 && !showAll {
-            HStack(spacing: 8) {
-                Image(systemName: "checkmark")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.72))
-                    .accessibilityHidden(true)
-                Text("今日 \(state.totalCount) 项已全部完成")
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(.white.opacity(0.78))
-                Spacer(minLength: 0)
-            }
-            .padding(.horizontal, 20)
-            .padding(.vertical, 14)
-        } else if showAll {
-            ScrollView {
-                todoStream(for: state)
-            }
-            .scrollBounceBehavior(.basedOnSize)
-            .frame(maxHeight: 244)
         } else {
-            todoStream(for: state)
+            ViewThatFits(in: .vertical) {
+                todoStream(for: state)
+                ScrollView(.vertical) {
+                    todoStream(for: state)
+                }
+                .scrollIndicators(.automatic)
+                .scrollBounceBehavior(.basedOnSize)
+                .frame(height: Self.maxTodoListHeight)
+            }
+            .frame(maxHeight: Self.maxTodoListHeight)
         }
     }
 
     private func todoStream(for state: DesktopCompanionState) -> some View {
-        let visibleOpen = state.visibleOpenTodos(showAll: showAll)
-        let showingDone = showAll && !state.completedTodos.isEmpty
-        let canDispatch = model.taskStore != nil
-
-        return VStack(alignment: .leading, spacing: 0) {
-            ForEach(Array(visibleOpen.enumerated()), id: \.element.id) { idx, item in
-                CompanionTodoRow(
-                    item: item,
-                    canDispatch: canDispatch && !item.completed,
-                    onToggle: {
-                        pin()
-                        model.interestReading.toggleTodo(item)
-                    },
-                    onDispatch: { dispatchTodo(item) },
-                    onDismiss: {
-                        pin()
-                        undo.stageDismiss(item, store: model.interestReading)
-                    }
-                )
-                .accessibilityIdentifier("companion.todo.\(item.id)")
-
-                if idx + 1 < visibleOpen.count {
-                    Rectangle()
-                        .fill(.white.opacity(0.06))
-                        .frame(height: 0.5)
-                        .padding(.leading, 45)
-                        .padding(.trailing, 20)
-                        .accessibilityHidden(true)
-                }
-            }
-
-            if showingDone {
-                if !visibleOpen.isEmpty {
+        VStack(alignment: .leading, spacing: 0) {
+            todoRows(state.openTodos, canDispatch: model.taskStore != nil)
+            if !state.completedTodos.isEmpty {
+                if !state.openTodos.isEmpty {
                     Rectangle()
                         .fill(.white.opacity(0.08))
                         .frame(height: 0.5)
@@ -387,31 +331,36 @@ struct DesktopCompanionCard: View {
                         .padding(.vertical, 4)
                         .accessibilityHidden(true)
                 }
-                ForEach(Array(state.completedTodos.enumerated()), id: \.element.id) { idx, item in
-                    CompanionTodoRow(
-                        item: item,
-                        canDispatch: false,
-                        onToggle: {
-                            pin()
-                            model.interestReading.toggleTodo(item)
-                        },
-                        onDispatch: { dispatchTodo(item) },
-                        onDismiss: {
-                            pin()
-                            undo.stageDismiss(item, store: model.interestReading)
-                        }
-                    )
-                    .accessibilityIdentifier("companion.todo.\(item.id)")
+                todoRows(state.completedTodos, canDispatch: false)
+            }
+        }
+    }
 
-                    if idx + 1 < state.completedTodos.count {
-                        Rectangle()
-                            .fill(.white.opacity(0.06))
-                            .frame(height: 0.5)
-                            .padding(.leading, 45)
-                            .padding(.trailing, 20)
-                            .accessibilityHidden(true)
-                    }
+    @ViewBuilder
+    private func todoRows(_ items: [TodayTodoItem], canDispatch: Bool) -> some View {
+        ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
+            CompanionTodoRow(
+                item: item,
+                canDispatch: canDispatch && !item.completed,
+                onToggle: {
+                    onInteract()
+                    model.interestReading.toggleTodo(item)
+                },
+                onDispatch: { dispatchTodo(item) },
+                onDismiss: {
+                    onInteract()
+                    undo.stageDismiss(item, store: model.interestReading)
                 }
+            )
+            .accessibilityIdentifier("companion.todo.\(item.id)")
+
+            if idx + 1 < items.count {
+                Rectangle()
+                    .fill(.white.opacity(0.06))
+                    .frame(height: 0.5)
+                    .padding(.leading, 45)
+                    .padding(.trailing, 20)
+                    .accessibilityHidden(true)
             }
         }
     }

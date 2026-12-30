@@ -178,4 +178,35 @@ class AttachmentViewerTest {
         assertTrue(hasUsablePreviewFallback(imageWithPreview))
         assertFalse(hasUsablePreviewFallback(imageWithoutPreview))
     }
+
+    @Test
+    fun emptyRemoteFetchIsRejectedAndLocalPreviewOrPayloadMatchesFallbackRules() {
+        assertNull(resolveFetchedAttachmentBytes(null))
+        assertNull(resolveFetchedAttachmentBytes(ByteArray(0)))
+        val payload = "hello".toByteArray()
+        assertArrayEquals(payload, resolveFetchedAttachmentBytes(payload))
+
+        val posterBase64 = Base64.getEncoder().encodeToString("jpeg-poster".toByteArray())
+        val videoWithPoster = AgentAttachment(
+            id = "vid-1",
+            name = "clip.mp4",
+            kind = "document",
+            mediaType = "video/mp4",
+            byteCount = 4_096,
+            preview = posterBase64,
+            assetSha256 = "a".repeat(64),
+        )
+        assertFalse(hasLocalPreviewOrPayload(videoWithPoster, remoteBytes = null, remoteText = null))
+        assertFalse(hasLocalPreviewOrPayload(videoWithPoster, remoteBytes = ByteArray(0), remoteText = "   "))
+        assertTrue(hasLocalPreviewOrPayload(videoWithPoster, remoteBytes = payload, remoteText = null))
+        assertTrue(hasLocalPreviewOrPayload(videoWithPoster.copy(data = posterBase64), remoteBytes = null, remoteText = null))
+        assertFalse(hasLocalPreviewOrPayload(videoWithPoster.copy(data = "  "), remoteBytes = null, remoteText = null))
+
+        val imageWithThumb = videoWithPoster.copy(id = "img-1", name = "photo.jpg", kind = "image", mediaType = "image/jpeg")
+        assertTrue(hasLocalPreviewOrPayload(imageWithThumb, remoteBytes = null, remoteText = null))
+
+        val docAttachment = videoWithPoster.copy(id = "doc-1", name = "notes.md", mediaType = "text/markdown", preview = null)
+        assertFalse(hasLocalPreviewOrPayload(docAttachment, remoteBytes = null, remoteText = null))
+        assertTrue(hasLocalPreviewOrPayload(docAttachment, remoteBytes = null, remoteText = "# Notes"))
+    }
 }

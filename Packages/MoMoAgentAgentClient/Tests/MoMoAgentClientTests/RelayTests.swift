@@ -44,15 +44,6 @@ final class RelayTests: XCTestCase {
         do { _ = try await route.open(request); XCTFail() }
         catch { XCTAssertEqual(error as? RelayError, .requestTooLarge) }
 
-        // probeFresh must enforce the same origin and body size boundaries before opening any socket.
-        var badOriginProbe = URLRequest(url: URL(string: "https://other.invalid/v1/capabilities")!)
-        do { _ = try await route.probeFresh(badOriginProbe, timeoutSeconds: 1); XCTFail() }
-        catch { XCTAssertEqual(error as? RelayError, .invalidConfiguration) }
-        badOriginProbe.url = URL(string: "https://relay.invalid/v1/capabilities")!
-        badOriginProbe.httpBody = Data(repeating: 0, count: RelayTransport.maxRequestBodyBytes + 1)
-        do { _ = try await route.probeFresh(badOriginProbe, timeoutSeconds: 1); XCTFail() }
-        catch { XCTAssertEqual(error as? RelayError, .requestTooLarge) }
-
         // Chunked request framing: small bodies stay single-frame `hreq`, large bodies (>256 KiB) stream as hreq_start/hreq_chunk/hreq_end.
         var smallReq = URLRequest(url: URL(string: "https://relay.invalid/context/v1/audio/chunks")!)
         smallReq.httpMethod = "POST"
@@ -74,6 +65,29 @@ final class RelayTests: XCTestCase {
             if let b = frame.b, let raw = Data(base64Encoded: b) { acc.append(raw) }
         }
         XCTAssertEqual(reassembled, largePayload)
+
+        // Bulk-lane chunking splits >64 KiB audio bodies into <=32 KiB chunks for mid-upload priority preemption.
+        var bulkReq = URLRequest(url: URL(string: "https://relay.invalid/context/v1/audio/chunks")!)
+        bulkReq.httpMethod = "POST"
+        let bulkPayload = Data((0..<(128 * 1024 + 19)).map { UInt8(($0 * 7) & 0xFF) })
+        bulkReq.httpBody = bulkPayload
+        let bulkFrames = Array(RelayTransport.lazyRequestFrames(
+            for: bulkReq, id: "bulk-1",
+            singleFrameLimit: RelayTransport.bulkSingleFrameBodyLimit,
+            chunkSize: RelayTransport.bulkRequestChunkSize
+        ))
+        XCTAssertEqual(bulkFrames.first?.t, "hreq_start")
+        XCTAssertEqual(bulkFrames.last?.t, "hreq_end")
+        let bulkChunks = bulkFrames.dropFirst().dropLast()
+        XCTAssertEqual(bulkChunks.count, 5)
+        XCTAssertTrue(bulkChunks.allSatisfy { $0.t == "hreq_chunk" })
+        let bulkReassembled = bulkChunks.reduce(into: Data()) { acc, frame in
+            if let b = frame.b, let raw = Data(base64Encoded: b) {
+                XCTAssertLessThanOrEqual(raw.count, RelayTransport.bulkRequestChunkSize)
+                acc.append(raw)
+            }
+        }
+        XCTAssertEqual(bulkReassembled, bulkPayload)
     }
 
     func testRelayPingPolicySkipsDuringActiveTrafficAndRequiresTwoConsecutiveMisses() {
@@ -330,7 +344,13 @@ final class RelayTests: XCTestCase {
             def log_message(self, *args): pass
             def do_GET(self):
                 if self.path == "/v1/capabilities":
-                    body = json.dumps({"ok": True, "host": "native-swift"}).encode()
+                    body = json.dumps({
+                        "ok": True,
+                        "host": "native-swift",
+                        "lang": self.headers.get("X-MoMo-Language"),
+                        "prefetch": self.headers.get("X-MoMo-Prefetch"),
+                        "evil": self.headers.get("X-Evil-Header"),
+                    }).encode()
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
                     self.send_header("Content-Length", str(len(body)))
@@ -412,35 +432,42 @@ final class RelayTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(50))
         }
 
-        let client = try RelayTransport(endpoint: relayEndpoint, code: code, allowInsecureLoopback: true)
+        let gate = TransportPriorityGate(maxHold: .seconds(5))
+        let client = try RelayTransport(endpoint: relayEndpoint, code: code, allowInsecureLoopback: true, priorityGate: gate)
         defer { Task { await client.suspend() } }
         func openStream(_ req: URLRequest) async throws -> AgentByteStream {
             let opened = try await client.open(req)
             return try XCTUnwrap(opened)
         }
 
-        // 0. Proactive prewarm establishes the persistent E2EE WebSocket session ahead of the first request.
+        // A. Simple GET through NativeRelayHost -> backend establishes the persistent E2EE session
+        //    and exercises NativeRelayHost's runtime request header allowlist (forwards X-MoMo-Language, strips unknown).
         let warmBefore = await client.hasWarmSession
         XCTAssertFalse(warmBefore)
-        client.prewarm()
-        let prewarmDeadline = ContinuousClock.now.advanced(by: .seconds(5))
-        while !(await client.hasWarmSession) {
-            XCTAssertLessThan(ContinuousClock.now, prewarmDeadline, "RelayTransport.prewarm() must establish a warm E2EE session")
-            try await Task.sleep(for: .milliseconds(30))
-        }
-        let warmAfterPrewarm = await client.hasWarmSession
-        XCTAssertTrue(warmAfterPrewarm)
-
-        // A. Simple GET through NativeRelayHost -> backend reuses the prewarmed E2EE session.
-        let capReq = URLRequest(url: relayEndpoint.appendingPathComponent("v1/capabilities"))
+        var capReq = URLRequest(url: relayEndpoint.appendingPathComponent("v1/capabilities"))
+        capReq.setValue("ja", forHTTPHeaderField: "X-MoMo-Language")
+        capReq.setValue("should-be-stripped", forHTTPHeaderField: "X-Evil-Header")
         let capStream = try await openStream(capReq)
         XCTAssertEqual(capStream.status, 200)
         var capData = Data()
         for try await chunk in capStream.chunks { capData.append(chunk) }
         let capJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: capData) as? [String: Any])
         XCTAssertEqual(capJSON["host"] as? String, "native-swift")
+        XCTAssertEqual(capJSON["lang"] as? String, "ja", "NativeRelayHost must forward allowlisted X-MoMo-Language")
+        XCTAssertTrue(capJSON["evil"] == nil || capJSON["evil"] is NSNull, "NativeRelayHost must strip non-allowlisted headers")
+        let warmAfterOpen = await client.hasWarmSession
+        XCTAssertTrue(warmAfterOpen)
+        // Bulk lane must remain lazy until deferrable background traffic actually arrives.
+        let roomsAfterInteractiveOnly = (await host.currentSnapshot()).activeRooms
+        XCTAssertEqual(roomsAfterInteractiveOnly, 1, "Pure interactive traffic should keep only 1 Relay room")
 
-        // B. 700 KiB chunked E2EE POST upload through NativeRelayHost -> backend.
+        // A2. Synchronous markNeedsReset() fences the stale room immediately on the very next open() (no sleep needed).
+        client.markNeedsReset()
+        let afterResetStream = try await openStream(capReq)
+        XCTAssertEqual(afterResetStream.status, 200)
+        afterResetStream.cancel()
+
+        // B. 700 KiB chunked E2EE POST upload through NativeRelayHost -> backend opens the isolated bulk lane.
         let payload = Data((0..<(700 * 1024 + 13)).map { UInt8($0 & 0xFF) })
         let expectedHash = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
         var uploadReq = URLRequest(url: relayEndpoint.appendingPathComponent("context/v1/audio/chunks/batch"))
@@ -455,6 +482,35 @@ final class RelayTests: XCTestCase {
         XCTAssertEqual(uploadJSON["bytes"] as? Int, payload.count)
         XCTAssertEqual(uploadJSON["sha256"] as? String, expectedHash)
         XCTAssertEqual(uploadJSON["idem"] as? String, "idem-chunked-1")
+        let roomsAfterBulk = (await host.currentSnapshot()).activeRooms
+        XCTAssertEqual(roomsAfterBulk, 2, "Deferrable /context/* bulk upload must isolate onto a separate Relay room")
+
+        // B2. X-MoMo-Prefetch: 1 must pass through NativeRelayHost allowlist and route via bulk lane,
+        //     and a paused bulk upload cancelled mid-gate must NOT fence bulkPool.
+        var prefetchReq = URLRequest(url: relayEndpoint.appendingPathComponent("v1/capabilities"))
+        prefetchReq.setValue("1", forHTTPHeaderField: "X-MoMo-Prefetch")
+        let prefetchStream = try await openStream(prefetchReq)
+        XCTAssertEqual(prefetchStream.status, 200)
+        var prefetchData = Data()
+        for try await chunk in prefetchStream.chunks { prefetchData.append(chunk) }
+        let prefetchJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: prefetchData) as? [String: Any])
+        XCTAssertEqual(prefetchJSON["prefetch"] as? String, "1", "NativeRelayHost must preserve X-MoMo-Prefetch header")
+
+        await gate.setForegroundChatSyncActive(true)
+        var gatedUpload = URLRequest(url: relayEndpoint.appendingPathComponent("context/v1/audio/chunks/batch"))
+        gatedUpload.httpMethod = "POST"
+        gatedUpload.httpBody = Data(repeating: 0x33, count: 128 * 1024)
+        gatedUpload.setValue("idem-cancel-gated", forHTTPHeaderField: "Idempotency-Key")
+        let gatedTask = Task { try await client.open(gatedUpload) }
+        try await Task.sleep(for: .milliseconds(80))
+        gatedTask.cancel()
+        do { _ = try await gatedTask.value; XCTFail("Cancelled gated upload must throw") }
+        catch { XCTAssertTrue(error is CancellationError) }
+        await gate.setForegroundChatSyncActive(false)
+        // Verify bulkPool remained healthy (not fenced) after single-request cancellation while gated.
+        let postCancelPrefetch = try await openStream(prefetchReq)
+        XCTAssertEqual(postCancelPrefetch.status, 200)
+        postCancelPrefetch.cancel()
 
         // C. Incremental SSE stream through NativeRelayHost.
         let sseReq = URLRequest(url: URL(string: "\(relayEndpoint.absoluteString)/momo/v1/conversation/subscribe?after=0")!)
@@ -479,6 +535,8 @@ final class RelayTests: XCTestCase {
         let afterWake = try await openStream(capReq)
         XCTAssertEqual(afterWake.status, 200)
         afterWake.cancel()
+        let roomsAfterWakeReset = (await host.currentSnapshot()).activeRooms
+        XCTAssertEqual(roomsAfterWakeReset, 1, "handleNetworkPathChange(shouldReset: true) must reset bulkPool too")
 
         // E. 1.5 MiB bursty loopback download (375+ small writes > old 256 cap) exercises LoopbackHTTPBridge backpressure.
         let largeReq = URLRequest(url: relayEndpoint.appendingPathComponent("v1/large-download"))
@@ -542,6 +600,113 @@ final class RelayTests: XCTestCase {
         await preemptor.stop()
         await host.stop()
         #endif
+    }
+
+    func testRelayAsyncLockFIFOCoalescingAndDrainWhileHeld() async throws {
+        // 1. Mutual exclusion and strict FIFO handoff across concurrent waiters.
+        final class Tracker: @unchecked Sendable {
+            private let mu = NSLock()
+            private var order: [Int] = [], active = 0, maxConcurrent = 0
+            func enter(_ id: Int) { mu.withLock { active += 1; maxConcurrent = max(maxConcurrent, active); order.append(id) } }
+            func leave() { mu.withLock { active -= 1 } }
+            func snapshot() -> (maxConcurrent: Int, order: [Int]) { mu.withLock { (maxConcurrent, order) } }
+        }
+        let lock = RelayAsyncLock()
+        let tracker = Tracker()
+
+        await lock.acquire()
+        let t1 = Task {
+            await lock.acquire()
+            tracker.enter(1)
+            try? await Task.sleep(for: .milliseconds(25))
+            tracker.leave()
+            lock.release()
+        }
+        try await Task.sleep(for: .milliseconds(15))
+        let t2 = Task {
+            await lock.acquire()
+            tracker.enter(2)
+            tracker.leave()
+            lock.release()
+        }
+        try await Task.sleep(for: .milliseconds(15))
+        lock.release()
+        await t1.value
+        await t2.value
+        let snap = tracker.snapshot()
+        XCTAssertEqual(snap.maxConcurrent, 1, "RelayAsyncLock must never allow concurrent holders")
+        XCTAssertEqual(snap.order, [1, 2], "RelayAsyncLock must hand off strictly FIFO")
+
+        // 2. Calling drain() while the lock is held must immediately unblock waiting tasks
+        //    and keep post-drain acquire()/release() permanently non-blocking.
+        let heldLock = RelayAsyncLock()
+        await heldLock.acquire()
+        let w1 = Task { await heldLock.acquire(); return 1 }
+        let w2 = Task { await heldLock.acquire(); return 2 }
+        try await Task.sleep(for: .milliseconds(25))
+        heldLock.drain()
+
+        let results = try await withThrowingTaskGroup(of: Int.self) { group in
+            group.addTask { await w1.value }
+            group.addTask { await w2.value }
+            group.addTask {
+                try await Task.sleep(for: .seconds(2))
+                throw URLError(.timedOut)
+            }
+            var got: [Int] = []
+            for try await v in group {
+                got.append(v)
+                if got.count == 2 { group.cancelAll(); break }
+            }
+            return got.sorted()
+        }
+        XCTAssertEqual(results, [1, 2], "drain() while held must immediately unblock all waiters")
+        await heldLock.acquire()
+        heldLock.release()
+
+        // 3. High-priority waiters must strictly preempt queued low-priority waiters while remaining FIFO within each class.
+        let prioLock = RelayAsyncLock()
+        let prioTracker = Tracker()
+        await prioLock.acquire()
+        let low1 = Task { await prioLock.acquire(highPriority: false); prioTracker.enter(10); prioTracker.leave(); prioLock.release() }
+        try await Task.sleep(for: .milliseconds(10))
+        let low2 = Task { await prioLock.acquire(highPriority: false); prioTracker.enter(11); prioTracker.leave(); prioLock.release() }
+        try await Task.sleep(for: .milliseconds(10))
+        let high1 = Task { await prioLock.acquire(highPriority: true); prioTracker.enter(1); prioTracker.leave(); prioLock.release() }
+        try await Task.sleep(for: .milliseconds(10))
+        let high2 = Task { await prioLock.acquire(highPriority: true); prioTracker.enter(2); prioTracker.leave(); prioLock.release() }
+        try await Task.sleep(for: .milliseconds(10))
+        prioLock.release()
+        await low1.value; await low2.value; await high1.value; await high2.value
+        let prioSnap = prioTracker.snapshot()
+        XCTAssertEqual(prioSnap.maxConcurrent, 1)
+        XCTAssertEqual(prioSnap.order, [1, 2, 10, 11], "High-priority waiters must drain FIFO ahead of low-priority waiters")
+
+        // 4. Bounded fairness: sustained high-priority arrivals must yield 1 slot to low-priority waiters after maxConsecutiveHigh,
+        //    and drain() must unblock both highWaiters and lowWaiters cleanly.
+        let fairLock = RelayAsyncLock(maxConsecutiveHigh: 2)
+        let fairTracker = Tracker()
+        await fairLock.acquire()
+        let fLow = Task { await fairLock.acquire(highPriority: false); fairTracker.enter(99); fairTracker.leave(); fairLock.release() }
+        try await Task.sleep(for: .milliseconds(10))
+        let fH1 = Task { await fairLock.acquire(highPriority: true); fairTracker.enter(1); fairTracker.leave(); fairLock.release() }
+        let fH2 = Task { await fairLock.acquire(highPriority: true); fairTracker.enter(2); fairTracker.leave(); fairLock.release() }
+        let fH3 = Task { await fairLock.acquire(highPriority: true); fairTracker.enter(3); fairTracker.leave(); fairLock.release() }
+        try await Task.sleep(for: .milliseconds(15))
+        fairLock.release()
+        await fLow.value; await fH1.value; await fH2.value; await fH3.value
+        let fairOrder = fairTracker.snapshot().order
+        XCTAssertEqual(fairOrder.count, 4)
+        XCTAssertEqual(fairOrder[2], 99, "Low-priority waiter must be granted after maxConsecutiveHigh=2 high grants (got \(fairOrder))")
+
+        let dualDrain = RelayAsyncLock()
+        await dualDrain.acquire()
+        let dHigh = Task { await dualDrain.acquire(highPriority: true); return 1 }
+        let dLow = Task { await dualDrain.acquire(highPriority: false); return 2 }
+        try await Task.sleep(for: .milliseconds(15))
+        dualDrain.drain()
+        let drained = [await dHigh.value, await dLow.value].sorted()
+        XCTAssertEqual(drained, [1, 2], "drain() must unblock both highWaiters and lowWaiters")
     }
 
     #if os(macOS)
