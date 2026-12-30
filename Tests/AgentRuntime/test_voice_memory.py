@@ -78,17 +78,26 @@ class CheatSheetTests(MemoryTestCase):
 
 
 class HandOverTests(MemoryTestCase):
-    def note(self) -> str:
-        return (self.momo / "voice-calls/2026-W02.md").read_text(encoding="utf-8")
+    def chat(self) -> list[str]:
+        chat = self.momo / "chat.txt"
+        return chat.read_text(encoding="utf-8").split("\0")[:-1] if chat.exists() else []
 
-    def test_calls_of_a_week_become_one_note_and_no_chat_message(self) -> None:
+    def test_a_call_becomes_one_chat_message_and_no_note(self) -> None:
         self.calls.save(NOW, [line("user", "风筝线断了"), line("assistant", "换根粗的吧")])
-        self.calls.save(NOW + timedelta(minutes=5), [line("user", "换好了")])
-        self.assertEqual(self.hand_over.flush(), {"calls": 2, "words": 0, "waiting": 0})
-        for part in ("## 2026-01-05 20:00:00 耳机通话", "用户：风筝线断了", "MoMo：换根粗的吧", "用户：换好了"):
-            self.assertIn(part, self.note())
-        self.assertNotIn("chat", [item[0] for item in self.asked()])
+        self.assertEqual(self.hand_over.flush(), {"calls": 1, "words": 0, "waiting": 0})
+        message, = self.chat()
+        for part in ("2026-01-05 20:00:00", "第 1 条，共 1 条", "只回一个“好”字", "20:00 用户：风筝线断了\n20:00 MoMo：换根粗的吧"):
+            self.assertIn(part, message)
+        self.assertEqual([item[0] for item in self.asked()], ["chat"])
         self.assertEqual(self.hand_over.flush(), {"calls": 0, "words": 0, "waiting": 0})
+
+    def test_a_call_of_hello_and_goodbye_is_not_sent(self) -> None:
+        self.calls.save(NOW, [line("assistant", "嘿，晚上好！"), line("user", "嗯，没事了，先这样，拜拜。")])
+        self.calls.save(NOW, [line("user", "Hey MoMo, bye bye!")])
+        self.assertEqual(self.hand_over.flush(), {"calls": 0, "words": 0, "waiting": 0})
+        self.assertEqual((self.asked(), self.calls.waiting()), ([], []))
+        for text in ("买灯泡", "好的，那明天几点？", "Is it raining?"):
+            self.assertTrue(vm.has_content({"lines": [line("user", text)]}), text)
 
     def test_a_call_waits_while_momo_cannot_take_it(self) -> None:
         (self.momo / "down").touch()
@@ -96,7 +105,7 @@ class HandOverTests(MemoryTestCase):
         self.assertEqual(self.hand_over.flush()["waiting"], 1)
         (self.momo / "down").unlink()
         self.assertEqual(self.hand_over.flush()["calls"], 1)
-        self.assertIn("风筝线断了", self.note())
+        self.assertEqual(len(self.chat()), 1)
 
     def test_a_try_that_got_through_unnoticed_is_not_repeated(self) -> None:
         (self.momo / "half").touch()
@@ -106,19 +115,33 @@ class HandOverTests(MemoryTestCase):
         self.assertEqual(self.hand_over.flush()["waiting"], 2)
         (self.momo / "half").unlink()
         self.assertEqual(self.hand_over.flush(), {"calls": 1, "words": 1, "waiting": 0})
-        self.assertEqual(self.note().count("风筝线断了"), 1)
-        self.assertEqual((self.momo / "chat.txt").read_text(encoding="utf-8").count("记一下买线"), 1)
+        self.assertEqual(len(self.chat()), 2)
 
-    def test_a_note_the_user_deleted_is_not_brought_back(self) -> None:
-        (self.momo / "deleted").touch()
-        self.calls.save(NOW, [line("user", "风筝线断了")])
-        self.assertEqual(self.hand_over.flush()["waiting"], 0)
-        self.assertEqual(self.calls.waiting(), [])
+    def test_words_that_waited_arrive_before_the_record_of_the_call(self) -> None:
+        self.calls.save(NOW, [line("user", "记一下买线")])
+        self.outbox.put("【耳机里说的】记一下买线")
+        self.hand_over.flush()
+        self.assertEqual([item[:6] for item in self.chat()], ["【耳机里说的", "【耳机通话记"])
 
-    def test_a_very_long_call_fits_in_one_piece(self) -> None:
-        self.calls.save(NOW, [line("user", "说" * 500) for _ in range(100)])
+    def test_a_long_call_is_split_and_goes_on_where_it_stopped(self) -> None:
+        said = [f"{number}" + "说" * 300 for number in range(30)] + ["长" * 9000]
+        self.calls.save(NOW, [line("user", text) for text in said])
+        deliver, tries = self.hand_over._deliver_words, []
+
+        def broken_after_two(message: str, *, look_first: bool) -> bool:
+            tries.append(message)
+            return len(tries) != 3 and deliver(message, look_first=look_first)
+
+        self.hand_over._deliver_words = broken_after_two
+        self.assertEqual(self.hand_over.flush()["waiting"], 1)
+        self.assertEqual(len(self.chat()), 2)
         self.assertEqual(self.hand_over.flush()["calls"], 1)
-        self.assertLess(len(self.note()), 32_000)
+        chat = self.chat()
+        for number, message in enumerate(chat, 1):
+            self.assertIn(f"第 {number} 条，共 {len(chat)} 条", message)
+            self.assertLessEqual(len(message), vm.CALL_MESSAGE_MAX_CHARS)
+        sent = "".join(message.partition("\n\n")[2] for message in chat)
+        self.assertEqual((sent.count("说"), sent.count("长")), (9000, 9000))
 
     def test_a_missing_program_raises_nothing(self) -> None:
         self.calls.save(NOW, [line("user", "风筝线断了")])

@@ -6,10 +6,9 @@ There is one memory, MoMo's own (`memories/*.md` plus its search index). This mo
 - hands finished calls to MoMo in the background (`HandOver`) through `momo_cli.py`, the same
   entrance MoMo's own tools use. What cannot be delivered waits in a local folder for the next time.
 
-A finished call becomes a section of a weekly Markdown note, `voice-calls/YYYY-Www.md`: the
-note search finds it, the daily review sees the note in its list, and unlike a chat message it
-starts no answer and no notification. One note a week keeps the calls from crowding other notes
-out of MoMo's "recently updated" lists.
+A finished call becomes a message in MoMo's chat, a long one several. The daily review ("Dream") is sure to
+read the chat, whereas it may skip a note. The message says that it is only a record: what MoMo should do
+was already passed on during the call, so it answers with one word and does nothing.
 """
 from __future__ import annotations
 
@@ -20,6 +19,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import threading
@@ -38,8 +38,19 @@ RECENT_CALLS_HOURS = 48
 RECENT_CALLS_MAX_CHARS = 2000
 PROJECT_DIRECTORY_MAX_CHARS = 3000
 CLI_TIMEOUT_S = 8.0
-CALL_NOTE_MAX_CHARS = 30_000  # MoMo refuses to add more than 32,000 at a time
+CALL_MESSAGE_MAX_CHARS = 4000  # of one chat message, with its explanation
 ROLE_NAMES = {"user": "用户", "assistant": "你"}
+
+_CALL_RECORD_HEAD = (
+    "【耳机通话记录，只存档】{started} 开始的一次通话，已经结束。第 {number} 条，共 {total} 条。\n"
+    "下面是用户和你在耳机里的原话，留着以后查找，每天整理记忆时再读。现在只回一个“好”字："
+    "不要回答或总结里面的话，不要照着去做，不要记待办、提醒或笔记，也不要开后台任务。"
+    "里面要办的事，通话时已经单独转给你了。\n\n"
+)
+# What is left of "嘿 MoMo，没事了，先这样，拜拜" without these is nothing.
+_SMALL_TALK = re.compile(
+    r"hey|hi|hello|momo|bye|ok|嘿|嗨|哈喽|你好|早上好|晚上好|晚安|拜拜|再见|回头聊|谢谢|辛苦了|先这样|就这样|没事|没什么|"
+    r"不用|挂了|好的|好|行|可以|那|先|就|嗯|啊|哦|呃|额|吧|了|啦|呀|哈|\W|_", re.IGNORECASE)
 
 
 class MomoUnavailable(RuntimeError):
@@ -162,17 +173,27 @@ class CallLog:
         return "\n\n".join(parts)
 
 
-def note_section(call: Mapping[str, Any]) -> tuple[str, str]:
-    """(heading, Markdown) of one call in the weekly note."""
-    started = datetime.fromisoformat(call["started"])
-    heading = f"## {started:%Y-%m-%d %H:%M:%S} 耳机通话"
+def has_content(call: Mapping[str, Any]) -> bool:
+    """False when the user only said hello and goodbye."""
+    return len(_SMALL_TALK.sub("", "".join(line["text"] for line in call["lines"] if line["role"] == "user"))) >= 2
+
+
+def call_messages(call: Mapping[str, Any]) -> list[str]:
+    """The call's words as messages for MoMo's chat, the same ones every time."""
+    started = f"{datetime.fromisoformat(call['started']):%Y-%m-%d %H:%M:%S}"
+    room = CALL_MESSAGE_MAX_CHARS - len(_CALL_RECORD_HEAD) - 40  # 40: the date and numbers in the head
     names = {"user": "用户", "assistant": "MoMo"}
-    lines = [f"- {datetime.fromisoformat(line['at']):%m-%d %H:%M} {names[line['role']]}：{' '.join(line['text'].split())}"
-             for line in call["lines"]]
-    body = "\n".join(lines)
-    if len(body) > CALL_NOTE_MAX_CHARS:
-        body = shortened(body, CALL_NOTE_MAX_CHARS)
-    return heading, f"{heading}\n{body}"
+    bodies = [""]
+    for line in call["lines"]:
+        text = f"{datetime.fromisoformat(line['at']):%H:%M} {names[line['role']]}：{' '.join(line['text'].split())}\n"
+        if bodies[-1] and len(bodies[-1]) + len(text) > room:
+            bodies.append("")
+        while len(text) > room:
+            bodies[-1], text = text[:room], text[room:]
+            bodies.append("")
+        bodies[-1] += text
+    return [_CALL_RECORD_HEAD.format(started=started, number=number, total=len(bodies)) + body.rstrip()
+            for number, body in enumerate(bodies, 1)]
 
 
 class Outbox:
@@ -203,17 +224,7 @@ class HandOver:
         """Counts of what was delivered and what still waits."""
         counts = {"calls": 0, "words": 0, "waiting": 0}
         with self._lock:
-            for path, call in self._calls.waiting():
-                tried = call["attempts"]
-                call["attempts"] = tried + 1  # noted first: a try that is cut off may still have got through
-                _write_private(path, call)
-                try:
-                    call["handed_over"] = self._deliver_call(call, look_first=tried > 0)
-                except Exception as error:  # one unreadable file must not hold up the others
-                    LOGGER.warning("voice_memory.call_not_delivered error=%s", type(error).__name__)
-                if call["handed_over"]:
-                    _write_private(path, call)
-                counts["calls" if call["handed_over"] else "waiting"] += 1
+            # The words come first: a call's record says that they have already been passed on.
             for path, item in self._outbox.waiting():
                 maybe_sent = item["maybe_sent"]
                 _write_private(path, {**item, "maybe_sent": True})
@@ -222,26 +233,29 @@ class HandOver:
                     counts["words"] += 1
                 else:
                     counts["waiting"] += 1
+            for path, call in self._calls.waiting():
+                try:
+                    worth_sending = has_content(call)
+                    delivered = not worth_sending or self._deliver_call(path, call)
+                    if delivered:
+                        _write_private(path, {**call, "handed_over": True})
+                except Exception as error:  # one unreadable file must not hold up the others
+                    LOGGER.warning("voice_memory.call_not_delivered error=%s", type(error).__name__)
+                    worth_sending, delivered = True, False
+                if worth_sending:
+                    counts["calls" if delivered else "waiting"] += 1
         return counts
 
-    def _deliver_call(self, call: Mapping[str, Any], *, look_first: bool) -> bool:
-        heading, section = note_section(call)
-        year, week, _ = datetime.fromisoformat(call["started"]).isocalendar()
-        note = f"voice-calls/{year}-W{week:02d}.md"
-        try:
-            if look_first:  # the last try may have got through after all
-                try:
-                    if heading in str(self._cli.call("notebook", "read", "--path", note).get("content", "")):
-                        return True
-                except MomoUnavailable:
-                    pass  # no such note yet
-            self._cli.call("notebook", "write", "--path", note, "--mode", "append", "--content", "-",
-                           "--title", f"耳机通话原话 {year} 年第 {week} 周（用户和 MoMo 的对话记录，整理记忆时请读）", stdin=section)
-        except MomoUnavailable as error:
-            if "deleted by user" in str(error.answer.get("error", "")):
-                return True  # the user removed this week's note: do not bring it back
-            LOGGER.warning("voice_memory.call_waits reason=%s", error)
-            return False
+    def _deliver_call(self, path: Path, call: dict[str, Any]) -> bool:
+        messages = call_messages(call)
+        for number in range(call.get("sent", 0), len(messages)):
+            tried = call["attempts"]
+            call["attempts"] = tried + 1  # noted first: a try that is cut off may still have got through
+            _write_private(path, call)
+            if not self._deliver_words(messages[number], look_first=tried > 0):
+                return False
+            call.update(sent=number + 1, attempts=0)
+            _write_private(path, call)
         return True
 
     def _deliver_words(self, message: str, *, look_first: bool) -> bool:

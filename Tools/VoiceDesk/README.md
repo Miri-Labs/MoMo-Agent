@@ -81,9 +81,10 @@ Without these options a conversation knows nothing about the user.
 
       --momo-cli '"/Applications/MoMo Agent.app/Contents/Resources/AgentRuntime/python/bin/python3.14" -I -B "/Applications/MoMo Agent.app/Contents/Resources/AgentRuntime/Apps/MacApp/Runtime/momo_cli.py"'
 
-The calls of a week become one note, `voice-calls/YYYY-Www.md`. MoMo's note search finds it and its daily
-review sees it; it starts no answer and no notification. The text of each call also stays in `calls/` under
-`--data-dir`, and one that could not be handed over is tried again after the next call. `events.jsonl` says
+A finished call becomes a message in MoMo's chat, a long one several of at most 4,000 characters: the daily
+review is sure to read the chat, and the search finds it. The message says that it is only a record and asks for
+"好" and nothing else. A call of only hello and goodbye is not sent. The text of each call also stays in `calls/`
+under `--data-dir`, and one that could not be handed over is tried again after the next call. `events.jsonl` says
 how many characters were read, never what they said.
 
 With `--momo-cli` the dialogue model also gets five tools during the call (`voice_tools.py`):
