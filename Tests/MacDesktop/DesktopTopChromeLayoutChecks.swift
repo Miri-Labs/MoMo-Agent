@@ -8,236 +8,117 @@ private struct LayoutProbe: NSViewRepresentable {
     func updateNSView(_ nsView: NSView, context: Context) {}
 }
 
-/// Mirrors the production layered `DesktopTopChromeBar` structure:
-/// drag region -> independent compact-identity `GeometryReader` layer -> right-aligned trailing controls layer.
+/// Mirrors the production 44pt top chrome bar: window drag region + right-aligned trailing controls,
+/// with no compact chat identity crowding the chrome bar.
 private struct TopChromeHarnessView: View {
     let barWidth: CGFloat
-    let inspectorOpen: Bool
-    let inspectorWidth: CGFloat
     let trailingWidth: CGFloat
-    let identityProbe: NSView
     let trailingProbe: NSView
 
     var body: some View {
         ZStack {
             DesktopWindowDragRegion()
 
-            ZStack(alignment: .leading) {
-                GeometryReader { proxy in
-                    let placement = DesktopTopChromeLayout.resolve(
-                        barWidth: proxy.size.width,
-                        inspectorOpen: inspectorOpen,
-                        inspectorWidth: inspectorWidth,
-                        trailingControlsWidth: trailingWidth
-                    )
-                    if placement.presentation != .hidden {
-                        LayoutProbe(view: identityProbe)
-                            .frame(width: placement.width, height: 32)
-                            .frame(maxHeight: .infinity, alignment: .center)
-                            .padding(.leading, placement.minX)
-                    }
-                }
-            }
-
             LayoutProbe(view: trailingProbe)
                 .frame(width: trailingWidth, height: 30)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
+                .padding(.trailing, DesktopTopChromeLayout.trailingInset)
         }
         .frame(width: barWidth, height: DesktopTopChromeLayout.barHeight)
+    }
+}
+
+/// Mirrors the production non-empty desktop chat transcript stage with the centered floating badge overlay.
+private struct FloatingBadgeHarnessView: View {
+    let paneWidth: CGFloat
+    let paneHeight: CGFloat
+    let showsStatusLine: Bool
+    let transcriptProbe: NSView
+    let avatarProbe: NSView
+    let nameplateProbe: NSView
+
+    var body: some View {
+        LayoutProbe(view: transcriptProbe)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .overlay(alignment: .top) {
+                VStack(spacing: -DesktopChatFloatingHeaderLayout.nameplateOverlap) {
+                    LayoutProbe(view: avatarProbe)
+                        .frame(
+                            width: DesktopChatFloatingHeaderLayout.avatarDiscSize,
+                            height: DesktopChatFloatingHeaderLayout.avatarDiscSize
+                        )
+                        .zIndex(2)
+
+                    VStack(spacing: 2) {
+                        Text("MoMo")
+                            .font(.system(size: 11, weight: .medium))
+                            .lineLimit(1)
+                        if showsStatusLine {
+                            HStack(spacing: 3) {
+                                Image(systemName: "sparkles")
+                                    .font(.system(size: 8.5, weight: .semibold))
+                                Text("正在思考")
+                                    .font(.system(size: 10, weight: .medium))
+                                    .lineLimit(1)
+                            }
+                        }
+                    }
+                    .padding(.top, DesktopChatFloatingHeaderLayout.nameplateOverlap + 2)
+                    .padding(.bottom, 5)
+                    .padding(.horizontal, 11)
+                    .frame(minWidth: DesktopChatFloatingHeaderLayout.nameplateMinWidth)
+                    .background { LayoutProbe(view: nameplateProbe) }
+                    .allowsHitTesting(false)
+                    .zIndex(1)
+                }
+                .fixedSize()
+                .padding(.top, DesktopChatFloatingHeaderLayout.topOffset)
+            }
+            .frame(width: paneWidth, height: paneHeight)
     }
 }
 
 @main
 enum DesktopTopChromeLayoutChecks {
     @MainActor static func main() {
-        checkStandardWideCentering()
-        checkInspectorOpenAndResizeCentering()
-        checkNarrowClampingAvoidsTrailingControls()
-        checkWordmarkDropAndHiddenFallback()
-        checkDegenerateZeroAndNegativeBarWidth()
-        checkInvariantSweepAcrossWidthsAndInspectorStates()
-        checkAppKitHostedGeometryAndHitTesting()
+        checkShellMetricsAndInspectorClamping()
+        checkFloatingHeaderGeometryInvariants()
+        checkTopChromeDragAndTrailingHitTesting()
+        checkFloatingBadgeCenteringAndNonOccludingHitTesting()
         print("DesktopTopChromeLayout checks passed")
     }
 
-    private static func checkStandardWideCentering() {
-        // 1020pt window, closed inspector: white chat card spans [74, 1012], center = 543.
-        let p = DesktopTopChromeLayout.resolve(
-            barWidth: 1020,
-            inspectorOpen: false,
-            inspectorWidth: 360,
-            trailingControlsWidth: 240,
-            fullIdentityWidth: 78,
-            compactIdentityWidth: 34
-        )
-        precondition(p.presentation == .full, "Expected full presentation on 1020pt window")
-        precondition(abs(p.chatPaneCenterX - 543) < 0.01, "Expected chat pane center 543, got \(p.chatPaneCenterX)")
-        precondition(abs(p.centerX - 543) < 0.5, "Expected centered identity at 543, got \(p.centerX)")
-        precondition(p.minX >= DesktopTopChromeLayout.leadingRailWidth + DesktopTopChromeLayout.leadingGap)
-        precondition(p.maxX <= 1020 - 240 - DesktopTopChromeLayout.trailingGap)
+    private static func checkShellMetricsAndInspectorClamping() {
+        precondition(DesktopTopChromeLayout.barHeight == 44)
+        precondition(DesktopTopChromeLayout.leadingRailWidth == 74)
+        precondition(DesktopTopChromeLayout.clampedInspectorWidth(100) == DesktopTopChromeLayout.minInspectorWidth)
+        precondition(DesktopTopChromeLayout.clampedInspectorWidth(360) == 360)
+        precondition(DesktopTopChromeLayout.clampedInspectorWidth(900) == DesktopTopChromeLayout.maxInspectorWidth)
     }
 
-    private static func checkInspectorOpenAndResizeCentering() {
-        // Opening 360pt inspector (+8pt gutter = 368pt) shifts chat card to [74, 644], center = 359.
-        let p360 = DesktopTopChromeLayout.resolve(
-            barWidth: 1020,
-            inspectorOpen: true,
-            inspectorWidth: 360,
-            trailingControlsWidth: 240,
-            fullIdentityWidth: 78,
-            compactIdentityWidth: 34
-        )
-        precondition(p360.presentation == .full)
-        precondition(abs(p360.chatPaneCenterX - 359) < 0.01, "Expected chat pane center 359, got \(p360.chatPaneCenterX)")
-        precondition(abs(p360.centerX - 359) < 0.5, "Expected identity to re-center at 359, got \(p360.centerX)")
-
-        // Out-of-range inspector widths clamp identically to DesktopRightInspectorContainer (320...520).
-        let pClampedHigh = DesktopTopChromeLayout.resolve(
-            barWidth: 1020,
-            inspectorOpen: true,
-            inspectorWidth: 900,
-            trailingControlsWidth: 240,
-            fullIdentityWidth: 78,
-            compactIdentityWidth: 34
-        )
-        let pMax = DesktopTopChromeLayout.resolve(
-            barWidth: 1020,
-            inspectorOpen: true,
-            inspectorWidth: 520,
-            trailingControlsWidth: 240,
-            fullIdentityWidth: 78,
-            compactIdentityWidth: 34
-        )
-        precondition(pClampedHigh == pMax, "Inspector width above max must clamp to 520")
-
-        let pClampedLow = DesktopTopChromeLayout.resolve(
-            barWidth: 1020,
-            inspectorOpen: true,
-            inspectorWidth: 100,
-            trailingControlsWidth: 240,
-            fullIdentityWidth: 78,
-            compactIdentityWidth: 34
-        )
-        let pMin = DesktopTopChromeLayout.resolve(
-            barWidth: 1020,
-            inspectorOpen: true,
-            inspectorWidth: 320,
-            trailingControlsWidth: 240,
-            fullIdentityWidth: 78,
-            compactIdentityWidth: 34
-        )
-        precondition(pClampedLow == pMin, "Inspector width below min must clamp to 320")
+    private static func checkFloatingHeaderGeometryInvariants() {
+        precondition(DesktopChatFloatingHeaderLayout.avatarSize < DesktopChatFloatingHeaderLayout.avatarDiscSize,
+                     "Avatar disc must softly frame the mascot without clipping it")
+        let jumpTopOverflow = DesktopChatFloatingHeaderLayout.avatarSize * 0.25
+        let discTopMargin = DesktopChatFloatingHeaderLayout.topOffset
+            + (DesktopChatFloatingHeaderLayout.avatarDiscSize - DesktopChatFloatingHeaderLayout.avatarSize) / 2
+        precondition(discTopMargin >= jumpTopOverflow,
+                     "Avatar jump viewport (size * 1.5) must have headroom inside the top of the chat stage")
     }
 
-    private static func checkNarrowClampingAvoidsTrailingControls() {
-        // 740pt narrow window with wide English controls (310pt):
-        // chatPaneCenterX = (74 + 732)/2 = 403, safeMaxX = 740 - 310 - 12 = 418.
-        // Centered full pill (78pt) would end at 442 > 418, so it must clamp left so maxX <= 418.
-        let p = DesktopTopChromeLayout.resolve(
-            barWidth: 740,
-            inspectorOpen: false,
-            inspectorWidth: 360,
-            trailingControlsWidth: 310,
-            fullIdentityWidth: 78,
-            compactIdentityWidth: 34
-        )
-        precondition(p.presentation == .full)
-        precondition(p.maxX <= 740 - 310 - DesktopTopChromeLayout.trailingGap, "Identity overlapped trailing controls: maxX=\(p.maxX)")
-        precondition(p.minX >= DesktopTopChromeLayout.leadingRailWidth + DesktopTopChromeLayout.leadingGap)
-        precondition(p.centerX < p.chatPaneCenterX, "Expected clamped centerX to shift left clear of trailing controls")
-    }
-
-    private static func checkWordmarkDropAndHiddenFallback() {
-        // Tight bar: safeMinX = 84, trailing = 310, trailingGap = 12 => safeMaxX = barWidth - 322.
-        // For barWidth = 466: availableWidth = 466 - 322 - 84 = 60 => fits mascotOnly (34), not full (78).
-        let compact = DesktopTopChromeLayout.resolve(
-            barWidth: 466,
-            inspectorOpen: false,
-            inspectorWidth: 360,
-            trailingControlsWidth: 310,
-            fullIdentityWidth: 78,
-            compactIdentityWidth: 34
-        )
-        precondition(compact.presentation == .mascotOnly, "Expected mascotOnly when availableWidth=60, got \(compact.presentation)")
-        precondition(compact.width == 34)
-        precondition(compact.minX >= 84 && compact.maxX <= 144)
-
-        // Extremely tight bar: barWidth = 420 => availableWidth = 14 < 34 => hidden cleanly.
-        let hidden = DesktopTopChromeLayout.resolve(
-            barWidth: 420,
-            inspectorOpen: false,
-            inspectorWidth: 360,
-            trailingControlsWidth: 310,
-            fullIdentityWidth: 78,
-            compactIdentityWidth: 34
-        )
-        precondition(hidden.presentation == .hidden, "Expected hidden when availableWidth=14, got \(hidden.presentation)")
-        precondition(hidden.width == 0)
-    }
-
-    private static func checkDegenerateZeroAndNegativeBarWidth() {
-        for barWidth: CGFloat in [0, -100] {
-            let p = DesktopTopChromeLayout.resolve(
-                barWidth: barWidth,
-                inspectorOpen: false,
-                inspectorWidth: 360,
-                trailingControlsWidth: 260
-            )
-            precondition(p.presentation == .hidden && p.width == 0, "Non-positive barWidth \(barWidth) must hide identity")
-        }
-    }
-
-    private static func checkInvariantSweepAcrossWidthsAndInspectorStates() {
-        let safeMinX = DesktopTopChromeLayout.leadingRailWidth + DesktopTopChromeLayout.leadingGap
-        for barWidth: CGFloat in stride(from: 360, through: 1600, by: 17) {
-            for trailing: CGFloat in [180, 240, 310, 360] {
-                for open in [false, true] {
-                    for inspectorW: CGFloat in [320, 360, 520] {
-                        let p = DesktopTopChromeLayout.resolve(
-                            barWidth: barWidth,
-                            inspectorOpen: open,
-                            inspectorWidth: inspectorW,
-                            trailingControlsWidth: trailing,
-                            fullIdentityWidth: 78,
-                            compactIdentityWidth: 34
-                        )
-                        let safeMaxX = barWidth - trailing - DesktopTopChromeLayout.trailingGap
-                        switch p.presentation {
-                        case .full:
-                            precondition(p.width == 78)
-                            precondition(p.minX >= safeMinX - 0.001, "Left overlap at W=\(barWidth): minX=\(p.minX)")
-                            precondition(p.maxX <= safeMaxX + 0.001, "Right overlap at W=\(barWidth): maxX=\(p.maxX) > \(safeMaxX)")
-                        case .mascotOnly:
-                            precondition(p.width == 34)
-                            precondition(p.minX >= safeMinX - 0.001, "Left overlap (compact) at W=\(barWidth)")
-                            precondition(p.maxX <= safeMaxX + 0.001, "Right overlap (compact) at W=\(barWidth)")
-                        case .hidden:
-                            precondition(p.width == 0)
-                            precondition(p.availableWidth < 34)
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    @MainActor private static func checkAppKitHostedGeometryAndHitTesting() {
+    @MainActor private static func checkTopChromeDragAndTrailingHitTesting() {
         _ = NSApplication.shared
-        let identityProbe = NSView()
         let trailingProbe = NSView()
-        let host = NSHostingView(
-            rootView: TopChromeHarnessView(
-                barWidth: 1020,
-                inspectorOpen: false,
-                inspectorWidth: 360,
-                trailingWidth: 240,
-                identityProbe: identityProbe,
-                trailingProbe: trailingProbe
-            )
-        )
-        host.sizingOptions = []
+        let barWidth: CGFloat = 1020
+        let trailingWidth: CGFloat = 240
+        let host = NSHostingView(rootView: TopChromeHarnessView(
+            barWidth: barWidth,
+            trailingWidth: trailingWidth,
+            trailingProbe: trailingProbe
+        ))
+        host.frame = CGRect(x: 0, y: 0, width: barWidth, height: DesktopTopChromeLayout.barHeight)
         let window = NSWindow(
-            contentRect: CGRect(x: 100, y: 100, width: 1020, height: 44),
+            contentRect: host.frame,
             styleMask: .borderless,
             backing: .buffered,
             defer: false
@@ -247,61 +128,92 @@ enum DesktopTopChromeLayoutChecks {
         host.layoutSubtreeIfNeeded()
         RunLoop.main.run(until: Date().addingTimeInterval(0.01))
 
-        let idFrame = identityProbe.convert(identityProbe.bounds, to: host)
         let trailingFrame = trailingProbe.convert(trailingProbe.bounds, to: host)
-        precondition(abs(idFrame.midX - 543) < 1.0, "Hosted identity midX expected ~543, got \(idFrame.midX)")
-        precondition(abs(trailingFrame.maxX - 1020) < 1.0, "Trailing controls must stay flush right, got \(trailingFrame.maxX)")
-        precondition(idFrame.maxX + DesktopTopChromeLayout.trailingGap <= trailingFrame.minX + 0.5,
-                     "Hosted identity collided with trailing controls: \(idFrame) vs \(trailingFrame)")
+        let expectedMaxX = barWidth - DesktopTopChromeLayout.trailingInset
+        precondition(abs(trailingFrame.maxX - expectedMaxX) < 1.0,
+                     "Trailing controls must stay flush right with inset, got \(trailingFrame.maxX)")
 
-        // All four hit-test zones must route cleanly without layer occlusion.
-        let leftDragHit = host.hitTest(NSPoint(x: 200, y: 22))
-        let identityHit = host.hitTest(NSPoint(x: idFrame.midX, y: 22))
-        let rightDragHit = host.hitTest(NSPoint(x: idFrame.maxX + 40, y: 22))
+        // Center and left regions of the 44pt chrome bar remain unobstructed window drag surfaces.
+        let centerDragHit = host.hitTest(NSPoint(x: barWidth / 2, y: 22))
+        let leftDragHit = host.hitTest(NSPoint(x: 160, y: 22))
         let trailingHit = host.hitTest(NSPoint(x: trailingFrame.midX, y: 22))
-        precondition(leftDragHit?.mouseDownCanMoveWindow == true, "Left chrome strip must remain window-draggable")
-        precondition(identityHit === identityProbe, "Compact identity must receive pointer events unobstructed")
-        precondition(rightDragHit?.mouseDownCanMoveWindow == true, "Right chrome strip must remain window-draggable")
+        precondition(centerDragHit?.mouseDownCanMoveWindow == true, "Center top chrome strip must remain draggable")
+        precondition(leftDragHit?.mouseDownCanMoveWindow == true, "Left top chrome strip must remain draggable")
         precondition(trailingHit === trailingProbe, "Trailing controls must receive pointer events unobstructed")
+        window.close()
+    }
 
-        // Switch to inspector-open narrow 820pt window and verify re-centering without overlap or trailing shift.
-        window.setContentSize(NSSize(width: 820, height: 44))
-        host.rootView = TopChromeHarnessView(
-            barWidth: 820,
-            inspectorOpen: true,
-            inspectorWidth: 360,
-            trailingWidth: 300,
-            identityProbe: identityProbe,
-            trailingProbe: trailingProbe
+    @MainActor private static func checkFloatingBadgeCenteringAndNonOccludingHitTesting() {
+        _ = NSApplication.shared
+        let transcriptProbe = NSView()
+        let avatarProbe = NSView()
+        let nameplateProbe = NSView()
+        let host = NSHostingView(rootView: FloatingBadgeHarnessView(
+            paneWidth: 940,
+            paneHeight: 620,
+            showsStatusLine: false,
+            transcriptProbe: transcriptProbe,
+            avatarProbe: avatarProbe,
+            nameplateProbe: nameplateProbe
+        ))
+        host.frame = CGRect(x: 0, y: 0, width: 940, height: 620)
+        let window = NSWindow(
+            contentRect: host.frame,
+            styleMask: .borderless,
+            backing: .buffered,
+            defer: false
         )
-        host.layoutSubtreeIfNeeded()
-        RunLoop.main.run(until: Date().addingTimeInterval(0.01))
-        let narrowIdFrame = identityProbe.convert(identityProbe.bounds, to: host)
-        let narrowTrailingFrame = trailingProbe.convert(trailingProbe.bounds, to: host)
-        // Chat pane: [74, 820 - 8 - 368] = [74, 444], center = 259.
-        precondition(abs(narrowIdFrame.midX - 259) < 1.0, "Expected inspector-open center ~259, got \(narrowIdFrame.midX)")
-        precondition(abs(narrowTrailingFrame.maxX - 820) < 1.0, "Trailing controls must stay flush right on narrow resize")
-        precondition(narrowIdFrame.maxX + DesktopTopChromeLayout.trailingGap <= narrowTrailingFrame.minX + 0.5,
-                     "Inspector-open identity collided with trailing controls")
+        window.contentView = host
+        window.isReleasedWhenClosed = false
 
-        // Extreme narrow width hides identity cleanly while keeping trailing controls flush right & bar draggable.
-        window.setContentSize(NSSize(width: 400, height: 44))
-        host.rootView = TopChromeHarnessView(
-            barWidth: 400,
-            inspectorOpen: false,
-            inspectorWidth: 360,
-            trailingWidth: 300,
-            identityProbe: identityProbe,
-            trailingProbe: trailingProbe
-        )
-        host.layoutSubtreeIfNeeded()
-        RunLoop.main.run(until: Date().addingTimeInterval(0.01))
-        let hiddenTrailingFrame = trailingProbe.convert(trailingProbe.bounds, to: host)
-        precondition(identityProbe.window == nil && !identityProbe.isDescendant(of: host),
-                     "Extreme narrow bar must unmount compact identity from the host window")
-        precondition(abs(hiddenTrailingFrame.maxX - 400) < 1.0, "Trailing controls must stay flush right when identity hides")
-        precondition(host.hitTest(NSPoint(x: 50, y: 22))?.mouseDownCanMoveWindow == true, "Chrome strip must stay draggable when identity hides")
+        for showsStatusLine in [false, true] {
+            for width: CGFloat in [940, 572, 420] {
+                window.setContentSize(NSSize(width: width, height: 620))
+                host.rootView = FloatingBadgeHarnessView(
+                    paneWidth: width,
+                    paneHeight: 620,
+                    showsStatusLine: showsStatusLine,
+                    transcriptProbe: transcriptProbe,
+                    avatarProbe: avatarProbe,
+                    nameplateProbe: nameplateProbe
+                )
+                host.layoutSubtreeIfNeeded()
+                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
 
+                let transcriptFrame = transcriptProbe.convert(transcriptProbe.bounds, to: host)
+                let avatarFrame = avatarProbe.convert(avatarProbe.bounds, to: host)
+                let nameplateFrame = nameplateProbe.convert(nameplateProbe.bounds, to: host)
+                let avatarInSuper = avatarProbe.convert(avatarProbe.bounds, to: host.superview)
+                let nameplateInSuper = nameplateProbe.convert(nameplateProbe.bounds, to: host.superview)
+                let badgeMaxY = max(avatarFrame.maxY, nameplateFrame.maxY)
+                let badgeWidth = max(avatarFrame.width, nameplateFrame.width)
+
+                precondition(abs(transcriptFrame.width - width) < 1.0 && abs(transcriptFrame.height - 620) < 1.0,
+                             "Transcript must occupy the full chat card height without a dedicated top banner row")
+                precondition(abs(avatarFrame.midX - width / 2) < 1.0 && abs(nameplateFrame.midX - width / 2) < 1.0,
+                             "Floating badge must stay horizontally centered in pane width \(width)")
+                precondition(abs(avatarFrame.minY - DesktopChatFloatingHeaderLayout.topOffset) < 1.0,
+                             "Avatar disc must stay anchored at topOffset=\(DesktopChatFloatingHeaderLayout.topOffset) across status states, got \(avatarFrame.minY)")
+                precondition(badgeWidth < width * 0.25,
+                             "Floating badge must stay compact rather than spanning the row: \(badgeWidth) in \(width)")
+                precondition(badgeMaxY <= DesktopChatFloatingHeaderLayout.transcriptHeaderInset + 8.0,
+                             "transcriptHeaderInset (\(DesktopChatFloatingHeaderLayout.transcriptHeaderInset)) + 8 must clear badge bottom (\(badgeMaxY)) for showsStatusLine=\(showsStatusLine)")
+
+                let leftHit = host.hitTest(NSPoint(x: max(16, nameplateInSuper.minX - 24), y: avatarInSuper.midY))
+                let avatarHit = host.hitTest(NSPoint(x: avatarInSuper.midX, y: avatarInSuper.midY))
+                let rightHit = host.hitTest(NSPoint(x: min(width - 16, nameplateInSuper.maxX + 24), y: avatarInSuper.midY))
+                let nameplateHit = host.hitTest(NSPoint(x: nameplateInSuper.midX, y: nameplateInSuper.minY + 4))
+
+                precondition(leftHit === transcriptProbe,
+                             "Left side beside floating badge must pass pointer events through to transcript at width \(width)")
+                precondition(avatarHit === avatarProbe,
+                             "Avatar disc must receive pointer events at width \(width)")
+                precondition(rightHit === transcriptProbe,
+                             "Right side beside floating badge must pass pointer events through to transcript at width \(width)")
+                precondition(nameplateHit === transcriptProbe,
+                             "Non-interactive nameplate area must pass pointer events through to transcript at width \(width)")
+            }
+        }
         window.close()
     }
 }
