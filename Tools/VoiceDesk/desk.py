@@ -53,6 +53,7 @@ import rules
 import speaker_check
 import voice_dialogue as vd
 import voice_memory as vm
+import voice_projects
 import voice_tools
 import voice_tts as vt
 
@@ -68,7 +69,7 @@ AFTER_PHRASE_S = 0.3         # an answer that comes right behind the phrase must
 GREET_AFTER_S = 0.3          # quiet after the wake word: greet; someone who talks straight on is not greeted
 GOODBYE_GRACE_S = 1.5        # after "那我先溜啦", time to say "等等" before it hangs up
 LOOKUP_TOOLS = frozenset({"WebSearch", "search_memory", "read_memory", "today_todos"})  # "我查一下哦"
-QUICK_TOOLS = frozenset({"remember", "tell_momo"})  # done before a phrase about waiting would be over
+QUICK_TOOLS = frozenset({"remember", "tell_momo", "tell_project", "confirm_tell", "project_answers"})  # done before a phrase about waiting would be over
 SPEAKER_WAIT_S = 0.3         # no score this long after the turn ended: it passes
 YIELD_AFTER_S = 0.4          # "等一下" and then quiet: answer "你说" only if the user really stopped
 
@@ -119,6 +120,7 @@ class Desk:
         self.phrases_voice: str | None = None
         self.pickers = {"wait": rules.PhrasePicker(rules.WAIT_PHRASES), "lookup": rules.PhrasePicker(rules.LOOKUP_PHRASES),
                         "still": rules.PhrasePicker(rules.STILL_PHRASES),
+                        "ask": rules.PhrasePicker(rules.ASK_PHRASES), "still_ask": rules.PhrasePicker(rules.ASK_STILL_PHRASES),
                         "yield": rules.PhrasePicker(rules.YIELD_PHRASES),
                         "goodbye": rules.PhrasePicker(rules.GOODBYE_PHRASES),
                         **{part: rules.PhrasePicker((*greetings, *rules.ANY_TIME_GREETINGS))
@@ -174,6 +176,15 @@ class Desk:
             self.hand_over = vm.HandOver(vm.MomoCli(shlex.split(args.momo_cli)), self.calls, vm.Outbox(outbox))
             self.tool_servers = voice_tools.server_config(args.momo_cli, outbox)
             self.hand_over_calls()
+        self.heard_turns: voice_projects.HeardTurns | None = None
+        self.inbox_answers: voice_projects.Inbox | None = None
+        if args.projects:
+            folder = args.data_dir.expanduser().absolute()
+            self.heard_turns = voice_projects.HeardTurns(folder / "heard.json")
+            self.inbox_answers = voice_projects.Inbox(folder / "inbox")
+            self.tool_servers |= voice_projects.server_config(
+                args.projects.expanduser().absolute(), folder / "heard.json", folder / "inbox",
+                args.project_cli or shlex.quote(args.claude_bin), args.project_wait)
 
     # ---- output to the page and to disk -------------------------------------------------
 
@@ -257,6 +268,7 @@ class Desk:
         folder.mkdir(parents=True, exist_ok=True, mode=0o700)
         spoken: dict[str, bytes] = {}
         for phrase in (*rules.WAIT_PHRASES, *rules.LOOKUP_PHRASES, *rules.STILL_PHRASES, *rules.YIELD_PHRASES,
+                       *rules.ASK_PHRASES, *rules.ASK_STILL_PHRASES,
                        *rules.ANY_TIME_GREETINGS, *(phrase for part in rules.GREETINGS.values() for phrase in part),
                        *rules.GOODBYE_PHRASES):
             key = hashlib.sha256(repr((voice, self.packs.get(voice), engine.sample_rate, phrase)).encode()).hexdigest()
@@ -581,7 +593,10 @@ class Desk:
                      "at": datetime.now().astimezone(), "lines": []}
         started = time.monotonic()
         cheat_sheet, sizes = vm.build_cheat_sheet(
-            memory_dir=self.args.memory_dir, calls=self.calls, project_directory=self.args.project_directory)
+            memory_dir=self.args.memory_dir, calls=self.calls, project_directory=self.args.project_directory,
+            project_answers=self.inbox_answers.sheet() if self.inbox_answers is not None else "")
+        if self.heard_turns is not None:
+            self.heard_turns.clear()
         if sizes:
             self.emit("memory_loaded", characters=sizes, ms=round((time.monotonic() - started) * 1000))
         config = vd.DialogueConfig(
@@ -590,7 +605,8 @@ class Desk:
             model=self.args.model,
             effort=self.args.effort,
             system_prompt=vd.build_system_prompt(cheat_sheet=cheat_sheet, web_search=self.args.web_search,
-                                                 memory_tools=bool(self.tool_servers)),
+                                                 memory_tools=voice_tools.SERVER_NAME in self.tool_servers,
+                                                 project_tools=voice_projects.SERVER_NAME in self.tool_servers),
             tools=("WebSearch",) if self.args.web_search else (),
             pre_approved_tools=(*(("WebSearch",) if self.args.web_search else ()),
                                 *(f"mcp__{server}" for server in self.tool_servers)),
@@ -837,6 +853,8 @@ class Desk:
                                     "phrase": None, "phrase_at": None, "phrase_s": 0.0,
                                     "phrase_ends": 0.0, "searching": False, "held": False}
         self.note_line("user", event.text)
+        if self.heard_turns is not None:
+            self.heard_turns.add(event.text)
         reply = self.reply = vt.SpokenReply(self.session, self.engine)
         self.monitor = rules.BargeInMonitor(self.asr.transcribe, lambda: (state["phrase"] or "") + state["text"], self.barge)
         self.speaker.begin()
@@ -851,7 +869,7 @@ class Desk:
             with self.reply_lock:
                 if state["finished"] or state["interrupted"] or state["held"] or state["first_clause"] is not None:
                     return
-                if state["phrase"] and kind != "still":
+                if state["phrase"] and not kind.startswith("still"):
                     return
                 phrase = self.pickers[kind].next()
                 pcm = self.phrases.get(phrase)
@@ -868,12 +886,12 @@ class Desk:
                 speaker.write(pcm, gain)
             self.emit("wait_phrase", text=phrase, at_s=at_s)
 
-        def cover_search() -> None:
-            cover_wait("lookup")
+        def cover_search(kind: str, still: str) -> None:
+            cover_wait(kind)
             silent_since = max(time.monotonic(), state["phrase_ends"])
             while not state["finished"] and not state["interrupted"] and state["first_clause"] is None:
                 if time.monotonic() - silent_since >= STILL_AFTER_S:
-                    cover_wait("still")
+                    cover_wait(still)
                     silent_since = max(time.monotonic(), state["phrase_ends"])
                 time.sleep(0.05)
 
@@ -904,12 +922,13 @@ class Desk:
                     name = item.name.rpartition("__")[2]
                     self.emit("tool", name=name, at_s=since)
                     running.append((name, since))
-                    if name not in LOOKUP_TOOLS:
+                    if name not in LOOKUP_TOOLS and name != "ask_project":
                         if name not in QUICK_TOOLS:
                             cover_wait("wait")
                     elif not state["searching"]:
                         state["searching"] = True
-                        threading.Thread(target=cover_search, name="voice-desk-search-wait", daemon=True).start()
+                        kinds = ("ask", "still_ask") if name == "ask_project" else ("lookup", "still")
+                        threading.Thread(target=cover_search, args=kinds, name="voice-desk-search-wait", daemon=True).start()
                 elif isinstance(item, vt.AudioChunk):
                     speaker.write(item.pcm, gain)
                     if state["first_audio"] is None:
@@ -1059,6 +1078,8 @@ class Desk:
         if session is not None:
             threading.Thread(target=session.close, daemon=True).start()
         self.listener = self.monitor = self.saying = None
+        if self.heard_turns is not None:
+            self.heard_turns.clear()
         if conversation is not None:
             self.record({"type": "conversation", "conversation": conversation["id"], "turns": conversation["turn"],
                          "end": reason, "seconds": round(time.monotonic() - conversation["started"], 1)})
@@ -1192,6 +1213,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-web-search", dest="web_search", action="store_false")
     parser.add_argument("--memory-dir", type=Path, help="MoMo's memory folder (USER.md, MEMORY.md, MIND.md), read afresh for every conversation")
     parser.add_argument("--project-directory", type=Path, metavar="FILE", help="text about the user's projects, read afresh for every conversation")
+    parser.add_argument("--projects", type=Path, metavar="FILE", help="JSON list of the project sessions the user may ask and write to; see voice_projects.py")
+    parser.add_argument("--project-wait", type=float, default=voice_projects.WAIT_S, metavar="SECONDS", help="how long the user waits for a project's answer")
+    parser.add_argument("--project-cli", metavar="COMMAND", help="command line that reaches a project session; default is claude")
     parser.add_argument("--momo-cli", metavar="COMMAND",
                         help="command line of MoMo's momo_cli.py without a subcommand; finished calls are handed to MoMo through it, and the dialogue model may use its memory")
     parser.add_argument("--speaker-mode", choices=("off", "observe", "enforce"), default="off",

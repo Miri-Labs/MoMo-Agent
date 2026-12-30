@@ -139,7 +139,7 @@ class DeskTests(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         args = argparse.Namespace(
             data_dir=Path(folder.name), voice_packs=None, engine_pythons={}, vad_model=Path("-"), asr_model=Path("-"),
-            turn_model=None, wakeword_model=None, speaker="Vivian", memory_dir=None, momo_cli=None,
+            turn_model=None, wakeword_model=None, speaker="Vivian", memory_dir=None, momo_cli=None, projects=None,
             speaker_mode=mode, speaker_check="program", speaker_threshold=0.4, speaker_min_seconds=1.6,
             speaker_hang_up_after=3)
         with mock.patch.object(desk_module.models, "SpeechFlag"), mock.patch.object(desk_module.models, "Recognizer"), \

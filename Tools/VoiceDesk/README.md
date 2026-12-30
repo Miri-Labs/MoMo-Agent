@@ -81,8 +81,36 @@ With `--momo-cli` the dialogue model also gets five tools during the call (`voic
 | `today_todos` | "今天有什么事", "我要买什么" | `today-todos` and `pim search_reminders` |
 
 Words MoMo could not take are kept in `outbox/` under `--data-dir` and sent after a later call. Each tool has
-six seconds; one that does not answer never ends the call. `events.jsonl` gets the name and the
+six seconds, reminders 1.5 (macOS may be waiting for a permission); one that does not answer never ends the call. `events.jsonl` gets the name and the
 milliseconds of every use, not the content. The path in `COMMAND` has to be absolute.
+
+## The user's projects
+
+Each of the user's projects may have a Claude Code session of its own. `--project-directory FILE` (above) is
+what the assistant knows by itself. `--projects FILE` lets it write to those sessions, and to no others:
+
+```json
+[{"name": "Kite", "aliases": ["the big one"], "session_id": "session_..."}]
+```
+
+| Tool (`voice_projects.py`) | For |
+|---|---|
+| `ask_project` | a detail that is not in the directory: "我去问一下哦", then up to 20 s (`--project-wait`) for the answer |
+| `tell_project` | an idea or an instruction; it does not wait for an answer |
+| `confirm_tell` | sends what `tell_project` held back, after a yes |
+| `project_answers` | what came back later |
+
+- A message is one fixed line and the user's words. The program compares them with the recognised text of this
+  call and refuses anything the user did not say. Nothing from the memory goes along.
+- Flashing, powering or wiring, deleting, sending out and buying are held back: the assistant repeats the words,
+  and they leave only if the very next turn is a clear yes of three characters or more. The message then says so
+  in an extra line. The model names the kind, a list of words in the program catches what it misses.
+- `claude --cloud SESSION -p` only delivers. The answer is read from the session's history under `~/.claude`, so
+  the session has to run on this Mac. For one elsewhere the assistant says to look in the App.
+- An answer that comes later, up to an hour, goes to `inbox/` under `--data-dir`. The next calls have it in their
+  prompt until the user has heard it, for three days at most. It is only brought up when the talk gets there.
+
+`--project-cli COMMAND` replaces `claude`; `Tests/AgentRuntime/fake_claude_cloud.py` is one that sends nothing.
 
 ## Whose voice it is
 
@@ -114,7 +142,8 @@ every trial and turn, the recognised text, and the results. With `--speaker-mode
 ignored turn is still written to `events.jsonl`, its audio is not kept. Keep that folder outside any
 repository. The page is served on 127.0.0.1 only; with `--phone`, one more port listens on the address in
 `CONFIG` and refuses any connection without its token. The only data that leaves the machine is
-the recognised text and what was read from memory, sent to the dialogue model, and web searches the model makes.
+the recognised text and what was read from memory, sent to the dialogue model, web searches the model makes, and with
+`--projects` what the user wants a project to be asked or told.
 
 ## Files
 
@@ -127,6 +156,7 @@ the recognised text and what was read from memory, sent to the dialogue model, a
 | `speaker_check.py` | The program that scores voices: starting it, asking it, giving up on it. Unit tests: `Tests/AgentRuntime/test_voice_desk_speaker.py`. |
 | `voice_memory.py` (in `Apps/MacApp/Runtime`) | Reading MoMo's memory and handing over finished calls. Unit tests: `Tests/AgentRuntime/test_voice_memory.py`. |
 | `voice_tools.py` (in `Apps/MacApp/Runtime`) | The tools above, as an MCP server Claude Code starts for each conversation. Unit tests: `Tests/AgentRuntime/test_voice_tools.py`. |
+| `voice_projects.py` (in `Apps/MacApp/Runtime`) | The project tools, a second MCP server, and the inbox for late answers. Unit tests: `Tests/AgentRuntime/test_voice_projects.py`. |
 | `desk.py` | State machine, web server, results. |
 | `plan.json` | The phrases and steps shown on the page. |
 | `page.html` | The page. |

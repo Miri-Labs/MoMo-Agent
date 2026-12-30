@@ -262,6 +262,7 @@ def build_cheat_sheet(
     memory_dir: Path | None = None,
     calls: CallLog | None = None,
     project_directory: Path | None = None,
+    project_answers: str = "",
     now: datetime | None = None,
 ) -> tuple[str, dict[str, int]]:
     """Text for `build_system_prompt(cheat_sheet=...)` and how many characters came from where."""
@@ -277,6 +278,7 @@ def build_cheat_sheet(
         add(name, heading, text)
     if project_directory is not None:
         add("projects", "用户的项目，现在各到哪一步", shortened(_read(project_directory), PROJECT_DIRECTORY_MAX_CHARS))
+    add("project_answers", "你替用户问过的项目的事，回答到了，用户还没听到", project_answers)
     if calls is not None:
         add("recent_calls", "这两天你们在耳机里说过的话，最近的在前", calls.recent(now or datetime.now().astimezone()))
     return "\n\n".join(parts), sizes
