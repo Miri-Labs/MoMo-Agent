@@ -192,7 +192,7 @@ class TurnListenerTests(unittest.TestCase):
 
     def test_a_seeded_listener_continues_the_interrupting_speech(self) -> None:
         listener, feed, seen = self.listener(["等等换个问题怎么煮米饭"])
-        listener.seed(list(range(40)), in_speech=True)
+        listener.seed(list(range(40)), in_speech=True, voice_s=0.6)
         feed.run(1.0, True)
         done = feed.run(1.0, False)[-1]
         self.assertEqual(done.kind, "done")

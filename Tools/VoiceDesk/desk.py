@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 from collections import deque
 from collections.abc import Callable
+from concurrent.futures import Future
 from dataclasses import asdict, replace
 from datetime import datetime
 import hashlib
@@ -49,6 +50,7 @@ import audio
 import models
 import phone
 import rules
+import speaker_check
 import voice_dialogue as vd
 import voice_memory as vm
 import voice_tools
@@ -67,6 +69,7 @@ GREET_AFTER_S = 0.3          # quiet after the wake word: greet; someone who tal
 GOODBYE_GRACE_S = 1.5        # after "那我先溜啦", time to say "等等" before it hangs up
 LOOKUP_TOOLS = frozenset({"WebSearch", "search_memory", "read_memory", "today_todos"})  # "我查一下哦"
 QUICK_TOOLS = frozenset({"remember", "tell_momo"})  # done before a phrase about waiting would be over
+SPEAKER_WAIT_S = 0.3         # no score this long after the turn ended: it passes
 YIELD_AFTER_S = 0.4          # "等一下" and then quiet: answer "你说" only if the user really stopped
 
 
@@ -152,6 +155,15 @@ class Desk:
         self.said: str | None = None          # the last of those, until the dialogue model has been told
         self.deaf_until = 0                   # frame until which sound is our own "你说"
         self.stopping = False
+        self.speaker_check: speaker_check.SpeakerCheck | None = None
+        if args.speaker_mode != "off":
+            self.speaker_check = speaker_check.SpeakerCheck(shlex.split(args.speaker_check), log_path=self.dir / "speaker-check.log")
+            self.speaker_check.prepare()
+        self.enforcing = args.speaker_mode == "enforce"
+        self.gate = rules.SpeakerGate(args.speaker_threshold or 0.0, args.speaker_min_seconds)
+        self.scoring: tuple[Future[float], float] | None = None  # the turn being scored, and its seconds of speech
+        self.held: dict | None = None         # what an interruption paused, until it is known whose voice it was
+        self.reply_thread: threading.Thread | None = None
         self.calls: vm.CallLog | None = None
         self.hand_over: vm.HandOver | None = None
         if args.memory_dir or args.momo_cli:
@@ -548,6 +560,8 @@ class Desk:
             assert self.listener is not None
             speech = speech and self.frame_index >= self.deaf_until
             self.step_yield(speech)
+            if self.conv_state != "listening":
+                return
             for event in self.listener.feed(frame, speech):
                 self.on_turn_event(event)
             self.step_greeting(speech)
@@ -559,6 +573,10 @@ class Desk:
 
     def on_wake(self, how: str, score: dict | None) -> None:
         self.conv_count += 1
+        self.gate = replace(self.gate, rejected=0)
+        self.reply_thread = None
+        if self.speaker_check is not None:
+            self.speaker_check.prepare()
         self.conv = {"id": self.conv_count, "turn": 0, "started": time.monotonic(), "warm_s": None,
                      "at": datetime.now().astimezone(), "lines": []}
         started = time.monotonic()
@@ -609,7 +627,7 @@ class Desk:
             self.asr.transcribe, self.endpoint, self.turn_model.sounds_finished if self.turn_model else None)
         self.may_yield, self.yield_in, self.greet_in = seed is not None, None, None
         if seed is not None:
-            self.listener.seed(seed.frames, in_speech=seed.in_speech)
+            self.listener.seed(seed.frames, in_speech=seed.in_speech, voice_s=seed.voice_s)
         self.skip = skip
         self.monitor = None
         self.conv_state = "listening"
@@ -674,6 +692,11 @@ class Desk:
         if self.yield_in != 0:
             return
         self.yield_in, self.may_yield = None, False
+        if self.held is not None:  # "你说" must not be said over an answer that may go on
+            if not self.is_the_user():
+                self.drop_turn()
+                return
+            self.let_go()
         phrase = self.pickers["yield"].next()
         pcm = self.phrases.get(phrase)
         if pcm is None or self.speaker is None:
@@ -691,14 +714,113 @@ class Desk:
             self.leave("hold_timeout")
             return
         assert self.conv is not None
-        self.emit("turn", event=event.kind, conversation=self.conv["id"], index=self.conv["turn"],
+        self.emit("turn", event=event.kind, conversation=self.conv["id"], index=self.turn_index(),
                   text=event.text, reason=event.reason,
                   required_s=event.required_s, silence_s=round(event.silence_s, 2), asr_ms=round(self.asr.last_ms),
                   sounds_finished=event.finished and round(event.finished, 3))
-        if event.kind == "paused" and event.reason.startswith("hold") and self.may_yield:
-            self.yield_in = frames_of(YIELD_AFTER_S)
-        if event.kind == "done":
-            self.start_reply(event)
+        if event.kind == "paused":
+            self.score_turn(event)
+            if event.reason.startswith("hold") and self.may_yield:
+                self.yield_in = frames_of(YIELD_AFTER_S)
+        elif event.kind == "discarded" and self.held is not None:
+            self.take_back()
+        elif event.kind == "done":
+            if self.is_the_user():
+                if self.held is not None:
+                    self.let_go()
+                self.start_reply(event)
+            else:
+                self.drop_turn()
+
+    # ---- whose voice it is ---------------------------------------------------------------
+
+    def turn_index(self) -> int:
+        """The number of the turn being heard; an answer that is only held still has the one before."""
+        assert self.conv is not None
+        return self.conv["turn"] + (self.held is not None and self.held["state"] == "replying")
+
+    def score_turn(self, event: rules.TurnEvent) -> None:
+        """Ask at every pause, so that the score is there by the time the turn is over."""
+        if self.speaker_check is None:
+            return
+        if self.scoring is not None:
+            self.scoring[0].cancel()  # the turn went on
+        self.scoring = self.speaker_check.score(event.frames, event.speech_s), event.speech_s
+
+    def is_the_user(self) -> bool:
+        """The verdict on the turn just heard. Only observed, it is written down and every turn passes."""
+        if self.scoring is None:
+            return True
+        assert self.conv is not None
+        (future, speech_s), self.scoring = self.scoring, None
+        gate, ended = self.gate, time.monotonic()
+        turn = {"conversation": self.conv["id"], "index": self.turn_index(), "speech_s": round(speech_s, 2)}
+
+        def score_of(scored: Future[float]) -> float | None:
+            if (error := scored.exception()) is not None:
+                LOGGER.warning("no speaker score: %s", error)
+                return None
+            return scored.result()
+
+        def judge(score: float | None) -> bool:
+            result = gate.judge(speech_s, score)
+            self.emit("speaker", **turn, result=result, passed=gate.rejected == 0, score=score and round(score, 4),
+                      waited_ms=round((time.monotonic() - ended) * 1000))
+            return gate.rejected == 0
+
+        if not self.enforcing:
+            future.add_done_callback(lambda scored: judge(score_of(scored)))
+            return True
+        try:
+            future.exception(timeout=SPEAKER_WAIT_S)
+        except TimeoutError:
+            future.add_done_callback(lambda scored: self.emit("speaker_late", **turn, score=score_of(scored)))
+            return judge(None)
+        return judge(score_of(future))
+
+    def drop_turn(self) -> None:
+        """Somebody else spoke: no answer, no trace in the call, and after a few times no call."""
+        self.source.notify("turn_dropped")
+        if self.gate.rejected >= self.args.speaker_hang_up_after:
+            self.end_conversation("not_the_user", chime=False)
+        elif self.held is not None:
+            self.take_back()
+        else:
+            self.listen()
+
+    def hold(self, event: rules.BargeInEvent) -> None:
+        """Someone cut in. Stay paused and listen; `let_go` or `take_back` follows once the turn is judged."""
+        assert self.speaker is not None
+        self.held = {"state": self.conv_state, "saying": self.saying, "monitor": self.monitor, "done": None}
+        if self.conv_state == "replying":
+            with self.reply_lock:
+                self.reply_state["held"] = True
+        self.speaker.pause()
+        self.saying = None
+        self.listen(seed=event)
+
+    def let_go(self) -> None:
+        """It was the user: what is left of the answer is dropped."""
+        assert self.held is not None and self.speaker is not None
+        held, self.held = self.held, None
+        if held["state"] == "replying":
+            self.cut_reply()
+        else:
+            self.speaker.stop()
+            self.source.notify("interrupted")
+
+    def take_back(self) -> None:
+        """It was not the user: go on where it stopped."""
+        assert self.held is not None and self.speaker is not None
+        held, self.held = self.held, None
+        self.listener = None
+        self.conv_state, self.saying, self.monitor = held["state"], held["saying"], held["monitor"]
+        self.emit("conv_state", state=self.conv_state)
+        if held["state"] == "replying":
+            self.reply_state["held"] = False
+        self.speaker.resume()
+        if held["done"] is not None:
+            self.on_reply_done(*held["done"])
 
     def start_reply(self, event: rules.TurnEvent) -> None:
         assert self.conv is not None and self.session is not None and self.engine is not None
@@ -713,7 +835,7 @@ class Desk:
         state = self.reply_state = {"text": "", "finished": False, "interrupted": False, "first_audio": None,
                                     "first_clause": None, "endpoint_at": time.monotonic(), "turn": turn,
                                     "phrase": None, "phrase_at": None, "phrase_s": 0.0,
-                                    "phrase_ends": 0.0, "searching": False}
+                                    "phrase_ends": 0.0, "searching": False, "held": False}
         self.note_line("user", event.text)
         reply = self.reply = vt.SpokenReply(self.session, self.engine)
         self.monitor = rules.BargeInMonitor(self.asr.transcribe, lambda: (state["phrase"] or "") + state["text"], self.barge)
@@ -722,10 +844,12 @@ class Desk:
         said, self.said = self.said, None
         session_ready, speaker, text, gain = self.session_ready, self.speaker, vd.with_said_note(event.text, said), self.voice_gain()
 
+        previous = self.reply_thread
+
         def cover_wait(kind: str) -> None:
             """Say one short phrase if the answer has not begun; only a long search gets more than one."""
             with self.reply_lock:
-                if state["finished"] or state["interrupted"] or state["first_clause"] is not None:
+                if state["finished"] or state["interrupted"] or state["held"] or state["first_clause"] is not None:
                     return
                 if state["phrase"] and kind != "still":
                     return
@@ -757,6 +881,8 @@ class Desk:
             timer = threading.Timer(WAIT_PHRASE_AFTER_S, cover_wait, ("wait",))
             timer.daemon = True
             timer.start()
+            if previous is not None:
+                previous.join(timeout=10)  # an answer cut only now has to end before the next one begins
             session_ready.wait(timeout=90)
             finished = None
             for item in reply.run(text, heard_text=heard):
@@ -789,11 +915,12 @@ class Desk:
                     finished = item
             timer.cancel()
             state["finished"] = True
-            while speaker.pending_s() > 0.02 and not state["interrupted"]:
+            while (state["held"] or speaker.pending_s() > 0.02) and not state["interrupted"]:
                 time.sleep(0.02)
             self.inbox.put(("reply_done", conversation, index, finished, state))
 
-        threading.Thread(target=speak, name="voice-desk-reply", daemon=True).start()
+        self.reply_thread = threading.Thread(target=speak, name="voice-desk-reply", daemon=True)
+        self.reply_thread.start()
         self.conv_state = "replying"
         self.emit("conv_state", state="replying")
         self.source.notify("turn_done")
@@ -820,6 +947,9 @@ class Desk:
 
     def on_reply_done(self, conversation: int, index: int, finished: vt.ReplyFinished | None, state: dict) -> None:
         if self.conv is None or self.conv["id"] != conversation or state["interrupted"] or state is not self.reply_state:
+            return
+        if self.held is not None:  # its last word was out just as someone cut in
+            self.held["done"] = (conversation, index, finished, state)
             return
         assert self.speaker is not None
         self.speaker.resume()
@@ -848,30 +978,37 @@ class Desk:
             self.speaker.resume()
             self.record({"type": "barge_resume", "conversation": self.conv["id"], "index": self.conv["turn"],
                          "reason": event.reason, "heard": event.text, "voice_s": round(event.voice_s, 2)})
+        elif self.enforcing:
+            self.hold(event)
         elif self.saying is not None:
             self.saying = None
             self.speaker.stop()
             self.source.notify("interrupted")
             self.listen(seed=event)
         else:
-            assert self.reply is not None
-            state = self.reply_state
-            with self.reply_lock:  # no waiting phrase may start after this
-                state["interrupted"] = True
-                played = self.speaker.played_s()
-                self.speaker.stop()
-            if not state["finished"]:
-                self.reply.interrupt()
-            self.heard = self.reply.heard_text(played - state["phrase_s"]) if state["first_audio"] is not None else ""
-            turn = self.close_turn(state, None, interrupted=True, played_s=round(played, 2),
-                                   heard_by_user=self.heard, before_audio=state["first_audio"] is None)
-            self.emit("interrupted", **{k: v for k, v in turn.items() if k not in {"type", "file"}})
-            self.source.notify("interrupted")
-            self.conv["turn"] += 1
+            self.cut_reply()
             self.listen(seed=event)
+
+    def cut_reply(self) -> None:
+        assert self.speaker is not None and self.conv is not None and self.reply is not None
+        state = self.reply_state
+        with self.reply_lock:  # no waiting phrase may start after this
+            state["interrupted"] = True
+            played = self.speaker.played_s()
+            self.speaker.stop()
+        if not state["finished"]:
+            self.reply.interrupt()
+        self.heard = self.reply.heard_text(played - state["phrase_s"]) if state["first_audio"] is not None else ""
+        turn = self.close_turn(state, None, interrupted=True, played_s=round(played, 2),
+                               heard_by_user=self.heard, before_audio=state["first_audio"] is None)
+        self.emit("interrupted", **{k: v for k, v in turn.items() if k not in {"type", "file"}})
+        self.source.notify("interrupted")
+        self.conv["turn"] += 1
 
     def leave(self, reason: str) -> None:
         """End a conversation the user has gone quiet in, with a goodbye they can still cut off."""
+        if self.held is not None:
+            self.let_go()
         if not self.say("goodbye", lambda: self.end_conversation(reason, chime=False), grace_s=GOODBYE_GRACE_S):
             self.end_conversation(reason)
 
@@ -900,6 +1037,8 @@ class Desk:
             self.hand_over_calls()
 
     def end_conversation(self, reason: str, *, chime: bool = True) -> None:
+        if self.held is not None:
+            self.let_go()
         if self.conv_state == "replying" and not self.reply_state.get("noted"):
             self.note_line("assistant", self.reply_state["text"])  # hung up in the middle of an answer
         conversation, self.conv = self.conv, None
@@ -1048,6 +1187,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--project-directory", type=Path, metavar="FILE", help="text about the user's projects, read afresh for every conversation")
     parser.add_argument("--momo-cli", metavar="COMMAND",
                         help="command line of MoMo's momo_cli.py without a subcommand; finished calls are handed to MoMo through it, and the dialogue model may use its memory")
+    parser.add_argument("--speaker-mode", choices=("off", "observe", "enforce"), default="off",
+                        help="compare every turn with the user's voice: write the scores down, or also ignore other people")
+    parser.add_argument("--speaker-check", metavar="COMMAND", help="command line of the program that gives the scores; see speaker_check.py")
+    parser.add_argument("--speaker-threshold", type=float, help="a turn with a lower score is someone else's")
+    parser.add_argument("--speaker-min-seconds", type=float, default=1.6, help="a turn with less speech goes the way of the one before it")
+    parser.add_argument("--speaker-hang-up-after", type=int, default=3, metavar="TURNS", help="turns in a row by someone else that end the call")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--input-device", help="name or index; default is the system input")
     parser.add_argument("--output-device", help="name or index; 'none' plays nothing")
@@ -1056,6 +1201,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--script", type=Path, help="JSON list of steps to use instead of a microphone (tests)")
     parser.add_argument("--exit-after-script", action="store_true")
     args = parser.parse_args(argv)
+    if args.speaker_mode != "off" and (not args.speaker_check or args.speaker_threshold is None):
+        parser.error("--speaker-mode needs --speaker-check and --speaker-threshold")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
 
     args.claude_bin = shutil.which("claude")
@@ -1110,6 +1257,8 @@ def main(argv: list[str] | None = None) -> int:
             desk.engine.close()
         if desk.speaker is not None:
             desk.speaker.close()
+        if desk.speaker_check is not None:
+            desk.speaker_check.close()
         source.close()
     return 0
 

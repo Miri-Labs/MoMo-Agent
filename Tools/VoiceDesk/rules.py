@@ -184,13 +184,13 @@ class TurnListener:
         self._probability: float | None = None
         self._finished = False
 
-    def seed(self, frames: Sequence[Any], *, in_speech: bool) -> None:
+    def seed(self, frames: Sequence[Any], *, in_speech: bool, voice_s: float) -> None:
         """Start from audio already captured (speech that interrupted the assistant)."""
         self._piece = list(frames)
         self._all = list(frames)
         self._heard = bool(frames)
         self._in_speech = in_speech
-        self._speech_frames = len(frames)
+        self._speech_frames = round(voice_s / FRAME_S)
 
     @property
     def text(self) -> str:
@@ -239,8 +239,10 @@ class TurnListener:
                 return [TurnEvent("discarded", silence_s=silence_s)]
             self._probability = self._sounds_finished(self._piece) if self._sounds_finished else None
             self._required = required_silence(self.text, self._config, self._probability)
-            events.append(TurnEvent("paused", self.text, self._required[1], self._required[0], silence_s,
-                                    finished=self._probability))
+            events.append(TurnEvent(
+                "paused", self.text, self._required[1], self._required[0], silence_s,
+                self._speech_frames * FRAME_S, tuple(self._all), self._probability,
+            ))
         if self._probed and silence_s >= self._required[0]:
             self._finished = True
             events.append(TurnEvent(
@@ -290,6 +292,31 @@ def is_backchannel(text: str) -> bool:
     for word in sorted((*BACKCHANNELS, *FILLERS), key=len, reverse=True):
         rest = re.sub(rf"\b{word}\b" if word.isascii() else word, " ", rest)
     return not rest.strip()
+
+
+@dataclass
+class SpeakerGate:
+    """Whether the turns of one call are the user's, from how much each sounds like them.
+
+    A turn too short to tell goes the way of the one before it. Without a score, a turn passes:
+    a broken check must not leave the user talking to nobody.
+    """
+
+    threshold: float
+    min_seconds: float
+    rejected: int = 0   # turns in a row that were someone else's
+
+    def judge(self, speech_s: float, score: float | None) -> str:
+        """One of pass, fail, too_short, no_score; `rejected` says whether the turn counts as someone else's."""
+        if score is None:
+            result, mine = "no_score", True
+        elif speech_s < self.min_seconds:
+            result, mine = "too_short", self.rejected == 0
+        else:
+            mine = score >= self.threshold
+            result = "pass" if mine else "fail"
+        self.rejected = 0 if mine else self.rejected + 1
+        return result
 
 
 class PhrasePicker:

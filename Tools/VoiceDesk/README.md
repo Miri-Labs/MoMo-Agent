@@ -84,6 +84,22 @@ Words MoMo could not take are kept in `outbox/` under `--data-dir` and sent afte
 six seconds; one that does not answer never ends the call. `events.jsonl` gets the name and the
 milliseconds of every use, not the content. The path in `COMMAND` has to be absolute.
 
+## Whose voice it is
+
+The bench can compare every turn with the user's voice, so that a television or somebody else in the room is not answered:
+
+```bash
+--speaker-mode observe --speaker-check "COMMAND" --speaker-threshold 0.45
+```
+
+`COMMAND` starts a local program that keeps running and gives each turn a score; `speaker_check.py` describes
+what is sent back and forth. The voiceprint is that program's business, the bench never sees it.
+
+- `observe` writes a `speaker` line per turn to `events.jsonl` (score, seconds of speech, `pass`, `fail`, `too_short` or `no_score`) and changes nothing else. Start with this to choose the threshold.
+- `enforce` ignores a turn below the threshold: no answer, not in the call record, not handed to MoMo. Talking over an answer still pauses it at once; if it was someone else, the answer goes on where it stopped. Three such turns in a row (`--speaker-hang-up-after`) end the call without a word.
+- A turn with less than 1.6 s of speech (`--speaker-min-seconds`) is too short to tell and goes the way of the one before it; the first of a call passes.
+- When the program is missing, fails, or has no score 0.3 s after the turn ended, the turn passes. A program that stopped is started again at the next wake.
+
 ## Turn-taking
 
 - **Hello and goodbye.** After the wake word and 0.3 s of quiet it greets the user, in words that suit the time of day. Whoever talks straight on is not greeted, only answered. After 10 s without a word it says that it is off, waits another 1.5 s and hangs up. Both can be cut off like an answer, and the dialogue model is told what was said.
@@ -94,7 +110,8 @@ milliseconds of every use, not the content. The path in `COMMAND` has to be abso
 ## Privacy
 
 Everything the bench hears is written under `--data-dir`, one folder per run: the audio of
-every trial and turn, the recognised text, and the results. Keep that folder outside any
+every trial and turn, the recognised text, and the results. With `--speaker-mode enforce` the text of an
+ignored turn is still written to `events.jsonl`, its audio is not kept. Keep that folder outside any
 repository. The page is served on 127.0.0.1 only; with `--phone`, one more port listens on the address in
 `CONFIG` and refuses any connection without its token. The only data that leaves the machine is
 the recognised text and what was read from memory, sent to the dialogue model, and web searches the model makes.
@@ -103,10 +120,11 @@ the recognised text and what was read from memory, sent to the dialogue model, a
 
 | File | What it is |
 |---|---|
-| `rules.py` | When the user has finished speaking (`TurnListener`) and when sound during an answer is a barge-in (`BargeInMonitor`). No audio or model code; counted in frames so a recording replays the same way. Unit tests: `Tests/AgentRuntime/test_voice_desk_rules.py`. |
+| `rules.py` | When the user has finished speaking (`TurnListener`) and when sound during an answer is a barge-in (`BargeInMonitor`), and whether a turn was the user's (`SpeakerGate`). No audio or model code; counted in frames so a recording replays the same way. Unit tests: `Tests/AgentRuntime/test_voice_desk_rules.py`. |
 | `models.py` | The wake word detector (a Python port of the reference streaming detector, "and" rule only), Silero voice activity, X-ASR, TurnSense. |
 | `audio.py` | Microphone, speaker with volume / pause / cut, and `ScriptSource`, a stand-in microphone that plays wav files on cue. |
 | `phone.py` | The phone as microphone and speaker: `PhoneSource`, `PhoneSpeaker`. The other end is `MoMoVoiceLink` in `Packages/MoMoAgentKit`. Unit tests: `Tests/AgentRuntime/test_voice_desk_phone.py`. |
+| `speaker_check.py` | The program that scores voices: starting it, asking it, giving up on it. Unit tests: `Tests/AgentRuntime/test_voice_desk_speaker.py`. |
 | `voice_memory.py` (in `Apps/MacApp/Runtime`) | Reading MoMo's memory and handing over finished calls. Unit tests: `Tests/AgentRuntime/test_voice_memory.py`. |
 | `voice_tools.py` (in `Apps/MacApp/Runtime`) | The tools above, as an MCP server Claude Code starts for each conversation. Unit tests: `Tests/AgentRuntime/test_voice_tools.py`. |
 | `desk.py` | State machine, web server, results. |
