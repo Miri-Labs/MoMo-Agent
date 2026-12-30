@@ -64,6 +64,8 @@ final class EarphoneCaptureRuntime {
     /// Runs only when a model package was copied into the data container; no build carries one.
     @ObservationIgnored private var wakeWord: WakeWordListener?
     @ObservationIgnored private var wakeChime: WakeWordChime?
+    /// Checks whose voice the wake was; nil unless a voiceprint was copied into the data container.
+    @ObservationIgnored private var voiceprint: WakeVoiceprintGate?
     /// A wake opens a conversation with the voice desk on a Mac, but only when `VoiceLink.json` was
     /// copied into the data container.
     @ObservationIgnored var dialVoiceDesk: VoiceLinkCall.Dial?
@@ -148,24 +150,51 @@ final class EarphoneCaptureRuntime {
         catch { log.record("wakeword.chime", ["error": EarphoneCaptureLog.describe(error)]) }
         do { voiceLink = try VoiceLinkConfiguration.load(from: directory.appendingPathComponent("VoiceLink.json")) }
         catch { log.record("voicelink.configuration", ["error": EarphoneCaptureLog.describe(error)]) }
+        loadVoiceprint(from: directory.appendingPathComponent("WakeVoiceprint", isDirectory: true))
         wakeWord = WakeWordListener(hub: liveAudio, model: model,
                                     clips: directory.appendingPathComponent("WakeWordClips", isDirectory: true)) { [weak self, log] event in
             Task { @MainActor in
                 switch event {
                 case .ready: log.record("wakeword.ready")
-                case .candidate(let score, let clip):
+                case .candidate(let score, let clip, let wakeAudio):
                     log.record(score.wake ? "wakeword.wake" : "wakeword.candidate",
                                ["stage1": "\(score.stage1)", "stage2": score.stage2.map { "\($0)" } ?? "", "clip": clip ?? ""])
-                    if score.wake { await self?.wokeUp() }
+                    if let wakeAudio { await self?.wokeUp(by: wakeAudio) }
                 case .failed(let error): log.record("wakeword.failed", ["error": "\(error)"])
                 }
             }
         }
     }
 
+    private func loadVoiceprint(from directory: URL) {
+        do {
+            guard let enrolled = try WakeVoiceprint.load(from: directory) else { return }
+            let gate = WakeVoiceprintGate(enrolled, directory: directory)
+            voiceprint = gate
+            Task { [log] in
+                do {
+                    let seconds = try await gate.rehearse()
+                    log.record("voiceprint.ready", ["mode": gate.mode.rawValue, "ms": "\(Int(seconds * 1_000))"])
+                } catch { log.record("voiceprint.failed", ["error": "\(error)"]) }
+            }
+        } catch { log.record("voiceprint.failed", ["error": "\(error)"]) }
+    }
+
+    /// Another person's wake gets no sound and no call. The log keeps the score, never the audio.
+    private func isUser(_ audio: [Float]) async -> Bool {
+        guard let voiceprint else { return true }
+        return await voiceprint.admits(audio) { [log] check in
+            Task { @MainActor in
+                log.record("voiceprint.check", ["mode": voiceprint.mode.rawValue, "score": check.score.map { "\($0)" } ?? "",
+                                                "matches": "\(check.matches)", "ms": "\(Int(check.seconds * 1_000))",
+                                                "error": check.error ?? ""])
+            }
+        }
+    }
+
     /// During a conversation another wake is only speech.
-    private func wokeUp() async {
-        guard voiceCall == nil else { return }
+    private func wokeUp(by audio: [Float]) async {
+        guard voiceCall == nil, await isUser(audio), voiceCall == nil else { return }
         if let voiceLink, let dialVoiceDesk {
             let call = VoiceLinkCall(hub: liveAudio, configuration: voiceLink, player: VoiceLinkPlayer(), dial: dialVoiceDesk)
             voiceCall = Task { @MainActor in
