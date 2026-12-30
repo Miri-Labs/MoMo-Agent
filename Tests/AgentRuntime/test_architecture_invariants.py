@@ -218,18 +218,22 @@ def _inspect_main_inline_invariants(
     return raw_substring_checks, total_check_refs, non_helper_failure_lines
 
 
-_EMPTY_COLLECTION_CALLS = frozenset({"list", "set", "frozenset", "dict", "tuple"})
+_FAILURE_ACCUM_TOKENS = ("violation", "error", "failure")
+_SYNTAX_ERROR_NAMES = frozenset({"SyntaxError", "IndentationError"})
+_BROAD_ERROR_NAMES = frozenset({"Exception", "BaseException"})
 
 
-def _is_empty_container_expr(expr: ast.AST) -> bool:
-    if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
-        return not expr.elts
-    if isinstance(expr, ast.Dict):
-        return not expr.keys
+def _is_nonempty_str_expr(expr: ast.AST) -> bool:
     if isinstance(expr, ast.Constant):
-        return expr.value == "" or isinstance(expr.value, bool) or expr.value == 0
-    if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name):
-        return expr.func.id in _EMPTY_COLLECTION_CALLS and not expr.args and not expr.keywords
+        return isinstance(expr.value, str) and bool(expr.value)
+    if isinstance(expr, ast.JoinedStr):
+        return any(
+            isinstance(v, ast.FormattedValue)
+            or (isinstance(v, ast.Constant) and isinstance(v.value, str) and bool(v.value))
+            for v in expr.values
+        )
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
+        return _is_nonempty_str_expr(expr.left) or _is_nonempty_str_expr(expr.right)
     return False
 
 
@@ -238,13 +242,11 @@ def _is_fail_closed_return_value(expr: ast.AST | None) -> bool:
         return False
     if isinstance(expr, ast.Constant) and expr.value is None:
         return True
-    if isinstance(expr, ast.JoinedStr) or (
-        isinstance(expr, ast.Constant) and isinstance(expr.value, str) and bool(expr.value)
-    ):
+    if _is_nonempty_str_expr(expr):
         return True
     if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
-        return bool(expr.elts) and any(
-            not isinstance(elt, ast.Starred) and not _is_empty_container_expr(elt)
+        return any(
+            not isinstance(elt, ast.Starred) and _is_fail_closed_return_value(elt)
             for elt in expr.elts
         )
     if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
@@ -252,44 +254,80 @@ def _is_fail_closed_return_value(expr: ast.AST | None) -> bool:
     return False
 
 
-def _catches_syntax_error(handler: ast.ExceptHandler) -> bool:
-    t = handler.type
-    if isinstance(t, ast.Name):
-        return t.id == "SyntaxError"
-    if isinstance(t, ast.Tuple):
-        return any(isinstance(elt, ast.Name) and elt.id == "SyntaxError" for elt in t.elts)
+def _is_failure_accum_name(expr: ast.AST) -> bool:
+    return isinstance(expr, ast.Name) and any(tok in expr.id.lower() for tok in _FAILURE_ACCUM_TOKENS)
+
+
+def _stmts_fail_closed(stmts: list[ast.stmt]) -> bool:
+    for stmt in stmts:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        if isinstance(stmt, ast.Raise):
+            return True
+        if isinstance(stmt, ast.Return) and _is_fail_closed_return_value(stmt.value):
+            return True
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+            call = stmt.value
+            if isinstance(call.func, ast.Attribute) and _is_failure_accum_name(call.func.value) and len(call.args) == 1:
+                arg = call.args[0]
+                if call.func.attr in {"append", "add"}:
+                    if not (isinstance(arg, ast.Constant) and arg.value in ("", None)) and not (
+                        isinstance(arg, ast.JoinedStr) and not _is_nonempty_str_expr(arg)
+                    ):
+                        return True
+                elif call.func.attr in {"extend", "update"} and _is_fail_closed_return_value(arg):
+                    return True
+        if isinstance(stmt, ast.AugAssign) and isinstance(stmt.op, ast.Add) and _is_failure_accum_name(stmt.target):
+            if _is_fail_closed_return_value(stmt.value):
+                return True
+        if isinstance(stmt, ast.If) and stmt.orelse:
+            if _stmts_fail_closed(stmt.body) and _stmts_fail_closed(stmt.orelse):
+                return True
+        if isinstance(stmt, (ast.With, ast.AsyncWith)) and _stmts_fail_closed(stmt.body):
+            return True
+        if isinstance(stmt, ast.Try) and _stmts_fail_closed(stmt.finalbody):
+            return True
     return False
 
 
+def _try_calls_ast_parse(stmts: list[ast.stmt]) -> bool:
+    def _walk(node: ast.AST) -> bool:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            return False
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            if isinstance(node.func.value, ast.Name) and node.func.value.id == "ast" and node.func.attr == "parse":
+                return True
+        return any(_walk(child) for child in ast.iter_child_nodes(node))
+
+    return any(_walk(stmt) for stmt in stmts)
+
+
+def _except_type_names(expr: ast.AST | None) -> set[str]:
+    if expr is None:
+        return set()
+    if isinstance(expr, ast.Name):
+        return {expr.id}
+    if isinstance(expr, ast.Attribute):
+        return {expr.attr}
+    if isinstance(expr, ast.Tuple):
+        return {name for elt in expr.elts for name in _except_type_names(elt)}
+    return set()
+
+
 def _find_silent_syntax_swallow_lines(tree: ast.Module) -> list[int]:
-    """Return line numbers of `except SyntaxError` handlers that skip or return empty without failing closed."""
+    """Return line numbers of `except` handlers swallowing `SyntaxError` without failing closed."""
     bad_lines: list[int] = []
     for node in ast.walk(tree):
-        if not (isinstance(node, ast.ExceptHandler) and _catches_syntax_error(node)):
+        if not isinstance(node, ast.Try):
             continue
-        fail_closed = False
-        for stmt in node.body:
-            for sub in ast.walk(stmt):
-                if isinstance(sub, ast.Raise):
-                    fail_closed = True
-                    break
-                if isinstance(sub, ast.Return) and _is_fail_closed_return_value(sub.value):
-                    fail_closed = True
-                    break
-                if (
-                    isinstance(sub, ast.Call)
-                    and isinstance(sub.func, ast.Attribute)
-                    and sub.func.attr in {"append", "extend"}
-                ):
-                    fail_closed = True
-                    break
-                if isinstance(sub, ast.AugAssign) and isinstance(sub.op, ast.Add):
-                    fail_closed = True
-                    break
-            if fail_closed:
-                break
-        if not fail_closed:
-            bad_lines.append(node.lineno)
+        parses_ast = _try_calls_ast_parse(node.body)
+        for handler in node.handlers:
+            names = _except_type_names(handler.type)
+            handles_syntax = bool(names & _SYNTAX_ERROR_NAMES) or (
+                parses_ast and (handler.type is None or bool(names & _BROAD_ERROR_NAMES))
+            )
+            if handles_syntax and not _stmts_fail_closed(handler.body):
+                bad_lines.append(handler.lineno)
     return sorted(bad_lines)
 
 
@@ -648,10 +686,12 @@ def build(self, workspace):
         self.assertEqual(INV._find_unsafe_add_dir_violations(clean, "backends/agy/x.py"), [])
 
     def test_chat_feedback_ast_and_js_invariants_are_falsifiable(self) -> None:
-        # 1. Hot-injected Python assignment check rejects comments, returns None on SyntaxError, and requires literal membership.
+        # 1. Hot-injected Python assignment check rejects comments, returns None on SyntaxError or missing symbol, and requires literal membership.
         comment_only = '# hot_injected = {"USER.md", "MEMORY.md", "PROACTIVE_PREFERENCES.md", "LEARNINGS.md"}\nhot_injected = {"USER.md"}\n'
         self.assertEqual(INV._ast_extract_assigned_string_set(comment_only, "hot_injected"), {"USER.md"})
         self.assertIsNone(INV._ast_extract_assigned_string_set("def broken(:\n", "hot_injected"))
+        self.assertIsNone(INV._ast_extract_assigned_string_set("other = {'USER.md'}\n", "hot_injected"))
+        self.assertEqual(INV._ast_extract_assigned_string_set("hot_injected = set()\n", "hot_injected"), set())
         valid_py = 'hot_injected = {"USER.md", "MEMORY.md", "PROACTIVE_PREFERENCES.md", "LEARNINGS.md"}\n'
         self.assertEqual(
             INV._ast_extract_assigned_string_set(valid_py, "hot_injected"),
@@ -2669,18 +2709,46 @@ def combo(src, violations):
     except SyntaxError as exc:
         return [*violations, f"syntax: {exc}"]
     return violations
+
+def set_accum(src, errors, flag):
+    try:
+        ast.parse(src)
+    except SyntaxError as exc:
+        if flag:
+            errors.add(f"a: {exc}")
+        else:
+            errors.add(f"b: {exc}")
+
+def optional_import():
+    try:
+        import yaml
+        return yaml
+    except Exception:
+        pass
 """
         self.assertEqual(_find_silent_syntax_swallow_lines(ast.parse(compliant)), [])
 
         for label, snippet in (
             ("continue", "for p in xs:\n    try:\n        ast.parse(p)\n    except SyntaxError:\n        continue\n"),
             ("tuple continue", "for p in xs:\n    try:\n        ast.parse(p)\n    except (OSError, SyntaxError):\n        continue\n"),
+            ("qualified SyntaxError", "for p in xs:\n    try:\n        ast.parse(p)\n    except builtins.SyntaxError:\n        continue\n"),
+            ("IndentationError", "for p in xs:\n    try:\n        ast.parse(p)\n    except IndentationError:\n        continue\n"),
+            ("broad Exception on ast.parse", "for p in xs:\n    try:\n        ast.parse(p)\n    except Exception:\n        continue\n"),
+            ("bare except on ast.parse", "for p in xs:\n    try:\n        ast.parse(p)\n    except:\n        continue\n"),
             ("pass", "try:\n    ast.parse(s)\nexcept SyntaxError:\n    pass\n"),
             ("bare return", "def f(s):\n    try:\n        ast.parse(s)\n    except SyntaxError:\n        return\n"),
             ("empty list", "def f(s):\n    try:\n        ast.parse(s)\n    except SyntaxError:\n        return []\n"),
             ("empty set", "def f(s):\n    try:\n        ast.parse(s)\n    except SyntaxError:\n        return set()\n"),
             ("empty tuple pair", "def f(s):\n    try:\n        ast.parse(s)\n    except SyntaxError:\n        return (set(), set())\n"),
+            ("wrapped unmodified vars", "def f(s, parsed, errors):\n    try:\n        ast.parse(s)\n    except SyntaxError:\n        return (parsed, errors)\n"),
+            ("nested empty lists", "def f(s):\n    try:\n        ast.parse(s)\n    except SyntaxError:\n        return [[[]]]\n"),
+            ("empty f-string", 'def f(s):\n    try:\n        ast.parse(s)\n    except SyntaxError:\n        return f""\n'),
             ("unmodified var", "def f(s):\n    violations = []\n    try:\n        ast.parse(s)\n    except SyntaxError:\n        return violations\n"),
+            ("non-violation append", "for p in xs:\n    try:\n        ast.parse(p)\n    except SyntaxError:\n        skipped.append(p)\n        continue\n"),
+            ("empty extend", "for p in xs:\n    try:\n        ast.parse(p)\n    except SyntaxError:\n        violations.extend([])\n        continue\n"),
+            ("counter augassign", "for p in xs:\n    try:\n        ast.parse(p)\n    except SyntaxError:\n        skipped += 1\n        continue\n"),
+            ("nested def return None", "for p in xs:\n    try:\n        ast.parse(p)\n    except SyntaxError:\n        def _noop():\n            return None\n        continue\n"),
+            ("one-armed if", 'for p in xs:\n    try:\n        ast.parse(p)\n    except SyntaxError:\n        if flag:\n            violations.append("err")\n        continue\n'),
         ):
             lines = _find_silent_syntax_swallow_lines(ast.parse(snippet))
             self.assertEqual(len(lines), 1, f"Meta-guard failed to flag {label}: {lines}")

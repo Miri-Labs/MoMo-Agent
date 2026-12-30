@@ -1763,7 +1763,7 @@ def _ast_extract_assigned_string_set(
     *,
     func_name: str | None = None,
 ) -> set[str] | None:
-    """Extract string literals assigned to `var_name`, returning `None` on syntax error."""
+    """Extract string literals assigned to `var_name`, returning `None` on syntax error or missing symbol."""
     try:
         tree = ast.parse(source)
     except SyntaxError:
@@ -1792,16 +1792,19 @@ def _ast_extract_assigned_string_set(
                 found.update(_collect(expr.args[0]))
         return found
 
+    found_assignment = False
     result: set[str] = set()
     for scope in scopes:
         for node in ast.walk(scope):
             if isinstance(node, ast.Assign):
                 if any(isinstance(t, ast.Name) and t.id == var_name for t in node.targets):
+                    found_assignment = True
                     result.update(_collect(node.value))
             elif isinstance(node, ast.AnnAssign):
                 if isinstance(node.target, ast.Name) and node.target.id == var_name and node.value is not None:
+                    found_assignment = True
                     result.update(_collect(node.value))
-    return result
+    return result if found_assignment else None
 
 
 def _extract_js_momo_memory_hot_files(source: str) -> tuple[set[str], set[str]]:
