@@ -250,6 +250,10 @@ class RecordingTriage:
     def enqueue(self, event: dict, *, first_span_id: str = "") -> None:
         if not self._enabled():
             return
+        modality = str(event.get("modality") or "audio").strip().lower()
+        change_kind = str(event.get("change_kind") or "created").strip().lower()
+        if modality == "screen" or change_kind not in ("created", "content_updated"):
+            return
         if first_span_id:
             event = dict(event, _first_span_id=first_span_id)
         with self.db:

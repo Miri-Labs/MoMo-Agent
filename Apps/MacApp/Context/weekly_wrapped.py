@@ -22,7 +22,6 @@ import uuid
 from audio_playback_clip import playback_clip
 from audio_pipeline import aggregate_acoustic_tags, parse_acoustic_tags_json
 from momo_memory import memory_home
-from transcript_speakers import classify_transcript_span
 
 log = logging.getLogger("momo.weekly_wrapped")
 
@@ -243,7 +242,9 @@ def _scrub_sticker_summary(raw: str | None) -> str:
     return s[:80]
 
 
-def _basic_window_metrics(db: sqlite3.Connection, start_ts: float, end_ts: float, local_tz: dt.tzinfo) -> dict:
+def _basic_window_metrics(
+    db: sqlite3.Connection, data: Path, start_ts: float, end_ts: float, local_tz: dt.tzinfo,
+) -> dict:
     rec_h = 0.0
     sp_h = 0.0
     days: set[str] = set()
@@ -256,46 +257,28 @@ def _basic_window_metrics(db: sqlite3.Connection, start_ts: float, end_ts: float
         sp_h = sum(float(r["speech_seconds"] or 0.0) for r in chunk_rows) / 3600.0
         days = {dt.datetime.fromtimestamp(r["recorded_at"], local_tz).strftime("%Y-%m-%d") for r in chunk_rows}
 
-    overrides: dict[tuple[str, str], dict] = {}
-    if _table_exists(db, "span_speaker_overrides"):
-        for ov in db.execute("SELECT source_id, span_id, speaker, is_owner FROM span_speaker_overrides").fetchall():
-            overrides[(ov["source_id"], ov["span_id"])] = dict(ov)
-
     total_chars = 0
     owner_chars = 0
     late_chars = 0
     speaker_chars: dict[str, int] = collections.Counter()
-    if _table_exists(db, "sources"):
-        src_rows = db.execute(
-            """SELECT id, payload FROM sources
-               WHERE deleted = 0 AND COALESCE(CAST(json_extract(payload, '$.recorded_at') AS REAL), updated) BETWEEN ? AND ?""",
-            (start_ts - 86400, end_ts + 86400),
-        ).fetchall()
-        for row in src_rows:
-            try:
-                payload = json.loads(row["payload"])
-            except Exception:
-                continue
-            for sp in payload.get("spans") or []:
-                rec_at = sp.get("recorded_at")
-                if not isinstance(rec_at, (int, float)) or not (start_ts <= rec_at <= end_ts):
-                    continue
-                ov = overrides.get((row["id"], sp.get("id")))
-                if ov:
-                    sp = dict(sp)
-                    sp["speaker"] = ov["speaker"]
-                    sp["is_owner"] = bool(ov["is_owner"])
-                name, is_owner, text = classify_transcript_span(sp)
+    if (data / "context" / "streams.sqlite").is_file():
+        from stream_store import StreamStore
+        from streams.audio import iter_audio_stream_turns
+
+        with StreamStore(data) as ss:
+            for t in iter_audio_stream_turns(ss, since=start_ts, until=end_ts, limit=2000):
+                text = t["text"]
                 if not text:
                     continue
                 n = len(text)
                 total_chars += n
-                h = dt.datetime.fromtimestamp(rec_at, local_tz).hour
+                h = dt.datetime.fromtimestamp(t["recorded_at"], local_tz).hour
                 if h >= 22 or h < 4:
                     late_chars += n
-                if is_owner is True:
+                name = t["speaker"]
+                if t["is_owner"] is True:
                     owner_chars += n
-                elif is_owner is False and name and name not in ("未标注", "他人"):
+                elif t["is_owner"] is False and name and name not in ("未标注", "他人"):
                     speaker_chars[name] += n
 
     return {
@@ -351,6 +334,7 @@ def extract_weekly_facts(
         with closing(ctx_con) as db:
             prev_metrics = _basic_window_metrics(
                 db,
+                data,
                 (start_dt - dt.timedelta(days=7)).timestamp(),
                 (end_dt - dt.timedelta(days=7)).timestamp(),
                 tz,
@@ -395,103 +379,76 @@ def extract_weekly_facts(
                     streak += 1
                     cursor -= dt.timedelta(days=1)
 
-            # 2. Sources / Transcripts / Speakers / Candidate owner quotes
-            overrides: dict[tuple[str, str], dict] = {}
-            if _table_exists(db, "span_speaker_overrides"):
-                for ov in db.execute("SELECT source_id, span_id, speaker, is_owner FROM span_speaker_overrides").fetchall():
-                    overrides[(ov["source_id"], ov["span_id"])] = dict(ov)
+            # 2. Audio turns & 3. Health summaries from StreamStore
+            from stream_store import CLOUD_EGRESS_ALLOWED, StreamStore
+            from streams.audio import iter_audio_stream_turns
 
-            if _table_exists(db, "sources"):
-                src_rows = db.execute(
-                    """SELECT id, revision, updated, payload FROM sources
-                       WHERE deleted = 0 AND COALESCE(CAST(json_extract(payload, '$.recorded_at') AS REAL), updated) BETWEEN ? AND ?""",
-                    (start_ts - 86400, end_ts + 86400),
-                ).fetchall()
-                for row in src_rows:
-                    try:
-                        payload = json.loads(row["payload"])
-                    except Exception:
-                        continue
-                    session_id = str(payload.get("session_id") or "")
-                    version = int(payload.get("version") or 1)
-                    generation = int(payload.get("generation") or 0)
-                    for sp in payload.get("spans") or []:
-                        rec_at = sp.get("recorded_at")
-                        if not isinstance(rec_at, (int, float)) or not (start_ts <= rec_at <= end_ts):
-                            continue
-                        ov = overrides.get((row["id"], sp.get("id")))
-                        if ov:
-                            sp = dict(sp)
-                            sp["speaker"] = ov["speaker"]
-                            sp["is_owner"] = bool(ov["is_owner"])
-                        name, is_owner, text = classify_transcript_span(sp)
-                        if not text:
-                            continue
-                        end_at = float(sp.get("end_at") or (rec_at + max(1.5, len(text) * 0.22)))
-                        dur = max(0.5, min(120.0, end_at - rec_at))
-                        n_chars = len(text)
-                        total_chars += n_chars
-                        local_t = dt.datetime.fromtimestamp(rec_at, tz)
-                        daily_chars[local_t.strftime("%Y-%m-%d")] += n_chars
-                        hourly_chars[local_t.hour] += n_chars
+            if (data / "context" / "streams.sqlite").is_file():
+                with StreamStore(data) as ss:
+                    audio_turns = iter_audio_stream_turns(ss, since=start_ts, until=end_ts, limit=2000)
+                    h_win = ss.query_window(
+                        start_ts, end_ts, modalities=["health"], egress_allowed=CLOUD_EGRESS_ALLOWED, limit=200, order="asc",
+                    )
+            else:
+                audio_turns = []
+                h_win = {"events": []}
 
-                        if is_owner is True:
-                            owner_chars += n_chars
-                            lowered = text.lower()
-                            if 16 <= n_chars <= 56 and not any(bad in lowered for bad in _SENSITIVE_KEYWORDS):
-                                citation = f"momoagent://source/{session_id}/{sp['id']}?version={version}&generation={generation}"
-                                candidate_quotes.append(
-                                    {
-                                        "text": text,
-                                        "time_local": local_t.strftime("%m-%d %H:%M"),
-                                        "hour": local_t.hour,
-                                        "recorded_at": rec_at,
-                                        "end_at": end_at,
-                                        "session_id": session_id,
-                                        "span_id": sp.get("id"),
-                                        "citation_url": citation,
-                                    }
-                                )
-                        elif is_owner is False and name and name not in ("未标注", "他人"):
-                            st = speaker_stats.setdefault(
-                                name, {"name": name, "chars": 0, "spans": 0, "est_minutes": 0.0, "days": set()}
-                            )
-                            st["chars"] += n_chars
-                            st["spans"] += 1
-                            st["est_minutes"] += dur / 60.0
-                            st["days"].add(local_t.strftime("%Y-%m-%d"))
-
-            # 3. HealthKit snapshots
-            if _table_exists(db, "health_snapshots"):
-                hrv_vals: list[float] = []
-                rhr_vals: list[float] = []
-                seen_step_days: dict[str, int] = {}
-                for row in db.execute("SELECT payload FROM health_snapshots").fetchall():
-                    try:
-                        doc = json.loads(row["payload"])
-                    except Exception:
-                        continue
-                    if doc.get("state") != "enabled":
-                        continue
-                    for obs in doc.get("observations") or []:
-                        m = obs.get("metric")
-                        st_ts = float(obs.get("start") or 0)
-                        if not (start_ts <= st_ts <= end_ts):
-                            continue
-                        if m == "steps":
-                            d_s = dt.datetime.fromtimestamp(st_ts, tz).strftime("%Y-%m-%d")
-                            seen_step_days[d_s] = max(seen_step_days.get(d_s, 0), int(round(float(obs["value"]))))
-                        elif m == "hrv_sdnn":
-                            hrv_vals.append(float(obs["value"]))
-                        elif m == "resting_heart_rate":
-                            rhr_vals.append(float(obs["value"]))
-                if seen_step_days:
-                    health["steps_by_day"] = [{"date": k, "steps": v} for k, v in sorted(seen_step_days.items())]
-                    health["total_steps"] = sum(seen_step_days.values())
-                if hrv_vals:
-                    health["hrv_avg_ms"] = round(sum(hrv_vals) / len(hrv_vals), 1)
-                if rhr_vals:
-                    health["rhr_avg_bpm"] = round(sum(rhr_vals) / len(rhr_vals), 1)
+            for t in audio_turns:
+                text = t["text"]
+                if not text:
+                    continue
+                rec_at, end_at = float(t["recorded_at"]), float(t["end_at"])
+                dur = max(0.5, min(120.0, end_at - rec_at))
+                n_chars = len(text)
+                total_chars += n_chars
+                local_t = dt.datetime.fromtimestamp(rec_at, tz)
+                daily_chars[local_t.strftime("%Y-%m-%d")] += n_chars
+                hourly_chars[local_t.hour] += n_chars
+                name = t["speaker"]
+                if t["is_owner"] is True:
+                    owner_chars += n_chars
+                    lowered = text.lower()
+                    if 16 <= n_chars <= 56 and not any(bad in lowered for bad in _SENSITIVE_KEYWORDS):
+                        citation = f"momoagent://source/{t['session_id']}/{t['span_id']}?version={t['version']}&generation={t['generation']}"
+                        candidate_quotes.append({
+                            "text": text,
+                            "time_local": local_t.strftime("%m-%d %H:%M"),
+                            "hour": local_t.hour,
+                            "recorded_at": rec_at,
+                            "end_at": end_at,
+                            "session_id": t["session_id"],
+                            "span_id": t["span_id"],
+                            "citation_url": citation,
+                        })
+                elif t["is_owner"] is False and name and name not in ("未标注", "他人"):
+                    st = speaker_stats.setdefault(
+                        name, {"name": name, "chars": 0, "spans": 0, "est_minutes": 0.0, "days": set()}
+                    )
+                    st["chars"] += n_chars
+                    st["spans"] += 1
+                    st["est_minutes"] += dur / 60.0
+                    st["days"].add(local_t.strftime("%Y-%m-%d"))
+            hrv_vals: list[float] = []
+            rhr_vals: list[float] = []
+            seen_step_days: dict[str, int] = {}
+            for ev in h_win["events"]:
+                f = ev.facets
+                if f.get("subkind") != "daily_summary":
+                    continue
+                d_s = str(f.get("date") or "")
+                if d_s and isinstance(f.get("steps"), dict):
+                    seen_step_days[d_s] = max(seen_step_days.get(d_s, 0), int(round(float(f["steps"]["value"]))))
+                if isinstance(f.get("hrv_sdnn"), dict):
+                    hrv_vals.append(float(f["hrv_sdnn"]["value"]))
+                if isinstance(f.get("resting_heart_rate"), dict):
+                    rhr_vals.append(float(f["resting_heart_rate"]["value"]))
+            if seen_step_days:
+                health["steps_by_day"] = [{"date": k, "steps": v} for k, v in sorted(seen_step_days.items())]
+                health["total_steps"] = sum(seen_step_days.values())
+            if hrv_vals:
+                health["hrv_avg_ms"] = round(sum(hrv_vals) / len(hrv_vals), 1)
+            if rhr_vals:
+                health["rhr_avg_bpm"] = round(sum(rhr_vals) / len(rhr_vals), 1)
 
     acoustic_agg = aggregate_acoustic_tags(acoustic_docs) if acoustic_docs else {}
 

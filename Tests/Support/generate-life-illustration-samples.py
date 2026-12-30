@@ -73,9 +73,13 @@ def main():
     queue = LifeIllustrations(args.work)
     try:
         queue.update_settings({'enabled': True}, generator.availability(), start + 1)
-        context.db.execute('INSERT OR REPLACE INTO phone_source_snapshots VALUES(?,?,?,?,?)',
-            ('fixture-device', 'visits', 1, json.dumps(dict(state='enabled', window_start=start - 6 * 3600,
-                window_end=start + 10 * 3600, records=journey_records(start - 6 * 3600))), start))
+        from phone_sources import sync_phone_source
+        sync_phone_source(context, dict(
+            device_id=str(uuid.uuid5(uuid.NAMESPACE_URL, 'momo-art-fixture-device')),
+            kind='visits', revision=1, state='enabled', timezone='Asia/Shanghai',
+            observed_at=start + 10 * 3600, window_start=start - 6 * 3600,
+            window_end=start + 10 * 3600, records=journey_records(start - 6 * 3600),
+        ))
         for index, (name, text) in enumerate(SCENES.items()):
             timestamp = start + index * 10800 + 60
             context.sync_source(dict(library_id=str(uuid.uuid5(uuid.NAMESPACE_URL, 'momo-art-acceptance')),

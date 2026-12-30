@@ -30,17 +30,13 @@ from .oneshot import DEFAULT_ONESHOT_MODEL, AgyAcpPool, extract_json_payload
 
 DREAM_READ_OPS: frozenset[str] = frozenset({
     "read_daily_evidence",
+    "query_streams",
+    "search_streams",
+    "read_stream_event",
     "list_memory_notebooks",
     "read_memory_notebook",
-    "list_recordings",
-    "read_recording",
-    "list_connector_activity",
     "list_people_roster",
     "session_search",
-    "phone_context",
-    "search_memory",
-    "read_memory_evidence",
-    "search_recordings",
 })
 
 DREAM_WRITE_OPS: frozenset[str] = frozenset({
@@ -269,9 +265,8 @@ def _build_dream_system_prompt(base_context: str = "") -> str:
         "禁止使用 shell 或文件系统工具读取或修改任何文件。\n"
         "上文基线上下文提到的只读查询工具在当前会话均已通过原生 MoMo Host MCP 接入（名称带 `momo_` 前缀），请直接调用：\n"
         "- `momo_read_daily_evidence`、`momo_list_notebooks`、`momo_read_notebook`\n"
-        "- `momo_list_recordings`、`momo_read_recording`、`momo_search_recordings`\n"
-        "- `momo_list_connector_activity`、`momo_list_people_roster`、`momo_session_search`\n"
-        "- `momo_phone_context`、`momo_search_memory`、`momo_read_memory_evidence`\n"
+        "- `momo_query_streams`、`momo_search_streams`、`momo_read_stream_event`\n"
+        "- `momo_list_people_roster`、`momo_session_search`\n"
         "写入操作不直接经工具执行；完成全部查证后，只输出一条纯 JSON 对象（不要 Markdown 代码围栏或额外说明），由宿主校验后原子落盘：\n"
         "{\n"
         '  "proposals": [\n'

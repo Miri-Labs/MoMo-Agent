@@ -153,11 +153,16 @@ class PhoneSourceMCPTests(unittest.IsolatedAsyncioTestCase):
                 async with stdio_client(params) as (read, write):
                     async with ClientSession(read, write) as client:
                         await client.initialize()
-                        self.assertEqual(memory_only == '0', 'read_phone_context' in {t.name for t in (await client.list_tools()).tools})
+                        tool_names = {t.name for t in (await client.list_tools()).tools}
+                        self.assertNotIn('read_phone_context', tool_names)
+                        self.assertIn('query_streams', tool_names)
+                        self.assertEqual(memory_only == '0', 'save_recording_result' in tool_names)
+                        self.assertEqual(memory_only == '1', 'read_daily_evidence' in tool_names)
                         if memory_only == '0':
-                            result = await client.call_tool('read_phone_context', arguments={'kind': 'reminders'})
+                            result = await client.call_tool('query_streams', arguments={'modalities': ['reminder'], 'start': '0', 'end': '2000000'})
                             self.assertFalse(result.is_error)
-                            self.assertEqual('Synthetic task', json.loads(result.content[0].text)['items'][0]['records'][0]['title'])
+                            payload = json.loads(result.content[0].text)
+                            self.assertEqual('Synthetic task', payload['items'][0]['title'])
 
 
 if __name__ == '__main__': unittest.main()

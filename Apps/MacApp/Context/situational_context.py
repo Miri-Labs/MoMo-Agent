@@ -1,4 +1,4 @@
-"""Synthesize a unified, factual Jarvis situational context snapshot across devices, mobility, body, and schedule."""
+"""Synthesize a unified, factual Jarvis situational context snapshot backed by StreamStore + ephemeral device state."""
 from __future__ import annotations
 
 from contextlib import closing
@@ -9,8 +9,10 @@ import sqlite3
 import time
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from device_telemetry import probe_mac_telemetry
 from audio_pipeline import aggregate_acoustic_tags, format_acoustic_cue, query_acoustic_chunks
+from device_telemetry import probe_mac_telemetry
+from stream_store import CLOUD_EGRESS_ALLOWED, StreamStore
+from streams import read_active_snapshot_stream
 
 WEEKDAYS_ZH = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
 
@@ -74,11 +76,8 @@ def _age_tag(age_seconds: float) -> str | None:
     return None
 
 
-def _load_latest_snapshots(store, table: str, extra_where: str = "", params: tuple = ()) -> list[dict]:
-    sql = f"SELECT payload, synced_at FROM {table}"
-    if extra_where:
-        sql += f" WHERE {extra_where}"
-    rows = store.db.execute(sql, params).fetchall()
+def _load_latest_telemetry(store) -> list[dict]:
+    rows = store.db.execute("SELECT payload, synced_at FROM device_telemetry_snapshots").fetchall()
     docs = []
     for row in rows:
         try:
@@ -91,6 +90,12 @@ def _load_latest_snapshots(store, table: str, extra_where: str = "", params: tup
     return docs
 
 
+def _load_snapshot_meta(ss: StreamStore, key: str) -> list[dict]:
+    docs = list(ss.load_meta_dict(key).values())
+    docs.sort(key=lambda d: float(d.get("observed_at") or 0.0), reverse=True)
+    return docs
+
+
 def _build_concise_summary(
     *,
     devices: dict,
@@ -98,6 +103,7 @@ def _build_concise_summary(
     body: dict,
     schedule: dict,
     ambient_acoustics: dict | None = None,
+    recent_screen: dict | None = None,
     now_ts: float,
 ) -> str:
     parts: list[str] = []
@@ -170,6 +176,11 @@ def _build_concise_summary(
         elif m_tags:
             parts.append(f"Mac({', '.join(m_tags)})")
 
+    if isinstance(recent_screen, dict) and not recent_screen.get("stale") and recent_screen.get("active_app"):
+        app_lbl = str(recent_screen["active_app"])[:16]
+        win_lbl = str(recent_screen.get("window_title") or recent_screen.get("domain") or "")[:20]
+        parts.append(f"屏幕 {app_lbl}({win_lbl})" if win_lbl else f"屏幕 {app_lbl}")
+
     sleep = body.get("latest_sleep")
     if isinstance(sleep, dict) and float(sleep.get("age_seconds") or 0.0) <= 20 * 3600 and (sleep.get("asleep_hours") or 0) > 0:
         parts.append(
@@ -220,7 +231,7 @@ def _load_open_today_todos(
     tz: _dt.tzinfo | None = None,
 ) -> list[dict]:
     """Read open MoMo Today todos (including pending rollovers) read-only without creating or mutating SQLite."""
-    if data_dir is None:
+    if not data_dir:
         return []
     base = Path(data_dir)
     db_path = base / "runtime" / "interest_reading.sqlite"
@@ -277,18 +288,12 @@ def _load_open_today_todos(
             seen_keys: set[str] = set()
             latest_closed_day: dict[str, str] = {}
             if has_auto_rollover:
-                for existing in conn.execute(
-                    "SELECT title FROM today_todos WHERE day = ?",
-                    (active_day,),
-                ).fetchall():
+                for existing in conn.execute("SELECT title FROM today_todos WHERE day = ?", (active_day,)).fetchall():
                     k = InterestReadingStore._normalize_todo_key(str(existing["title"] or ""))
                     if k:
                         seen_keys.add(k)
                 for closed in conn.execute(
-                    """SELECT day, title
-                       FROM today_todos
-                       WHERE day <= ?
-                         AND (completed = 1 OR dismissed = 1)""",
+                    "SELECT day, title FROM today_todos WHERE day <= ? AND (completed = 1 OR dismissed = 1)",
                     (active_day,),
                 ).fetchall():
                     k = InterestReadingStore._normalize_todo_key(str(closed["title"] or ""))
@@ -342,19 +347,73 @@ def _load_open_today_todos(
         return []
 
 
+def _read_recent_screen(ss: StreamStore, now_ts: float, tz: _dt.tzinfo) -> dict | None:
+    """Summarize up to 10 minutes of permitted Mac screen activity (<= 400 chars)."""
+    win = ss.query_window(
+        now_ts - 600.0,
+        now_ts + 5.0,
+        modalities=["screen"],
+        egress_allowed=CLOUD_EGRESS_ALLOWED,
+        limit=6,
+        order="desc",
+    )
+    events = win["events"]
+    if not events:
+        return None
+    latest = events[0]
+    age_s = round(max(0.0, now_ts - latest.end_at), 1)
+    facets = latest.facets
+    items = []
+    summary_parts = []
+    for ev in events:
+        f = ev.facets
+        app_name = str(f.get("app_name") or f.get("app_bundle") or "Mac")
+        win_title = str(f.get("window_title") or f.get("domain") or "").strip()
+        items.append({
+            "id": ev.id,
+            "app_name": app_name,
+            "app_bundle": str(f.get("app_bundle") or ""),
+            "window_title": win_title[:100],
+            "domain": str(f.get("domain") or ""),
+            "start_local": _fmt_hm(ev.start_at, tz),
+            "end_local": _fmt_hm(ev.end_at, tz),
+            "has_keyframes": bool(f.get("keyframe_refs")),
+        })
+        entry = f"{_fmt_hm(ev.start_at, tz)}-{_fmt_hm(ev.end_at, tz)} {app_name}"
+        if win_title:
+            entry += f" ({win_title[:36]})"
+        summary_parts.append(entry)
+    summary = "；".join(summary_parts)[:400]
+    return {
+        "state": "enabled",
+        "active_app": str(facets.get("app_name") or facets.get("app_bundle") or ""),
+        "app_bundle": str(facets.get("app_bundle") or ""),
+        "window_title": str(facets.get("window_title") or "")[:120],
+        "domain": str(facets.get("domain") or ""),
+        "latest_event_id": latest.id,
+        "latest_at": latest.end_at,
+        "latest_local": _fmt_hm(latest.end_at, tz),
+        "age_seconds": age_s,
+        "stale": age_s > 600.0,
+        "summary": summary,
+        "items": items,
+    }
+
+
 def read_situational_context(store, data_dir=None, now: float | None = None) -> dict:
     now_ts = time.time() if now is None else float(now)
+    ss = store.stream_store()
 
-    telemetry_docs = _load_latest_snapshots(store, "device_telemetry_snapshots")
-    health_docs = _load_latest_snapshots(store, "health_snapshots")
-    motion_docs = _load_latest_snapshots(store, "phone_source_snapshots", "kind=?", ("motion",))
-    visit_docs = _load_latest_snapshots(store, "phone_source_snapshots", "kind=?", ("visits",))
-    calendar_docs = _load_latest_snapshots(store, "phone_source_snapshots", "kind=?", ("calendar",))
-    reminder_docs = _load_latest_snapshots(store, "phone_source_snapshots", "kind=?", ("reminders",))
+    telemetry_docs = _load_latest_telemetry(store)
+    health_meta = _load_snapshot_meta(ss, "snapshot_meta:health")
+    motion_meta = _load_snapshot_meta(ss, "snapshot_meta:phone:motion")
+    visit_meta = _load_snapshot_meta(ss, "snapshot_meta:phone:visits")
+    calendar_meta = _load_snapshot_meta(ss, "snapshot_meta:phone:calendar")
+    reminder_meta = _load_snapshot_meta(ss, "snapshot_meta:phone:reminders")
 
     tz_candidates = [
         doc.get("timezone")
-        for group in (telemetry_docs, motion_docs, calendar_docs, health_docs, visit_docs, reminder_docs)
+        for group in (telemetry_docs, motion_meta, calendar_meta, health_meta, visit_meta, reminder_meta)
         for doc in group
         if doc.get("state") in ("enabled", "foreground_only")
     ]
@@ -373,7 +432,7 @@ def read_situational_context(store, data_dir=None, now: float | None = None) -> 
         "timezone": tz_name,
     }
 
-    # 2. Devices (Mac + iPhone + Watch)
+    # 2. Ephemeral Devices (Mac + iPhone + Watch)
     mac_info = probe_mac_telemetry(now=now_ts)
     enabled_telemetry = next((d for d in telemetry_docs if d.get("state") == "enabled"), None)
     telemetry_state = (
@@ -409,64 +468,67 @@ def read_situational_context(store, data_dir=None, now: float | None = None) -> 
         "watch": watch_info,
     }
 
-    # 3. Mobility & Place
-    enabled_motion = next((d for d in motion_docs if d.get("state") == "enabled"), None)
-    motion_state = (
-        "enabled"
-        if enabled_motion is not None
-        else (motion_docs[0]["state"] if motion_docs else "not_synced")
+    # 3. Mobility & Place (from StreamStore)
+    motion_devs, m_events, motion_state = read_active_snapshot_stream(
+        ss, "snapshot_meta:phone:motion", "motion", now_ts - 48 * 3600, now_ts + 60,
+        limit=20, order="desc", latest_only=True,
     )
+    enabled_motion = next(iter(motion_devs.values()), None)
     motion_info = None
-    if enabled_motion is not None and enabled_motion.get("records"):
-        recs = sorted(
-            enabled_motion["records"],
-            key=lambda r: (float(r.get("end", r["start"])), float(r["start"])),
-        )
-        latest_m = recs[-1]
+    if enabled_motion is not None and m_events:
+        m_events.sort(key=lambda e: (e.end_at, e.start_at))
+        latest_m = m_events[-1]
         snap_age = max(0.0, now_ts - float(enabled_motion["observed_at"]))
-        rec_age = max(0.0, now_ts - float(latest_m["end"])) if "end" in latest_m else snap_age
+        rec_age = max(0.0, now_ts - latest_m.end_at) if latest_m.boundary_complete else snap_age
         if snap_age < 1800 and rec_age < 1800:
+            mf = latest_m.facets
+            r_ids = mf.get("record_ids") or [latest_m.id]
             motion_info = {
-                "id": latest_m["id"],
-                "activity": latest_m["title"],
-                "start": latest_m["start"],
-                "end": latest_m.get("end"),
-                "source_name": latest_m["source_name"],
+                "id": str(r_ids[-1]),
+                "activity": str(mf.get("activity") or "unknown"),
+                "start": latest_m.start_at,
+                "end": latest_m.end_at if latest_m.boundary_complete else None,
+                "source_name": str(mf.get("source_name") or "iPhone"),
                 "age_seconds": round(rec_age, 1),
                 "snapshot_age_seconds": round(snap_age, 1),
             }
         else:
             motion_state = "stale"
 
-    enabled_visits = next((d for d in visit_docs if d.get("state") in ("enabled", "foreground_only")), None)
+    visit_devs, v_events, visit_state = read_active_snapshot_stream(
+        ss, "snapshot_meta:phone:visits", "location", now_ts - 9 * 86400, now_ts + 300,
+        active_states=("enabled", "foreground_only"), limit=100, order="desc", latest_only=True,
+    )
+    enabled_visits = next(iter(visit_devs.values()), None)
     visit_info = None
-    if enabled_visits is not None and enabled_visits.get("records"):
-        v_recs = sorted(
-            enabled_visits["records"],
-            key=lambda r: (
-                float(r.get("end", float("inf")) if "start" in r and "end" not in r else max(r.get("start", 0), r.get("end", 0))),
-                float(r.get("start", 0)),
-            ),
-        )
-        latest_v = v_recs[-1]
-        ongoing = "start" in latest_v and "end" not in latest_v
-        v_title = (latest_v.get("title") or "").strip() or None
-        visit_ref_ts = float(latest_v.get("end", latest_v.get("start", now_ts)))
+    if enabled_visits is not None and v_events:
+        def _v_sort_key(ev):
+            f = ev.facets
+            ongoing = bool(f.get("has_arrival", True) and not f.get("has_departure", ev.boundary_complete))
+            return (float("inf") if ongoing else ev.end_at, ev.start_at)
+        v_events.sort(key=_v_sort_key)
+        latest_v = v_events[-1]
+        vf = latest_v.facets
+        has_arr = bool(vf.get("has_arrival", True))
+        has_dep = bool(vf.get("has_departure", latest_v.boundary_complete))
+        ongoing = has_arr and not has_dep
+        v_title = latest_v.title if latest_v.title and latest_v.title != "到访地点" else None
+        visit_ref_ts = latest_v.end_at if has_dep else latest_v.start_at
         visit_age = round(max(0.0, now_ts - visit_ref_ts), 1)
         visit_snap_age = round(max(0.0, now_ts - float(enabled_visits["observed_at"])), 1)
         visit_stale = bool(not ongoing and (visit_age > 12 * 3600 or visit_snap_age > 24 * 3600))
         visit_info = {
-            "id": latest_v["id"],
+            "id": str(vf.get("record_id") or latest_v.id),
             **({"title": v_title} if v_title else {}),
-            "latitude": latest_v["latitude"],
-            "longitude": latest_v["longitude"],
-            "accuracy": latest_v["accuracy"],
-            "start": latest_v.get("start"),
-            "end": latest_v.get("end"),
-            "start_local": _fmt_iso(latest_v["start"], tz) if "start" in latest_v else None,
-            "end_local": _fmt_iso(latest_v["end"], tz) if "end" in latest_v else None,
+            "latitude": vf.get("latitude"),
+            "longitude": vf.get("longitude"),
+            "accuracy": vf.get("accuracy"),
+            "start": latest_v.start_at if has_arr else None,
+            "end": latest_v.end_at if has_dep else None,
+            "start_local": _fmt_iso(latest_v.start_at, tz) if has_arr else None,
+            "end_local": _fmt_iso(latest_v.end_at, tz) if has_dep else None,
             "ongoing": ongoing,
-            "source_name": latest_v["source_name"],
+            "source_name": str(vf.get("source_name") or ""),
             "age_seconds": visit_age,
             "snapshot_age_seconds": visit_snap_age,
             "stale": visit_stale,
@@ -474,102 +536,100 @@ def read_situational_context(store, data_dir=None, now: float | None = None) -> 
     mobility_and_place = {
         "motion_state": motion_state,
         "motion": motion_info,
-        "visit_state": enabled_visits["state"] if enabled_visits else (visit_docs[0]["state"] if visit_docs else "not_synced"),
+        "visit_state": visit_state,
         "visit": visit_info,
     }
 
-    # 4. Body & Sleep
-    enabled_health = next((d for d in health_docs if d.get("state") == "enabled"), None)
-    health_state = (
-        "enabled"
-        if enabled_health is not None
-        else (health_docs[0]["state"] if health_docs else "not_synced")
+    # 4. Body & Sleep (from StreamStore)
+    health_devs, h_events, health_state = read_active_snapshot_stream(
+        ss, "snapshot_meta:health", "health", now_ts - 10 * 86400, now_ts + 86400,
+        limit=200, order="desc", latest_only=True,
     )
+    enabled_health = next(iter(health_devs.values()), None)
     latest_sleep = None
     today_activity = {"date": today_str, "steps": None, "steps_age_seconds": None, "activity_summary": None}
     recent_workouts: list[dict] = []
     vitals: dict[str, dict] = {}
 
     if enabled_health is not None:
-        sleep_list = sorted(enabled_health.get("sleep_sessions") or [], key=lambda s: float(s["end"]), reverse=True)
-        if sleep_list:
-            s0 = sleep_list[0]
-            s_age = round(max(0.0, now_ts - float(s0["end"])), 1)
+        sleep_events = [e for e in h_events if e.facets.get("subkind") == "sleep"]
+        if sleep_events:
+            sleep_events.sort(key=lambda e: e.end_at, reverse=True)
+            s0 = sleep_events[0]
+            sf = s0.facets
+            s_age = round(max(0.0, now_ts - s0.end_at), 1)
             latest_sleep = {
-                "id": s0["id"],
-                "start": s0["start"],
-                "end": s0["end"],
-                "bedtime_local": _fmt_hm(s0["start"], tz),
-                "wake_time_local": _fmt_hm(s0["end"], tz),
-                "start_iso": _fmt_iso(s0["start"], tz),
-                "end_iso": _fmt_iso(s0["end"], tz),
-                "asleep_hours": round(float(s0["asleep_seconds"]) / 3600.0, 2),
-                "in_bed_hours": round(float(s0["in_bed_seconds"]) / 3600.0, 2),
+                "id": str(sf.get("sleep_id") or s0.id),
+                "start": s0.start_at,
+                "end": s0.end_at,
+                "bedtime_local": _fmt_hm(s0.start_at, tz),
+                "wake_time_local": _fmt_hm(s0.end_at, tz),
+                "start_iso": _fmt_iso(s0.start_at, tz),
+                "end_iso": _fmt_iso(s0.end_at, tz),
+                "asleep_hours": float(sf.get("asleep_hours") or 0.0),
+                "in_bed_hours": float(sf.get("in_bed_hours") or 0.0),
                 "stages_hours": {
-                    "deep": round(float(s0["deep_seconds"]) / 3600.0, 2),
-                    "core": round(float(s0["core_seconds"]) / 3600.0, 2),
-                    "rem": round(float(s0["rem_seconds"]) / 3600.0, 2),
-                    "awake": round(float(s0["awake_seconds"]) / 3600.0, 2),
+                    "deep": float(sf.get("deep_hours") or 0.0),
+                    "core": float(sf.get("core_hours") or 0.0),
+                    "rem": float(sf.get("rem_hours") or 0.0),
+                    "awake": float(sf.get("awake_hours") or 0.0),
                 },
                 "age_seconds": s_age,
                 "age_hours": round(s_age / 3600.0, 1),
                 "stale": s_age > 24 * 3600,
-                "source_name": s0["source_name"],
+                "source_name": str(sf.get("source_name") or ""),
             }
 
-        rings = sorted(enabled_health.get("activity_summaries") or [], key=lambda a: a["date"], reverse=True)
-        today_ring = next((a for a in rings if a["date"] == today_str), rings[0] if rings else None)
-        today_activity["activity_summary"] = today_ring
+        daily_events = [e for e in h_events if e.facets.get("subkind") == "daily_summary"]
+        daily_events.sort(key=lambda e: str(e.facets.get("date") or ""), reverse=True)
+        ring_ev = next((e for e in daily_events if e.facets.get("date") == today_str and e.facets.get("activity_summary")), None)
+        if ring_ev is None:
+            ring_ev = next((e for e in daily_events if e.facets.get("activity_summary")), None)
+        if ring_ev is not None:
+            today_activity["activity_summary"] = ring_ev.facets.get("activity_summary")
 
-        obs_sorted = sorted(
-            enabled_health.get("observations") or [],
-            key=lambda o: (float(o["end"]), float(o["start"])),
-        )
-        today_steps_obs = [
-            o for o in obs_sorted
-            if o["metric"] == "steps"
-            and _dt.datetime.fromtimestamp(float(o["end"]), tz).strftime("%Y-%m-%d") == today_str
-        ]
-        if not today_steps_obs:
-            today_steps_obs = [
-                o for o in obs_sorted
-                if o["metric"] == "steps" and (now_ts - float(o["end"])) <= 18 * 3600
-            ]
-        if today_steps_obs:
-            st_obs = today_steps_obs[-1]
-            today_activity["steps"] = st_obs["value"]
-            today_activity["steps_age_seconds"] = round(max(0.0, now_ts - float(st_obs["end"])), 1)
+        latest_vitals_map = enabled_health.get("latest_vitals") or {}
+        st_obs = latest_vitals_map.get("steps")
+        if isinstance(st_obs, dict):
+            st_end = float(st_obs["end"])
+            st_day = _dt.datetime.fromtimestamp(st_end, tz).strftime("%Y-%m-%d")
+            if st_day == today_str or (now_ts - st_end) <= 18 * 3600:
+                today_activity["steps"] = st_obs["value"]
+                today_activity["steps_age_seconds"] = round(max(0.0, now_ts - st_end), 1)
+        for metric in VITAL_KEYS:
+            obs = latest_vitals_map.get(metric)
+            if not isinstance(obs, dict):
+                continue
+            age_s = round(max(0.0, now_ts - float(obs["end"])), 1)
+            stale_cutoff = 86400 if metric in ("resting_heart_rate", "vo2_max", "wrist_temperature") else 7200
+            vitals[metric] = {
+                "value": obs["value"],
+                "unit": obs["unit"],
+                "end": obs["end"],
+                "end_local": _fmt_hm(obs["end"], tz),
+                "age_seconds": age_s,
+                "stale": age_s > stale_cutoff,
+                "source_name": obs.get("source_name") or "",
+            }
 
-        for obs in obs_sorted:
-            metric = obs["metric"]
-            if metric in VITAL_KEYS:
-                age_s = round(max(0.0, now_ts - float(obs["end"])), 1)
-                stale_cutoff = 86400 if metric in ("resting_heart_rate", "vo2_max", "wrist_temperature") else 7200
-                vitals[metric] = {
-                    "value": obs["value"],
-                    "unit": obs["unit"],
-                    "end": obs["end"],
-                    "end_local": _fmt_hm(obs["end"], tz),
-                    "age_seconds": age_s,
-                    "stale": age_s > stale_cutoff,
-                    "source_name": obs["source_name"],
-                }
-
-        for wk in sorted(enabled_health.get("workouts") or [], key=lambda w: float(w["end"]), reverse=True):
-            wk_day = _dt.datetime.fromtimestamp(float(wk["end"]), tz).strftime("%Y-%m-%d")
-            if wk_day in (today_str, yesterday_str) or (now_ts - float(wk["end"])) <= 48 * 3600:
+        wk_events = [e for e in h_events if e.facets.get("subkind") == "workout"]
+        wk_events.sort(key=lambda e: e.end_at, reverse=True)
+        for wk in wk_events:
+            wk_day = _dt.datetime.fromtimestamp(wk.end_at, tz).strftime("%Y-%m-%d")
+            if wk_day in (today_str, yesterday_str) or (now_ts - wk.end_at) <= 48 * 3600:
+                wf = wk.facets
                 recent_workouts.append({
-                    "id": wk["id"],
-                    "activity_type": wk["activity_type"],
-                    "start": wk["start"],
-                    "end": wk["end"],
-                    "start_local": _fmt_iso(wk["start"], tz),
-                    "end_local": _fmt_iso(wk["end"], tz),
-                    "duration_minutes": round(float(wk["duration_seconds"]) / 60.0, 1),
-                    "active_energy_kcal": wk.get("active_energy_kcal"),
-                    "distance_meters": wk.get("distance_meters"),
-                    "age_seconds": round(max(0.0, now_ts - float(wk["end"])), 1),
-                    "source_name": wk["source_name"],
+                    "id": str(wf.get("workout_id") or wk.id),
+                    "activity_type": str(wf.get("activity_type") or ""),
+                    "start": wk.start_at,
+                    "end": wk.end_at,
+                    "start_local": _fmt_iso(wk.start_at, tz),
+                    "end_local": _fmt_iso(wk.end_at, tz),
+                    "duration_minutes": float(wf.get("duration_minutes") or 0.0),
+                    "active_energy_kcal": wf.get("active_energy_kcal"),
+                    "distance_meters": wf.get("distance_meters"),
+                    "age_seconds": round(max(0.0, now_ts - wk.end_at), 1),
+                    "source_name": str(wf.get("source_name") or ""),
                 })
 
     body_and_sleep = {
@@ -580,72 +640,69 @@ def read_situational_context(store, data_dir=None, now: float | None = None) -> 
         "vitals": vitals,
     }
 
-    # 5. Schedule (next 12h immediate calendar events + 12-36h extended horizon + due/overdue/incomplete reminders top 10)
-    enabled_cal = next((d for d in calendar_docs if d.get("state") == "enabled"), None)
+    # 5. Schedule (Calendar + Reminders from StreamStore + Today Todos)
+    horizon_12h = now_ts + 12 * 3600
+    horizon_36h = now_ts + 36 * 3600
+    cal_devs, cal_events, calendar_state = read_active_snapshot_stream(
+        ss, "snapshot_meta:phone:calendar", "calendar", now_ts, horizon_36h,
+        limit=100, order="asc", latest_only=True,
+    )
     upcoming_events: list[dict] = []
     extended_events: list[dict] = []
-    if enabled_cal is not None:
-        horizon_12h = now_ts + 12 * 3600
-        horizon_36h = now_ts + 36 * 3600
-        cal_records = enabled_cal.get("records") or []
-        matching_events = [
-            ev for ev in cal_records
-            if float(ev["end"]) >= now_ts and float(ev["start"]) <= horizon_12h
-        ]
-        matching_events.sort(key=lambda ev: (bool(ev.get("all_day")), float(ev["start"])))
+    if cal_devs:
+        matching_events = [ev for ev in cal_events if ev.end_at >= now_ts and ev.start_at <= horizon_12h]
+        matching_events.sort(key=lambda ev: (bool(ev.facets.get("all_day")), ev.start_at))
         for ev in matching_events[:20]:
-            s_ts = float(ev["start"])
-            e_ts = float(ev["end"])
+            all_day = bool(ev.facets.get("all_day"))
             upcoming_events.append({
-                "id": ev["id"],
-                "title": ev.get("title") or "(无标题日程)",
-                "source_name": ev["source_name"],
-                "all_day": bool(ev.get("all_day")),
-                "start": s_ts,
-                "end": e_ts,
-                "start_local": _fmt_hm(s_ts, tz) if not ev.get("all_day") else _dt.datetime.fromtimestamp(s_ts, tz).strftime("%Y-%m-%d"),
-                "end_local": _fmt_hm(e_ts, tz) if not ev.get("all_day") else _dt.datetime.fromtimestamp(e_ts, tz).strftime("%Y-%m-%d"),
-                "starts_in_minutes": round((s_ts - now_ts) / 60.0, 1),
-                "ongoing": s_ts <= now_ts <= e_ts,
+                "id": str(ev.facets.get("record_id") or ev.id),
+                "title": ev.title or "(无标题日程)",
+                "source_name": str(ev.facets.get("calendar_name") or ""),
+                "all_day": all_day,
+                "start": ev.start_at,
+                "end": ev.end_at,
+                "start_local": _fmt_hm(ev.start_at, tz) if not all_day else _dt.datetime.fromtimestamp(ev.start_at, tz).strftime("%Y-%m-%d"),
+                "end_local": _fmt_hm(ev.end_at, tz) if not all_day else _dt.datetime.fromtimestamp(ev.end_at, tz).strftime("%Y-%m-%d"),
+                "starts_in_minutes": round((ev.start_at - now_ts) / 60.0, 1),
+                "ongoing": ev.start_at <= now_ts <= ev.end_at,
             })
 
-        later_events = [
-            ev for ev in cal_records
-            if horizon_12h < float(ev["start"]) <= horizon_36h
-        ]
-        later_events.sort(key=lambda ev: (bool(ev.get("all_day")), float(ev["start"])))
+        later_events = [ev for ev in cal_events if horizon_12h < ev.start_at <= horizon_36h]
+        later_events.sort(key=lambda ev: (bool(ev.facets.get("all_day")), ev.start_at))
         for ev in later_events[:15]:
-            s_ts = float(ev["start"])
-            e_ts = float(ev["end"])
+            all_day = bool(ev.facets.get("all_day"))
             extended_events.append({
-                "id": ev["id"],
-                "title": ev.get("title") or "(无标题日程)",
-                "source_name": ev["source_name"],
-                "all_day": bool(ev.get("all_day")),
-                "start": s_ts,
-                "end": e_ts,
-                "start_local": _fmt_iso(s_ts, tz) if not ev.get("all_day") else _dt.datetime.fromtimestamp(s_ts, tz).strftime("%Y-%m-%d"),
-                "end_local": _fmt_iso(e_ts, tz) if not ev.get("all_day") else _dt.datetime.fromtimestamp(e_ts, tz).strftime("%Y-%m-%d"),
-                "starts_in_hours": round((s_ts - now_ts) / 3600.0, 1),
+                "id": str(ev.facets.get("record_id") or ev.id),
+                "title": ev.title or "(无标题日程)",
+                "source_name": str(ev.facets.get("calendar_name") or ""),
+                "all_day": all_day,
+                "start": ev.start_at,
+                "end": ev.end_at,
+                "start_local": _fmt_iso(ev.start_at, tz) if not all_day else _dt.datetime.fromtimestamp(ev.start_at, tz).strftime("%Y-%m-%d"),
+                "end_local": _fmt_iso(ev.end_at, tz) if not all_day else _dt.datetime.fromtimestamp(ev.end_at, tz).strftime("%Y-%m-%d"),
+                "starts_in_hours": round((ev.start_at - now_ts) / 3600.0, 1),
             })
 
-    enabled_rem = next((d for d in reminder_docs if d.get("state") == "enabled"), None)
+    rem_devs, rem_events, reminders_state = read_active_snapshot_stream(
+        ss, "snapshot_meta:phone:reminders", "reminder", 0.0, now_ts + 365 * 86400,
+        limit=100, order="asc", latest_only=True,
+    )
     due_reminders: list[dict] = []
-    if enabled_rem is not None:
-        rem_records = list(enabled_rem.get("records") or [])
-        rem_records.sort(
-            key=lambda r: (
-                0 if ("start" in r and float(r["start"]) <= now_ts + 36 * 3600) else (1 if "start" in r else 2),
-                float(r.get("start", float("inf"))),
-                str(r["id"]),
+    if rem_devs:
+        rem_events.sort(
+            key=lambda ev: (
+                0 if (ev.facets.get("has_due") and ev.start_at <= now_ts + 36 * 3600) else (1 if ev.facets.get("has_due") else 2),
+                ev.start_at if ev.facets.get("has_due") else float("inf"),
+                str(ev.facets.get("record_id") or ev.id),
             )
         )
-        for rem in rem_records[:10]:
-            due_ts = float(rem["start"]) if "start" in rem else None
+        for ev in rem_events[:10]:
+            has_due = bool(ev.facets.get("has_due"))
+            due_ts = ev.start_at if has_due else None
             due_reminders.append({
-                "id": rem["id"],
-                "title": rem.get("title") or "(无标题提醒)",
-                "source_name": rem["source_name"],
+                "id": str(ev.facets.get("record_id") or ev.id),
+                "title": ev.title or "(无标题提醒)",
+                "source_name": str(ev.facets.get("list_name") or ""),
                 "due_at": due_ts,
                 "due_local": _fmt_iso(due_ts, tz) if due_ts is not None else None,
                 "due_in_hours": round((due_ts - now_ts) / 3600.0, 1) if due_ts is not None else None,
@@ -655,15 +712,15 @@ def read_situational_context(store, data_dir=None, now: float | None = None) -> 
     today_todos = _load_open_today_todos(data_dir, now_ts, limit=16, tz=tz)
 
     schedule = {
-        "calendar_state": enabled_cal["state"] if enabled_cal else (calendar_docs[0]["state"] if calendar_docs else "not_synced"),
-        "reminders_state": enabled_rem["state"] if enabled_rem else (reminder_docs[0]["state"] if reminder_docs else "not_synced"),
+        "calendar_state": calendar_state,
+        "reminders_state": reminders_state,
         "upcoming_events": upcoming_events,
         "extended_events": extended_events,
         "due_reminders": due_reminders,
         "today_todos": today_todos,
     }
 
-    # 6. Ambient Acoustics (recent 45 min of AudioSet AST / SoundAnalysis tags across BOTH speech & silent chunks)
+    # 6. Ambient Acoustics (recent 45 min)
     ambient_acoustics = None
     recent_ac_chunks = query_acoustic_chunks(
         store.db,
@@ -692,12 +749,16 @@ def read_situational_context(store, data_dir=None, now: float | None = None) -> 
                 "tags": agg_ac["tags"][:6],
             }
 
+    # 7. Recent Mac Screen Activity (last 10 min, <= 400 chars summary)
+    recent_screen = _read_recent_screen(ss, now_ts, tz)
+
     concise_summary = _build_concise_summary(
         devices=devices,
         mobility=mobility_and_place,
         body=body_and_sleep,
         schedule=schedule,
         ambient_acoustics=ambient_acoustics,
+        recent_screen=recent_screen,
         now_ts=now_ts,
     )
 
@@ -708,5 +769,6 @@ def read_situational_context(store, data_dir=None, now: float | None = None) -> 
         "body_and_sleep": body_and_sleep,
         "schedule": schedule,
         "ambient_acoustics": ambient_acoustics,
+        "recent_screen": recent_screen,
         "concise_summary": concise_summary,
     }

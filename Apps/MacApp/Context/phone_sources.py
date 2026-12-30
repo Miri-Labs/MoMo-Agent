@@ -1,11 +1,13 @@
-"""Opt-in phone evidence. Sync snapshots atomically; daily Dream tracks material changes."""
+"""Opt-in phone evidence. Validates wire snapshots and stores them directly in StreamStore."""
 import base64
+import hashlib
 import json
 import math
 import time
 import uuid
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from context_store import Conflict
+from streams.phone import publish_phone_snapshot, read_phone_stream_records
 
 KINDS = ('visits', 'calendar', 'reminders', 'motion')
 MOTION_ACTIVITIES = ('stationary', 'walking', 'running', 'cycling', 'automotive', 'unknown')
@@ -18,13 +20,18 @@ def number(value):
     return value
 
 
-def _review_content(snapshot):
+def _sha256_canonical(obj) -> str:
+    encoded = json.dumps(obj, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
+    return hashlib.sha256(encoded.encode('utf-8')).hexdigest()
+
+
+def _review_content_hash(snapshot) -> str:
     # A foreground refresh advances the phone revision and shifts its coverage even
     # when it carries precisely the same evidence. Only records can wake Dream.
     records = snapshot["records"]
     if not records:
-        return None
-    return snapshot["timezone"], {record["id"]: record for record in records}
+        return ""
+    return _sha256_canonical([snapshot["timezone"], {record["id"]: record for record in records}])
 
 
 def sync_phone_source(store, payload):
@@ -89,20 +96,30 @@ def sync_phone_source(store, payload):
             if 'start' not in clean_item or 'all_day' in clean_item:
                 raise ValueError('Motion record requires start and forbids all_day')
         normalized.append({k: v for k, v in clean_item.items() if k in FIELDS})
+
     value = dict(device_id=device, kind=kind, revision=revision, state=state, observed_at=observed,
                  window_start=start, window_end=end, timezone=zone, records=normalized)
-    encoded = json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
-    with store.write():
-        saved = store.db.execute('SELECT * FROM phone_source_snapshots WHERE device_id=? AND kind=?', (device, kind)).fetchone()
-        if saved and (revision < saved['revision'] or revision == saved['revision'] and encoded != saved['payload']):
-            raise Conflict('Source snapshot changed or was superseded')
-        if not saved or revision > saved['revision']:
-            store.db.execute('INSERT OR REPLACE INTO phone_source_snapshots VALUES (?,?,?,?,?)',
-                             (device, kind, revision, encoded, time.time()))
-            if kind != 'motion':
-                previous = _review_content(json.loads(saved['payload'])) if saved else None
-                if previous != _review_content(value):
-                    store.advance()
+    payload_sha = _sha256_canonical(value)
+    review_sha = _review_content_hash(value)
+
+    ss = store.stream_store()
+    should_advance = False
+    with ss.write():
+        saved = ss.load_meta_dict(f"snapshot_meta:phone:{kind}").get(device)
+        if saved is not None:
+            saved_rev = int(saved.get('revision') or 0)
+            saved_sha = str(saved.get('payload_sha256') or '')
+            if revision < saved_rev or (revision == saved_rev and payload_sha != saved_sha):
+                raise Conflict('Source snapshot changed or was superseded')
+        if saved is None or revision > int(saved.get('revision') or 0):
+            publish_phone_snapshot(
+                ss, value, synced_at=time.time(), payload_sha256=payload_sha, review_content_sha256=review_sha,
+            )
+            prev_review_sha = str(saved.get('review_content_sha256') or '') if saved else ''
+            should_advance = kind != 'motion' and prev_review_sha != review_sha
+    if should_advance:
+        with store.write():
+            store.advance()
     return dict(device_id=device, kind=kind, revision=revision)
 
 
@@ -114,15 +131,18 @@ def read_phone_sources(store, kind, after='', limit=50, now=None):
         return {k: read_phone_sources(store, k, '', limit=limit, now=now) for k in ('calendar', 'reminders', 'visits', 'motion')}
     if kind not in KINDS or type(limit) is not int or not 1 <= limit <= 100: raise ValueError('Invalid source/page size')
     now = time.time() if now is None else now
-    rows = store.db.execute('SELECT * FROM phone_source_snapshots WHERE kind=? ORDER BY device_id', (kind,)).fetchall()
+    ss = store.stream_store()
+    meta_map = ss.load_meta_dict(f"snapshot_meta:phone:{kind}")
+    rows = [(dev_id, meta_map[dev_id]) for dev_id in sorted(meta_map)]
     index, offset = 0, 0
     if after:
         try:
             if len(after) > 1024: raise ValueError()
             cursor = json.loads(base64.urlsafe_b64decode(after))
             if cursor['kind'] != kind: raise ValueError()
-            index = next(i for i, row in enumerate(rows) if row['device_id'] == cursor['device'])
-            if rows[index]['revision'] != cursor['revision']: raise Conflict('Snapshot changed; restart pagination')
+            index = next(i for i, (dev_id, _) in enumerate(rows) if dev_id == cursor['device'])
+            if int(rows[index][1].get('revision') or 0) != cursor['revision']:
+                raise Conflict('Snapshot changed; restart pagination')
             offset = cursor['offset']
             if type(offset) is not int or offset < 0: raise ValueError()
         except Conflict:
@@ -142,16 +162,39 @@ def read_phone_sources(store, kind, after='', limit=50, now=None):
                            'Reminder actions include create, edit, complete, reopen and delete. Missing from this incomplete-only '
                            'snapshot proves neither completion nor deletion; find completed items in the live service before reopening.')
     if not rows: return result
-    row = rows[index]; snapshot = json.loads(row['payload']); records = snapshot['records']
+    dev_id, meta = rows[index]
+    rev = int(meta.get('revision') or 1)
+    state = str(meta.get('state') or 'disabled')
+    records = (
+        read_phone_stream_records(ss, kind, dev_id, snapshot_revision=rev, meta=meta)
+        if state in ('enabled', 'foreground_only')
+        else []
+    )
     if offset > len(records): raise ValueError('Invalid source offset')
-    snapshot.update(records=records[offset:offset + limit], total_records=len(records), offset=offset,
-                    synced_at=row['synced_at'], snapshot_age_seconds=max(0, now-snapshot['observed_at']),
-                    stale=now-snapshot['observed_at'] > 3600, clock_ahead=snapshot['observed_at'] > now+300)
+    observed_at = float(meta.get('observed_at') or 0.0)
+    snapshot = dict(
+        device_id=dev_id,
+        kind=kind,
+        revision=rev,
+        state=state,
+        observed_at=observed_at,
+        window_start=float(meta.get('window_start') or 0.0),
+        window_end=float(meta.get('window_end') or 0.0),
+        timezone=str(meta.get('timezone') or 'UTC'),
+        records=records[offset:offset + limit],
+        total_records=len(records),
+        offset=offset,
+        synced_at=float(meta.get('synced_at') or observed_at),
+        snapshot_age_seconds=max(0, now - observed_at),
+        stale=now - observed_at > 3600,
+        clock_ahead=observed_at > now + 300,
+    )
     result['items'].append(snapshot)
     if offset + limit < len(records): offset += limit
     else: index += 1; offset = 0
     if index < len(rows):
-        row = rows[index]
-        result['next_cursor'] = base64.urlsafe_b64encode(json.dumps(dict(kind=kind, device=row['device_id'],
-                                                                       revision=row['revision'], offset=offset)).encode()).decode()
+        nxt_dev, nxt_meta = rows[index]
+        result['next_cursor'] = base64.urlsafe_b64encode(json.dumps(dict(
+            kind=kind, device=nxt_dev, revision=int(nxt_meta.get('revision') or 1), offset=offset,
+        )).encode()).decode()
     return result

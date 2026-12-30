@@ -108799,6 +108799,454 @@
           }
         }
       }
+    },
+    "屏幕活动流": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Screen Activity Stream"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "画面アクティビティストリーム"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "화면 활동 스트림"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "屏幕活动流"
+          }
+        }
+      }
+    },
+    "记录 Mac 屏幕活动": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Record Mac screen activity"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mac の画面アクティビティを記録"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mac 화면 활동 기록"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "记录 Mac 屏幕活动"
+          }
+        }
+      }
+    },
+    "按窗口切换和低频心跳在本地提取文字摘要，供回顾与检索，不触发实时打断。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Extract text summaries locally on window switches and low-frequency heartbeats for review and search without real-time interruptions."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ウィンドウ切替と低頻度ハートビートでローカル文字要約を抽出し、リアルタイムの割り込みなしで振り返りや検索に活用します。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "창 전환과 저빈도 하트비트 시 로컬에서 텍스트 요약을 추출해 실시간 방해 없이 회고와 검색에 활용합니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "按窗口切换和低频心跳在本地提取文字摘要，供回顾与检索，不触发实时打断。"
+          }
+        }
+      }
+    },
+    "采集模式": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Capture mode"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "収録モード"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "수집 모드"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "采集模式"
+          }
+        }
+      }
+    },
+    "完整模式在本地执行 Apple Vision OCR；仅元数据模式不截图，只记录前台应用与窗口标题。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Full mode runs local Apple Vision OCR; Metadata Only never captures screenshots and only logs the active app and window title."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "フルモードはローカルで Apple Vision OCR を実行します。メタデータのみはスクリーンショットを撮らず、アクティブなアプリとウィンドウ名のみ記録します。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "전체 모드는 로컬 Apple Vision OCR을 실행합니다. 메타데이터 전용은 스크린샷 없이 활성 앱과 창 제목만 기록합니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "完整模式在本地执行 Apple Vision OCR；仅元数据模式不截图，只记录前台应用与窗口标题。"
+          }
+        }
+      }
+    },
+    "完整模式（本地 OCR）": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Full (Local OCR)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "フル（ローカル OCR）"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "전체(로컬 OCR)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "完整模式（本地 OCR）"
+          }
+        }
+      }
+    },
+    "仅窗口元数据": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Window Metadata Only"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ウィンドウメタデータのみ"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "창 메타데이터 전용"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅窗口元数据"
+          }
+        }
+      }
+    },
+    "关键帧保留": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Keyframe retention"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "キーフレーム保持"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "키프레임 보관"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "关键帧保留"
+          }
+        }
+      }
+    },
+    "默认在本地滚动保留 24 小时压缩关键帧（上限 200 MB），仅当你明确要求查看画面时读取。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Keeps compressed keyframes locally on a rolling 24-hour window (up to 200 MB) and reads them only when you explicitly ask to inspect the screen."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "圧縮キーフレームをローカルで24時間ローリング保持（上限 200 MB）し、画面確認を明示的に依頼したときのみ読み込みます。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "압축된 키프레임을 로컬에 24시간 롤링 보관(최대 200 MB)하며, 화면 확인을 명시적으로 요청할 때만 읽습니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "默认在本地滚动保留 24 小时压缩关键帧（上限 200 MB），仅当你明确要求查看画面时读取。"
+          }
+        }
+      }
+    },
+    "滚动保留 24 小时": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rolling 24 hours"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "24時間ローリング保持"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "24시간 롤링 보관"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "滚动保留 24 小时"
+          }
+        }
+      }
+    },
+    "提取文字后即焚": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Discard after OCR"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "OCR 後に即時削除"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "OCR 후 즉시 삭제"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "提取文字后即焚"
+          }
+        }
+      }
+    },
+    "允许云端模型读取脱敏文本": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Allow cloud models to read redacted text"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "クラウドモデルによるマスク済みテキスト参照を許可"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "클라우드 모델의 비식별 텍스트 읽기 허용"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "允许云端模型读取脱敏文本"
+          }
+        }
+      }
+    },
+    "密码管理器、无痕窗口与安全输入框始终硬阻断；敏感密钥与卡号写入前在本地自动脱敏，微信默认仅留本地。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Password managers, private windows, and secure inputs are always blocked; keys and card numbers are redacted locally before saving, and WeChat stays local by default."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "パスワード管理アプリ・プライベートウィンドウ・セキュア入力は常に遮断し、鍵やカード番号は保存前にローカルで自動マスクされます。WeChat は既定でローカル限定です。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "비밀번호 관리자·시크릿 창·보안 입력은 항상 차단되며, 키와 카드 번호는 저장 전 로컬에서 자동 마스킹되고 WeChat은 기본 로컬 전용입니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "密码管理器、无痕窗口与安全输入框始终硬阻断；敏感密钥与卡号写入前在本地自动脱敏，微信默认仅留本地。"
+          }
+        }
+      }
+    },
+    "屏幕录制权限已就绪（macOS 15+ 可能会按月提示复审）": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Screen Recording permission is ready (macOS 15+ may prompt monthly to reconfirm)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "画面収録の権限は有効です（macOS 15+ では毎月再確認が表示される場合があります）"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "화면 기록 권한이 준비되었습니다(macOS 15+에서는 매월 재확인을 요청할 수 있습니다)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "屏幕录制权限已就绪（macOS 15+ 可能会按月提示复审）"
+          }
+        }
+      }
+    },
+    "尚未授予屏幕录制权限，当前自动降级为仅记录窗口元数据": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Screen Recording permission not granted; automatically running in Window Metadata Only mode"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "画面収録の権限が未許可のため、ウィンドウメタデータのみモードに自動切替しています"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "화면 기록 권한이 없어 자동으로 창 메타데이터 전용 모드로 동작 중입니다"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "尚未授予屏幕录制权限，当前自动降级为仅记录窗口元数据"
+          }
+        }
+      }
+    },
+    "清空关键帧": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Clear Keyframes"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "キーフレームを削除"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "키프레임 비우기"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "清空关键帧"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

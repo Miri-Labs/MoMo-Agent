@@ -1,10 +1,13 @@
 """Bounded phone HealthKit v2 snapshots; evidence only, never a memory ingestion job."""
 import datetime as _dt
+import hashlib
 import json
 import math
 import re
 import time
 import uuid
+
+from streams.health import publish_health_snapshot, read_health_device_snapshot
 
 METRIC_UNITS = {
     'steps': 'count',
@@ -41,14 +44,6 @@ def _provenance(item, keys=('source_name', 'source_bundle')):
     for k in keys:
         if not isinstance(item.get(k), str) or not 1 <= len(item[k]) <= 256:
             raise ValueError('Health source provenance is required')
-
-
-def _normalize_saved_doc(doc):
-    out = dict(doc)
-    out.setdefault('sleep_sessions', [])
-    out.setdefault('workouts', [])
-    out.setdefault('activity_summaries', [])
-    return out
 
 
 def sync_health(store, payload):
@@ -215,44 +210,44 @@ def sync_health(store, payload):
         activity_summaries=norm_summaries,
     )
     encoded = json.dumps(normalized, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
-    with store.write():
-        saved = store.db.execute('SELECT * FROM health_snapshots WHERE device_id=?', (device,)).fetchone()
-        if saved:
-            saved_norm_encoded = json.dumps(
-                _normalize_saved_doc(json.loads(saved['payload'])),
-                sort_keys=True, separators=(',', ':'), ensure_ascii=False,
-            )
-            if revision < saved['revision'] or (revision == saved['revision'] and encoded != saved_norm_encoded):
+    payload_sha = hashlib.sha256(encoded.encode('utf-8')).hexdigest()
+    ss = store.stream_store()
+    wrote = False
+    with ss.write():
+        saved = ss.load_meta_dict('snapshot_meta:health').get(device)
+        if saved is not None:
+            saved_rev = int(saved.get('revision') or 0)
+            saved_sha = str(saved.get('payload_sha256') or '')
+            if revision < saved_rev or (revision == saved_rev and payload_sha != saved_sha):
                 from context_store import Conflict
                 raise Conflict('Health snapshot changed or was superseded')
-        if not saved or revision > saved['revision']:
-            store.db.execute(
-                'INSERT OR REPLACE INTO health_snapshots VALUES (?,?,?,?)',
-                (device, revision, encoded, time.time()),
-            )
-            if state == 'disabled':
-                rows = store.db.execute(
-                    'SELECT day_key, payload, updated_at, is_finalized FROM timeline_day_contexts WHERE device_id=?',
-                    (device,),
-                ).fetchall()
-                now_ts = time.time()
-                for row in rows:
-                    try:
-                        doc = json.loads(row['payload'])
-                    except (TypeError, ValueError):
-                        continue
-                    if doc.get('exercise') is None:
-                        continue
-                    doc['exercise'] = None
-                    doc['updated_at'] = max(float(doc.get('updated_at') or 0.0), now_ts)
-                    if doc.get('weather') is None and doc.get('sun') is None:
-                        store.db.execute('DELETE FROM timeline_day_contexts WHERE day_key=?', (row['day_key'],))
-                    else:
-                        scrubbed = json.dumps(doc, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
-                        store.db.execute(
-                            'UPDATE timeline_day_contexts SET payload=?, updated_at=? WHERE day_key=?',
-                            (scrubbed, doc['updated_at'], row['day_key']),
-                        )
+        if saved is None or revision > int(saved.get('revision') or 0):
+            publish_health_snapshot(ss, normalized, synced_at=time.time(), payload_sha256=payload_sha)
+            wrote = True
+    if wrote and state == 'disabled':
+        with store.write():
+            rows = store.db.execute(
+                'SELECT day_key, payload, updated_at, is_finalized FROM timeline_day_contexts WHERE device_id=?',
+                (device,),
+            ).fetchall()
+            now_ts = time.time()
+            for row in rows:
+                try:
+                    doc = json.loads(row['payload'])
+                except (TypeError, ValueError):
+                    continue
+                if doc.get('exercise') is None:
+                    continue
+                doc['exercise'] = None
+                doc['updated_at'] = max(float(doc.get('updated_at') or 0.0), now_ts)
+                if doc.get('weather') is None and doc.get('sun') is None:
+                    store.db.execute('DELETE FROM timeline_day_contexts WHERE day_key=?', (row['day_key'],))
+                else:
+                    scrubbed = json.dumps(doc, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
+                    store.db.execute(
+                        'UPDATE timeline_day_contexts SET payload=?, updated_at=? WHERE day_key=?',
+                        (scrubbed, doc['updated_at'], row['day_key']),
+                    )
     return dict(device_id=device, revision=revision)
 
 
@@ -342,15 +337,15 @@ def read_health(store, after='', limit=20, now=None, category='all'):
     if category not in CATEGORIES:
         raise ValueError('Invalid health category')
     now = time.time() if now is None else now
-    rows = store.db.execute(
-        'SELECT * FROM health_snapshots WHERE device_id>? ORDER BY device_id LIMIT ?',
-        (after, limit + 1),
-    ).fetchall()
+    ss = store.stream_store()
+    meta_map = ss.load_meta_dict('snapshot_meta:health')
+    device_ids = [dev_id for dev_id in sorted(meta_map) if dev_id > after][: limit + 1]
     items = []
-    for row in rows[:limit]:
-        item = _normalize_saved_doc(json.loads(row['payload']))
+    for dev_id in device_ids[:limit]:
+        meta = meta_map[dev_id]
+        item = read_health_device_snapshot(ss, dev_id, meta)
         item.update(
-            synced_at=row['synced_at'],
+            synced_at=float(meta.get('synced_at') or item['observed_at']),
             snapshot_age_seconds=max(0, now - item['observed_at']),
             stale=now - item['observed_at'] > 3600,
             clock_ahead=item['observed_at'] > now + 300,
@@ -369,7 +364,7 @@ def read_health(store, after='', limit=20, now=None, category='all'):
         category=category,
         status='available' if items else 'not_synced',
         items=items,
-        next_cursor=rows[limit - 1]['device_id'] if len(rows) > limit else None,
+        next_cursor=device_ids[limit - 1] if len(device_ids) > limit else None,
         scope='Bounded HealthKit v2 snapshots covering daily activity aggregates (steps, active energy, distance, '
               'flights climbed, activity rings), vitals (heart rate, resting heart rate, HRV SDNN, oxygen saturation, '
               'respiratory rate, wrist temperature delta, VO2 max), audio exposure, sleep sessions and workouts. '

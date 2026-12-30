@@ -278,13 +278,27 @@ class MindStateAndHorizonReviewTests(unittest.IsolatedAsyncioTestCase):
                      "这条消息在截止日之后", _ts("2026-12-12", 10),
                      json.dumps({"sender_id": "ou_future", "chat_type": "p2p", "msg_type": "text", "is_self": False})),
                 ]
-                for row in items:
-                    store.db.execute(
-                        """INSERT INTO connector_items
-                           (id, connector, item_type, thread_id, title, sender, channel, content, occurred_at, updated_at, metadata)
-                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                        (row[0], row[1], row[2], row[3], row[4], row[5], row[6], row[7], row[8], _ts("2026-12-12", 12), row[9]),
-                    )
+                from streams.connectors import publish_connector_records
+
+                publish_connector_records(
+                    store.stream_store(),
+                    [
+                        {
+                            "id": row[0],
+                            "connector": row[1],
+                            "item_type": row[2],
+                            "thread_id": row[3],
+                            "title": row[4],
+                            "sender": row[5],
+                            "channel": row[6],
+                            "content": row[7],
+                            "occurred_at": row[8],
+                            "updated_at": _ts("2026-12-12", 12),
+                            "metadata": row[9],
+                        }
+                        for row in items
+                    ],
+                )
 
                 payload = {
                     "recorded_at": _ts("2026-12-05", 15),
@@ -299,6 +313,8 @@ class MindStateAndHorizonReviewTests(unittest.IsolatedAsyncioTestCase):
                        VALUES(?, 'owner', 1, 1, 'rev1', 'h1', 0, ?, ?, ?)""",
                     ("src-1", "内部同步", json.dumps(payload, ensure_ascii=False), _ts("2026-12-06", 16)),
                 )
+            from streams.audio import publish_audio_source
+            publish_audio_source(store, store.stream_store(), "src-1")
 
         jdir = self.data / "memories" / "journal" / "2026-12"
         jdir.mkdir(parents=True, exist_ok=True)

@@ -450,57 +450,55 @@ def load_phone_anchors(
     hi = float(end_ts) + 300.0
     motion_anchors: list[dict[str, Any]] = []
     visit_anchors: list[dict[str, Any]] = []
+    from pathlib import Path
+    from stream_store import CLOUD_EGRESS_ALLOWED, StreamStore
+
+    db_file = ""
     try:
-        rows = db.execute(
-            "SELECT device_id, kind, payload FROM phone_source_snapshots WHERE kind IN ('visits', 'motion') ORDER BY device_id"
-        ).fetchall()
-    except sqlite3.OperationalError:
+        for row in db.execute("PRAGMA database_list").fetchall():
+            if row[1] == "main" and row[2]:
+                db_file = str(row[2])
+                break
+    except sqlite3.Error:
+        return [], []
+    if not db_file:
+        return [], []
+    streams_dir = Path(db_file).parent
+    if not (streams_dir / "streams.sqlite").is_file():
         return [], []
 
     seen_motion_keys: set[tuple[int, int, str]] = set()
     raw_visits: list[tuple[float, str, str, float | None, float | None]] = []
-    for row in rows:
-        try:
-            doc = json.loads(row["payload"] or "{}")
-        except (ValueError, TypeError):
-            continue
-        if not isinstance(doc, dict):
-            continue
-        state = doc.get("state")
-        records = doc.get("records") or []
-        if not isinstance(records, list):
-            continue
-        dev_id = str(row["device_id"] or "")
-        if row["kind"] == "motion" and state == "enabled":
-            for rec in records:
-                if not isinstance(rec, dict):
-                    continue
-                title = str(rec.get("title") or "").strip().lower()
-                if title not in ("automotive", "cycling"):
-                    continue
-                s = _finite_float(rec.get("start"))
-                e = _finite_float(rec.get("end"))
-                if s is None or e is None or e <= s:
-                    continue
-                if (e - s) < SUSTAINED_TRANSIT_MIN_DUR_SEC:
-                    continue
-                if e >= lo and s <= hi:
-                    mkey = (int(s // 60), int(e // 60), title)
-                    if mkey not in seen_motion_keys:
-                        seen_motion_keys.add(mkey)
-                        motion_anchors.append({"start_at": round(s, 1), "end_at": round(e, 1), "kind": title})
-        elif row["kind"] == "visits" and state in ("enabled", "foreground_only"):
-            for rec in records:
-                if not isinstance(rec, dict):
-                    continue
-                lat = _finite_float(rec.get("latitude"))
-                lon = _finite_float(rec.get("longitude"))
-                v_start = _finite_float(rec.get("start"))
-                v_end = _finite_float(rec.get("end"))
-                if v_start is not None and lo <= v_start <= hi:
-                    raw_visits.append((v_start, "arrival", dev_id, lat, lon))
-                if v_end is not None and lo <= v_end <= hi:
-                    raw_visits.append((v_end, "departure", dev_id, lat, lon))
+    with StreamStore(streams_dir) as ss:
+        win = ss.query_window(
+            lo,
+            hi,
+            modalities=["motion", "location"],
+            egress_allowed=CLOUD_EGRESS_ALLOWED,
+            limit=400,
+            order="asc",
+        )
+    for ev in win["events"]:
+        f = ev.facets
+        dev_id = ev.device_id
+        if ev.modality == "motion":
+            act = str(f.get("activity") or "").strip().lower()
+            if act not in ("automotive", "cycling"):
+                continue
+            s, e = ev.start_at, ev.end_at
+            if not ev.boundary_complete or (e - s) < SUSTAINED_TRANSIT_MIN_DUR_SEC:
+                continue
+            mkey = (int(s // 60), int(e // 60), act)
+            if mkey not in seen_motion_keys:
+                seen_motion_keys.add(mkey)
+                motion_anchors.append({"start_at": round(s, 1), "end_at": round(e, 1), "kind": act})
+        elif ev.modality == "location":
+            lat = _finite_float(f.get("latitude"))
+            lon = _finite_float(f.get("longitude"))
+            if f.get("has_arrival", True) and lo <= ev.start_at <= hi:
+                raw_visits.append((ev.start_at, "arrival", dev_id, lat, lon))
+            if f.get("has_departure", ev.boundary_complete) and lo <= ev.end_at <= hi:
+                raw_visits.append((ev.end_at, "departure", dev_id, lat, lon))
 
     raw_visits.sort(key=lambda item: (item[0], item[1], item[2]))
     prev_coords_by_dev: dict[str, tuple[float, float]] = {}

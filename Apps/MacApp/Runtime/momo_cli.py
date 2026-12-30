@@ -1376,6 +1376,49 @@ def _cmd_telemetry(data: Path, args: argparse.Namespace) -> dict:
         store.close()
 
 
+def _cmd_streams(data: Path, args: argparse.Namespace) -> dict:
+    from stream_store import CLOUD_EGRESS_ALLOWED
+    from stream_tools import query_streams, read_stream_event, search_streams, split_keyframe_media
+
+    mods = [m for m in (getattr(args, "modality", None) or []) if m]
+    if args.action == "query":
+        return _redact_host_grant_tokens(query_streams(
+            data,
+            start=args.start,
+            end=args.end,
+            modalities=mods or None,
+            limit=args.limit if args.limit is not None else 40,
+            cursor=args.cursor,
+            egress_allowed=CLOUD_EGRESS_ALLOWED,
+        ))
+    if args.action == "search":
+        if not str(args.target or "").strip():
+            raise ValueError("search requires a query argument")
+        return _redact_host_grant_tokens(search_streams(
+            data,
+            query=str(args.target),
+            alternative_queries=list(getattr(args, "alternative_query", None) or []) or None,
+            modalities=mods or None,
+            start=args.start,
+            end=args.end,
+            limit=min(args.limit if args.limit is not None else 12, 50),
+            egress_allowed=CLOUD_EGRESS_ALLOWED,
+        ))
+    if not str(args.target or "").strip():
+        raise ValueError("read requires an event id")
+    res = read_stream_event(
+        data,
+        id=str(args.target),
+        revision=args.revision,
+        offset=args.offset,
+        limit=args.limit if args.limit is not None else 12000,
+        include_keyframes=bool(getattr(args, "include_keyframes", False)),
+        egress_allowed=CLOUD_EGRESS_ALLOWED,
+    )
+    clean, _ = split_keyframe_media(res)
+    return _redact_host_grant_tokens(clean)
+
+
 def _build_parser() -> argparse.ArgumentParser:
     ver = _read_momo_version()
     default_data = _default_data_dir(beta=False)
@@ -1688,6 +1731,19 @@ def _build_parser() -> argparse.ArgumentParser:
     diag_cmd.add_argument("action", nargs="?", choices=("summary", "export", "upload"), default="summary")
     diag_cmd.add_argument("--note", default="", help="Optional short diagnostic note")
 
+    streams_cmd = sub.add_parser("streams", help="Query, search, or read unified media streams (audio, screen, IM, email, calendar, location, health, chat)", allow_abbrev=False)
+    streams_cmd.add_argument("action", choices=("query", "search", "read"))
+    streams_cmd.add_argument("target", nargs="?", default="", help="Search query (for search) or event_id (for read)")
+    streams_cmd.add_argument("--start", default=None, help="Start time (YYYY-MM-DD, ISO-8601, or epoch)")
+    streams_cmd.add_argument("--end", default=None, help="End time (YYYY-MM-DD, ISO-8601, or epoch)")
+    streams_cmd.add_argument("--modality", action="append", default=[], help="Filter by modality (repeatable)")
+    streams_cmd.add_argument("--alternative-query", action="append", default=[])
+    streams_cmd.add_argument("--revision", default=None)
+    streams_cmd.add_argument("--offset", type=int, default=0)
+    streams_cmd.add_argument("--limit", type=int, default=None, help="Page size (defaults: query=40, search=12, read=12000)")
+    streams_cmd.add_argument("--cursor", default=None)
+    streams_cmd.add_argument("--include-keyframes", action="store_true")
+
     return parser
 
 
@@ -1740,6 +1796,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "horizon-review": _cmd_horizon_review,
         "scheduled-tasks": _cmd_scheduled_tasks,
         "diagnostics": _cmd_diagnostics,
+        "streams": _cmd_streams,
     }
     try:
         output = handlers[args.command](data, args)

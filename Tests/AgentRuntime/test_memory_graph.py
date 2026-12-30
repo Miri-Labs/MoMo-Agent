@@ -83,64 +83,100 @@ def _seed_context_sqlite(data_dir: Path, now_ts: float) -> None:
         ("vp-family", "小满", "[]", "people/小满.md", 0),
     )
 
-    # Family member has heavy direct voice spans in last 7 days (holistic life signal).
-    family_spans = [
-        {"id": f"fam-{i}", "recorded_at": now_ts - 3600 * (i + 1), "speaker": "小满", "is_owner": False, "text": "周末收拾行李"}
-        for i in range(40)
-    ]
-    con.execute(
-        "INSERT INTO sources VALUES (?,?,?,?,?)",
-        ("src-home-1", "rev-1", now_ts - 1800, 0, json.dumps({"spans": family_spans})),
-    )
+    # Family member has heavy direct voice spans in last 7 days (holistic life signal),
+    # and office recording has temporal-proximity voice co-occurrence between 林青 and 陆沉.
+    from stream_store import StreamEventWrite, StreamStore
+    from streams.connectors import publish_connector_records
 
-    # Office recording with temporal-proximity voice co-occurrence between 林青 and 陆沉.
-    office_spans = [
-        {"id": "o-1", "recorded_at": now_ts - 7200, "speaker": "林青", "is_owner": False, "text": "对齐星火样本"},
-        {"id": "o-2", "recorded_at": now_ts - 7150, "speaker": "陆沉", "is_owner": False, "text": "下午出盲测分数"},
-        {"id": "o-3", "recorded_at": now_ts - 7100, "speaker": "我", "is_owner": True, "text": "好，按这个节奏推进"},
-    ]
-    con.execute(
-        "INSERT INTO sources VALUES (?,?,?,?,?)",
-        ("src-work-1", "rev-1", now_ts - 7000, 0, json.dumps({"spans": office_spans})),
-    )
+    with StreamStore(ctx_dir) as sstore:
+        sstore.upsert_events([
+            StreamEventWrite(
+                id="audio:src-home-1:fam-0",
+                modality="audio",
+                channel="watch_audio",
+                start_at=now_ts - 3600 * 40,
+                end_at=now_ts - 3600,
+                boundary_complete=True,
+                title="家里录音",
+                text="\n".join("[小满] 周末收拾行李" for _ in range(40)),
+                actors=({"name": "小满", "role": "contact", "spans": 40},),
+                facets={
+                    "source_id": "src-home-1",
+                    "turn_meta": [[now_ts - 3600 * (i + 1), now_ts - 3600 * (i + 1) + 5.0, "c", "小满", f"fam-{i}"] for i in range(40)],
+                },
+                origin_ref="momoagent://source/src-home-1/fam-0",
+                trust_level="observed_ambient",
+                egress_policy="cloud_ok",
+                routing_flags=frozenset({"search", "dream", "pulse"}),
+            ),
+            StreamEventWrite(
+                id="audio:src-work-1:o-1",
+                modality="audio",
+                channel="mac_audio",
+                start_at=now_ts - 7200,
+                end_at=now_ts - 7100,
+                boundary_complete=True,
+                title="办公同步",
+                text="[林青] 对齐星火样本\n[陆沉] 下午出盲测分数\n[我] 好，按这个节奏推进",
+                actors=(
+                    {"name": "林青", "role": "contact", "spans": 1},
+                    {"name": "陆沉", "role": "contact", "spans": 1},
+                    {"name": "我", "role": "owner", "spans": 1},
+                ),
+                facets={
+                    "source_id": "src-work-1",
+                    "turn_meta": [
+                        [now_ts - 7200, now_ts - 7190, "c", "林青", "o-1"],
+                        [now_ts - 7150, now_ts - 7140, "c", "陆沉", "o-2"],
+                        [now_ts - 7100, now_ts - 7090, "o", "我", "o-3"],
+                    ],
+                },
+                origin_ref="momoagent://source/src-work-1/o-1",
+                trust_level="observed_ambient",
+                egress_policy="cloud_ok",
+                routing_flags=frozenset({"search", "dream", "pulse"}),
+            ),
+        ])
 
     # Feishu 1v1 DM with 林青 + focused group with 林青, 陆沉, 周明.
+
+    conn_records: list[dict] = []
     for i in range(12):
         ts_val = now_ts - 3600 * (i + 1)
-        con.execute(
-            "INSERT INTO connector_items VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-            (
-                f"dm-{i}",
-                "feishu",
-                "feishu_message",
-                "dm-alice",
-                "飞书私聊 · 林青",
-                "林青" if i % 2 == 0 else "我（测试）",
-                "飞书私聊 · 林青",
-                "推进星图评测",
-                ts_val,
-                ts_val,
-                json.dumps({"chat_type": "p2p", "is_self": i % 2 == 1}),
-            ),
+        conn_records.append(
+            {
+                "id": f"dm-{i}",
+                "connector": "feishu",
+                "item_type": "feishu_message",
+                "thread_id": "dm-alice",
+                "title": "飞书私聊 · 林青",
+                "sender": "林青" if i % 2 == 0 else "我（测试）",
+                "channel": "飞书私聊 · 林青",
+                "content": "推进星图评测",
+                "occurred_at": ts_val,
+                "updated_at": ts_val,
+                "metadata": json.dumps({"chat_type": "p2p", "is_self": i % 2 == 1}),
+            }
         )
     for i, sender in enumerate(["林青", "林青", "陆沉", "陆沉", "周明", "周明"]):
         ts_val = now_ts - 5000 - i * 100
-        con.execute(
-            "INSERT INTO connector_items VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-            (
-                f"grp-{i}",
-                "feishu",
-                "feishu_message",
-                "grp-core",
-                "飞书群聊 · 产研核心",
-                sender,
-                "飞书群聊 · 产研核心",
-                "对齐版本",
-                ts_val,
-                ts_val,
-                json.dumps({"chat_type": "group", "is_self": False}),
-            ),
+        conn_records.append(
+            {
+                "id": f"grp-{i}",
+                "connector": "feishu",
+                "item_type": "feishu_message",
+                "thread_id": "grp-core",
+                "title": "飞书群聊 · 产研核心",
+                "sender": sender,
+                "channel": "飞书群聊 · 产研核心",
+                "content": "对齐版本",
+                "occurred_at": ts_val,
+                "updated_at": ts_val,
+                "metadata": json.dumps({"chat_type": "group", "is_self": False}),
+            }
         )
+    with closing(StreamStore(db_path.parent)) as sstore:
+        publish_connector_records(sstore, conn_records)
     con.commit()
     con.close()
 
@@ -316,7 +352,7 @@ class MemoryGraphTests(unittest.TestCase):
         second = memory_graph.read_memory_graph(self.data, now=self.now_ts)
         self.assertEqual(first["watermark"], second["watermark"])
         self.assertTrue((self.data / "runtime" / "memory-graph-cache.json").is_file())
-        self.assertTrue((self.data / "runtime" / "memory-graph-rec-cache.json").is_file())
+        self.assertFalse((self.data / "runtime" / "memory-graph-rec-cache.json").exists())
 
         # Editing a markdown note changes the watermark and refreshes graph immediately.
         _write_note(
@@ -885,26 +921,29 @@ class MemoryGraphTests(unittest.TestCase):
         hier = edge_pairs[tuple(sorted(("travel/kyoto-autumn.md", "travel/kyoto-autumn/dining.md")))]
         self.assertEqual(hier["rel"], "细分脉络")
 
-        # Irrelevant SQLite churn (Feishu message mentioning unknown person) must NOT change content watermark!
-        db_path = self.data / "context" / "context.sqlite"
-        with closing(sqlite3.connect(db_path)) as con:
-            con.execute(
-                "INSERT INTO connector_items VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                (
-                    "dm-noise-1",
-                    "feishu",
-                    "feishu_message",
-                    "dm-stranger",
-                    "飞书私聊 · 陌生快递员",
-                    "陌生快递员",
-                    "飞书私聊 · 陌生快递员",
-                    "您的快递已放门口",
-                    self.now_ts - 60,
-                    self.now_ts - 60,
-                    json.dumps({"chat_type": "p2p", "is_self": False}),
-                ),
+        # Irrelevant stream churn (Feishu message mentioning unknown person) must NOT change content watermark!
+        from stream_store import StreamStore
+        from streams.connectors import publish_connector_records
+
+        with closing(StreamStore(self.data / "context")) as sstore:
+            publish_connector_records(
+                sstore,
+                [
+                    {
+                        "id": "dm-noise-1",
+                        "connector": "feishu",
+                        "item_type": "feishu_message",
+                        "thread_id": "dm-stranger",
+                        "title": "飞书私聊 · 陌生快递员",
+                        "sender": "陌生快递员",
+                        "channel": "飞书私聊 · 陌生快递员",
+                        "content": "您的快递已放门口",
+                        "occurred_at": self.now_ts - 60,
+                        "updated_at": self.now_ts - 60,
+                        "metadata": json.dumps({"chat_type": "p2p", "is_self": False}),
+                    }
+                ],
             )
-            con.commit()
 
         snap2, changed2 = memory_graph.refresh_memory_graph(self.data, now=self.now_ts)
         self.assertFalse(changed2)

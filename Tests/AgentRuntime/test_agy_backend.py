@@ -1526,18 +1526,18 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rel_op, "relabel_speakers")
         self.assertEqual(rel_args["scope"], "cluster")
 
-        # 3b. Verify MCP tool schemas match host contracts (read_recording/read_memory_evidence limit=12000, revision required, phone_context kind, relabel_speakers scope)
+        # 3b. Verify unified stream MCP tool schemas match host contracts (query_streams/search_streams/read_stream_event, relabel_speakers scope)
         from backends.agy.mcp_bridge import MOMO_MCP_TOOL_SPECS
 
         specs_by_name = {s["name"]: s["inputSchema"] for s in MOMO_MCP_TOOL_SPECS}
-        self.assertEqual(specs_by_name["momo_read_recording"]["properties"]["limit"]["default"], 12000)
-        self.assertIn("source_revision", specs_by_name["momo_read_recording"]["properties"])
-        self.assertIn("location_offset", specs_by_name["momo_read_recording"]["properties"])
-        self.assertEqual(specs_by_name["momo_read_memory_evidence"]["required"], ["id", "revision"])
-        self.assertEqual(specs_by_name["momo_read_memory_evidence"]["properties"]["limit"]["default"], 12000)
-        self.assertIn("kind", specs_by_name["momo_phone_context"]["properties"])
-        self.assertIn("health", specs_by_name["momo_phone_context"]["properties"]["kind"]["enum"])
-        self.assertIn("after", specs_by_name["momo_phone_context"]["properties"])
+        self.assertNotIn("momo_read_recording", specs_by_name)
+        self.assertNotIn("momo_phone_context", specs_by_name)
+        self.assertIn("modalities", specs_by_name["momo_query_streams"]["properties"])
+        self.assertIn("cursor", specs_by_name["momo_query_streams"]["properties"])
+        self.assertIn("query", specs_by_name["momo_search_streams"]["properties"])
+        self.assertEqual(specs_by_name["momo_read_stream_event"]["required"], ["id"])
+        self.assertEqual(specs_by_name["momo_read_stream_event"]["properties"]["limit"]["default"], 12000)
+        self.assertIn("include_keyframes", specs_by_name["momo_read_stream_event"]["properties"])
         self.assertIn("scope", specs_by_name["momo_relabel_speakers"]["properties"])
         self.assertIn("span_ids", specs_by_name["momo_relabel_speakers"]["properties"])
         self.assertIn("importance", specs_by_name["momo_relabel_speakers"]["properties"])
@@ -1973,16 +1973,16 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse((await mcp_write.json())["result"]["isError"])
             self.assertTrue((MoMoMemory(self.data).memories_dir / "projects/mcp-check.md").is_file())
 
-            # Verify phone_context singular `kind="health"` and legacy `kinds=["health"]` both dispatch cleanly.
-            with patch.object(gw, "_run_memory_tool_op", return_value={"health": []}) as mock_mem_op:
-                mcp_phone = await client.post(
+            # Verify unified momo_query_streams dispatches cleanly to query_streams.
+            with patch.object(gw, "_run_memory_tool_op", return_value={"items": []}) as mock_mem_op:
+                mcp_stream = await client.post(
                     "/momo/internal/agy/mcp",
                     headers=rw_headers,
-                    json={"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "momo_phone_context", "arguments": {"kind": "health"}}},
+                    json={"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "momo_query_streams", "arguments": {"modalities": ["health"]}}},
                 )
-                self.assertEqual(mcp_phone.status, 200)
-                self.assertFalse((await mcp_phone.json())["result"]["isError"])
-                mock_mem_op.assert_called_with("phone_context", {"kind": "health"})
+                self.assertEqual(mcp_stream.status, 200)
+                self.assertFalse((await mcp_stream.json())["result"]["isError"])
+                mock_mem_op.assert_called_with("query_streams", {"modalities": ["health"]})
 
                 mcp_relabel = await client.post(
                     "/momo/internal/agy/mcp",

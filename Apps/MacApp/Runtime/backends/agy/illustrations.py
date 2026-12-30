@@ -5,7 +5,7 @@ Strict compliance with Google Antigravity Additional Terms of Service Section 6 
   --dangerously-skip-permissions --include-default-customizations=false --cli_dir_name momo-agent-acp`,
   `add_dirs=()`).
 - Scene extraction (`prepare`) uses official ephemeral loopback HTTP MCP (`EphemeralMcpHttpServer`)
-  exposing ONLY read-only `momo_search_memory` + `momo_read_memory_evidence` under `McpOnlyPolicy`
+  exposing ONLY read-only `momo_search_streams` + `momo_read_stream_event` under `McpOnlyPolicy`
   with a bounded read budget (zero custom Python JSON tool loops).
 - Image generation (`generate` & `generate_reading_cover`) invokes `agy`'s built-in `image-generator`
   subagent via official ACP `session/prompt` under fail-closed `ImageGeneratorOnlyPolicy`
@@ -56,8 +56,8 @@ from .mcp_bridge import MOMO_MCP_TOOL_SPECS, EphemeralMcpHttpServer
 from .oneshot import DEFAULT_ONESHOT_MODEL, AgyAcpPool, extract_json_payload
 
 SCENE_MEMORY_MCP_TOOLS: frozenset[str] = frozenset({
-    "momo_search_memory",
-    "momo_read_memory_evidence",
+    "momo_search_streams",
+    "momo_read_stream_event",
 })
 
 DEFAULT_SCENE_TIMEOUT = 90.0
@@ -1116,16 +1116,19 @@ class AgyIllustrationGenerator:
                                 )
                             }
                         call_count[0] += 1
-                    from memory_search import execute_search_tool
+                    from stream_store import CLOUD_EGRESS_ALLOWED
+                    from stream_tools import read_stream_event as _read_stream_event, search_streams as _search_streams
 
-                    host_name = "search_memory" if tool_name == "momo_search_memory" else "read_memory_evidence"
-                    return execute_search_tool(self.data, host_name, {k: v for k, v in (args or {}).items() if v is not None})
+                    clean_args = {k: v for k, v in (args or {}).items() if v is not None and k != "egress_allowed"}
+                    if tool_name == "momo_search_streams":
+                        return _search_streams(self.data, egress_allowed=CLOUD_EGRESS_ALLOWED, **clean_args)
+                    return _read_stream_event(self.data, egress_allowed=CLOUD_EGRESS_ALLOWED, **clean_args)
 
                 system_append = (
                     f"{SCENE_POLICY}\n\n"
                     "AGY 执行边界：禁止调用任何 shell、文件读写、网页搜索或子代理工具。"
                     "如需消歧人名、昵称或宠物背景，只能通过原生 MoMo MCP 工具 "
-                    "`momo_search_memory` 与 `momo_read_memory_evidence` 只读查询"
+                    "`momo_search_streams` 与 `momo_read_stream_event` 只读查询"
                     f"（本轮最多共 {self._max_scene_memory_calls} 次）。"
                     "最终只输出两行中文（SUMMARY: ... 与 BRIEF: ...），或只输出 SKIP。"
                 )

@@ -585,6 +585,16 @@ class IllustrationTests(unittest.TestCase):
         self.queue.advance(self.generator, self.context)
         self.assertEqual([], self.generator.prepared); self.assertEqual([], self.generator.generated)
 
+    def _publish_visits(self, snapshot, *, revision=1):
+        from streams.phone import publish_phone_snapshot
+        doc = {
+            "device_id": self.payload["device_id"],
+            "kind": "visits",
+            "revision": revision,
+            **snapshot,
+        }
+        publish_phone_snapshot(self.context.stream_store(), doc)
+
     def test_visits_match_recording_time_actual_provenance_and_accuracy(self):
         visits = [dict(id='valid', source_name='CoreLocation visits', start=self.start, end=self.start + 3600,
                        title='河边', latitude=31, longitude=121, accuracy=20),
@@ -593,15 +603,14 @@ class IllustrationTests(unittest.TestCase):
         visits += [dict(visits[0], id='open', end=None), dict(visits[0], id='gps', source_name='current GPS'),
                    dict(visits[0], id='vague', accuracy=201), dict(visits[0], id='short', end=self.start + 299),
                    dict(visits[0], id='boundary', start=self.start + 4000, end=self.start + 4300, accuracy=200)]
-        self.context.db.execute('INSERT INTO phone_source_snapshots VALUES(?,?,?,?,?)',
-                               (self.payload['device_id'], 'visits', 1, json.dumps(dict(state='enabled', records=visits)), self.start))
+        self._publish_visits(dict(state='enabled', records=visits), revision=1)
         result = visit_evidence(self.context, self.start, self.start + 3*3600)
         self.assertEqual(['valid', 'boundary', 'short'], [visit['id'] for visit in result])
 
     def test_ongoing_visit_locates_recording_without_waiting_for_departure(self):
         snapshot = self.install_journey()
         snapshot['records'][0]['end'] = None
-        self.context.db.execute('UPDATE phone_source_snapshots SET payload=?', (json.dumps(snapshot),))
+        self._publish_visits(snapshot, revision=1)
         self.generate()
         self.assertEqual(('工作室', 39.9982, 116.4796),
             (self.row()['place'], self.row()['latitude'], self.row()['longitude']))
@@ -614,8 +623,7 @@ class IllustrationTests(unittest.TestCase):
                    dict(id='next', source_name='CoreLocation visits', start=self.start + 600, end=None,
                         latitude=32, longitude=122, accuracy=20)]
         snapshot = dict(state='enabled', records=records, observed_at=self.start + 1200)
-        self.context.db.execute('INSERT INTO phone_source_snapshots VALUES(?,?,?,?,?)',
-            (self.payload['device_id'], 'visits', 1, json.dumps(snapshot), self.start))
+        self._publish_visits(snapshot, revision=1)
         self.assertEqual(['next'], [point['id'] for point in visit_evidence(self.context, self.start + 700, self.start + 800)])
         self.assertEqual([], visit_evidence(self.context, self.start + 1300, self.start + 1400))
 
@@ -625,8 +633,7 @@ class IllustrationTests(unittest.TestCase):
                    dict(id='transit', source_name='CoreLocation significant_change', start=self.start + 4000,
                         end=self.start + 4000, latitude=39.9685, longitude=116.4660, accuracy=80)]
         snapshot = dict(state='enabled', window_start=self.start, window_end=self.start + 10800, records=records)
-        self.context.db.execute('INSERT INTO phone_source_snapshots VALUES(?,?,?,?,?)',
-            (self.payload['device_id'], 'visits', 1, json.dumps(snapshot), self.start))
+        self._publish_visits(snapshot, revision=1)
         return snapshot
 
     def test_scene_output_legacy_structured_json_and_skip(self):
@@ -652,7 +659,7 @@ class IllustrationTests(unittest.TestCase):
     def test_transit_alone_never_attributes_a_stay(self):
         snapshot = self.install_journey()
         snapshot['records'] = snapshot['records'][1:]
-        self.context.db.execute('UPDATE phone_source_snapshots SET payload=?', (json.dumps(snapshot),))
+        self._publish_visits(snapshot, revision=1)
         self.generate()
         self.assertIsNone(self.row()['place'])
         self.assertIsNone(self.row()['latitude'])
@@ -665,7 +672,7 @@ class IllustrationTests(unittest.TestCase):
         image = self.queue.asset(before['asset_sha256'])
         for revision, state in [(2, 'enabled'), (3, 'needs_permission')]:
             snapshot.update(state=state, records=[], window_start=self.start + 20000, window_end=self.start + 30000)
-            self.context.db.execute("UPDATE phone_source_snapshots SET revision=?,payload=?", (revision, json.dumps(snapshot)))
+            self._publish_visits(snapshot, revision=revision)
             self.queue.reconcile(self.context)
             self.assertEqual('ready', self.row()['state'])
             self.assertEqual(before['summary'], self.row()['summary'])
@@ -681,7 +688,7 @@ class IllustrationTests(unittest.TestCase):
         first_manifest = self.queue.manifest()
         snapshot = self.install_journey()
         snapshot['records'][0]['end'] = None
-        self.context.db.execute('UPDATE phone_source_snapshots SET revision=2,payload=?', (json.dumps(snapshot),))
+        self._publish_visits(snapshot, revision=2)
         self.queue.reconcile(self.context)
         after = dict(self.row())
         self.assertEqual(('工作室', 39.9982, 116.4796), (after['place'], after['latitude'], after['longitude']))
@@ -693,7 +700,7 @@ class IllustrationTests(unittest.TestCase):
         self.assertEqual(1, len(updates['items']))
         self.assertFalse(updates['items'][0]['deleted'])
         self.assertEqual('工作室', updates['items'][0]['place'])
-        self.context.db.execute('UPDATE phone_source_snapshots SET revision=3')
+        self._publish_visits(snapshot, revision=3)
         self.queue.reconcile(self.context)
         self.assertEqual([], self.queue.manifest(updates['next_cursor'])['items'])
 
@@ -702,7 +709,7 @@ class IllustrationTests(unittest.TestCase):
         before = dict(self.row())
         snapshot = self.install_journey()
         snapshot['records'] = [dict(snapshot['records'][1], start=self.start + 80, end=self.start + 80)]
-        self.context.db.execute('UPDATE phone_source_snapshots SET payload=?', (json.dumps(snapshot),))
+        self._publish_visits(snapshot, revision=1)
         # Explicit GMT zones are also valid server output on machines without a named local zone.
         self.queue.db.execute("UPDATE slots SET timezone='GMT+08:00'")
         self.queue.reconcile(self.context)
@@ -720,7 +727,7 @@ class IllustrationTests(unittest.TestCase):
         snapshot['records'] += [dict(waypoint, id=f'p-{index}', start=self.start + 4001 + index,
                                     end=self.start + 4001 + index) for index in range(100)]
         snapshot['records'] += [dict(waypoint, id='bad', latitude=float('nan'))]
-        self.context.db.execute('UPDATE phone_source_snapshots SET payload=?', (json.dumps(snapshot),))
+        self._publish_visits(snapshot, revision=1)
         points = trajectory_evidence(self.context, self.start, self.start + 10800)
         self.assertEqual(64, len(points))
         self.assertEqual('stay', points[0]['id'])
@@ -740,11 +747,10 @@ class IllustrationTests(unittest.TestCase):
         visit = dict(id='visit', source_name='CoreLocation visits', start=self.start, end=self.start + 3600,
                      title='河边', latitude=31, longitude=121, accuracy=20)
         snapshot = dict(state='enabled', records=[visit], window_start=self.start, window_end=self.start + 3*3600)
-        self.context.db.execute('INSERT INTO phone_source_snapshots VALUES(?,?,?,?,?)',
-                               (self.payload['device_id'], 'visits', 1, json.dumps(snapshot), self.start))
+        self._publish_visits(snapshot, revision=1)
         self.generate(); self.assertEqual('河边', self.row()['place'])
         visit['accuracy'] = 900
-        self.context.db.execute("UPDATE phone_source_snapshots SET revision=2,payload=? WHERE kind='visits'", (json.dumps(snapshot),))
+        self._publish_visits(snapshot, revision=2)
         self.queue.reconcile(self.context)
         self.assertEqual('ready', self.row()['state'])
         self.assertTrue(self.queue.asset(self.row()['asset_sha256']))

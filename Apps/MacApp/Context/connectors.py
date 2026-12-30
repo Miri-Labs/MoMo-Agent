@@ -1,6 +1,6 @@
 """Unified read-only external Connectors (Feishu personal OAuth & Composio email) for MoMo Agent.
 
-All synced items are stored locally in `context.sqlite` (`connector_items`), indexed into
+All synced items are stored directly in `context/streams.sqlite` (`StreamStore`), indexed into
 `memory_search` (BM25 + RRF), and surfaced to Dream & Morning Briefing without ever
 exposing credentials to the UI or LLM.
 """
@@ -126,28 +126,6 @@ def _atomic_private_json(path: Path, data: dict[str, Any]) -> None:
         raise
 
 
-def ensure_connector_tables(db) -> None:
-    db.executescript(
-        """
-        CREATE TABLE IF NOT EXISTS connector_items (
-            id TEXT PRIMARY KEY,
-            connector TEXT NOT NULL,
-            item_type TEXT NOT NULL,
-            thread_id TEXT NOT NULL DEFAULT '',
-            title TEXT NOT NULL DEFAULT '',
-            sender TEXT NOT NULL DEFAULT '',
-            channel TEXT NOT NULL DEFAULT '',
-            content TEXT NOT NULL DEFAULT '',
-            occurred_at REAL NOT NULL,
-            updated_at REAL NOT NULL,
-            metadata TEXT NOT NULL DEFAULT '{}'
-        );
-        CREATE INDEX IF NOT EXISTS idx_connector_items_kind_time
-            ON connector_items(connector, occurred_at DESC);
-        """
-    )
-
-
 def _config_path(data_dir: Path) -> Path:
     return Path(data_dir) / "connectors" / "config.json"
 
@@ -217,59 +195,30 @@ def _upsert_connector_item(
     occurred_at: float,
     metadata: dict[str, Any] | None = None,
 ) -> bool:
-    ensure_connector_tables(store.db)
+    from streams.connectors import upsert_connector_item as _stream_upsert_connector_item
+
     now = time.time()
     # Compare the same bounded representation we persist, even for long documents.
     title, sender, channel = title[:500], sender[:240], channel[:240]
     if len(content) > MAX_ITEM_CONTENT_CHARS:
         metadata = {**(metadata or {}), "content_sha256": hashlib.sha256(content.encode()).hexdigest()}
         content = content[:MAX_ITEM_CONTENT_CHARS]
-    meta_json = json.dumps(metadata or {}, ensure_ascii=False, sort_keys=True)
-    existing = store.db.execute(
-        "SELECT title, sender, channel, content, occurred_at, metadata FROM connector_items WHERE id=?",
-        (item_id,),
-    ).fetchone()
-    if (
-        existing
-        and existing["title"] == title
-        and existing["sender"] == sender
-        and existing["channel"] == channel
-        and existing["content"] == content
-        and abs(float(existing["occurred_at"]) - float(occurred_at)) < 1.0
-        and existing["metadata"] == meta_json
-    ):
-        return False
-    with store.write():
-        store.db.execute(
-            """
-            INSERT INTO connector_items(id, connector, item_type, thread_id, title, sender, channel, content, occurred_at, updated_at, metadata)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?)
-            ON CONFLICT(id) DO UPDATE SET
-                item_type=excluded.item_type,
-                thread_id=excluded.thread_id,
-                title=excluded.title,
-                sender=excluded.sender,
-                channel=excluded.channel,
-                content=excluded.content,
-                occurred_at=excluded.occurred_at,
-                updated_at=excluded.updated_at,
-                metadata=excluded.metadata
-            """,
-            (
-                item_id,
-                connector,
-                item_type,
-                thread_id,
-                title,
-                sender,
-                channel,
-                content,
-                float(occurred_at),
-                now,
-                meta_json,
-            ),
-        )
-    return True
+    return _stream_upsert_connector_item(
+        store.stream_store(),
+        {
+            "id": item_id,
+            "connector": connector,
+            "item_type": item_type,
+            "thread_id": thread_id,
+            "title": title,
+            "sender": sender,
+            "channel": channel,
+            "content": content,
+            "occurred_at": float(occurred_at),
+            "updated_at": now,
+            "metadata": metadata or {},
+        },
+    )
 
 
 class _EmailOAuthCallbackCoordinator:
@@ -530,12 +479,12 @@ def sync_email_connector(data_dir: Path, store) -> dict[str, Any]:
     synced = changed = 0
     try:
         if cfg["provider"] == "gmail":
-            ensure_connector_tables(store.db)
-            known_ids = {row[0] for row in store.db.execute(
-                """SELECT json_extract(metadata, '$.uid') FROM connector_items
-                   WHERE connector='email' AND channel=? AND occurred_at>=?
-                     AND json_extract(metadata, '$.provider')='gmail'""", (channel, since)
-            )}
+            from streams.connectors import iter_connector_records
+            known_ids = {
+                rec["metadata"].get("uid")
+                for rec in iter_connector_records(store.stream_store(), connector="email", since=since, modalities=("email",))
+                if rec["channel"] == channel and rec["metadata"].get("provider") == "gmail" and rec["metadata"].get("uid")
+            }
             messages = composio_mail.gmail_messages(cfg, since, DEFAULT_MAX_EMAILS, _decode_mime_header,
                                                    _html_to_text, known_ids)
         else:
@@ -1178,26 +1127,20 @@ def _is_feishu_bot_message(msg: dict[str, Any]) -> bool:
 
 def _purge_feishu_bot_items(store) -> int:
     """Remove previously cached Feishu bot/app/interactive alert messages."""
-    ensure_connector_tables(store.db)
-    rows = store.db.execute(
-        "SELECT id, sender, metadata FROM connector_items WHERE connector='feishu' AND item_type='feishu_message'"
-    ).fetchall()
-    to_delete: list[str] = []
-    for r in rows:
-        sid = str(r["sender"] or "").strip().lower()
-        try:
-            meta = json.loads(r["metadata"] or "{}")
-        except ValueError:
-            meta = {}
-        mtype = str(meta.get("msg_type") or "").strip().lower()
-        stype = str(meta.get("sender_type") or "").strip().lower()
-        if sid.startswith("cli_") or mtype in ("interactive", "system") or (stype and stype != "user"):
-            to_delete.append(r["id"])
-    if not to_delete:
-        return 0
-    with store.write():
-        store.db.executemany("DELETE FROM connector_items WHERE id=?", [(i,) for i in to_delete])
-    return len(to_delete)
+    from streams.connectors import is_bot_or_system_im, iter_connector_records, reconcile_connector_streams
+
+    ss = store.stream_store()
+    all_feishu = iter_connector_records(ss, connector="feishu", modalities=("im", "doc"))
+    kept: list[dict[str, Any]] = []
+    removed = 0
+    for rec in all_feishu:
+        if is_bot_or_system_im(rec["connector"], rec["item_type"], rec["sender"], rec["metadata"]):
+            removed += 1
+            continue
+        kept.append(rec)
+    if removed:
+        reconcile_connector_streams(ss, "feishu", kept)
+    return removed
 
 
 def _fetch_feishu_chat_members(
@@ -1232,29 +1175,27 @@ def _backfill_feishu_self_attribution(
     chat_names: dict[str, str] | None = None,
 ) -> int:
     """Tag existing cached Feishu messages with real sender names & [我（姓名）] / [对方姓名]."""
-    ensure_connector_tables(store.db)
+    from streams.connectors import iter_connector_records, reconcile_connector_streams
+
+    ss = store.stream_store()
     names = member_names or {}
     cnames = chat_names or {}
     self_label = f"我（{owner_name}）" if owner_name else "我"
-    rows = store.db.execute(
-        "SELECT id, thread_id, sender, channel, content, metadata FROM connector_items WHERE connector='feishu' AND item_type='feishu_message'"
-    ).fetchall()
-    updates: list[tuple[str, str, str, str, str]] = []
-    for r in rows:
-        try:
-            meta = json.loads(r["metadata"] or "{}")
-        except ValueError:
-            meta = {}
-        raw_sid = str(meta.get("sender_id") or r["sender"] or "").strip()
+    all_feishu = iter_connector_records(ss, connector="feishu", modalities=("im", "doc"))
+    updated_count = 0
+    for rec in all_feishu:
+        if rec["item_type"] != "feishu_message":
+            continue
+        meta = dict(rec["metadata"])
+        raw_sid = str(meta.get("sender_id") or rec["sender"] or "").strip()
         is_self = bool(owner_open_id and raw_sid == owner_open_id)
         peer_name = names.get(raw_sid, "")
         new_sender = self_label if is_self else (peer_name or raw_sid)
-        old_channel = str(r["channel"] or "")
-        new_channel = cnames.get(str(r["thread_id"] or ""), old_channel) or old_channel
+        old_channel = str(rec["channel"] or "")
+        new_channel = cnames.get(str(rec["thread_id"] or ""), old_channel) or old_channel
         role_tag = self_label if is_self else (peer_name or "对方")
 
-        content = str(r["content"] or "")
-        # Strip leading [old_channel] and optional [我...]/[对方]/[old_sender] to rebuild cleanly.
+        content = str(rec["content"] or "")
         body = content
         if body.startswith(f"[{old_channel}] "):
             body = body[len(old_channel) + 3:]
@@ -1270,23 +1211,21 @@ def _backfill_feishu_self_attribution(
         meta["is_self"] = is_self
         if peer_name:
             meta["sender_name"] = peer_name
-        meta_json = json.dumps(meta, ensure_ascii=False, sort_keys=True)
         if (
-            new_sender == r["sender"]
+            new_sender == rec["sender"]
             and new_channel == old_channel
             and new_content == content
-            and meta_json == (r["metadata"] or "")
+            and meta == rec["metadata"]
         ):
             continue
-        updates.append((new_sender, new_channel, new_content, meta_json, r["id"]))
-    if not updates:
-        return 0
-    with store.write():
-        store.db.executemany(
-            "UPDATE connector_items SET sender=?, channel=?, content=?, metadata=? WHERE id=?",
-            updates,
-        )
-    return len(updates)
+        rec["sender"] = new_sender
+        rec["channel"] = new_channel
+        rec["content"] = new_content
+        rec["metadata"] = meta
+        updated_count += 1
+    if updated_count:
+        reconcile_connector_streams(ss, "feishu", all_feishu)
+    return updated_count
 
 
 def sync_feishu_connector(data_dir: Path, store, *, http_fn=_http_json) -> dict[str, Any]:
@@ -1630,9 +1569,12 @@ def sync_feishu_connector(data_dir: Path, store, *, http_fn=_http_json) -> dict[
 
 
 def connectors_status(data_dir: Path, store) -> dict[str, Any]:
-    ensure_connector_tables(store.db)
+    from streams.connectors import iter_connector_records
+
     cfg = load_connectors_config(data_dir)
-    counts = dict(store.db.execute("SELECT connector, COUNT(*) FROM connector_items GROUP BY connector").fetchall())
+    counts: dict[str, int] = {}
+    for rec in iter_connector_records(store.stream_store()):
+        counts[rec["connector"]] = counts.get(rec["connector"], 0) + 1
 
     feishu_cfg = cfg.get("feishu") or {}
     email_cfg = cfg.get("email") or {}
@@ -1692,10 +1634,10 @@ def disconnect_connector(data_dir: Path, store, connector: str, *, clear_data: b
         disconnect_email(data_dir)
     removed = 0
     if clear_data:
-        ensure_connector_tables(store.db)
-        with store.write():
-            cur = store.db.execute("DELETE FROM connector_items WHERE connector=?", (connector,))
-            removed = cur.rowcount
+        from streams.connectors import clear_connector_events, iter_connector_records
+        ss = store.stream_store()
+        removed = len(iter_connector_records(ss, connector=connector))
+        clear_connector_events(ss, connector)
     return {"connector": connector, "disconnected": True, "removed_items": removed}
 
 
@@ -1722,36 +1664,32 @@ def list_connector_items(
     limit: int = 30,
     since: float | None = None,
 ) -> list[dict[str, Any]]:
-    ensure_connector_tables(store.db)
+    from streams.connectors import iter_connector_records
+
     limit = max(1, min(100, int(limit)))
-    clauses: list[str] = []
-    params: list[Any] = []
-    if connector and connector != "all":
-        clauses.append("connector=?")
-        params.append(connector)
-    if since is not None:
-        clauses.append("occurred_at>=?")
-        params.append(float(since))
-    where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
-    rows = store.db.execute(
-        f"SELECT id, connector, item_type, thread_id, title, sender, channel, substr(content, 1, 280) AS preview, occurred_at, updated_at "
-        f"FROM connector_items {where} ORDER BY occurred_at DESC LIMIT ?",
-        (*params, limit),
-    ).fetchall()
-    return [dict(r) for r in rows]
+    recs = iter_connector_records(store.stream_store(), connector=connector, since=since)
+    recs.sort(key=lambda r: (r["occurred_at"], r["id"]), reverse=True)
+    return [
+        {
+            "id": r["id"],
+            "connector": r["connector"],
+            "item_type": r["item_type"],
+            "thread_id": r["thread_id"],
+            "title": r["title"],
+            "sender": r["sender"],
+            "channel": r["channel"],
+            "preview": r["content"][:280],
+            "occurred_at": r["occurred_at"],
+            "updated_at": r["updated_at"],
+        }
+        for r in recs[:limit]
+    ]
 
 
 def read_connector_item(store, item_id: str) -> dict[str, Any] | None:
-    ensure_connector_tables(store.db)
-    row = store.db.execute("SELECT * FROM connector_items WHERE id=?", (item_id,)).fetchone()
-    if not row:
-        return None
-    out = dict(row)
-    try:
-        out["metadata"] = json.loads(out.get("metadata") or "{}")
-    except ValueError:
-        out["metadata"] = {}
-    return out
+    from streams.connectors import read_connector_record
+
+    return read_connector_record(store.stream_store(), item_id)
 
 
 _P2P_CHANNEL_RE = re.compile(r"^飞书私聊(?:\s*\(([^)]+)\))?")
@@ -1897,37 +1835,41 @@ def _load_grouped_connector_items(
     preview_len: int = 800,
     row_limit: int = 2000,
 ) -> dict[tuple[str, str, str], list[dict[str, Any]]]:
-    ensure_connector_tables(store.db)
-    sql = (
-        f"SELECT id, connector, item_type, thread_id, title, sender, channel, "
-        f"substr(content, 1, {int(preview_len)}) AS preview, occurred_at, metadata "
-        "FROM connector_items WHERE occurred_at>=? AND occurred_at<=?"
+    from streams.connectors import is_bot_or_system_im, iter_connector_records
+
+    recs = iter_connector_records(
+        store.stream_store(),
+        connector=connector or None,
+        since=since_ts,
+        until=until_ts,
+        include_archived=False,
+        limit=int(row_limit),
+        order="desc",
     )
-    params: list[Any] = [since_ts, until_ts]
-    if connector:
-        sql += " AND connector=?"
-        params.append(connector)
-    sql += f" ORDER BY occurred_at DESC LIMIT {int(row_limit)}"
+    recs.sort(key=lambda r: (r["occurred_at"], r["id"]), reverse=True)
     grouped: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
-    for r in store.db.execute(sql, params).fetchall():
-        it = dict(r)
-        try:
-            meta = json.loads(it.get("metadata") or "{}")
-        except ValueError:
-            meta = {}
+    for rec in recs[: int(row_limit)]:
+        meta = rec["metadata"]
         policy_action = str(meta.get("policy_action") or "allow").strip().lower()
         if policy_action in ("drop", "archive_only"):
             continue
-        if it["connector"] == "feishu" and it["item_type"] == "feishu_message":
-            sid = str(meta.get("sender_id") or it.get("sender") or "").strip().lower()
-            mtype = str(meta.get("msg_type") or "").strip().lower()
-            stype = str(meta.get("sender_type") or "").strip().lower()
-            if sid.startswith("cli_") or mtype in ("interactive", "system") or (stype and stype != "user"):
-                continue
-        it["_meta"] = meta
-        it["_highlighted"] = policy_action == "highlight"
-        tid = str(it.get("thread_id") or "").strip()
-        grouped.setdefault((str(it["connector"]), str(it["item_type"]), tid or str(it["id"])), []).append(it)
+        if is_bot_or_system_im(rec["connector"], rec["item_type"], rec["sender"], meta):
+            continue
+        it = {
+            "id": rec["id"],
+            "connector": rec["connector"],
+            "item_type": rec["item_type"],
+            "thread_id": rec["thread_id"],
+            "title": rec["title"],
+            "sender": rec["sender"],
+            "channel": rec["channel"],
+            "preview": rec["content"][: int(preview_len)],
+            "occurred_at": rec["occurred_at"],
+            "_meta": meta,
+            "_highlighted": policy_action == "highlight",
+        }
+        tid = str(rec["thread_id"] or "").strip()
+        grouped.setdefault((rec["connector"], rec["item_type"], tid or rec["id"]), []).append(it)
     return grouped
 
 
@@ -2332,13 +2274,20 @@ def mute_connector_channel(
 
     removed = 0
     if mute and clear_cached and store is not None:
-        ensure_connector_tables(store.db)
-        with store.write():
-            cur = store.db.execute(
-                "DELETE FROM connector_items WHERE connector=? AND (lower(thread_id)=? OR lower(channel)=? OR lower(channel) LIKE ?)",
-                (connector, key.lower(), key.lower(), f"%{key.lower()}%"),
-            )
-            removed = cur.rowcount
+        from streams.connectors import iter_connector_records, reconcile_connector_streams
+        ss = store.stream_store()
+        key_l = key.lower()
+        all_recs = iter_connector_records(ss, connector=connector)
+        kept: list[dict[str, Any]] = []
+        for rec in all_recs:
+            tid_l = rec["thread_id"].lower()
+            ch_l = rec["channel"].lower()
+            if tid_l == key_l or ch_l == key_l or key_l in ch_l:
+                removed += 1
+            else:
+                kept.append(rec)
+        if removed:
+            reconcile_connector_streams(ss, connector, kept)
     return {
         "connector": connector,
         "target": key,
@@ -2542,65 +2491,63 @@ def delete_connector_policy_rule(data_dir: Path, store, rule_id: str) -> dict[st
 
 
 def _apply_policy_retroactively(store, policy: dict[str, Any]) -> int:
-    ensure_connector_tables(store.db)
-    rows = store.db.execute(
-        "SELECT id, connector, item_type, thread_id, title, sender, channel, content, metadata FROM connector_items"
-    ).fetchall()
-    to_delete: list[str] = []
-    to_update: list[tuple[str, str]] = []
-    for r in rows:
-        try:
-            meta = json.loads(r["metadata"] or "{}")
-        except ValueError:
-            meta = {}
+    from streams.connectors import iter_connector_records, reconcile_connector_streams
+
+    ss = store.stream_store()
+    all_recs = iter_connector_records(ss)
+    by_conn: dict[str, list[dict[str, Any]]] = {c: [] for c in CONNECTOR_KINDS}
+    dirty_conns: set[str] = set()
+    affected = 0
+    for rec in all_recs:
+        meta = dict(rec["metadata"])
         item_ctx = {
-            "connector": r["connector"],
-            "sender": r["sender"],
+            "connector": rec["connector"],
+            "sender": rec["sender"],
             "sender_id": meta.get("sender_id") or "",
             "sender_type": meta.get("sender_type") or "user",
-            "channel": r["channel"],
-            "thread_id": r["thread_id"],
-            "title": r["title"],
-            "content": r["content"],
-            "msg_type": meta.get("msg_type") or r["item_type"],
+            "channel": rec["channel"],
+            "thread_id": rec["thread_id"],
+            "title": rec["title"],
+            "content": rec["content"],
+            "msg_type": meta.get("msg_type") or rec["item_type"],
             "is_self": bool(meta.get("is_self")),
         }
         p_action, p_rule = evaluate_connector_policy(policy, item_ctx)
         if p_action == "drop":
-            to_delete.append(r["id"])
-        elif meta.get("policy_action") != p_action or meta.get("policy_rule") != (p_rule or ""):
+            affected += 1
+            dirty_conns.add(rec["connector"])
+            continue
+        if meta.get("policy_action") != p_action or meta.get("policy_rule") != (p_rule or ""):
             meta["policy_action"] = p_action
             meta["policy_rule"] = p_rule or ""
-            to_update.append((json.dumps(meta, ensure_ascii=False, sort_keys=True), r["id"]))
-    if to_delete or to_update:
-        with store.write():
-            if to_delete:
-                store.db.executemany("DELETE FROM connector_items WHERE id=?", [(i,) for i in to_delete])
-            if to_update:
-                store.db.executemany("UPDATE connector_items SET metadata=? WHERE id=?", to_update)
-    return len(to_delete) + len(to_update)
+            rec = {**rec, "metadata": meta}
+            affected += 1
+            dirty_conns.add(rec["connector"])
+        by_conn.setdefault(rec["connector"], []).append(rec)
+    for conn_kind in dirty_conns:
+        reconcile_connector_streams(ss, conn_kind, by_conn.get(conn_kind, []))
+    return affected
 
 
 def connector_policy_stats(data_dir: Path, store, *, days: int = 7, limit: int = 12) -> dict[str, Any]:
     """Summarize top senders and channels over the last N days for noise auditing & policy proposals."""
-    ensure_connector_tables(store.db)
+    from streams.connectors import iter_connector_records
+
     since = time.time() - max(1, min(30, int(days))) * 86400.0
-    top_senders = [
-        dict(r)
-        for r in store.db.execute(
-            "SELECT connector, sender, COUNT(*) AS count, MAX(occurred_at) AS latest_at "
-            "FROM connector_items WHERE occurred_at>=? GROUP BY connector, sender ORDER BY count DESC LIMIT ?",
-            (since, limit),
-        ).fetchall()
-    ]
-    top_channels = [
-        dict(r)
-        for r in store.db.execute(
-            "SELECT connector, channel, thread_id, COUNT(*) AS count, MAX(occurred_at) AS latest_at "
-            "FROM connector_items WHERE occurred_at>=? GROUP BY connector, thread_id ORDER BY count DESC LIMIT ?",
-            (since, limit),
-        ).fetchall()
-    ]
+    recs = iter_connector_records(store.stream_store(), since=since)
+    sender_agg: dict[tuple[str, str], dict[str, Any]] = {}
+    channel_agg: dict[tuple[str, str, str], dict[str, Any]] = {}
+    for rec in recs:
+        sk = (rec["connector"], rec["sender"])
+        se = sender_agg.setdefault(sk, {"connector": rec["connector"], "sender": rec["sender"], "count": 0, "latest_at": 0.0})
+        se["count"] += 1
+        se["latest_at"] = max(se["latest_at"], rec["occurred_at"])
+        ck = (rec["connector"], rec["channel"], rec["thread_id"])
+        ce = channel_agg.setdefault(ck, {"connector": rec["connector"], "channel": rec["channel"], "thread_id": rec["thread_id"], "count": 0, "latest_at": 0.0})
+        ce["count"] += 1
+        ce["latest_at"] = max(ce["latest_at"], rec["occurred_at"])
+    top_senders = sorted(sender_agg.values(), key=lambda x: (-x["count"], -x["latest_at"]))[:limit]
+    top_channels = sorted(channel_agg.values(), key=lambda x: (-x["count"], -x["latest_at"]))[:limit]
     policy = load_connector_policy(data_dir)
     return {
         "days": days,

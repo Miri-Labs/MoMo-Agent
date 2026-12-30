@@ -26,7 +26,7 @@ POLICY = TRANSCRIPT_GUIDANCE + '\n\n' + PERSONAL_CONTEXT + '\n\n' + '''这是 Mo
 - `USER.md`（通过 `memory` 工具）：用户本人的立体常驻画像——所在城市与生活/办公空间、家庭成员与同住关系、宠物、长期习惯与偏好。
 - `MEMORY.md`（通过 `memory` 工具）：当前活跃主线与深层笔记索引（每条 `**【主题】**（YYYY-MM-DD）：简洁的 1–2 句要点`），完结或过期即移出；使用率 ≥80% 或出现 `CORE MEMORY COMPACTION REQUIRED` 时压回 65% 以下。
 - `MIND.md`（通过 `notebook` 工具，纯 Markdown 活页）：用户**第一人称内部心智快照（Theory of Mind）**，记录当前仍**未闭环**的四类第一人称活状态——① **正在等谁/等什么**（含起始日期，如待确认的报价、回信、审批、交付或回访）；② **正在验证的判断与待决取舍**（尚未定论的方向、假设或评估）；③ **想做但一直没推进的事**（反复提及却卡住的意图）；④ **隐性张力与情绪顾虑**（跨人/跨线的潜在风险、疲惫点或担忧）。必须严守三条语义不变量（不设僵硬字数上限，靠语义卫生自然保持一眼扫清的克制篇幅）：
-  - **只存活状态（Live-only）**：任何事项一旦已收到明确回复、已发布/落地、已取消或自然完结，**立即从 `MIND.md` 删除**，绝不留“已完成”或历史流水区；
+  - **只存活状态（Live-only）**：任何事项一旦已收到明确回复、在屏幕活动/飞书/邮件中出现明确完成证据、已发布/落地、已取消或自然完结，**立即从 `MIND.md` 删除**，绝不留“已完成”或历史流水区；
   - **指针而非复述**：每条仅用 1 句写清第一人称状态、起始日期与 `[[projects/...]]` / `[[people/...]]` 双链指针，不重复照抄项目或人物活页的细节；
   - **不被新话题静默覆盖**：若某人或某条线随后转聊全新无关话题（如技术排障或日常闲聊），但此前那笔承诺、交付或未决问题仍无闭环证据，必须继续保留在 `MIND.md` 中直至真正完结。
 - `journal/YYYY-MM/YYYY-MM-DD.md`：按天记录当天发生了什么事、生活节律与关键对话。
@@ -308,16 +308,18 @@ def _detect_owner_name_keys(store) -> set[str]:
                         keys.add(_norm_person_key(alias))
             except Exception:
                 pass
-    if store.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='connector_items'").fetchone():
-        for row in store.db.execute(
-            "SELECT DISTINCT sender FROM connector_items WHERE sender LIKE '我（%' OR sender LIKE '我(%' LIMIT 8"
-        ).fetchall():
-            s = str(row["sender"] or "").strip()
-            if s:
-                keys.add(_norm_person_key(s))
-                m = _re.search(r"[（(]([^）)]+)[）)]", s)
-                if m and m.group(1).strip():
-                    keys.add(_norm_person_key(m.group(1)))
+    from stream_store import CLOUD_EGRESS_ALLOWED
+    ss = store.stream_store()
+    im_win = ss.query_window(0.0, time.time() + 300.0, modalities=["im", "email"], egress_allowed=CLOUD_EGRESS_ALLOWED, limit=200, order="desc")
+    for ev in im_win["events"]:
+        for actor in ev.actors:
+            s = str(actor.get("name") or "").strip()
+            if actor.get("role") == "owner" or s.startswith(("我（", "我(")):
+                if s:
+                    keys.add(_norm_person_key(s))
+                    m = _re.search(r"[（(]([^）)]+)[）)]", s)
+                    if m and m.group(1).strip():
+                        keys.add(_norm_person_key(m.group(1)))
     return keys
 
 
@@ -325,8 +327,6 @@ def people_context(store, data, *, days: int = 14, now: float | None = None) -> 
     """Pure factual people snapshot: voiceprints, existing `people/*.md`, active speakers, true 1v1 DMs, focused group co-occurrence, and alias clues."""
     from collections import Counter, defaultdict
     from momo_memory import memory_home
-    from transcript_speakers import classify_transcript_span
-
     now_ts = time.time() if now is None else float(now)
     lookback = max(1, min(int(days or 14), 60))
     cutoff = now_ts - lookback * 86400.0
@@ -367,44 +367,38 @@ def people_context(store, data, *, days: int = 14, now: float | None = None) -> 
                 **({"notes": str(row["notes"]).strip()[:100]} if str(row["notes"] or "").strip() else {}),
             })
 
+    from streams.audio import iter_audio_stream_turns
+
     speakers: dict[str, dict] = {}
     peer_co: Counter[tuple[str, str]] = Counter()
-    for row in store.db.execute(
-        "SELECT id, payload FROM sources WHERE deleted=0 AND updated>=? ORDER BY updated DESC LIMIT 120",
-        (cutoff - 86400.0,),
-    ).fetchall():
-        try:
-            spans = store._apply_speaker_overrides(row["id"], (json.loads(row["payload"] or "{}")).get("spans") or [])
-        except Exception:
+    turns_by_source: defaultdict[str, list[tuple[float, str]]] = defaultdict(list)
+    for t in iter_audio_stream_turns(
+        store.stream_store(), since=cutoff, until=now_ts + 300.0, limit=2000, order="desc",
+    ):
+        label = str(t["speaker"] or "").strip()
+        if t["is_owner"] is True or not label or _is_generic_person_label(label, owner_keys):
             continue
-        timed_non_owner: list[tuple[float, str]] = []
-        for sp in spans:
-            ra = sp.get("recorded_at")
-            if isinstance(ra, (int, float)) and float(ra) < cutoff:
-                continue
-            label, is_owner, _ = classify_transcript_span(sp)
-            if is_owner is True or not label or _is_generic_person_label(label, owner_keys):
-                continue
-            st = speakers.setdefault(label, {"name": label, "spans": 0, "_days": set()})
-            st["spans"] += 1
-            if isinstance(ra, (int, float)):
-                ts_val = float(ra)
-                st["_days"].add(time.strftime("%Y-%m-%d", time.localtime(ts_val)))
-                timed_non_owner.append((ts_val, label))
-        # Temporal-proximity voice co-occurrence (<=10 min apart) prevents full-day recordings
-        # from falsely linking home family members with office colleagues.
-        if len(timed_non_owner) >= 2:
-            timed_non_owner.sort(key=lambda x: x[0])
-            source_pairs: set[tuple[str, str]] = set()
-            last_seen_at: dict[str, float] = {}
-            for ts_val, lbl in timed_non_owner:
-                for other_lbl, other_ts in last_seen_at.items():
-                    if other_lbl != lbl and (ts_val - other_ts) <= _VOICE_COOCCURRENCE_WINDOW_SEC:
-                        a, b = sorted((lbl, other_lbl))
-                        source_pairs.add((a, b))
-                last_seen_at[lbl] = ts_val
-            for pair in source_pairs:
-                peer_co[pair] += 2
+        ts_val = float(t["recorded_at"])
+        st = speakers.setdefault(label, {"name": label, "spans": 0, "_days": set()})
+        st["spans"] += 1
+        st["_days"].add(time.strftime("%Y-%m-%d", time.localtime(ts_val)))
+        turns_by_source[t["source_id"]].append((ts_val, label))
+    # Temporal-proximity voice co-occurrence (<=10 min apart) prevents full-day recordings
+    # from falsely linking home family members with office colleagues.
+    for timed_non_owner in turns_by_source.values():
+        if len(timed_non_owner) < 2:
+            continue
+        timed_non_owner.sort(key=lambda x: x[0])
+        source_pairs: set[tuple[str, str]] = set()
+        last_seen_at: dict[str, float] = {}
+        for ts_val, lbl in timed_non_owner:
+            for other_lbl, other_ts in last_seen_at.items():
+                if other_lbl != lbl and (ts_val - other_ts) <= _VOICE_COOCCURRENCE_WINDOW_SEC:
+                    a, b = sorted((lbl, other_lbl))
+                    source_pairs.add((a, b))
+            last_seen_at[lbl] = ts_val
+        for pair in source_pairs:
+            peer_co[pair] += 2
     recent_speakers = sorted(
         [{"name": s["name"], "spans": s["spans"], "days": len(s["_days"])} for s in speakers.values()],
         key=lambda x: (-x["spans"], x["name"]),
@@ -417,41 +411,41 @@ def people_context(store, data, *, days: int = 14, now: float | None = None) -> 
     focused_grp_days: defaultdict[str, set[str]] = defaultdict(set)
     alias_clues: list[dict] = []
 
-    if store.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='connector_items'").fetchone():
+    if hasattr(store, "stream_store"):
+        from streams.connectors import iter_connector_stream_messages
+
+        stream_msgs = iter_connector_stream_messages(
+            store.stream_store(),
+            since=cutoff,
+            until=now_ts + 300.0,
+            modalities=("im", "email", "doc"),
+            limit=4000,
+        )
         thread_buckets: dict[str, dict] = {}
-        for row in store.db.execute(
-            "SELECT connector, item_type, thread_id, title, sender, channel, content, occurred_at, metadata "
-            "FROM connector_items WHERE occurred_at>=? AND occurred_at<=? ORDER BY occurred_at DESC LIMIT 6000",
-            (cutoff, now_ts + 300.0),
-        ).fetchall():
-            try:
-                meta = json.loads(row["metadata"] or "{}")
-            except Exception:
-                meta = {}
-            if str(meta.get("policy_action") or "").lower() in ("drop", "archive_only"):
-                continue
-            is_feishu_msg = row["connector"] == "feishu" and row["item_type"] in ("feishu_message", "message")
-            if is_feishu_msg:
-                sid = str(meta.get("sender_id") or row["sender"] or "").strip().lower()
-                if sid.startswith("cli_") or str(meta.get("msg_type") or "").lower() in ("interactive", "system"):
-                    continue
-            name = str(row["sender"] or "").strip()
-            is_self = bool(meta.get("is_self")) or (not name) or (_norm_person_key(name) in owner_keys) or name.startswith(("我（", "我("))
-            day_str = time.strftime("%Y-%m-%d", time.localtime(float(row["occurred_at"])))
+        thread_msg_lists: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        feishu_owner_msgs: list[dict[str, Any]] = []
+        for msg in stream_msgs:
+            is_feishu_msg = msg["connector"] == "feishu" and msg["item_type"] in ("feishu_message", "message")
+            name = str(msg["sender"] or "").strip()
+            is_self = bool(msg["is_self"]) or (not name) or (_norm_person_key(name) in owner_keys) or name.startswith(("我（", "我("))
+            day_str = time.strftime("%Y-%m-%d", time.localtime(float(msg["occurred_at"])))
 
             if not is_self and not _is_generic_person_label(name, owner_keys):
                 st = senders.setdefault(name, {"name": name, "messages": 0, "_days": set()})
                 st["messages"] += 1
                 st["_days"].add(day_str)
 
-            if is_feishu_msg and row["thread_id"]:
-                tid = str(row["thread_id"])
+            if is_feishu_msg and msg["thread_id"]:
+                tid = str(msg["thread_id"])
+                thread_msg_lists[tid].append(msg)
+                if is_self:
+                    feishu_owner_msgs.append(msg)
                 tb = thread_buckets.get(tid)
                 if tb is None:
                     tb = {
-                        "channel": str(row["channel"] or ""),
-                        "title": str(row["title"] or ""),
-                        "chat_type": str(meta.get("chat_type") or "").lower(),
+                        "channel": str(msg["channel"] or ""),
+                        "title": str(msg["title"] or ""),
+                        "chat_type": str(msg["chat_type"] or "").lower(),
                         "my_msgs": 0,
                         "others": {},
                         "all_days": set(),
@@ -472,7 +466,6 @@ def people_context(store, data, *, days: int = 14, now: float | None = None) -> 
 
         for tid, tb in thread_buckets.items():
             other_names = list(tb["others"].keys())
-            ch_or_title = tb["channel"] or tb["title"]
             looks_like_dm = (
                 tb["channel"].startswith("飞书私聊")
                 or tb["title"].startswith("飞书私聊")
@@ -516,17 +509,12 @@ def people_context(store, data, *, days: int = 14, now: float | None = None) -> 
                 continue
             scored_clues: list[tuple[int, float, str]] = []
             grp_tids = [
-                r["thread_id"]
-                for r in store.db.execute(
-                    "SELECT DISTINCT thread_id FROM connector_items WHERE connector='feishu' AND sender=? AND channel LIKE '飞书群聊%' LIMIT 8",
-                    (p,),
-                ).fetchall()
-            ]
+                tid
+                for tid, tb in thread_buckets.items()
+                if p in tb["others"] and (tb["channel"].startswith("飞书群聊") or tb["title"].startswith("飞书群聊"))
+            ][:8]
             for gtid in grp_tids:
-                msgs = store.db.execute(
-                    "SELECT sender, content, occurred_at FROM connector_items WHERE thread_id=? ORDER BY occurred_at ASC",
-                    (gtid,),
-                ).fetchall()
+                msgs = sorted(thread_msg_lists.get(gtid, []), key=lambda m: float(m["occurred_at"]))
                 for idx in range(1, len(msgs)):
                     if msgs[idx]["sender"] != p:
                         continue
@@ -552,19 +540,20 @@ def people_context(store, data, *, days: int = 14, now: float | None = None) -> 
                 alias_clues.append({"kind": "anonymous_feishu_dm", "raw_id": p, "dm_msgs": dm["total_msgs"], "reply_pairs": reply_clues})
 
         # High-precision clue 2: owner directly using an existing ASCII `people/<alias>.md` stem in Feishu.
+        feishu_owner_sorted = sorted(
+            feishu_owner_msgs,
+            key=lambda m: (0 if str(m["channel"] or "").startswith("飞书私聊") else 1, -float(m["occurred_at"])),
+        )
         for note in notes:
             stem = Path(note["path"]).stem
             if not _re.match(r"^[a-zA-Z]{4,}$", stem):
                 continue
+            needle = stem.lower()
             hits = [
-                f"[{r['channel'] or r['title']}] {' '.join(str(r['content'] or '').split())[:110]}"
-                for r in store.db.execute(
-                    "SELECT channel, title, content FROM connector_items "
-                    "WHERE connector='feishu' AND (sender LIKE '我（%' OR sender LIKE '我(%') AND lower(content) LIKE ? "
-                    "ORDER BY CASE WHEN channel LIKE '飞书私聊%' THEN 0 ELSE 1 END, occurred_at DESC LIMIT 3",
-                    (f"%{stem.lower()}%",),
-                ).fetchall()
-            ]
+                f"[{m['channel'] or m['title']}] {' '.join(str(m['content'] or '').split())[:110]}"
+                for m in feishu_owner_sorted
+                if needle in str(m["content"] or "").lower()
+            ][:3]
             if hits:
                 alias_clues.append({"kind": "owner_alias_mentions", "existing_note": note["path"], "owner_messages": hits})
 
@@ -712,7 +701,7 @@ def next_review(store, data, now):
 
 
 DREAM_INSTRUCTION = f"""
-在隔离记忆整理线程中，围绕 `review_window` 自主核查一手来源（`list_recordings(since, until)`、`read_recording`、`list_connector_activity(since, until, sender)`、`list_people_roster`、`session_search(since, until)`、`phone_context` 与 `search_memory` + `read_memory_evidence`），多段长录音或多位重要人物需深挖时主动调用 `subagent` 派生只读子线程并行查证，收回精炼事实后由你统一落盘：
+在隔离记忆整理线程中，围绕 `review_window` 自主核查一手来源（`query_streams(start, end, modalities)`、`search_streams`、`read_stream_event`、`list_people_roster` 与 `session_search(since, until)`），多段长录音或多位重要人物需深挖时主动调用 `subagent` 派生只读子线程并行查证，收回精炼事实后由你统一落盘：
 - **人物盘点必做项**：结合 `people` 上下文中的 `direct_dms`（真 1v1 私聊）、`recent_speakers`、`focused_group_collaborators`、`co_occurring_peers` 与 `alias_clues`，完成三件事：① 为新晋高频核心人物补建 `people/<姓名>.md`；② 用 `mode='replace'` 瘦身重写近期活跃但臃肿或停滞的人物页，补齐 `[[people/...]]` 与 `[[projects/...]]` 双链；③ 对有独立硬证据的跨模态重复档案执行合并清理。
 - **生活与主线维护**：同步更新 `USER.md`（家庭与同住成员、宠物与节律）、`MEMORY.md`、`MIND.md`（增量维护第一人称未闭环等待、待决假设、迟滞意图与隐性张力：新增带起始日期与 `[[...]]` 双链指针，已确认闭环的立即删除，不被同联系人的新无关话题静默覆盖）、`journal/YYYY-MM/YYYY-MM-DD.md`、`projects/`（已完结、取消或暂停的项目及时把首行状态更新为 `状态：已完成` / `状态：暂停`，离职或已结束合作的人物改标历史状态）、`LEARNINGS.md`（显式纠偏与高频流程，命中 ≥2 次自动晋升）与 `PROACTIVE_PREFERENCES.md`（结合 `proactive_feedback` 与 `chat_feedback`）。
 - **对话反馈只读语境与托管区块保护（`chat_feedback`）**：`final_synthesis_context.chat_feedback` 仅供只读语境参考（反馈游标、提案审批、规则侧表与托管区块由独立反馈整理器统一维护）。使用 `write_memory_notebook(mode='replace')` 整理 `LEARNINGS.md` / `PROACTIVE_PREFERENCES.md` 时，**必须完整保留既有 `<!-- momo-fb:start -->` 至 `<!-- momo-fb:end -->`（以及 `<!-- momo-fb-archive:start -->` 至 `<!-- momo-fb-archive:end -->` 和 `<!-- momo-fb:... -->` 标记行）托管区块，严禁删除、改写或移除其中的规则与标记**；同时绝不复活 `revoked_rules` 中已被用户删除/忽略的规则，`LEARNINGS.md` 活跃段控在 {LEARNINGS_HOT_MAX_CHARS} 字内、`PROACTIVE_PREFERENCES.md` 控在 {PROACTIVE_PREFERENCES_HOT_MAX_CHARS} 字内。
@@ -724,7 +713,7 @@ def prompt(job, dream_instruction=DREAM_INSTRUCTION, *, language: str | None = N
 
     kind = job["kind"]
     instruction = (
-        "整理这批真实聊天。用户本人明确表达可作为个人偏好、事实订正或说话人纠偏的最高优依据（例如用户指出某场会议/某段内容实际是某人说的，应回查 `search_recordings`/`read_recording`，订正理解，并通过 `relabel_speakers` 提出精确片段的标注建议，取得本次用户确认后才写回标签，并同步订正 `journal`、`project`、`person`、`topic` 与 `MEMORY.md` 中的旧记录）；不要把助手建议当成用户已经接受。按 offset 识别长消息片段，remaining 为真表示尚未读完。"
+        "整理这批真实聊天。用户本人明确表达可作为个人偏好、事实订正或说话人纠偏的最高优依据（例如用户指出某场会议/某段内容实际是某人说的，应回查 `search_streams(modalities=['audio'])`/`read_stream_event`，订正理解，并通过 `relabel_speakers` 提出精确片段的标注建议，取得本次用户确认后才写回标签，并同步订正 `journal`、`project`、`person`、`topic` 与 `MEMORY.md` 中的旧记录）；不要把助手建议当成用户已经接受。按 offset 识别长消息片段，remaining 为真表示尚未读完。"
         if kind == "chat"
         else dream_instruction
     )

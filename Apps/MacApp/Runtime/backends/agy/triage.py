@@ -432,10 +432,9 @@ def build_proactive_orchestrator_system_prompt(
     cli_hint = f'"{momo_cli}"' if momo_cli else "momo-cli"
     if has_mcp:
         tool_hint = (
-            "你已接入 MoMo Host MCP 只读与检索工具（`momo_situation`、`momo_list_recordings`、`momo_read_recording`、"
-            "`momo_search_recordings`、`momo_search_memory`、`momo_read_memory_evidence`、`momo_list_notebooks`、"
-            "`momo_read_notebook`、`momo_list_connector_activity`、`momo_list_people_roster`、`momo_session_search`、"
-            "`momo_phone_context`、`momo_list_today_todos`、`momo_pim_read`、`momo_web_search`、`momo_web_extract`），"
+            "你已接入 MoMo Host MCP 只读与检索工具（`momo_situation`、`momo_query_streams`、`momo_search_streams`、"
+            "`momo_read_stream_event`、`momo_list_notebooks`、`momo_read_notebook`、`momo_list_people_roster`、"
+            "`momo_session_search`、`momo_list_today_todos`、`momo_pim_read`、`momo_web_search`、`momo_web_extract`），"
             f"同时可以直接运行本机只读命令（如 `{cli_hint}`、`gh`、`lark-cli`、`git`、`rg`）核查 PR、日历、代码库或飞书动态。\n"
             "优先调用原生 MoMo Host MCP 工具查询个人上下文，需要核实本机仓库/GitHub PR/飞书主日历时直接用命令行查清。"
         )
@@ -849,11 +848,10 @@ class AgyWorkerRunner:
         if self._mcp_servers:
             complete_tool_item = "、`momo_complete_task`" if has_complete_tool else ""
             tool_note = (
-                "你已接入完整的 MoMo Host MCP 工具（`momo_situation`、`momo_list_recordings`、`momo_read_recording`、"
-                "`momo_search_recordings`、`momo_search_memory`、`momo_read_memory_evidence`、`momo_list_notebooks`、"
-                "`momo_read_notebook`、`momo_write_notebook`、`momo_move_notebook`、`momo_remove_notebook`、"
-                "`momo_update_core_memory`、`momo_relabel_speakers`、`momo_list_connector_activity`、"
-                "`momo_list_people_roster`、`momo_session_search`、`momo_phone_context`、`momo_recording_reference`、"
+                "你已接入完整的 MoMo Host MCP 工具（`momo_situation`、`momo_query_streams`、`momo_search_streams`、"
+                "`momo_read_stream_event`、`momo_list_notebooks`、`momo_read_notebook`、`momo_write_notebook`、"
+                "`momo_update_core_memory`、`momo_relabel_speakers`、`momo_list_people_roster`、`momo_session_search`、"
+                "`momo_recording_reference`、"
                 "`momo_list_today_todos`、`momo_manage_today_todo`、`momo_list_scheduled_tasks`、`momo_manage_scheduled_task`、"
                 f"`momo_pim_read`、`momo_pim_write`、`momo_web_search`、`momo_web_extract`{complete_tool_item}），以及完整的本机命令行能力（`gh`、`lark-cli`、`git`、"
                 f"`python3`、`pytest`、`rg`、`{cli_str or 'momo-cli'}` 等）。\n"

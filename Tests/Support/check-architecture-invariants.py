@@ -5636,6 +5636,170 @@ def _find_voiceprint_async_rematch_and_per_source_txn_violations(
     return violations
 
 
+_LEGACY_STREAM_TABLE_SQL_RE = re.compile(r"\b(?:FROM|JOIN|INTO)\s+(phone_source_snapshots|health_snapshots|connector_items)\b", re.IGNORECASE)
+_LEGACY_TABLE_ALLOWED_FILES = frozenset({
+    "Apps/MacApp/Context/stream_migration.py",
+})
+_SOURCES_TABLE_SQL_RE = re.compile(r"\b(?:FROM|JOIN)\s+sources\b", re.IGNORECASE)
+_AUDIO_STREAM_ONLY_CONSUMERS = frozenset({
+    "Apps/MacApp/Context/life_pulse.py",
+    "Apps/MacApp/Context/memory_graph.py",
+    "Apps/MacApp/Context/horizon_review.py",
+    "Apps/MacApp/Context/weekly_wrapped.py",
+    "Apps/MacApp/Context/situational_context.py",
+    "Apps/MacApp/Context/personal_context.py",
+    "Apps/MacApp/Context/morning_briefing.py",
+})
+_RETIRED_CONTEXT_MCP_TOOLS = frozenset({"list_recordings", "read_recording", "read_phone_context", "read_health"})
+_RETIRED_AGY_MCP_TOOLS = frozenset({
+    "momo_list_recordings", "momo_read_recording", "momo_search_recordings", "momo_phone_context",
+    "momo_read_health", "momo_list_connector_activity", "momo_search_memory", "momo_read_memory_evidence",
+})
+
+
+def _parse_ast_or_record(source: str, label: str, violations: list[str]) -> ast.Module | None:
+    try:
+        return ast.parse(source)
+    except SyntaxError as exc:
+        violations.append(f"{label}: syntax error ({exc})")
+        return None
+
+
+def _find_unified_media_stream_invariants_violations(
+    *,
+    python_sources: dict[str, str],
+    stream_store_py: str,
+    screen_stream_py: str,
+    stream_tools_py: str,
+    context_mcp_py: str,
+    agy_mcp_bridge_py: str,
+    agy_policies_py: str,
+    desktop_screen_observer_swift: str,
+) -> list[str]:
+    """Enforce unified media stream single-source-of-truth, explicit egress, screen non-realtime/no-lease, and retired tool guards."""
+    violations: list[str] = []
+
+    # 1. No downstream Context/Runtime module may query legacy modality tables directly.
+    for rel_path, source in sorted(python_sources.items()):
+        if rel_path in _LEGACY_TABLE_ALLOWED_FILES:
+            continue
+        try:
+            tree = ast.parse(source)
+        except SyntaxError:
+            continue
+        docstrings = {
+            id(n.body[0].value)
+            for n in ast.walk(tree)
+            if isinstance(n, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+            and n.body and isinstance(n.body[0], ast.Expr)
+            and isinstance(n.body[0].value, ast.Constant) and isinstance(n.body[0].value.value, str)
+        }
+        found = {
+            m.group(1).lower()
+            for n in ast.walk(tree)
+            if isinstance(n, ast.Constant) and isinstance(n.value, str) and id(n) not in docstrings
+            for m in _LEGACY_STREAM_TABLE_SQL_RE.finditer(n.value)
+        }
+        if found:
+            violations.append(f"{rel_path}: queries retired silo table(s) {sorted(found)}; must use StreamStore directly")
+        if rel_path in _AUDIO_STREAM_ONLY_CONSUMERS:
+            found_sources = any(
+                _SOURCES_TABLE_SQL_RE.search(n.value)
+                for n in ast.walk(tree)
+                if isinstance(n, ast.Constant) and isinstance(n.value, str) and id(n) not in docstrings
+            )
+            if found_sources:
+                violations.append(f"{rel_path}: semantic consumer queries raw `sources` table directly; must read audio via StreamStore")
+
+    # 2. StreamStore read APIs require explicit keyword-only `egress_allowed` with no default; validate rejects screen+realtime.
+    if (ss_tree := _parse_ast_or_record(stream_store_py, "Apps/MacApp/Context/stream_store.py", violations)) is not None:
+        classes = {n.name: n for n in ss_tree.body if isinstance(n, ast.ClassDef)}
+        ss_cls = classes.get("StreamStore")
+        if ss_cls is None:
+            violations.append("Apps/MacApp/Context/stream_store.py: missing class StreamStore")
+        else:
+            methods = {n.name: n for n in ss_cls.body if isinstance(n, ast.FunctionDef)}
+            for mname in ("query_window", "pull_since", "read_event", "get_events_by_ids"):
+                fn = methods.get(mname)
+                kw_names = [a.arg for a in fn.args.kwonlyargs] if fn else []
+                if fn is None:
+                    violations.append(f"Apps/MacApp/Context/stream_store.py: missing StreamStore.{mname}")
+                elif "egress_allowed" not in kw_names:
+                    violations.append(f"Apps/MacApp/Context/stream_store.py: StreamStore.{mname} must require keyword-only egress_allowed")
+                elif fn.args.kw_defaults[kw_names.index("egress_allowed")] is not None:
+                    violations.append(f"Apps/MacApp/Context/stream_store.py: StreamStore.{mname} egress_allowed must have NO default value")
+        sew_cls = classes.get("StreamEventWrite")
+        val_fn = next((n for n in sew_cls.body if isinstance(n, ast.FunctionDef) and n.name == "validate"), None) if sew_cls else None
+        val_src = (ast.get_source_segment(stream_store_py, val_fn) or "") if val_fn else ""
+        if val_fn is None or '"screen"' not in val_src or '"realtime"' not in val_src:
+            violations.append("Apps/MacApp/Context/stream_store.py: StreamEventWrite.validate must reject modality=='screen' with 'realtime' routing")
+
+    # 3. Cloud-facing stream_tools must default egress_allowed to CLOUD_EGRESS_ALLOWED.
+    if (st_tree := _parse_ast_or_record(stream_tools_py, "Apps/MacApp/Context/stream_tools.py", violations)) is not None:
+        fns = {n.name: n for n in st_tree.body if isinstance(n, ast.FunctionDef)}
+        for fn_name in ("query_streams", "search_streams", "read_stream_event"):
+            fn = fns.get(fn_name)
+            kw_names = [a.arg for a in fn.args.kwonlyargs] if fn else []
+            default_node = fn.args.kw_defaults[kw_names.index("egress_allowed")] if (fn and "egress_allowed" in kw_names) else None
+            if not (isinstance(default_node, ast.Name) and default_node.id == "CLOUD_EGRESS_ALLOWED"):
+                violations.append(f"Apps/MacApp/Context/stream_tools.py: {fn_name} default egress_allowed must be CLOUD_EGRESS_ALLOWED")
+
+    # 4. Screen stream never declares realtime; DesktopScreenObserver.swift stays decoupled from DesktopLease/DesktopScreenStream.
+    if (sc_tree := _parse_ast_or_record(screen_stream_py, "Apps/MacApp/Context/streams/screen.py", violations)) is not None:
+        flag_assign = next(
+            (n for n in sc_tree.body if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "SCREEN_ROUTING_FLAGS" for t in n.targets)),
+            None,
+        )
+        if flag_assign is None:
+            violations.append("Apps/MacApp/Context/streams/screen.py: missing SCREEN_ROUTING_FLAGS")
+        elif "realtime" in {c.value for c in ast.walk(flag_assign.value) if isinstance(c, ast.Constant) and isinstance(c.value, str)}:
+            violations.append("Apps/MacApp/Context/streams/screen.py: SCREEN_ROUTING_FLAGS must never include 'realtime'")
+
+    stripped_swift = _strip_swift_comments_and_strings(desktop_screen_observer_swift)
+    for sym in ("DesktopLease", "DesktopScreenStream"):
+        if re.search(rf"\b{sym}\b", stripped_swift):
+            violations.append(f"Apps/MacApp/Desktop/DesktopScreenObserver.swift: must stay decoupled from {sym}")
+
+    # 5. Retired single-modality MCP tools must stay gone; unified stream tools must stay registered.
+    if (cmcp_tree := _parse_ast_or_record(context_mcp_py, "Apps/MacApp/Context/context_mcp.py", violations)) is not None:
+        reg = {
+            n.name for n in ast.walk(cmcp_tree)
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and any(isinstance(d, ast.Call) and isinstance(d.func, ast.Attribute) and d.func.attr == "tool" for d in n.decorator_list)
+        }
+        if (retired := sorted(_RETIRED_CONTEXT_MCP_TOOLS & reg)):
+            violations.append(f"Apps/MacApp/Context/context_mcp.py: retired single-modality MCP tool(s) still registered: {retired}")
+        if (missing := sorted({"query_streams", "search_streams", "read_stream_event"} - reg)):
+            violations.append(f"Apps/MacApp/Context/context_mcp.py: missing unified stream MCP tool(s): {missing}")
+
+    if (agy_tree := _parse_ast_or_record(agy_mcp_bridge_py, "Apps/MacApp/Runtime/backends/agy/mcp_bridge.py", violations)) is not None:
+        spec_names: set[str] = set()
+        for node in agy_tree.body:
+            is_specs = (
+                (isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "MOMO_MCP_TOOL_SPECS" for t in node.targets))
+                or (isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == "MOMO_MCP_TOOL_SPECS")
+            )
+            if is_specs and node.value is not None:
+                for sub in ast.walk(node.value):
+                    if isinstance(sub, ast.Dict):
+                        for k, v in zip(sub.keys, sub.values):
+                            if isinstance(k, ast.Constant) and k.value == "name" and isinstance(v, ast.Constant) and isinstance(v.value, str):
+                                spec_names.add(v.value)
+                    elif isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name) and sub.func.id == "_spec" and sub.args and isinstance(sub.args[0], ast.Constant) and isinstance(sub.args[0].value, str):
+                        spec_names.add(sub.args[0].value)
+        if (retired_agy := sorted(_RETIRED_AGY_MCP_TOOLS & spec_names)):
+            violations.append(f"Apps/MacApp/Runtime/backends/agy/mcp_bridge.py: retired AGY MCP tool(s) still in MOMO_MCP_TOOL_SPECS: {retired_agy}")
+        if (missing_agy := sorted({"momo_query_streams", "momo_search_streams", "momo_read_stream_event"} - spec_names)):
+            violations.append(f"Apps/MacApp/Runtime/backends/agy/mcp_bridge.py: missing unified AGY MCP tool(s): {missing_agy}")
+
+    if (pol_tree := _parse_ast_or_record(agy_policies_py, "Apps/MacApp/Runtime/backends/agy/policies.py", violations)) is not None:
+        pol_lits = {c.value for c in ast.walk(pol_tree) if isinstance(c, ast.Constant) and isinstance(c.value, str)}
+        if (retired_pol := sorted(_RETIRED_AGY_MCP_TOOLS & pol_lits)):
+            violations.append(f"Apps/MacApp/Runtime/backends/agy/policies.py: retired AGY MCP tool(s) still allowlisted: {retired_pol}")
+
+    return violations
+
+
 def main() -> int:
     # 1. HTTP/1.1 keep-alive & explicit Content-Length on 416 in context_server.py
     ctx = read("Apps/MacApp/Context/context_server.py")
@@ -8130,6 +8294,32 @@ def main() -> int:
         iphone_speaker_profiles_swift,
     ):
         FAILURES.append(f"Voiceprint async rematch & per-source transaction hygiene: {violation}")
+
+    # 73. Unified media stream single-source-of-truth, explicit egress, screen isolation & retired MCP tool guards
+    stream_py_sources = {
+        py_file.relative_to(ROOT).as_posix(): py_file.read_text(encoding="utf-8")
+        for folder in ("Apps/MacApp/Context", "Apps/MacApp/Runtime")
+        for py_file in sorted((ROOT / folder).rglob("*.py"))
+        if "__pycache__" not in py_file.parts
+    }
+    stream_store_py = read("Apps/MacApp/Context/stream_store.py")
+    screen_stream_py = read("Apps/MacApp/Context/streams/screen.py")
+    stream_tools_py = read("Apps/MacApp/Context/stream_tools.py")
+    context_mcp_py = read("Apps/MacApp/Context/context_mcp.py")
+    agy_mcp_bridge_py = read("Apps/MacApp/Runtime/backends/agy/mcp_bridge.py")
+    agy_policies_py = read("Apps/MacApp/Runtime/backends/agy/policies.py")
+    desktop_screen_observer_swift = read("Apps/MacApp/Desktop/DesktopScreenObserver.swift")
+    for violation in _find_unified_media_stream_invariants_violations(
+        python_sources=stream_py_sources,
+        stream_store_py=stream_store_py,
+        screen_stream_py=screen_stream_py,
+        stream_tools_py=stream_tools_py,
+        context_mcp_py=context_mcp_py,
+        agy_mcp_bridge_py=agy_mcp_bridge_py,
+        agy_policies_py=agy_policies_py,
+        desktop_screen_observer_swift=desktop_screen_observer_swift,
+    ):
+        FAILURES.append(f"Unified media stream invariants: {violation}")
 
     if FAILURES:
         print(f"FAIL: {len(FAILURES)} architecture invariant(s) violated:", file=sys.stderr)

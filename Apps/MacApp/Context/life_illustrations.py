@@ -194,44 +194,70 @@ def window_at(timestamp, hours, day_start):
                 timezone=name)
 
 
+def _visits_meta_by_device(context) -> dict[str, dict]:
+    return context.stream_store().load_meta_dict("snapshot_meta:phone:visits")
+
+
 def visit_evidence(context, start, end):
     """Match the recording time, including a visit that the phone still reports as ongoing."""
+    from streams import read_active_snapshot_stream
+
+    active_devs, events, _ = read_active_snapshot_stream(
+        context.stream_store(), "snapshot_meta:phone:visits", "location", 0.0, float(end) + 86400.0,
+        active_states=("enabled", "foreground_only"), limit=500, order="asc",
+    )
+    if not active_devs:
+        return []
+    by_dev: dict[str, list] = {}
+    for ev in events:
+        by_dev.setdefault(ev.device_id, []).append(ev)
+
     result, seen = [], set()
-    for row in context.db.execute("SELECT device_id,revision,payload FROM phone_source_snapshots WHERE kind='visits'"):
-        snapshot = json.loads(row['payload'])
-        if snapshot.get('state') not in ('enabled', 'foreground_only'):
-            continue
-        records = [record for record in snapshot.get('records', [])
-                   if record.get('source_name') == 'CoreLocation visits' and finite_number(record.get('start'))]
-        for visit in records:
-            arrival, departure = visit.get('start'), visit.get('end')
-            if not valid_location(visit, 200):
+    for dev_id, evs in by_dev.items():
+        snapshot = active_devs[dev_id]
+        rev = int(snapshot.get("revision") or 1)
+        cl_evs = [
+            ev for ev in evs
+            if ev.facets.get("source_name") == "CoreLocation visits" and ev.facets.get("has_arrival", True)
+        ]
+        for ev in cl_evs:
+            f = ev.facets
+            arrival = ev.start_at
+            has_dep = bool(f.get("has_departure", ev.boundary_complete))
+            departure = ev.end_at if has_dep else None
+            rec_check = {"latitude": f.get("latitude"), "longitude": f.get("longitude"), "accuracy": f.get("accuracy")}
+            if not valid_location(rec_check, 200):
                 continue
             if departure is None:
-                # Arrival and departure callbacks may use different coordinates/IDs for the same visit.
-                if any(record['start'] == arrival and finite_number(record.get('end')) for record in records):
+                if any(other.start_at == arrival and bool(other.facets.get("has_departure", other.boundary_complete)) for other in cl_evs):
                     continue
-                observed = snapshot.get('observed_at', snapshot.get('window_end'))
+                observed = snapshot.get("observed_at", snapshot.get("window_end"))
                 if not finite_number(observed):
                     continue
-                later = [record['start'] for record in records if record['start'] > arrival]
+                later = [other.start_at for other in cl_evs if other.start_at > arrival]
                 covered_until = min([observed] + later)
-            elif finite_number(departure):
-                covered_until = departure
             else:
-                continue
+                covered_until = departure
             overlap = min(end, covered_until) - max(start, arrival)
             if overlap <= 0:
                 continue
-            key = (arrival, departure, visit.get('latitude'), visit.get('longitude'))
+            key = (arrival, departure, f.get("latitude"), f.get("longitude"))
             if key in seen:
                 continue
             seen.add(key)
-            result.append(dict(id=visit['id'], device_id=row['device_id'], revision=row['revision'],
-                               start=arrival, end=departure, overlap_seconds=overlap,
-                               latitude=visit.get('latitude'), longitude=visit.get('longitude'),
-                               title=(visit.get('title') or '').strip() or None))
-    return sorted(result, key=lambda value: (-value['overlap_seconds'], value['id']))
+            v_title = ev.title if (ev.title and ev.title != "到访地点") else None
+            result.append(dict(
+                id=str(f.get("record_id") or ev.id),
+                device_id=dev_id,
+                revision=rev,
+                start=arrival,
+                end=departure,
+                overlap_seconds=overlap,
+                latitude=f.get("latitude"),
+                longitude=f.get("longitude"),
+                title=v_title,
+            ))
+    return sorted(result, key=lambda value: (-value["overlap_seconds"], value["id"]))
 
 
 def recording_location(context, start, end, visits):
@@ -258,36 +284,57 @@ def valid_location(record, accuracy_limit):
 
 
 def trajectory_evidence(context, day_start_ts, window_end_ts):
+    from streams import read_active_snapshot_stream
+
+    active_devs, events, _ = read_active_snapshot_stream(
+        context.stream_store(), "snapshot_meta:phone:visits", "location",
+        float(day_start_ts) - 86400.0, float(window_end_ts) + 60.0,
+        active_states=("enabled", "foreground_only"), limit=500, order="asc",
+    )
+    if not active_devs:
+        return []
     points, seen = [], set()
-    for row in context.db.execute("SELECT device_id,revision,payload FROM phone_source_snapshots WHERE kind='visits' ORDER BY device_id"):
-        snapshot = json.loads(row['payload'])
-        if snapshot.get('state') not in ('enabled', 'foreground_only'):
+    for ev in events:
+        f = ev.facets
+        src_name = str(f.get("source_name") or "")
+        stationary = src_name == "CoreLocation visits"
+        if not stationary and src_name != "CoreLocation significant_change":
             continue
-        for record in snapshot.get('records', []):
-            start, end = record.get('start'), record.get('end')
-            stationary = record.get('source_name') == 'CoreLocation visits'
-            if not stationary and record.get('source_name') != 'CoreLocation significant_change':
+        if not f.get("has_arrival", True):
+            continue
+        start = ev.start_at
+        has_dep = bool(f.get("has_departure", ev.boundary_complete))
+        end = ev.end_at if has_dep else None
+        rec_check = {"latitude": f.get("latitude"), "longitude": f.get("longitude"), "accuracy": f.get("accuracy")}
+        if not valid_location(rec_check, 200 if stationary else 500):
+            continue
+        if stationary:
+            if end is None or end <= start or end <= day_start_ts or start > window_end_ts:
                 continue
-            if not valid_location(record, 200 if stationary else 500) or not finite_number(start):
-                continue
-            if stationary:
-                if not finite_number(end) or end <= start or end <= day_start_ts or start > window_end_ts:
-                    continue
-            elif not day_start_ts <= start <= window_end_ts:
-                continue
-            key = (stationary, start, end, record['latitude'], record['longitude'])
-            if key in seen:
-                continue
-            seen.add(key)
-            points.append(dict(id=record['id'], device_id=row['device_id'], revision=row['revision'],
-                start=start, end=end, timestamp=max(start, day_start_ts),
-                end_timestamp=min(end, window_end_ts) if stationary else None,
-                latitude=record['latitude'], longitude=record['longitude'],
-                kind='visit' if stationary else 'waypoint', title=(record.get('title') or '').strip() or None))
-    points.sort(key=lambda point: (point['timestamp'], point['id']))
-    # Keep stays and the trajectory endpoints, then evenly sample transit fixes within the wire bound.
+        elif not day_start_ts <= start <= window_end_ts:
+            continue
+        key = (stationary, start, end, f.get("latitude"), f.get("longitude"))
+        if key in seen:
+            continue
+        seen.add(key)
+        rev = int(active_devs[ev.device_id].get("revision") or 1)
+        v_title = ev.title if (ev.title and ev.title != "到访地点") else None
+        points.append(dict(
+            id=str(f.get("record_id") or ev.id),
+            device_id=ev.device_id,
+            revision=rev,
+            start=start,
+            end=end,
+            timestamp=max(start, day_start_ts),
+            end_timestamp=min(end, window_end_ts) if stationary else None,
+            latitude=f.get("latitude"),
+            longitude=f.get("longitude"),
+            kind="visit" if stationary else "waypoint",
+            title=v_title,
+        ))
+    points.sort(key=lambda point: (point["timestamp"], point["id"]))
     if len(points) > 64:
-        required = {0, len(points) - 1} | {i for i, point in enumerate(points) if point['kind'] == 'visit'}
+        required = {0, len(points) - 1} | {i for i, point in enumerate(points) if point["kind"] == "visit"}
         if len(required) > 64:
             indices = sorted(required)
             required = {indices[round(i * (len(indices) - 1) / 63)] for i in range(64)}
@@ -299,21 +346,36 @@ def trajectory_evidence(context, day_start_ts, window_end_ts):
 
 
 def location_evidence_is_current(context, point):
-    row = context.db.execute("SELECT payload FROM phone_source_snapshots WHERE device_id=? AND kind='visits'", (point['device_id'],)).fetchone()
-    if not row:
+    from stream_store import CLOUD_EGRESS_ALLOWED
+
+    meta_map = _visits_meta_by_device(context)
+    snapshot = meta_map.get(point["device_id"])
+    if not isinstance(snapshot, dict) or snapshot.get("state") not in ("enabled", "foreground_only"):
         return False
-    snapshot = json.loads(row['payload'])
-    if snapshot.get('state') not in ('enabled', 'foreground_only'):
-        return False
-    end = point.get('end') or point['start']
-    if not (snapshot.get('window_start', 0) <= point['start'] and snapshot.get('window_end', 0) >= end):
+    end = point.get("end") or point["start"]
+    if not (snapshot.get("window_start", 0) <= point["start"] and snapshot.get("window_end", 0) >= end):
         return True  # Aging out of the rolling window is not revocation.
-    record = next((record for record in snapshot.get('records', []) if record['id'] == point['id']), None)
-    stationary = point.get('kind', 'visit') == 'visit'
-    return (record is not None and valid_location(record, 200 if stationary else 500)
-            and record.get('source_name') == ('CoreLocation visits' if stationary else 'CoreLocation significant_change')
-            and all(record.get(key) == point.get(key) for key in ('start', 'end', 'latitude', 'longitude'))
-            and (record.get('title') or '').strip() == (point.get('title') or ''))
+    eid = f"location:{point['device_id']}:{point['id']}"
+    try:
+        ev = context.stream_store().read_event(eid, egress_allowed=CLOUD_EGRESS_ALLOWED)
+    except (KeyError, PermissionError):
+        return False
+    f = ev.get("facets") or {}
+    stationary = point.get("kind", "visit") == "visit"
+    expected_src = "CoreLocation visits" if stationary else "CoreLocation significant_change"
+    rec_check = {"latitude": f.get("latitude"), "longitude": f.get("longitude"), "accuracy": f.get("accuracy")}
+    has_dep = bool(f.get("has_departure", ev.get("boundary_complete", True)))
+    ev_end = ev.get("end_at") if has_dep else None
+    ev_title = ev.get("title") if (ev.get("title") and ev.get("title") != "到访地点") else ""
+    return (
+        valid_location(rec_check, 200 if stationary else 500)
+        and f.get("source_name") == expected_src
+        and ev.get("start_at") == point.get("start")
+        and ev_end == point.get("end")
+        and f.get("latitude") == point.get("latitude")
+        and f.get("longitude") == point.get("longitude")
+        and ev_title == (point.get("title") or "")
+    )
 
 
 _ILLUSTRATION_DB_LOCK = threading.Lock()
@@ -703,8 +765,12 @@ class LifeIllustrations:
             return latest, False
 
     def reconcile(self, context):
-        visits_revisions = [tuple(row) for row in context.db.execute(
-            "SELECT device_id,revision FROM phone_source_snapshots WHERE kind='visits' ORDER BY device_id")]
+        meta_map = _visits_meta_by_device(context)
+        visits_revisions = sorted(
+            (dev_id, int(doc.get("revision") or 0))
+            for dev_id, doc in meta_map.items()
+            if isinstance(doc, dict)
+        )
         visits_sig = canonical(visits_revisions)
         signature = canonical(['saved-clock-and-geography-v2', context.revision, visits_revisions])
         previous = self.db.execute("SELECT value FROM metadata WHERE key='reconciled_sources'").fetchone()

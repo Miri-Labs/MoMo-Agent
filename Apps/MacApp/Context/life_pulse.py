@@ -33,7 +33,6 @@ from momo_choices_parser import (
 )
 from momo_memory import MIND_HOT_MAX_CHARS, memory_home
 from situational_context import read_situational_context
-from transcript_speakers import classify_transcript_span
 
 PULSE_STATE_KEY = "life_pulse_state"
 PULSE_INTERVAL_SECONDS = 5400  # Default 1.5 hours (90 minutes) between emitted pulses
@@ -620,14 +619,13 @@ def ensure_proactive_preferences(data_dir) -> Path:
 
 def has_situational_evidence(store) -> bool:
     row = store.db.execute(
-        """SELECT 1 FROM device_telemetry_snapshots WHERE json_extract(payload, '$.state')='enabled'
-           UNION ALL
-           SELECT 1 FROM health_snapshots WHERE json_extract(payload, '$.state')='enabled'
-           UNION ALL
-           SELECT 1 FROM phone_source_snapshots WHERE json_extract(payload, '$.state') IN ('enabled', 'foreground_only')
-           LIMIT 1"""
+        "SELECT 1 FROM device_telemetry_snapshots WHERE json_extract(payload, '$.state')='enabled' LIMIT 1"
     ).fetchone()
-    return row is not None
+    if row is not None:
+        return True
+    from stream_store import CLOUD_EGRESS_ALLOWED
+    counts = store.stream_store().count_by_modality(egress_allowed=CLOUD_EGRESS_ALLOWED)
+    return any(counts.get(m, 0) > 0 for m in ("health", "location", "calendar", "reminder", "motion", "screen", "audio", "im", "email"))
 
 
 def _load_pulse_state(store) -> dict:
@@ -931,15 +929,29 @@ def _summarize_recent_recordings(
     }
     if store is None:
         return empty
+    from streams.audio import iter_audio_stream_turns
+
+    cutoff_ts = now_ts - 16 * 3600
+    today_dt = _dt.datetime.fromtimestamp(now_ts, tz).replace(hour=0, minute=0, second=0, microsecond=0)
+    today_start_ts = today_dt.timestamp()
+    query_since = min(cutoff_ts, today_start_ts)
     try:
-        rows = store.db.execute(
-            "SELECT id, updated, payload FROM sources WHERE deleted = 0 ORDER BY updated DESC LIMIT 20"
-        ).fetchall()
+        turns = iter_audio_stream_turns(
+            store.stream_store(), since=query_since, until=now_ts + 60.0, limit=600, order="desc",
+        )
     except Exception:
         return empty
 
-    cutoff_ts = now_ts - 16 * 3600
-    today_str = _dt.datetime.fromtimestamp(now_ts, tz).strftime("%Y-%m-%d")
+    by_source: dict[str, list[dict]] = {}
+    for t in turns:
+        by_source.setdefault(t["source_id"], []).append(t)
+
+    ordered_sources = sorted(
+        by_source.items(),
+        key=lambda kv: max(item["recorded_at"] for item in kv[1]),
+        reverse=True,
+    )[:20]
+
     sessions: list[dict] = []
     total_spans = 0
     new_spans = 0
@@ -948,77 +960,49 @@ def _summarize_recent_recordings(
     source_ids: list[str] = []
     query_seeds: list[str] = []
 
-    for row in rows:
-        sid = str(row["id"])
-        try:
-            payload = json.loads(row["payload"])
-        except Exception:
-            continue
-        raw_spans = payload.get("spans") or []
-        if not raw_spans:
-            continue
-        try:
-            spans = store._apply_speaker_overrides(sid, raw_spans)
-        except Exception:
-            spans = raw_spans
-
-        recent_spans: list[tuple[float, dict]] = []
-        for sp in spans:
-            if not isinstance(sp, dict):
-                continue
-            ts = float(sp.get("recorded_at") or 0.0)
-            if ts <= 0:
-                continue
-            sp_day = _dt.datetime.fromtimestamp(ts, tz).strftime("%Y-%m-%d")
-            if ts >= cutoff_ts or sp_day == today_str:
-                recent_spans.append((ts, sp))
-
-        if not recent_spans:
-            continue
-
-        recent_spans.sort(key=lambda item: item[0])
+    for sid, src_turns in ordered_sources:
+        src_turns.sort(key=lambda item: item["recorded_at"])
         source_ids.append(sid)
-        span_count = len(recent_spans)
+        span_count = len(src_turns)
         total_spans += span_count
-        sess_new = sum(1 for ts, _ in recent_spans if since_ts > 0 and ts > since_ts)
+        sess_new = sum(1 for item in src_turns if since_ts > 0 and item["recorded_at"] > since_ts)
         new_spans += sess_new
         if sess_new > 0:
             new_sessions += 1
 
         # Approximate active discussion duration by capping silence gaps at 5 minutes.
-        prev_t = recent_spans[0][0]
+        prev_t = src_turns[0]["recorded_at"]
         sess_secs = 20.0
-        for ts, _ in recent_spans[1:]:
-            gap = max(0.0, ts - prev_t)
+        for item in src_turns[1:]:
+            gap = max(0.0, item["recorded_at"] - prev_t)
             sess_secs += min(gap, 300.0)
-            prev_t = ts
+            prev_t = item["recorded_at"]
         active_seconds += sess_secs
 
         formatted_turns: list[str] = []
-        for _, sp in recent_spans:
-            spk, is_owner, body = classify_transcript_span(sp)
+        for item in src_turns:
+            body = item["text"]
             if not body:
                 continue
+            spk, is_owner = item["speaker"], item["is_owner"]
             if is_owner is True:
                 prefix = "[我] "
             elif is_owner is False:
                 prefix = f"[{spk or '他人'}] "
-            elif spk:
+            elif spk and spk != "未标注":
                 prefix = f"[{spk}] "
             else:
                 prefix = ""
             formatted_turns.append(f"{prefix}{body}")
 
         joined = " / ".join(formatted_turns)
-        if len(joined) > 320:
-            excerpt = joined[:145] + " … " + joined[-165:]
-        else:
-            excerpt = joined
+        excerpt = (joined[:145] + " … " + joined[-165:]) if len(joined) > 320 else joined
 
-        start_ts = recent_spans[0][0]
-        end_ts = recent_spans[-1][0]
+        start_ts = src_turns[0]["recorded_at"]
+        end_ts = src_turns[-1]["recorded_at"]
         short_sid = sid.rsplit("/", 1)[-1][:8]
-        title = str(payload.get("title") or "").strip() or f"录音 {short_sid}"
+        raw_title = next((item["source_title"] for item in src_turns if item["source_title"]), "")
+        title = raw_title or f"录音 {short_sid}"
         sessions.append({
             "source_id": sid,
             "title": title,
@@ -1031,8 +1015,8 @@ def _summarize_recent_recordings(
             "ongoing_recently": (now_ts - end_ts) <= 1200,
             "excerpt": excerpt,
         })
-        if payload.get("title"):
-            query_seeds.append(str(payload["title"]).strip())
+        if raw_title:
+            query_seeds.append(raw_title)
         if formatted_turns:
             query_seeds.append(" ".join(formatted_turns[-6:])[:260])
 
@@ -1123,6 +1107,42 @@ def _summarize_recent_chat(
     return lines[-5:], user_seeds[-3:]
 
 
+def _summarize_recent_screen(
+    store,
+    *,
+    now_ts: float,
+    tz: _dt.tzinfo,
+    since_ts: float = 0.0,
+    max_chars: int = 1200,
+) -> list[str]:
+    if store is None or not hasattr(store, "stream_store"):
+        return []
+    from stream_store import CLOUD_EGRESS_ALLOWED
+    win_start = since_ts if (since_ts > 0 and (now_ts - since_ts) <= 6 * 3600) else (now_ts - PULSE_INTERVAL_SECONDS)
+    page = store.stream_store().query_window(
+        win_start,
+        now_ts + 5.0,
+        modalities=["screen"],
+        egress_allowed=CLOUD_EGRESS_ALLOWED,
+        limit=24,
+        order="asc",
+    )
+    out: list[str] = []
+    used = 0
+    for ev in page["events"]:
+        f = ev.facets
+        app_name = str(f.get("app_name") or f.get("app_bundle") or "Mac")
+        win_title = str(f.get("window_title") or f.get("domain") or "").strip()[:48]
+        s_hm = _dt.datetime.fromtimestamp(ev.start_at, tz).strftime("%H:%M")
+        e_hm = _dt.datetime.fromtimestamp(ev.end_at, tz).strftime("%H:%M")
+        line = f"- {s_hm}–{e_hm} {app_name}" + (f" ({win_title})" if win_title else "") + f" | id=`{ev.id}`"
+        if used + len(line) + 1 > max_chars:
+            break
+        out.append(line)
+        used += len(line) + 1
+    return out
+
+
 def format_pulse_brief(
     situation: dict,
     deltas: list[str],
@@ -1153,6 +1173,7 @@ def format_pulse_brief(
 
     try:
         rec_digest = _summarize_recent_recordings(store, now_ts=now_ts, tz=tz, since_ts=since_ts)
+        screen_lines = _summarize_recent_screen(store, now_ts=now_ts, tz=tz, since_ts=since_ts)
     finally:
         if opened_store is not None:
             opened_store.close()
@@ -1374,6 +1395,11 @@ def format_pulse_brief(
         lines.append("")
         lines.extend(fb_lines)
 
+    if screen_lines:
+        lines.append("")
+        lines.append("[近期 Mac 屏幕活动轨迹（只读，可用 query_streams / read_stream_event 精读）]")
+        lines.extend(screen_lines)
+
     if data_dir is not None:
         from life_context import contextual_memory_recall, core_memory_snapshot
 
@@ -1390,7 +1416,7 @@ def format_pulse_brief(
         conn_items = situation.get("recent_connectors") or []
         if conn_items:
             lines.append("")
-            lines.append("[近期外部连接器动态（飞书与邮件 · 只读，可用 connectors / search_memory 精读）]")
+            lines.append("[近期外部连接器动态（飞书与邮件 · 只读，可用 query_streams / search_streams / read_stream_event 精读）]")
             for ci in conn_items[:10]:
                 ci_title = str(ci.get("title") or "").strip()
                 if ci_title:

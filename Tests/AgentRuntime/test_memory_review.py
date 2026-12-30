@@ -722,9 +722,17 @@ class MemoryReviewTests(unittest.TestCase):
         gateway.data = self.data
         session = "momo-review-pagination"
         source_id = self.source("示例转录" * 100)["source_id"]
+        audio_events = self.store.stream_store().query_window(
+            start_at=0.0,
+            end_at=4_102_444_800.0,
+            modalities=["audio"],
+            egress_allowed=("cloud_ok",),
+            limit=10,
+        )["events"]
+        event_id = audio_events[0].id
 
         def page(i, offset):
-            fn = {"name": "read_recording", "arguments": json.dumps({"source_id": source_id, "limit": 5, "offset": offset})}
+            fn = {"name": "read_stream_event", "arguments": json.dumps({"id": event_id, "limit": 5, "offset": offset})}
             return self._mock_openai_reply(tool_calls=[{"id": str(i), "function": fn}])
 
         receipt = json.dumps({"memory_review": {"outcome": "no_change", "reason": "已核对各页"}})
@@ -944,9 +952,8 @@ class MemoryReviewTests(unittest.TestCase):
         self.assertIn('empty',system_prompt)
         self.assertEqual(
             {
-                'memory', 'notebook', 'relabel_speakers', 'list_recordings', 'read_recording',
-                'search_recordings', 'phone_context', 'session_search', 'read_daily_evidence',
-                'search_memory', 'read_memory_evidence', 'list_connector_activity', 'list_people_roster',
+                'memory', 'notebook', 'relabel_speakers', 'query_streams', 'search_streams',
+                'read_stream_event', 'session_search', 'read_daily_evidence', 'list_people_roster',
             },
             {t['name'] for t in tool_specs},
         )
@@ -1004,11 +1011,13 @@ class MemoryReviewTests(unittest.TestCase):
         self.store.db.execute('UPDATE speaker_proposals SET delivered=1 WHERE id=?', (relabel_res['proposal_id'],))
         self.assertEqual(1, decide(self.store, relabel_res['proposal_id'], True, 'owner-confirmation')['updated_span_count'])
 
-        read_res=json.loads(execute_tool('read_recording',{'source_id':src_id}))
-        spans={s['id']:s for s in read_res['spans']}
+        q_res=json.loads(execute_tool('query_streams',{'modalities':['audio'],'start':'1699990000','end':'1700010000'}))
+        audio_ev=next(item for item in q_res['items'] if item['facets'].get('source_id') == src_id)
+        read_res=json.loads(execute_tool('read_stream_event',{'id':audio_ev['id']}))
+        self.assertIn('小林]',read_res['text'])
+        spans={s['id']:s for s in self.store.read_source(src_id)['spans']}
         self.assertEqual('小林',spans[sp2]['speaker'])
-        self.assertEqual('other',spans[sp2]['speaker_role'])
-        self.assertIn('[小林]',spans[sp2]['text'])
+        self.assertFalse(spans[sp2].get('is_owner'))
 
         pending=self.store.pending_speaker_relabels()
         self.assertEqual(1,len(pending))
@@ -1115,11 +1124,10 @@ class MemoryReviewTests(unittest.TestCase):
             resp=await gateway.handle_internal_pim(FakeReq({'op':op,'args':args}))
             return json.loads(resp.text)
 
-        found=asyncio.run(call_pim('search_recordings',{'query':'双月 OKR'}))
+        found=asyncio.run(call_pim('search_streams',{'query':'双月 OKR','modalities':['audio']}))
         self.assertTrue(found['ok'])
         self.assertEqual(1,len(found['matches']))
-        self.assertEqual(sp2,found['matches'][0]['span_id'])
-        self.assertEqual('佳辰',found['matches'][0]['speaker'])
+        self.assertIn('双月 OKR',found['matches'][0]['text'])
 
         # Relabel ONLY sp2 (scope='selection' default, even if LLM also supplies from_speaker='佳辰') without touching sp1!
         rel=asyncio.run(call_pim('relabel_recording_speakers',{
@@ -1136,8 +1144,10 @@ class MemoryReviewTests(unittest.TestCase):
         self.store.db.execute('UPDATE speaker_proposals SET delivered=1 WHERE id=?', (rel['proposal_id'],))
         self.assertEqual(1, decide(self.store, rel['proposal_id'], True, 'owner-confirmation')['updated_span_count'])
 
-        read_back=asyncio.run(call_pim('read_recording',{'source_id':src_id}))
-        by_id={s['id']:s for s in read_back['spans']}
+        ev_back=asyncio.run(call_pim('read_stream_event',{'id':found['matches'][0]['id']}))
+        self.assertTrue(ev_back['ok'])
+        self.assertIn('shengli]',ev_back['text'])
+        by_id={s['id']:s for s in self.store.read_source(src_id)['spans']}
         self.assertEqual('佳辰',by_id[sp1]['speaker'])
         self.assertEqual('shengli',by_id[sp2]['speaker'])
 
@@ -1329,8 +1339,6 @@ class MorningChatBriefingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(win_7d["items"]), 2)
 
         # 2. Seed confirmed voiceprints (unlinked) and connector messages (Feishu).
-        from connectors import ensure_connector_tables
-        ensure_connector_tables(store.db)
         with store.write():
             for vid, name, is_owner in (
                 ("vp-owner", "我", 1),
@@ -1354,22 +1362,28 @@ class MorningChatBriefingTests(unittest.IsolatedAsyncioTestCase):
             for d_ago in (2, 5, 8):
                 for seq_i in range(6):
                     conn_rows.append(("Estrella Ma", "产品周会群", d_ago, f"访谈讨论第 {d_ago}-{seq_i} 条"))
+            stream_conn_records = []
             for idx, (sender, title, days_ago, body) in enumerate(conn_rows):
                 ts = now_ts - days_ago * 86400
-                store.db.execute(
-                    """INSERT INTO connector_items(id, connector, item_type, thread_id, title, sender, channel, content, occurred_at, updated_at, metadata)
-                       VALUES(?, 'feishu', 'message', ?, ?, ?, 'chat', ?, ?, ?, ?)""",
-                    (
-                        f"feishu:msg:{idx}",
-                        f"thread:{title}",
-                        title,
-                        sender,
-                        body,
-                        ts,
-                        ts,
-                        json.dumps({"sender_name": sender, "chat_name": title}, ensure_ascii=False),
-                    ),
+                meta_str = json.dumps({"sender_name": sender, "chat_name": title}, ensure_ascii=False)
+                stream_conn_records.append(
+                    {
+                        "id": f"feishu:msg:{idx}",
+                        "connector": "feishu",
+                        "item_type": "message",
+                        "thread_id": f"thread:{title}",
+                        "title": title,
+                        "sender": sender,
+                        "channel": "chat",
+                        "content": body,
+                        "occurred_at": ts,
+                        "updated_at": ts,
+                        "metadata": meta_str,
+                    }
                 )
+        from streams.connectors import publish_connector_records
+
+        publish_connector_records(store.stream_store(), stream_conn_records)
 
         # list_connector_activity_in_window filters by time window and sender substring.
         conn_sl = list_connector_activity_in_window(store, since="2026-12-01", until="2026-12-07", sender="盛立", now=now_ts)
@@ -1382,17 +1396,37 @@ class MorningChatBriefingTests(unittest.IsolatedAsyncioTestCase):
         # 3. Verify pure factual people_context returns confirmed voiceprints, existing notes,
         # true 1v1 direct_dms, focused group co-occurrence, owner-name exclusion, and ±10 min voice co-occurrence.
         # Add an owner-name feishu doc + a same-day recording with morning family (8h earlier) and afternoon office peers.
-        with store.write():
-            store.db.execute(
-                """INSERT INTO connector_items(id, connector, item_type, thread_id, title, sender, channel, content, occurred_at, updated_at, metadata)
-                   VALUES('feishu:owner:dm', 'feishu', 'message', 'thread:飞书私聊 (盛立)', '飞书私聊 (盛立)', '我（测试本人）', 'chat', '收到', ?, ?, '{}')""",
-                (now_ts - 3600, now_ts - 3600),
-            )
-            store.db.execute(
-                """INSERT INTO connector_items(id, connector, item_type, thread_id, title, sender, channel, content, occurred_at, updated_at, metadata)
-                   VALUES('feishu:owner:doc', 'feishu', 'feishu_doc', 'doc:1', '周报', '测试本人', '云文档', '正文', ?, ?, '{}')""",
-                (now_ts - 3500, now_ts - 3500),
-            )
+        publish_connector_records(
+            store.stream_store(),
+            [
+                {
+                    "id": "feishu:owner:dm",
+                    "connector": "feishu",
+                    "item_type": "message",
+                    "thread_id": "thread:飞书私聊 (盛立)",
+                    "title": "飞书私聊 (盛立)",
+                    "sender": "我（测试本人）",
+                    "channel": "chat",
+                    "content": "收到",
+                    "occurred_at": now_ts - 3600,
+                    "updated_at": now_ts - 3600,
+                    "metadata": "{}",
+                },
+                {
+                    "id": "feishu:owner:doc",
+                    "connector": "feishu",
+                    "item_type": "feishu_doc",
+                    "thread_id": "doc:1",
+                    "title": "周报",
+                    "sender": "测试本人",
+                    "channel": "云文档",
+                    "content": "正文",
+                    "occurred_at": now_ts - 3500,
+                    "updated_at": now_ts - 3500,
+                    "metadata": "{}",
+                },
+            ],
+        )
         cooccur_spans = [
             {"id": str(uuid.uuid4()), "text": "[鼠子] 早上好", "speaker": "鼠子", "is_owner": False, "recorded_at": now_ts - 28800},
             {"id": str(uuid.uuid4()), "text": "[妈妈] 吃早饭", "speaker": "妈妈", "is_owner": False, "recorded_at": now_ts - 28740},
@@ -1427,18 +1461,20 @@ class MorningChatBriefingTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(("盛立", "鼠子"), co_pairs)
         self.assertNotIn(("明樟", "鼠子"), co_pairs)
 
-        # 4. Verify unified _run_memory_tool_op auto-links voiceprints + syncs aliases on write & move and Dream session exposes window tools.
+        # 4. Verify unified _run_memory_tool_op auto-links voiceprints + syncs aliases on write & move and Dream session exposes unified stream tools.
         sys_prompt, tool_specs, run_tool = self.gateway._build_memory_review_session("momo-review-autonomous")
         tool_names = {s["name"] for s in tool_specs}
-        self.assertIn("list_connector_activity", tool_names)
+        self.assertIn("query_streams", tool_names)
+        self.assertIn("search_streams", tool_names)
+        self.assertIn("read_stream_event", tool_names)
         self.assertIn("list_people_roster", tool_names)
         self.assertIn("Primary Consolidation Window:", sys_prompt)
         roster_res = json.loads(run_tool("list_people_roster", {"days": 14}))
         self.assertIn("voice_profiles", roster_res)
         self.assertIn("direct_dms", roster_res)
         self.assertIn("co_occurring_peers", roster_res)
-        conn_res = json.loads(run_tool("list_connector_activity", {"since": "2026-12-01", "sender": "盛立"}))
-        self.assertEqual(conn_res["total_threads"], 1)
+        conn_res = json.loads(run_tool("query_streams", {"modalities": ["im"], "start": "2026-12-01", "end": "2026-12-07"}))
+        self.assertTrue(any("盛立" in item["text"] for item in conn_res["items"]))
 
         write_res = json.loads(run_tool("notebook", {
             "action": "write",

@@ -1,7 +1,7 @@
 """Pure derived Threads & People Memory Graph + Active-Focus context engine.
 
 Strictly read-only over Markdown memory notebooks (`memories/**/*.md`) and existing
-behavioral evidence in `context.sqlite` (`voice_profiles`, `sources`, `connector_items`).
+behavioral evidence in `context.sqlite` (`voice_profiles`) and `streams.sqlite` (`audio`, `im`, `calendar`, `reminder`).
 Never writes inferred facts into SQLite — materializes rebuildable derived snapshots under
 `runtime/memory-graph-cache.json` keyed by content-addressed watermarks. Zero LLM tokens used.
 """
@@ -717,88 +717,66 @@ def _extract_live_signals(
         "chats": [],
     }
 
-    # 2. Upcoming 48h Calendar Events & Open Reminders (context.sqlite -> phone_source_snapshots)
-    # Wire contract matches `phone_sources.py` FIELDS (`id, title, source_name, start, end, all_day`)
-    # and `situational_context.py` (reminder due timestamp lives in `start`).
-    if con is not None and "phone_source_snapshots" in tables:
+    # 2. Upcoming 48h Calendar Events & Open Reminders (from StreamStore)
+    streams_db = data_dir / "context" / "streams.sqlite"
+    if streams_db.is_file():
         try:
-            rows = con.execute(
-                """
-                SELECT kind, payload
-                FROM phone_source_snapshots
-                WHERE kind IN ('calendar', 'reminders')
-                ORDER BY synced_at DESC
-                """
-            ).fetchall()
-            cal_seen = False
-            rem_seen = False
+            from stream_store import CLOUD_EGRESS_ALLOWED, StreamStore
             horizon_48h = now_ts + 48 * 3600.0
             horizon_rem = now_ts + 72 * 3600.0
-            for row in rows:
-                kind = str(row["kind"] or "")
-                try:
-                    doc = json.loads(row["payload"] or "{}")
-                except (json.JSONDecodeError, TypeError, ValueError) as exc:
-                    log.warning("memory_graph: malformed phone_source_snapshots(%s): %s", kind, exc)
+            with StreamStore(data_dir) as ss:
+                cal_win = ss.query_window(
+                    now_ts - 3600.0,
+                    horizon_48h,
+                    modalities=["calendar"],
+                    egress_allowed=CLOUD_EGRESS_ALLOWED,
+                    limit=60,
+                    order="asc",
+                )
+                rem_win = ss.query_window(
+                    0.0,
+                    now_ts + 365 * 86400.0,
+                    modalities=["reminder"],
+                    egress_allowed=CLOUD_EGRESS_ALLOWED,
+                    limit=60,
+                    order="asc",
+                )
+            cal_matches: list[tuple[float, dict[str, Any]]] = []
+            for ev in cal_win["events"]:
+                title = str(ev.title or "").strip()
+                if not title:
                     continue
-                if doc.get("state") != "enabled":
-                    continue
-                tz_name = str(doc.get("timezone") or "").strip()
+                f = ev.facets
                 tz: dt.tzinfo | None = None
+                tz_name = str(f.get("timezone") or "").strip()
                 if tz_name:
                     try:
                         tz = ZoneInfo(tz_name)
                     except ZoneInfoNotFoundError:
                         tz = None
-                records = doc.get("records") or []
-                if kind == "calendar" and not cal_seen:
-                    cal_seen = True
-                    cal_matches: list[tuple[float, dict[str, Any]]] = []
-                    for ev in records:
-                        try:
-                            s_ts = float(ev["start"])
-                            e_ts = float(ev.get("end", s_ts))
-                        except (KeyError, TypeError, ValueError):
-                            continue
-                        if e_ts >= now_ts - 3600.0 and s_ts <= horizon_48h:
-                            title = str(ev.get("title") or "").strip()
-                            if title:
-                                dt_start = dt.datetime.fromtimestamp(s_ts, tz=tz)
-                                start_lbl = (
-                                    dt_start.strftime("%m/%d 全天")
-                                    if ev.get("all_day")
-                                    else dt_start.strftime("%m/%d %H:%M")
-                                )
-                                cal_matches.append((
-                                    s_ts,
-                                    {
-                                        "title": title,
-                                        "text": title,
-                                        "start_label": start_lbl,
-                                    },
-                                ))
-                    cal_matches.sort(key=lambda x: x[0])
-                    out["events"] = [item for _, item in cal_matches[:20]]
-                elif kind == "reminders" and not rem_seen:
-                    rem_seen = True
-                    rem_candidates: list[tuple[int, float, str, dict[str, Any]]] = []
-                    for rem in records:
-                        raw_start = rem.get("start")
-                        due_ts: float | None = None
-                        if isinstance(raw_start, (int, float)):
-                            due_ts = float(raw_start)
-                            if due_ts > horizon_rem:
-                                continue
-                        title = str(rem.get("title") or "").strip()
-                        if not title:
-                            continue
-                        bucket = 0 if due_ts is not None else 1
-                        sort_ts = due_ts if due_ts is not None else float("inf")
-                        rem_candidates.append((bucket, sort_ts, str(rem.get("id") or ""), {"title": title, "text": title}))
-                    rem_candidates.sort(key=lambda x: (x[0], x[1], x[2]))
-                    out["reminders"] = [item for _, _, _, item in rem_candidates[:25]]
+                dt_start = dt.datetime.fromtimestamp(ev.start_at, tz=tz)
+                start_lbl = dt_start.strftime("%m/%d 全天") if f.get("all_day") else dt_start.strftime("%m/%d %H:%M")
+                cal_matches.append((ev.start_at, {"title": title, "text": title, "start_label": start_lbl}))
+            cal_matches.sort(key=lambda x: x[0])
+            out["events"] = [item for _, item in cal_matches[:20]]
+
+            rem_candidates: list[tuple[int, float, str, dict[str, Any]]] = []
+            for ev in rem_win["events"]:
+                f = ev.facets
+                has_due = bool(f.get("has_due"))
+                due_ts = ev.start_at if has_due else None
+                if due_ts is not None and due_ts > horizon_rem:
+                    continue
+                title = str(ev.title or "").strip()
+                if not title:
+                    continue
+                bucket = 0 if due_ts is not None else 1
+                sort_ts = due_ts if due_ts is not None else float("inf")
+                rem_candidates.append((bucket, sort_ts, ev.id, {"title": title, "text": title}))
+            rem_candidates.sort(key=lambda x: (x[0], x[1], x[2]))
+            out["reminders"] = [item for _, _, _, item in rem_candidates[:25]]
         except (sqlite3.Error, ValueError, TypeError) as exc:
-            log.warning("memory_graph: failed reading phone_source_snapshots: %s", exc)
+            log.warning("memory_graph: failed reading calendar/reminder streams: %s", exc)
 
     # 3. Recent 24h User Chat Messages (runtime/conversation.sqlite)
     # Bounded PK reverse scan (`ORDER BY seq DESC LIMIT 200`) avoids full-table scans on large conversation histories.
@@ -837,7 +815,7 @@ def _extract_behavioral_signals(
     con: sqlite3.Connection | None,
     tables: set[str],
 ) -> dict[str, Any]:
-    """Read-only extraction of voice profiles, recent recordings (per-source cached), and Feishu threads."""
+    """Read-only extraction of voice profiles, recent audio stream turns, and Feishu threads."""
     out: dict[str, Any] = {
         "voice_profiles": [],
         "owner_keys": {"我", "本人", "owner", "me", "user"},
@@ -848,14 +826,15 @@ def _extract_behavioral_signals(
         "peer_co_30d": Counter(),
         "peer_co_kind": defaultdict(set),
     }
-    if con is None:
+    streams_db = data_dir / "context" / "streams.sqlite"
+    if con is None and not streams_db.is_file():
         return out
 
     now_ts = dt.datetime.combine(today, dt.time(23, 59, 59)).timestamp()
     cutoff_30 = now_ts - 30 * 86400.0
     cutoff_7 = now_ts - 7 * 86400.0
 
-    if "voice_profiles" in tables:
+    if con is not None and "voice_profiles" in tables:
         for row in con.execute("SELECT name, aliases, memory_file, is_owner FROM voice_profiles"):
             try:
                 aliases = [str(a).strip() for a in json.loads(row["aliases"] or "[]") if str(a).strip()]
@@ -873,15 +852,27 @@ def _extract_behavioral_signals(
                     "memory_file": row["memory_file"],
                 })
 
-    if "connector_items" in tables:
-        for row in con.execute(
-            "SELECT DISTINCT sender FROM connector_items WHERE sender LIKE '我（%' OR sender LIKE '我(%' LIMIT 8"
-        ):
-            s = str(row["sender"] or "").strip()
-            out["owner_keys"].add(s.lower())
-            m = re.search(r"[（(]([^）)]+)[）)]", s)
-            if m:
-                out["owner_keys"].add(m.group(1).strip().lower())
+    if streams_db.is_file():
+        from stream_store import StreamStore
+        from streams.audio import iter_audio_stream_turns
+        from streams.connectors import extract_stream_owner_keys, iter_connector_stream_messages
+
+        with StreamStore(data_dir / "context") as sstore:
+            out["owner_keys"].update(extract_stream_owner_keys(sstore))
+            audio_turns = iter_audio_stream_turns(
+                sstore, since=cutoff_30, until=now_ts + 60.0, limit=2000, order="desc",
+            )
+            im_msgs = iter_connector_stream_messages(
+                sstore,
+                since=cutoff_30,
+                until=now_ts + 300.0,
+                modalities=("im",),
+                connectors=("feishu",),
+                limit=4000,
+            )
+    else:
+        audio_turns = []
+        im_msgs = []
 
     def is_owner_or_generic(name: str) -> bool:
         c = str(name or "").strip()
@@ -889,144 +880,68 @@ def _extract_behavioral_signals(
             return True
         return bool(_GENERIC_SPEAKER_RE.match(c))
 
-    # 1. Recordings with lightweight per-source summary cache under runtime/
-    if "sources" in tables:
-        rec_cache_path = data_dir / "runtime" / "memory-graph-rec-cache.json"
-        rec_cache: dict[str, dict[str, Any]] = {}
-        if rec_cache_path.is_file():
-            try:
-                loaded = json.loads(rec_cache_path.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict) and loaded.get("version") == 1 and isinstance(loaded.get("sources"), dict):
-                    rec_cache = loaded["sources"]
-            except Exception:
-                rec_cache = {}
+    # 1. Audio stream turns (indexed in StreamStore; no legacy `sources` SQL or sidecar cache needed)
+    turns_by_source: dict[str, list[tuple[float, str]]] = defaultdict(list)
+    for t in audio_turns:
+        if t["is_owner"] is True:
+            continue
+        lbl = str(t["speaker"] or "").strip()
+        if is_owner_or_generic(lbl):
+            continue
+        turns_by_source[t["source_id"]].append((float(t["recorded_at"]), lbl))
 
-        overrides: dict[str, dict[str, tuple[str, int]]] = defaultdict(dict)
-        if "span_speaker_overrides" in tables:
-            for r in con.execute("SELECT source_id, span_id, speaker, is_owner FROM span_speaker_overrides"):
-                overrides[r["source_id"]][r["span_id"]] = (str(r["speaker"] or ""), int(r["is_owner"] or 0))
+    for events in turns_by_source.values():
+        timed_7: list[tuple[float, str]] = []
+        timed_30: list[tuple[float, str]] = []
+        for ts, lbl in events:
+            if ts < cutoff_30:
+                continue
+            day_s = time.strftime("%Y-%m-%d", time.localtime(ts))
+            vs = out["voice_stats"].setdefault(lbl, {"spans_7d": 0, "spans_30d": 0, "_days": set(), "last_day": ""})
+            vs["spans_30d"] += 1
+            vs["_days"].add(day_s)
+            if day_s > vs["last_day"]:
+                vs["last_day"] = day_s
+            timed_30.append((ts, lbl))
+            if ts >= cutoff_7:
+                vs["spans_7d"] += 1
+                timed_7.append((ts, lbl))
 
-        rec_cache_dirty = False
-        live_source_ids: set[str] = set()
-        for row in con.execute(
-            "SELECT id, revision, updated FROM sources WHERE deleted=0 AND updated>=? ORDER BY updated DESC LIMIT 90",
-            (cutoff_30 - 86400.0,),
-        ):
-            sid = str(row["id"])
-            live_source_ids.add(sid)
-            ov = overrides.get(sid, {})
-            ov_sig = hashlib.sha1(
-                json.dumps(sorted(ov.items()), ensure_ascii=False).encode("utf-8")
-            ).hexdigest()[:12] if ov else "0"
-            sig = f"{row['revision']}:{int(row['updated'] or 0)}:{ov_sig}"
-            cached_src = rec_cache.get(sid)
+        for timed, counter in ((timed_30, out["peer_co_30d"]), (timed_7, out["peer_co_7d"])):
+            if len(timed) < 2:
+                continue
+            timed.sort(key=lambda x: x[0])
+            pairs: set[tuple[str, str]] = set()
+            last_at: dict[str, float] = {}
+            for ts, lbl in timed:
+                for other_lbl, other_ts in last_at.items():
+                    if other_lbl != lbl and (ts - other_ts) <= 600.0:
+                        pairs.add(tuple(sorted((lbl, other_lbl))))
+                last_at[lbl] = ts
+            for pair in pairs:
+                counter[pair] += 2
+                out["peer_co_kind"][pair].add("voice")
 
-            if cached_src and cached_src.get("sig") == sig:
-                events = cached_src.get("events") or []
-            else:
-                payload_row = con.execute("SELECT payload FROM sources WHERE id=?", (sid,)).fetchone()
-                events = []
-                if payload_row and payload_row["payload"]:
-                    try:
-                        spans = (json.loads(payload_row["payload"])).get("spans") or []
-                    except Exception:
-                        spans = []
-                    for sp in spans:
-                        ra = sp.get("recorded_at")
-                        if not isinstance(ra, (int, float)):
-                            continue
-                        sp_id = sp.get("id")
-                        if sp_id in ov:
-                            lbl, is_own = ov[sp_id]
-                            if is_own:
-                                continue
-                        else:
-                            if sp.get("is_owner") is True:
-                                continue
-                            lbl = sp.get("speaker") or sp.get("speaker_name") or ""
-                        lbl = str(lbl or "").strip()
-                        if is_owner_or_generic(lbl):
-                            continue
-                        events.append([float(ra), lbl])
-                rec_cache[sid] = {"sig": sig, "events": events}
-                rec_cache_dirty = True
-
-            timed_7: list[tuple[float, str]] = []
-            timed_30: list[tuple[float, str]] = []
-            for ts, lbl in events:
-                if ts < cutoff_30 or is_owner_or_generic(lbl):
-                    continue
-                day_s = time.strftime("%Y-%m-%d", time.localtime(ts))
-                vs = out["voice_stats"].setdefault(lbl, {"spans_7d": 0, "spans_30d": 0, "_days": set(), "last_day": ""})
-                vs["spans_30d"] += 1
-                vs["_days"].add(day_s)
-                if day_s > vs["last_day"]:
-                    vs["last_day"] = day_s
-                timed_30.append((ts, lbl))
-                if ts >= cutoff_7:
-                    vs["spans_7d"] += 1
-                    timed_7.append((ts, lbl))
-
-            for timed, counter in ((timed_30, out["peer_co_30d"]), (timed_7, out["peer_co_7d"])):
-                if len(timed) < 2:
-                    continue
-                timed.sort(key=lambda x: x[0])
-                pairs: set[tuple[str, str]] = set()
-                last_at: dict[str, float] = {}
-                for ts, lbl in timed:
-                    for other_lbl, other_ts in last_at.items():
-                        if other_lbl != lbl and (ts - other_ts) <= 600.0:
-                            pairs.add(tuple(sorted((lbl, other_lbl))))
-                    last_at[lbl] = ts
-                for pair in pairs:
-                    counter[pair] += 2
-                    out["peer_co_kind"][pair].add("voice")
-
-        if rec_cache_dirty:
-            pruned = {k: v for k, v in rec_cache.items() if k in live_source_ids}
-            _atomic_write_json(rec_cache_path, {"version": 1, "sources": pruned})
-
-    # 2. Feishu DMs & focused groups (<=15 participants) via SQL json_extract
-    if "connector_items" in tables:
+    # 2. Feishu DMs & focused groups (<=15 participants) via unified StreamStore
+    if im_msgs:
         threads: dict[str, dict[str, Any]] = {}
-        for row in con.execute(
-            """
-            SELECT thread_id, title, sender, channel, occurred_at,
-                   json_extract(metadata, '$.policy_action') AS policy_action,
-                   json_extract(metadata, '$.sender_id') AS sender_id,
-                   json_extract(metadata, '$.msg_type') AS msg_type,
-                   json_extract(metadata, '$.is_self') AS is_self,
-                   json_extract(metadata, '$.chat_type') AS chat_type
-            FROM connector_items
-            WHERE connector='feishu'
-              AND item_type IN ('feishu_message', 'message')
-              AND occurred_at >= ? AND occurred_at <= ?
-            ORDER BY occurred_at DESC
-            LIMIT 8000
-            """,
-            (cutoff_30, now_ts + 300.0),
-        ):
-            if str(row["policy_action"] or "").lower() in ("drop", "archive_only"):
-                continue
-            sid = str(row["sender_id"] or row["sender"] or "").strip().lower()
-            if sid.startswith("cli_") or str(row["msg_type"] or "").lower() in ("interactive", "system"):
-                continue
-            tid = str(row["thread_id"] or "")
+        for msg in im_msgs:
+            tid = str(msg["thread_id"] or "")
             if not tid:
                 continue
-            ts = float(row["occurred_at"])
+            ts = float(msg["occurred_at"])
             day_s = time.strftime("%Y-%m-%d", time.localtime(ts))
-            sender = str(row["sender"] or "").strip()
+            sender = str(msg["sender"] or "").strip()
             is_self = (
-                bool(row["is_self"])
+                bool(msg["is_self"])
                 or (not sender)
                 or (sender.lower() in out["owner_keys"])
                 or sender.startswith(("我（", "我("))
             )
             tb = threads.setdefault(tid, {
-                "channel": str(row["channel"] or ""),
-                "title": str(row["title"] or ""),
-                "chat_type": str(row["chat_type"] or "").lower(),
+                "channel": str(msg["channel"] or ""),
+                "title": str(msg["title"] or ""),
+                "chat_type": str(msg["chat_type"] or "").lower(),
                 "my_7d": 0, "my_30d": 0,
                 "others": {},
                 "days_7d": set(), "days_30d": set(),
@@ -2050,9 +1965,10 @@ def refresh_memory_graph(
         md_wm, entries = _compute_vault_watermark(memory_home(base) / "memories")
         db_path = base / "context" / "context.sqlite"
         ctx_stat = _stat_sqlite_with_wal(db_path)
+        st_stat = _stat_sqlite_with_wal(base / "context" / "streams.sqlite")
         td_stat = _stat_sqlite_with_wal(base / "runtime" / "interest_reading.sqlite")
         cv_stat = _stat_sqlite_with_wal(base / "runtime" / "conversation.sqlite", bucket_seconds=300)
-        input_sig = f"v{GRAPH_SCHEMA_VERSION}:{today.isoformat()}:{md_wm}:{ctx_stat}:{td_stat}:{cv_stat}:{int(now_ts // 3600)}"
+        input_sig = f"v{GRAPH_SCHEMA_VERSION}:{today.isoformat()}:{md_wm}:{ctx_stat}:{st_stat}:{td_stat}:{cv_stat}:{int(now_ts // 3600)}"
 
         existing = _load_cached(base)
         if not force and existing is not None and (store is None or ctx_stat is not None) and existing.get("_input_sig") == input_sig:
