@@ -177,6 +177,13 @@ class CommandAndPromptTests(unittest.TestCase):
         self.assertNotIn("--effort", command)
         self.assertEqual(command[command.index("--resume") + 1], "abc")
         self.assertEqual(command[command.index("--tools") + 1], "WebSearch,Read")
+        self.assertNotIn("--mcp-config", command)
+
+    def test_servers_with_more_tools(self) -> None:
+        config = vd.DialogueConfig(workspace=Path("/tmp/w"), pre_approved_tools=("mcp__momo",), mcp_servers={"momo": {"command": "p"}})
+        command = vd.build_command(config)
+        self.assertEqual(json.loads(command[command.index("--mcp-config") + 1]), {"mcpServers": {"momo": {"command": "p"}}})
+        self.assertEqual(command[command.index("--allowedTools") + 1], "mcp__momo")
 
     def test_system_prompt_sections(self) -> None:
         prompt = vd.build_system_prompt(cheat_sheet="常说的词：warmup", web_search=True,
@@ -186,6 +193,8 @@ class CommandAndPromptTests(unittest.TestCase):
         self.assertIn("- demo：projects/demo/STATUS.md", prompt)
         self.assertIn("常说的词：warmup", prompt)
         self.assertNotIn("WebSearch", vd.build_system_prompt())
+        self.assertNotIn("tell_momo", prompt)
+        self.assertIn("tell_momo", vd.build_system_prompt(memory_tools=True))
 
     def test_heard_note(self) -> None:
         self.assertEqual(vd.with_heard_note("继续", None), "继续")
@@ -256,15 +265,16 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(session.session_id, "sess-1")
 
     def test_tool_call_keeps_the_turn_open(self) -> None:
-        tool_start = _stream("content_block_start", content_block={"type": "tool_use", "name": "WebSearch"})
+        tool_start = _stream("content_block_start", content_block={"type": "tool_use", "id": "t1", "name": "WebSearch"})
+        tool_result = {"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "多云"}]}}
         process = _FakeProcess([
             _answer("我查一下。", stop_reason="tool_use")[:-2] + [tool_start,
-                _stream("message_delta", delta={"stop_reason": "tool_use"}), _stream("message_stop")]
+                _stream("message_delta", delta={"stop_reason": "tool_use"}), _stream("message_stop"), tool_result]
             + _answer("今天多云，大概零到七度。") + [RESULT_OK],
         ])
         events = list(self._session(process).ask("今天天气怎么样？"))
-        self.assertEqual([type(e).__name__ for e in events], ["Clause", "ToolStarted", "Clause", "TurnFinished"])
-        self.assertEqual(events[1].name, "WebSearch")
+        self.assertEqual([type(e).__name__ for e in events], ["Clause", "ToolStarted", "ToolFinished", "Clause", "TurnFinished"])
+        self.assertEqual((events[1].name, events[2].name, events[2].is_error), ("WebSearch", "WebSearch", False))
         self.assertEqual(events[-1].text, "我查一下。今天多云，大概零到七度。")
 
     def test_end_marker_ends_the_conversation_without_being_spoken(self) -> None:

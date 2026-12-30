@@ -51,6 +51,7 @@ import phone
 import rules
 import voice_dialogue as vd
 import voice_memory as vm
+import voice_tools
 import voice_tts as vt
 
 LOGGER = logging.getLogger("voice_desk")
@@ -64,6 +65,8 @@ STILL_AFTER_S = 6.0          # a web search that stays silent this long: say tha
 AFTER_PHRASE_S = 0.3         # an answer that comes right behind the phrase must not run into it
 GREET_AFTER_S = 0.3          # quiet after the wake word: greet; someone who talks straight on is not greeted
 GOODBYE_GRACE_S = 1.5        # after "那我先溜啦", time to say "等等" before it hangs up
+LOOKUP_TOOLS = frozenset({"WebSearch", "search_memory", "read_memory", "today_todos"})  # "我查一下哦"
+QUICK_TOOLS = frozenset({"remember", "tell_momo"})  # done before a phrase about waiting would be over
 YIELD_AFTER_S = 0.4          # "等一下" and then quiet: answer "你说" only if the user really stopped
 
 
@@ -153,9 +156,11 @@ class Desk:
         self.hand_over: vm.HandOver | None = None
         if args.memory_dir or args.momo_cli:
             self.calls = vm.CallLog(args.data_dir.expanduser() / "calls")
+        self.tool_servers: dict[str, dict[str, Any]] = {}
         if args.momo_cli:
-            self.hand_over = vm.HandOver(vm.MomoCli(shlex.split(args.momo_cli)), self.calls,
-                                         vm.Outbox(args.data_dir.expanduser() / "outbox"))
+            outbox = args.data_dir.expanduser().absolute() / "outbox"
+            self.hand_over = vm.HandOver(vm.MomoCli(shlex.split(args.momo_cli)), self.calls, vm.Outbox(outbox))
+            self.tool_servers = voice_tools.server_config(args.momo_cli, outbox)
             self.hand_over_calls()
 
     # ---- output to the page and to disk -------------------------------------------------
@@ -566,9 +571,14 @@ class Desk:
             claude_bin=self.args.claude_bin,
             model=self.args.model,
             effort=self.args.effort,
-            system_prompt=vd.build_system_prompt(cheat_sheet=cheat_sheet, web_search=self.args.web_search),
+            system_prompt=vd.build_system_prompt(cheat_sheet=cheat_sheet, web_search=self.args.web_search,
+                                                 memory_tools=bool(self.tool_servers)),
             tools=("WebSearch",) if self.args.web_search else (),
-            pre_approved_tools=("WebSearch",) if self.args.web_search else (),
+            pre_approved_tools=(*(("WebSearch",) if self.args.web_search else ()),
+                                *(f"mcp__{server}" for server in self.tool_servers)),
+            mcp_servers=self.tool_servers,
+            # The few tools are known from the start, not looked up first.
+            extra_env={"ENABLE_TOOL_SEARCH": "false"} if self.tool_servers else {},
         )
         session = self.session = vd.VoiceDialogueSession(config)
         ready = self.session_ready = threading.Event()
@@ -759,12 +769,16 @@ class Desk:
                         state["first_clause"] = state["first_clause"] if state["first_clause"] is not None else since
                     self.emit("clause", text=item.text, at_s=since)
                 elif isinstance(item, vd.ToolStarted):
-                    self.emit("tool", name=item.name, at_s=since)
-                    if item.name != "WebSearch":
-                        cover_wait("wait")
+                    name = item.name.rpartition("__")[2]
+                    self.emit("tool", name=name, at_s=since)
+                    if name not in LOOKUP_TOOLS:
+                        if name not in QUICK_TOOLS:
+                            cover_wait("wait")
                     elif not state["searching"]:
                         state["searching"] = True
                         threading.Thread(target=cover_search, name="voice-desk-search-wait", daemon=True).start()
+                elif isinstance(item, vd.ToolFinished):
+                    self.emit("tool_done", name=item.name.rpartition("__")[2], ms=round(item.seconds * 1000), ok=not item.is_error)
                 elif isinstance(item, vt.AudioChunk):
                     speaker.write(item.pcm, gain)
                     if state["first_audio"] is None:
@@ -1033,7 +1047,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--memory-dir", type=Path, help="MoMo's memory folder (USER.md, MEMORY.md, MIND.md), read afresh for every conversation")
     parser.add_argument("--project-directory", type=Path, metavar="FILE", help="text about the user's projects, read afresh for every conversation")
     parser.add_argument("--momo-cli", metavar="COMMAND",
-                        help="command line of MoMo's momo_cli.py without a subcommand; finished calls are handed to MoMo through it")
+                        help="command line of MoMo's momo_cli.py without a subcommand; finished calls are handed to MoMo through it, and the dialogue model may use its memory")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--input-device", help="name or index; default is the system input")
     parser.add_argument("--output-device", help="name or index; 'none' plays nothing")

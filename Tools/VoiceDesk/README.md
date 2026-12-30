@@ -71,6 +71,19 @@ review sees it; it starts no answer and no notification. The text of each call a
 `--data-dir`, and one that could not be handed over is tried again after the next call. `events.jsonl` says
 how many characters were read, never what they said.
 
+With `--momo-cli` the dialogue model also gets five tools during the call (`voice_tools.py`):
+
+| Tool | For | What it runs |
+|---|---|---|
+| `remember` | "记住……", and corrections | `remember`; the next call reads it |
+| `search_memory`, `read_memory` | something said, recorded or noted before | `search-memory`, `read-memory-evidence` |
+| `tell_momo` | "记一下……", "帮我查查……" | `chat`, without waiting; MoMo answers in its own window |
+| `today_todos` | "今天有什么事", "我要买什么" | `today-todos` and `pim search_reminders` |
+
+Words MoMo could not take are kept in `outbox/` under `--data-dir` and sent after a later call. Each tool has
+six seconds; one that does not answer never ends the call. `events.jsonl` gets the name and the
+milliseconds of every use, not the content. The path in `COMMAND` has to be absolute.
+
 ## Turn-taking
 
 - **Hello and goodbye.** After the wake word and 0.3 s of quiet it greets the user, in words that suit the time of day. Whoever talks straight on is not greeted, only answered. After 10 s without a word it says that it is off, waits another 1.5 s and hangs up. Both can be cut off like an answer, and the dialogue model is told what was said.
@@ -95,6 +108,7 @@ the recognised text and what was read from memory, sent to the dialogue model, a
 | `audio.py` | Microphone, speaker with volume / pause / cut, and `ScriptSource`, a stand-in microphone that plays wav files on cue. |
 | `phone.py` | The phone as microphone and speaker: `PhoneSource`, `PhoneSpeaker`. The other end is `MoMoVoiceLink` in `Packages/MoMoAgentKit`. Unit tests: `Tests/AgentRuntime/test_voice_desk_phone.py`. |
 | `voice_memory.py` (in `Apps/MacApp/Runtime`) | Reading MoMo's memory and handing over finished calls. Unit tests: `Tests/AgentRuntime/test_voice_memory.py`. |
+| `voice_tools.py` (in `Apps/MacApp/Runtime`) | The tools above, as an MCP server Claude Code starts for each conversation. Unit tests: `Tests/AgentRuntime/test_voice_tools.py`. |
 | `desk.py` | State machine, web server, results. |
 | `plan.json` | The phrases and steps shown on the page. |
 | `page.html` | The page. |

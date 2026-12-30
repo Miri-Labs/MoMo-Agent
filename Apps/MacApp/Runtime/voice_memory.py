@@ -154,7 +154,7 @@ def note_section(call: Mapping[str, Any]) -> tuple[str, str]:
     started = datetime.fromisoformat(call["started"])
     heading = f"## {started:%Y-%m-%d %H:%M:%S} 耳机通话"
     names = {"user": "用户", "assistant": "MoMo"}
-    lines = [f"- {datetime.fromisoformat(line['at']):%H:%M} {names[line['role']]}：{' '.join(line['text'].split())}"
+    lines = [f"- {datetime.fromisoformat(line['at']):%m-%d %H:%M} {names[line['role']]}：{' '.join(line['text'].split())}"
              for line in call["lines"]]
     body = "\n".join(lines)
     if len(body) > CALL_NOTE_MAX_CHARS:
@@ -237,7 +237,7 @@ class HandOver:
                 chat = self._cli.call("conversation", "--limit", "50").get("messages") or []
                 if any(message in str(entry.get("content", "")) for entry in chat):
                     return True
-            self._cli.call("chat", message, timeout_s=35.0)
+            self._cli.call("chat", "--", message, timeout_s=35.0)
         except MomoUnavailable as error:
             LOGGER.warning("voice_memory.words_wait reason=%s", error)
             return False

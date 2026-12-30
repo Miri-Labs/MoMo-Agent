@@ -49,6 +49,7 @@ from voice_dialogue import (
     DEFAULT_MODEL,
     Clause,
     DialogueConfig,
+    ToolFinished,
     ToolStarted,
     TranscriptLog,
     TurnFinished,
@@ -106,7 +107,7 @@ class ReplyFinished:
     speech_error: str | None
 
 
-ReplyEvent = Clause | ToolStarted | AudioChunk | ReplyFinished
+ReplyEvent = Clause | ToolStarted | ToolFinished | AudioChunk | ReplyFinished
 
 
 class SpeechEngine(Protocol):
@@ -592,6 +593,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     print(f"[{event.elapsed_s:5.2f}s] {event.text}", flush=True)
                 elif isinstance(event, ToolStarted):
                     print(f"[{event.elapsed_s:5.2f}s] (tool: {event.name})", flush=True)
+                elif isinstance(event, ToolFinished):
+                    print(f"[{event.elapsed_s:5.2f}s] (tool done in {event.seconds:.2f}s)", flush=True)
                 elif isinstance(event, AudioChunk):
                     if barge_in is None and args.interrupt_after is not None:
                         barge_in = threading.Timer(args.interrupt_after, reply.interrupt)

@@ -9,13 +9,16 @@ import sys
 import time
 
 folder = Path(sys.argv[1])
-arguments = [item for item in sys.argv[2:] if item != "--compact"]
+arguments = [item for item in sys.argv[2:] if item not in ("--compact", "--")]
 command, rest = arguments[0], arguments[1:]
 with (folder / "asked.jsonl").open("a", encoding="utf-8") as handle:
     handle.write(json.dumps(arguments, ensure_ascii=False) + "\n")
 
 
 def option(name: str, default: str = "") -> str:
+    for item in rest:
+        if item.startswith(f"{name}="):
+            return item.partition("=")[2]
     return rest[rest.index(name) + 1] if name in rest else default
 
 
@@ -65,10 +68,10 @@ elif command == "remember":
 elif command == "search-memory":
     found = [{"id": f"note:{path.name}", "kind": "note", "revision": "r1", "path": path.name, "text": path.read_text(encoding="utf-8"),
               "truncated": False, "score": 1.0}
-             for path in sorted(folder.rglob("*.md")) if rest[0] in path.read_text(encoding="utf-8")]
-    answer({"method": "bm25", "queries": [rest[0]], "matches": found, "has_more": False})
+             for path in sorted(folder.rglob("*.md")) if rest[-1] in path.read_text(encoding="utf-8")]
+    answer({"method": "bm25", "queries": [rest[-1]], "matches": found, "has_more": False})
 elif command == "read-memory-evidence":
-    answer({"id": rest[0], "text": "整段原文", "has_more": False})
+    answer({"id": rest[-1], "text": "整段原文", "has_more": False})
 elif command == "today-todos":
     answer({"ok": True, "day": "2026-01-05", "todos": [{"id": 1, "title": "买牛奶", "detail": "", "due": "", "status": "confirmed"}]})
 elif command == "pim":
