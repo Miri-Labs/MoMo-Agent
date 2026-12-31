@@ -23,33 +23,30 @@ enum MoMoPalette {
     static let failure = Color("PhoneFailure")
     static let failureBackground = Color("PhoneFailureBackground")
 
-    /// Outer gray shell & sidebar (#F2F2F4 Light / #0D0D0F Dark).
-    static let sidebar: Color = {
+    private static func dynamicColor(
+        light: (CGFloat, CGFloat, CGFloat),
+        dark: (CGFloat, CGFloat, CGFloat)
+    ) -> Color {
         #if os(macOS)
         Color(nsColor: NSColor(name: nil) { appearance in
-            let dark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            return dark
-                ? NSColor(srgbRed: 13.0 / 255, green: 13.0 / 255, blue: 15.0 / 255, alpha: 1.0)
-                : NSColor(srgbRed: 242.0 / 255, green: 242.0 / 255, blue: 244.0 / 255, alpha: 1.0)
+            let c = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light
+            return NSColor(srgbRed: c.0 / 255, green: c.1 / 255, blue: c.2 / 255, alpha: 1.0)
         })
         #else
         Color(uiColor: UIColor { traits in
-            traits.userInterfaceStyle == .dark
-                ? UIColor(red: 13.0 / 255, green: 13.0 / 255, blue: 15.0 / 255, alpha: 1.0)
-                : UIColor(red: 242.0 / 255, green: 242.0 / 255, blue: 244.0 / 255, alpha: 1.0)
+            let c = traits.userInterfaceStyle == .dark ? dark : light
+            return UIColor(red: c.0 / 255, green: c.1 / 255, blue: c.2 / 255, alpha: 1.0)
         })
         #endif
-    }()
+    }
+
+    /// Outer gray shell & sidebar (#F2F2F4 Light / #0D0D0F Dark).
+    static let sidebar = dynamicColor(light: (242, 242, 244), dark: (13, 13, 15))
 
     /// Floating white stage card & editorial document pane (#FFFFFF Light / #171719 Dark).
     static let pane: Color = {
         #if os(macOS)
-        Color(nsColor: NSColor(name: nil) { appearance in
-            let dark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            return dark
-                ? NSColor(srgbRed: 23.0 / 255, green: 23.0 / 255, blue: 25.0 / 255, alpha: 1.0)
-                : NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 1.0)
-        })
+        dynamicColor(light: (255, 255, 255), dark: (23, 23, 25))
         #else
         paper
         #endif
@@ -58,52 +55,17 @@ enum MoMoPalette {
     /// Subtle secondary split sub-pane (#F8F8F8 Light / #121212 Dark).
     static let subpane: Color = {
         #if os(macOS)
-        Color(nsColor: NSColor(name: nil) { appearance in
-            let dark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            return dark
-                ? NSColor(srgbRed: 18.0 / 255, green: 18.0 / 255, blue: 18.0 / 255, alpha: 1.0)
-                : NSColor(srgbRed: 248.0 / 255, green: 248.0 / 255, blue: 248.0 / 255, alpha: 1.0)
-        })
+        dynamicColor(light: (248, 248, 248), dark: (18, 18, 18))
         #else
         canvas
         #endif
     }()
 
     /// Warm amber micro-signal dot for pending attention (#C47A1E Light / #E2A24B Dark).
-    static let amberDot: Color = {
-        #if os(macOS)
-        Color(nsColor: NSColor(name: nil) { appearance in
-            let dark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            return dark
-                ? NSColor(srgbRed: 226.0 / 255, green: 162.0 / 255, blue: 75.0 / 255, alpha: 1.0)
-                : NSColor(srgbRed: 196.0 / 255, green: 122.0 / 255, blue: 30.0 / 255, alpha: 1.0)
-        })
-        #else
-        Color(uiColor: UIColor { traits in
-            traits.userInterfaceStyle == .dark
-                ? UIColor(red: 226.0 / 255, green: 162.0 / 255, blue: 75.0 / 255, alpha: 1.0)
-                : UIColor(red: 196.0 / 255, green: 122.0 / 255, blue: 30.0 / 255, alpha: 1.0)
-        })
-        #endif
-    }()
+    static let amberDot = dynamicColor(light: (196, 122, 30), dark: (226, 162, 75))
 
     /// Warm amber section label for pending attention (#945812 Light / #E6AE5E Dark).
-    static let amberText: Color = {
-        #if os(macOS)
-        Color(nsColor: NSColor(name: nil) { appearance in
-            let dark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            return dark
-                ? NSColor(srgbRed: 230.0 / 255, green: 174.0 / 255, blue: 94.0 / 255, alpha: 1.0)
-                : NSColor(srgbRed: 148.0 / 255, green: 88.0 / 255, blue: 18.0 / 255, alpha: 1.0)
-        })
-        #else
-        Color(uiColor: UIColor { traits in
-            traits.userInterfaceStyle == .dark
-                ? UIColor(red: 230.0 / 255, green: 174.0 / 255, blue: 94.0 / 255, alpha: 1.0)
-                : UIColor(red: 148.0 / 255, green: 88.0 / 255, blue: 18.0 / 255, alpha: 1.0)
-        })
-        #endif
-    }()
+    static let amberText = dynamicColor(light: (148, 88, 18), dark: (230, 174, 94))
 
     static var tertiaryInk: Color { ink.opacity(0.42) }
     static var hoverFill: Color { ink.opacity(0.05) }

@@ -270,6 +270,9 @@ struct DesktopRoot: View {
             }
         }
         .background(MoMoPalette.sidebar)
+        .onChange(of: model.selection) { _, selection in
+            if selection != "chat" { tasksPopoverOpen = false }
+        }
         .background(DesktopWindowChrome())
         .ignoresSafeArea(.container)
         .environment(\.openURL, OpenURLAction { url in
@@ -480,11 +483,15 @@ private struct DesktopTopChromeBar: View {
                     DesktopChatModeCapsule(store: store)
                     DesktopActiveTasksBadgeButton(
                         store: store,
-                        isPanelOpen: tasksPinned ? chatDetailOpen : tasksPopoverOpen,
+                        isPanelOpen: tasksPinned ? (chatDetailOpen && chatNoteID == nil) : tasksPopoverOpen,
                         onToggle: {
                             if tasksPinned {
-                                chatNoteID = nil
-                                chatDetailOpen.toggle()
+                                if chatDetailOpen && chatNoteID != nil {
+                                    chatNoteID = nil
+                                } else {
+                                    chatNoteID = nil
+                                    chatDetailOpen.toggle()
+                                }
                             } else {
                                 tasksPopoverOpen.toggle()
                             }
@@ -518,7 +525,13 @@ private struct DesktopTopChromeBar: View {
 
                 if model.selection != "today" {
                     DesktopRightPanelToggleButton(isOpen: activeDetailOpen) {
-                        if model.selection == "chat" || reducedMotion {
+                        if model.selection == "chat" {
+                            if !chatDetailOpen && chatNoteID == nil {
+                                tasksPinned = true
+                                tasksPopoverOpen = false
+                            }
+                            activeDetailOpen.toggle()
+                        } else if reducedMotion {
                             activeDetailOpen.toggle()
                         } else {
                             withAnimation(DesktopRightInspectorContainer<EmptyView>.toggleAnimation) {
@@ -1568,27 +1581,6 @@ private struct DesktopSidebarRailUtilityButton: View {
     }
 }
 
-/// Grok Bot `sand-kit-working-badge` lightweight 3-dot pulse without WebKit overhead.
-struct SandWorkingDots: View {
-    @State private var pulsing = false
-
-    var body: some View {
-        HStack(spacing: 2.5) {
-            ForEach(0..<3, id: \.self) { idx in
-                Circle()
-                    .fill(MoMoPalette.ink.opacity(pulsing ? 0.85 : 0.25))
-                    .frame(width: 3.5, height: 3.5)
-                    .animation(
-                        .easeInOut(duration: 0.65).repeatForever(autoreverses: true).delay(Double(idx) * 0.16),
-                        value: pulsing
-                    )
-            }
-        }
-        .onAppear { pulsing = true }
-        .accessibilityHidden(true)
-    }
-}
-
 struct DesktopDevices: View {
     private enum RowLayout {
         static let symbolColumn: CGFloat = 22
@@ -2083,7 +2075,11 @@ struct DesktopChat: View {
                 if let noteID, let note = model.vaultSnapshot.byID[noteID] {
                     VStack(alignment: .leading) {
                         HStack {
-                            Button("任务") { self.noteID = nil }
+                            Button("任务") {
+                                self.noteID = nil
+                                tasksPinned = true
+                                tasksPopoverOpen = false
+                            }
                             Spacer()
                             Button("打开完整笔记本") { openNotebook(note.id) }
                             Button { detailOpen = false; self.noteID = nil } label: { Image(systemName: "xmark") }

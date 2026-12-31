@@ -623,9 +623,8 @@ struct AgentActiveTasksSnapshot: Equatable {
             work.isPending && !(work.state == "cancelled" && work.reportState == "cancelled")
         }
         let activeIDs = Set(activeWorks.map(\.id))
-        let rawAttention = !store.attentionWork.isEmpty ? store.attentionWork : (store.workOverview?.attention ?? [])
         self.items = activeWorks.map { Self.makeItem(from: $0, store: store, isRecent: false) }
-        self.attentionItems = rawAttention
+        self.attentionItems = store.attentionWork
             .filter { !activeIDs.contains($0.id) }
             .map { Self.makeItem(from: $0, store: store, isRecent: false, isAttention: true) }
     }
@@ -773,10 +772,7 @@ struct AgentActiveTasksSheet: View {
 
     private var attentionItems: [AgentActiveTasksSnapshot.Item] {
         let activeIDs = Set(activeItems.map { $0.work.id })
-        let raw = !(store?.attentionWork.isEmpty ?? true)
-            ? (store?.attentionWork ?? [])
-            : (store?.workOverview?.attention ?? [])
-        return raw
+        return (store?.attentionWork ?? [])
             .filter { !activeIDs.contains($0.id) }
             .map { AgentActiveTasksSnapshot.makeItem(from: $0, store: store, isRecent: false, isAttention: true) }
     }
@@ -976,7 +972,6 @@ struct AgentActiveTasksSheet: View {
                                 StreamTaskRow(
                                     store: store,
                                     item: item,
-                                    expanded: expandedRowID == item.id,
                                     onSelect: { selectedWork = item.work }
                                 )
                             }
@@ -1001,7 +996,6 @@ struct AgentActiveTasksSheet: View {
                                     StreamTaskRow(
                                         store: store,
                                         item: item,
-                                        expanded: false,
                                         onSelect: { selectedWork = item.work }
                                     )
                                 }
@@ -1441,7 +1435,6 @@ private struct AttentionTaskRow: View {
 private struct StreamTaskRow: View {
     let store: RemoteTaskStore?
     let item: AgentActiveTasksSnapshot.Item
-    let expanded: Bool
     let onSelect: () -> Void
     @State private var hovered = false
 
@@ -1479,7 +1472,7 @@ private struct StreamTaskRow: View {
             .buttonStyle(.plain)
             .accessibilityLabel("\(item.title)，\(item.statusLabel)")
 
-            if item.canStop, let store, hovered || expanded {
+            if item.canStop, let store, hovered {
                 Button {
                     Task { await store.cancelBackgroundWork(item.work) }
                 } label: {
@@ -1648,15 +1641,6 @@ struct AgentTaskDetailView: View {
         guard let store, store.canContactServer, !stopping, !store.isControlInFlight(initialWork.id) else { return false }
         if let detail { return detail.cancellable && detail.isActive }
         return initialWork.cancellable == true && initialWork.isPending
-    }
-
-    private var isCrossDayBackfill: Bool {
-        guard let recTs = detail?.sourceRecordedAt ?? initialWork.sourceRecordedAt, recTs > 0 else { return false }
-        let dispatchTs = detail?.createdAt ?? initialWork.createdAt ?? Date().timeIntervalSince1970
-        return !Calendar.current.isDate(
-            Date(timeIntervalSince1970: recTs),
-            inSameDayAs: Date(timeIntervalSince1970: dispatchTs)
-        )
     }
 
     private var currentRunningActivity: ConversationWorkDetail.ActivityItem? {
@@ -1856,7 +1840,7 @@ struct AgentTaskDetailView: View {
                         Task {
                             defer { retrying = false }
                             if await store.retryBackgroundWork(initialWork, fresh: false) {
-                                onBack?()
+                                if let onBack { onBack() } else { onDismissSheet() }
                             }
                         }
                     } label: {
@@ -1876,7 +1860,7 @@ struct AgentTaskDetailView: View {
                         Task {
                             defer { retrying = false }
                             if await store.retryBackgroundWork(initialWork, fresh: true) {
-                                onBack?()
+                                if let onBack { onBack() } else { onDismissSheet() }
                             }
                         }
                     } label: {

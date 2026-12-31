@@ -1079,22 +1079,24 @@ class AgyWorkerRunner:
             settled_by_recovery = False
             nudged_for_completion = False
 
-            def _maybe_nudge_completion(cur_turn: AcpTurnResult) -> tuple[AcpTurnResult, WorkerCompletionPacket | None, bool]:
-                nonlocal nudged_for_completion
+            def _run_single_nudge() -> bool:
+                """Run at most one host completion nudge; returns True if cancelled."""
+                nonlocal turn, latest_packet, settled_by_recovery, nudged_for_completion
                 if (
                     nudged_for_completion
+                    or latest_packet is not None
                     or not is_explicit_chat
                     or not has_complete_tool
-                    or cur_turn.stop_reason == "cancelled"
+                    or turn.stop_reason == "cancelled"
                     or (stop is not None and stop.is_set())
                 ):
-                    return cur_turn, None, False
+                    return False
                 nudge_timeout: float | None = self._timeout
                 if deadline is not None:
                     rem = deadline - time.monotonic()
                     if rem < 25.0:
                         nudged_for_completion = True
-                        return cur_turn, None, False
+                        return False
                     nudge_timeout = rem
                 nudged_for_completion = True
                 trace.bump_turn()
@@ -1107,7 +1109,23 @@ class AgyWorkerRunner:
                     "`status='completed'` 或 `'blocked'`，附简洁 `summary` 及可选 `full_report` / `deliverables` / `choices`）；"
                     "若尚未完成，请补完关键步骤后再调用 `momo_complete_task`。"
                 )
-                return _prompt_turn(nudge_prompt, turn_timeout=nudge_timeout)
+                try:
+                    nudge_turn, nudge_pkt, nudge_recovered = _prompt_turn(nudge_prompt, turn_timeout=nudge_timeout)
+                except (AcpError, TimeoutError) as exc:
+                    if (isinstance(exc, AcpTimeoutError) and exc.reason == "cancelled") or (stop is not None and stop.is_set()):
+                        turn = AcpTurnResult(text="", stop_reason="cancelled")
+                        return True
+                    log.warning("agy.worker_completion_nudge_error ticket_id=%s err=%s", tid, exc)
+                    settled_by_recovery = True
+                    return False
+                if nudge_pkt is not None:
+                    latest_packet, turn, settled_by_recovery = nudge_pkt, nudge_turn, nudge_recovered
+                elif nudge_turn.stop_reason == "cancelled" or (stop is not None and stop.is_set()):
+                    turn = nudge_turn
+                    return True
+                elif not turn.text.strip() and nudge_turn.text.strip():
+                    turn, settled_by_recovery = nudge_turn, nudge_recovered
+                return False
 
             try:
                 turn, latest_packet, settled_by_recovery = _prompt_turn(prompt, turn_timeout=self._timeout)
@@ -1135,15 +1153,8 @@ class AgyWorkerRunner:
                             if chunk_text and chunk_text.strip():
                                 chunks.append(chunk_text.strip())
                     if not chunks and is_explicit_chat and has_complete_tool and latest_packet is None and not nudged_for_completion:
-                        nudge_turn, nudge_pkt, nudge_recovered = _maybe_nudge_completion(turn)
-                        if nudge_pkt is not None:
-                            latest_packet, turn, settled_by_recovery = nudge_pkt, nudge_turn, nudge_recovered
-                        elif nudge_turn is not turn:
-                            if nudge_turn.stop_reason == "cancelled" or (stop is not None and stop.is_set()):
-                                turn = nudge_turn
-                                break
-                            if not turn.text.strip() and nudge_turn.text.strip():
-                                turn, settled_by_recovery = nudge_turn, nudge_recovered
+                        if _run_single_nudge():
+                            break
                         continue
                     if not chunks and seal_followup is not None:
                         # Atomically check & seal under the gateway's attach lock so no follow-up
@@ -1221,15 +1232,7 @@ class AgyWorkerRunner:
                         latest_packet = None
                         turn = followup_turn
                     settled_by_recovery = followup_recovered
-                if latest_packet is None and not nudged_for_completion:
-                    nudge_turn, nudge_pkt, nudge_recovered = _maybe_nudge_completion(turn)
-                    if nudge_pkt is not None:
-                        latest_packet, turn, settled_by_recovery = nudge_pkt, nudge_turn, nudge_recovered
-                    elif nudge_turn is not turn:
-                        if nudge_turn.stop_reason == "cancelled" or (stop is not None and stop.is_set()):
-                            turn = nudge_turn
-                        elif not turn.text.strip() and nudge_turn.text.strip():
-                            turn, settled_by_recovery = nudge_turn, nudge_recovered
+                _run_single_nudge()
             finally:
                 if on_closing is not None:
                     with contextlib.suppress(Exception):

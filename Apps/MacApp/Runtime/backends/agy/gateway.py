@@ -23,8 +23,8 @@ import uuid
 from aiohttp import web
 
 from backends.registry import read_configured_model
-from conversation_store import strip_delivery_directives
-from momo_choices_parser import strip_momo_choices_blocks
+from conversation_store import ConversationConflictError, strip_delivery_directives
+from momo_choices_parser import extract_momo_choices_blocks, strip_momo_choices_blocks
 from runtime_engine import PROACTIVE_MODES, read_engine_config, write_engine_config
 from runtime_logging import build_startup_banner, configure_runtime_logging
 from superagent_gateway import SuperAgentGateway
@@ -740,11 +740,17 @@ class AgyGateway(SuperAgentGateway):
                         self.bridge.db.execute("UPDATE triggers SET polled_at=COALESCE(polled_at, ?) WHERE id=?", (now, row["trigger_id"]))
                     if str(row["run_id"] or "") in handoff_run_ids:
                         continue
-                    self.bridge.db.execute(
-                        "UPDATE chat_runs SET status='failed', error='gateway_restarted', wait_reason=NULL, cancellable=0, updated_at=? WHERE run_id=?",
-                        (now, row["run_id"]),
-                    )
-                    orphan_settled.append(row)
+                    if row["cancel_requested"]:
+                        self.bridge.db.execute(
+                            "UPDATE chat_runs SET status='cancelled', error=NULL, wait_reason=NULL, cancellable=0, updated_at=? WHERE run_id=?",
+                            (now, row["run_id"]),
+                        )
+                    else:
+                        self.bridge.db.execute(
+                            "UPDATE chat_runs SET status='failed', error='gateway_restarted', wait_reason=NULL, cancellable=0, updated_at=? WHERE run_id=?",
+                            (now, row["run_id"]),
+                        )
+                        orphan_settled.append(row)
             for row in orphan_settled:
                 self._settle_steer(row, "not_applied")
 
@@ -873,18 +879,24 @@ class AgyGateway(SuperAgentGateway):
             if isinstance(t, dict) and t.get("id")
         }
         items: list[dict[str, Any]] = []
+        notified_run_ids: list[str] = []
         seen: set[str] = set()
         for row in orphan_settled:
             run_id = str(row["run_id"] or "").strip()
             raw_tid = str(row["ticket_id"] or "").strip()
-            tid = raw_tid or (f"agy-interrupted-{run_id[:16]}" if run_id else "")
-            if not tid or tid in seen:
+            if not raw_tid or run_id.startswith("run_proactive_") or row["cancel_requested"]:
                 continue
-            existing = self.bridge.get_work_record(tid)
+            if raw_tid in seen:
+                if run_id:
+                    notified_run_ids.append(run_id)
+                continue
+            existing = self.bridge.get_work_record(raw_tid)
             if existing and str(existing.get("status") or "") in ("completed", "cancelled", "dropped"):
                 continue
-            seen.add(tid)
-            cached = cached_by_id.get(raw_tid) if raw_tid else None
+            seen.add(raw_tid)
+            if run_id:
+                notified_run_ids.append(run_id)
+            cached = cached_by_id.get(raw_tid)
             title = (
                 str((cached or {}).get("title") or "").strip()
                 or str(row["title"] or "").strip()
@@ -899,8 +911,8 @@ class AgyGateway(SuperAgentGateway):
             if not scope and row["trigger_id"]:
                 if trow := self.bridge.db.execute("SELECT text FROM triggers WHERE id=? LIMIT 1", (row["trigger_id"],)).fetchone():
                     scope = str(trow["text"] or "").strip()[:1200]
-            ws_dir = self.dsh_work_dir / raw_tid if raw_tid else None
-            preserved = self._list_worktree_files(ws_dir, limit=6) if ws_dir else []
+            ws_dir = self.dsh_work_dir / raw_tid
+            preserved = self._list_worktree_files(ws_dir, limit=6)
             summary = (
                 f"服务重启中断，工作区保留了 {'、'.join(preserved[:2])} 等现场"
                 if preserved
@@ -908,7 +920,7 @@ class AgyGateway(SuperAgentGateway):
             )
             self.bridge.upsert_work_record(
                 {
-                    "ticket_id": tid,
+                    "ticket_id": raw_tid,
                     "title": title,
                     "status": "interrupted",
                     "origin_kind": "chat",
@@ -921,13 +933,13 @@ class AgyGateway(SuperAgentGateway):
                     "attachments": (existing or {}).get("attachments") or [],
                     "step_count": int((existing or {}).get("step_count") or 0),
                     "turn_count": int((existing or {}).get("turn_count") or 0),
-                    "workspace_path": str(ws_dir) if (ws_dir and ws_dir.is_dir()) else None,
+                    "workspace_path": str(ws_dir) if ws_dir.is_dir() else None,
                     "created_at": float(row["created_at"] or now),
                     "ended_at": now,
                     "updated_at": now,
                 }
             )
-            items.append({"ticket_id": tid, "title": title, "summary": summary, "has_files": bool(preserved), "ws": str(ws_dir) if (ws_dir and ws_dir.is_dir()) else ""})
+            items.append({"ticket_id": raw_tid, "title": title, "summary": summary, "has_files": bool(preserved), "ws": str(ws_dir) if ws_dir.is_dir() else ""})
 
         if not items:
             return
@@ -948,7 +960,8 @@ class AgyGateway(SuperAgentGateway):
                 "submit_label": "接着跑",
                 "dismiss_label": "先不用",
             }
-            text = f"刚重启回来，正在跑的「{it['title']}」被打断了，现场已保留。要接着跑吗？\n\n```momo-choices\n{json.dumps(card, ensure_ascii=False)}\n```"
+            kept_note = "，现场已保留" if it["has_files"] else ""
+            text = f"刚重启回来，正在跑的「{it['title']}」被打断了{kept_note}。要接着跑吗？\n\n```momo-choices\n{json.dumps(card, ensure_ascii=False)}\n```"
         else:
             opts = [
                 {
@@ -969,13 +982,14 @@ class AgyGateway(SuperAgentGateway):
                 "submit_label": "接着跑",
                 "dismiss_label": "先不用",
             }
-            text = f"刚重启回来，有 {len(items)} 项任务被顺带打断，现场都留着。勾选要接着跑的就行。\n\n```momo-choices\n{json.dumps(card, ensure_ascii=False)}\n```"
+            kept_note = "，现场都留着" if any(it["has_files"] for it in items) else ""
+            text = f"刚重启回来，有 {len(items)} 项任务被顺带打断{kept_note}。勾选要接着跑的就行。\n\n```momo-choices\n{json.dumps(card, ensure_ascii=False)}\n```"
         resp = self._deliver_outbound(
             {
                 "id": out_id,
                 "kind": "reply",
                 "text": text,
-                "ticket_id": items[0]["ticket_id"],
+                "ticket_id": None,
                 "result_outcome": "failed",
                 "channel": {"id": f"recovery:{out_id}"},
             }
@@ -987,6 +1001,12 @@ class AgyGateway(SuperAgentGateway):
         if msg_id:
             for it in items:
                 self.bridge.update_work_record_message_id(it["ticket_id"], msg_id)
+            if notified_run_ids:
+                with self.bridge.db:
+                    self.bridge.db.executemany(
+                        "UPDATE chat_runs SET error=NULL WHERE run_id=? AND error='gateway_restarted'",
+                        [(rid,) for rid in notified_run_ids],
+                    )
         self._persist_proactive_state_on_loop()
         self.publish_live_state()
 
@@ -1296,6 +1316,7 @@ class AgyGateway(SuperAgentGateway):
             "id": ticket_id, "kind": kind, "title": title, "thread_id": thread_id,
             "source_id": source_id, "scope": scope[:240 if kind == "chat" else 200],
             "started_at": now_iso, "started_mono": time.monotonic(),
+            "worktree_dir": str(resolved_dir),
             **(extra_worker or {}),
         }
         mandate: dict[str, Any] = {"scope": scope}
@@ -2896,16 +2917,39 @@ class AgyGateway(SuperAgentGateway):
     async def _handle_retry_work(self, ident: str, body: dict) -> web.Response:
         if set(body) - {"operation_id", "mode"}:
             raise ValueError("Invalid retry fields")
-        if body.get("operation_id"):
-            str(uuid.UUID(str(body["operation_id"])))
+        raw_op = str(body.get("operation_id") or "").strip()
+        op_id = str(uuid.UUID(raw_op)) if raw_op else ""
         mode = str(body.get("mode") or "resume").strip().lower()
         if mode not in ("resume", "fresh"):
             raise ValueError("mode must be 'resume' or 'fresh'")
         if ident.startswith("choice:"):
             raise ValueError("Decision cards cannot be retried directly")
-        old_tid = ident.removeprefix("superagent:") if ident.startswith("superagent:") else (
-            ident.removeprefix("proactive-") if ident.startswith("proactive-") else ident
+
+        run_id = (
+            f"run_retry_{hashlib.sha256(op_id.encode('utf-8')).hexdigest()[:16]}"
+            if op_id
+            else f"run_retry_{uuid.uuid4().hex[:12]}"
         )
+        if op_id:
+            existing_retry = self.bridge.db.execute(
+                "SELECT run_id, ticket_id FROM chat_runs WHERE run_id=? LIMIT 1",
+                (run_id,),
+            ).fetchone()
+            if existing_retry is not None:
+                return web.json_response(
+                    {
+                        "id": ident,
+                        "ticket_id": str(existing_retry["ticket_id"] or ""),
+                        "mode": mode,
+                        "retried": True,
+                        "duplicate": True,
+                    },
+                    status=200,
+                )
+
+        old_tid = self._strip_work_prefix(ident)
+        if self._is_worker_live(old_tid):
+            raise ConversationConflictError("work_already_running")
         rec = self.bridge.get_work_record(old_tid)
         cached = next((t for t in self._cached_tickets if isinstance(t, dict) and str(t.get("id")) == old_tid), None)
         if rec is None and cached is None:
@@ -2924,36 +2968,6 @@ class AgyGateway(SuperAgentGateway):
         orig_summary = (str(rec.get("summary") or "").strip() if rec else "")
         orig_ws_raw = (str(rec.get("workspace_path") or "").strip() if rec else "") or (str((cached or {}).get("directory") or "").strip())
 
-        self.bridge.dismiss_attention(self._dismiss_attention_keys_for(ident))
-        old_msg_id = (str(rec.get("message_id") or "").strip() if rec else "") or self._lookup_ticket_message_id(old_tid)
-        if old_msg_id:
-            with suppress(Exception):
-                self.store.record_choice_decision(
-                    operation_id=str(uuid.uuid4()),
-                    message_id=old_msg_id,
-                    card_key=f"resume-{old_tid}",
-                    card_id=f"resume-{old_tid}",
-                    card_kind="choice",
-                    card_topic=f"resume:{old_tid}",
-                    card_title=f"接着跑「{title[:36]}」？",
-                    disposition="proceed",
-                    selected_option_ids=["fresh" if mode == "fresh" else "resume"],
-                    selected_labels=["从头重跑" if mode == "fresh" else "接着上次进度跑"],
-                    unselected_labels=[],
-                    reason="",
-                    device_id="local",
-                    send_reply=False,
-                    update_reason=False,
-                )
-
-        now = time.time()
-        now_iso = _iso_now(now)
-        new_tid = f"agy-chat-{uuid.uuid4().hex[:10]}"
-        run_id = f"run_retry_{uuid.uuid4().hex[:12]}"
-        work_id = f"work_retry_{uuid.uuid4().hex[:12]}"
-        thread_id = f"chat:{work_id}"
-        chat_mode = self.bridge.chat_mode()
-
         reused_ws: Path | None = None
         if mode == "resume" and orig_ws_raw:
             with suppress(OSError, ValueError):
@@ -2961,6 +2975,56 @@ class AgyGateway(SuperAgentGateway):
                 root = self.dsh_work_dir.resolve()
                 if cand.is_dir() and (cand == root or root in cand.parents):
                     reused_ws = cand
+        if reused_ws is not None:
+            for active_tid, active_info in list(self._active_workers.items()):
+                if not self._is_worker_live(active_tid):
+                    continue
+                active_ws = str(active_info.get("worktree_dir") or "").strip()
+                if active_ws:
+                    with suppress(OSError, ValueError):
+                        if Path(active_ws).resolve() == reused_ws:
+                            raise ConversationConflictError("work_already_running")
+
+        self.bridge.dismiss_attention(self._dismiss_attention_keys_for(ident))
+        old_msg_id = (str(rec.get("message_id") or "").strip() if rec else "") or self._lookup_ticket_message_id(old_tid)
+        if old_msg_id:
+            msg_row = self.store.db.execute("SELECT content FROM messages WHERE id=?", (old_msg_id,)).fetchone()
+            if msg_row and msg_row["content"] and "choices" in str(msg_row["content"]).lower():
+                for idx, spec in enumerate(extract_momo_choices_blocks(str(msg_row["content"]))):
+                    eid = str(spec.get("id") or spec.get("card_id") or spec.get("cardID") or "").strip()
+                    ckey = eid or f"card-{idx}"
+                    kind = str(spec.get("kind") or "").strip().lower()
+                    topic = str(spec.get("topic") or "").strip()
+                    is_resume_card = ckey == f"resume-{old_tid}" or topic == f"resume:{old_tid}"
+                    is_single_restart = kind == "decision" and topic.startswith("restart:")
+                    if not (is_resume_card or is_single_restart):
+                        continue
+                    with suppress(Exception):
+                        self.store.record_choice_decision(
+                            operation_id=str(uuid.uuid4()),
+                            message_id=old_msg_id,
+                            card_key=ckey,
+                            card_id=eid or None,
+                            card_kind="decision" if kind == "decision" else "choice",
+                            card_topic=topic,
+                            card_title=str(spec.get("title") or f"接着跑「{title[:36]}」？"),
+                            disposition="proceed",
+                            selected_option_ids=["proceed"] if kind == "decision" else ["fresh" if mode == "fresh" else "resume"],
+                            selected_labels=["接着跑"] if kind == "decision" else ["从头重跑" if mode == "fresh" else "接着上次进度跑"],
+                            unselected_labels=[],
+                            reason="",
+                            device_id="local",
+                            send_reply=False,
+                            update_reason=False,
+                        )
+                    break
+
+        now = time.time()
+        now_iso = _iso_now(now)
+        new_tid = f"agy-chat-{uuid.uuid4().hex[:10]}"
+        work_id = f"work_retry_{uuid.uuid4().hex[:12]}"
+        thread_id = f"chat:{work_id}"
+        chat_mode = self.bridge.chat_mode()
 
         with self.bridge.db:
             self.bridge.db.execute(
@@ -2995,12 +3059,13 @@ class AgyGateway(SuperAgentGateway):
         )
         self._record_worker_trace(new_tid, WorkerTrace(ticket_id=new_tid, worktree_path=str(worktree_dir)))
 
-        preserved = self._list_worktree_files(worktree_dir, limit=8) if mode == "resume" else []
-        ack_text = (
-            f"收到，已沿用工作区现场接着跑「{title}」，前面跑完的部分不会白费。"
-            if mode == "resume"
-            else f"好嘞，我重新拉起「{title}」从头跑一遍，有结果马上跟你说。"
-        )
+        preserved = self._list_worktree_files(worktree_dir, limit=8) if (mode == "resume" and reused_ws is not None) else []
+        if mode == "resume" and reused_ws is not None:
+            ack_text = f"收到，已沿用工作区现场接着跑「{title}」，前面跑完的部分不会白费。"
+        elif mode == "resume":
+            ack_text = f"收到，已接着上次进度继续跑「{title}」，有结果马上跟你说。"
+        else:
+            ack_text = f"好嘞，我重新拉起「{title}」从头跑一遍，有结果马上跟你说。"
         self._deliver_outbound(
             {
                 "id": f"agy-ack-{run_id}",

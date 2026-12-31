@@ -232,10 +232,10 @@ struct ChatRenderSnapshot: Encodable, Equatable, Sendable {
     }
 
     @MainActor init(store: RemoteTaskStore, readingPosition: ChatReadingPosition? = nil, notificationTarget: AgentNotificationTarget? = nil) {
-        if let target = notificationTarget, target.matches(store.connection), let messageID = target.messageID {
-            focus = Focus(requestID: target.deliveryID.uuidString, messageID: messageID)
-        } else if let pending = store.pendingMessageFocus {
+        if let pending = store.pendingMessageFocus {
             focus = Focus(requestID: pending.requestID, messageID: pending.messageID)
+        } else if let target = notificationTarget, target.matches(store.connection), let messageID = target.messageID {
+            focus = Focus(requestID: target.deliveryID.uuidString, messageID: messageID)
         }
         sessionID = store.connection.assistantID.uuidString
         locale = AppLanguage.current.rawValue

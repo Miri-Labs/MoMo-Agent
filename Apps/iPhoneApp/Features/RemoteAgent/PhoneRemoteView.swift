@@ -63,7 +63,12 @@ struct PhoneRemoteView: View {
             }
         }
         .onChange(of: showingDesktop) { _, value in agent.notifications.desktopVisible = value }
-        .onChange(of: agent.notifications.navigationRevision) { _, _ in showingDesktop = false; showingTasks = false }
+        .onChange(of: agent.notifications.navigationRevision) { _, _ in
+            pendingJumpMessageID = nil
+            pendingPrefillPrompt = nil
+            showingDesktop = false
+            showingTasks = false
+        }
         .sheet(isPresented: $showingTasks, onDismiss: {
             tasksSheetDetent = .medium
             if let msgID = pendingJumpMessageID {
@@ -248,6 +253,7 @@ private struct RemoteConversationView: View {
     @State private var dismissedBriefingCardIDs: Set<String> = DreamDismissedCardsStore.load()
     @State private var previewingMemoryNote: ContextMemory?
     @State private var inspectingWorkDetail: PresentedWorkDetail?
+    @State private var pendingWorkJumpMessageID: String?
     @State private var reportingTarget: ContentReportTarget?
     @State private var safetyBlockAlert: String?
 
@@ -428,7 +434,9 @@ private struct RemoteConversationView: View {
             if presenting { composerController.blur(reason: "previewMemory") }
         }
         .onChange(of: agent.notifications.navigationRevision) { _, _ in
-            if agent.notifications.focusedTarget?.messageID == nil { composerScroll.requestLatest() }
+            if agent.notifications.focusedTarget?.messageID == nil && store.pendingMessageFocus == nil {
+                composerScroll.requestLatest()
+            }
         }
         .task {
             guard agent.connectionManager.state == .ready else { return }
@@ -449,15 +457,20 @@ private struct RemoteConversationView: View {
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
         }
-        .sheet(item: $inspectingWorkDetail) { item in
+        .sheet(item: $inspectingWorkDetail, onDismiss: {
+            if let msgID = pendingWorkJumpMessageID {
+                pendingWorkJumpMessageID = nil
+                store.requestMessageFocus(msgID)
+            }
+        }) { item in
             AgentTaskDetailView(
                 store: store,
                 workID: item.id,
                 title: item.title,
                 status: item.status,
                 onJumpToMessage: { msgID in
+                    pendingWorkJumpMessageID = msgID
                     inspectingWorkDetail = nil
-                    store.requestMessageFocus(msgID)
                 },
                 onDismissSheet: { inspectingWorkDetail = nil }
             )

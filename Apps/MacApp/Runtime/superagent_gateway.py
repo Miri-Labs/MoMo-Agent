@@ -578,13 +578,6 @@ class BridgeStore:
             )
         return True
 
-    def clear_attention_dismissal(self, item_ids: list[str] | tuple[str, ...]) -> None:
-        keys = [str(x or "").strip() for x in item_ids if str(x or "").strip()]
-        if not keys:
-            return
-        with self.db:
-            self.db.executemany("DELETE FROM attention_dismissals WHERE item_id=?", [(k,) for k in keys])
-
     def list_dismissed_attention_ids(self) -> set[str]:
         return {str(r[0]) for r in self.db.execute("SELECT item_id FROM attention_dismissals").fetchall() if r[0]}
 
@@ -5692,26 +5685,65 @@ class SuperAgentGateway:
             "origin_kind": origin_kind, "origin_label": origin_label, "summary": raw_summary,
         }
 
+    _WORKTREE_SKIP_DIRS: frozenset[str] = frozenset({".git", ".system_generated", "__pycache__", "node_modules", ".venv"})
+
     @staticmethod
-    def _list_worktree_files(workspace_path: str | Path | None, *, limit: int = 12) -> list[str]:
+    def _strip_work_prefix(ident: str) -> str:
+        if ident.startswith("superagent:"):
+            return ident.removeprefix("superagent:")
+        if ident.startswith("proactive-"):
+            return ident.removeprefix("proactive-")
+        return ident
+
+    @staticmethod
+    def _attention_kind_for_status(status: str) -> str:
+        if status == "blocked":
+            return "decision"
+        if status in ("interrupted", "incomplete"):
+            return status
+        return "failure"
+
+    @classmethod
+    def _worktree_has_files(cls, workspace_path: str | Path | None) -> bool:
+        raw = str(workspace_path or "").strip()
+        if not raw:
+            return False
+        try:
+            with os.scandir(raw) as it:
+                for entry in it:
+                    name = entry.name
+                    if name.startswith(".") or name in cls._WORKTREE_SKIP_DIRS:
+                        continue
+                    if entry.is_file(follow_symlinks=False):
+                        return True
+                    if entry.is_dir(follow_symlinks=False):
+                        with suppress(OSError), os.scandir(entry.path) as sub_it:
+                            for sub in sub_it:
+                                if not sub.name.startswith(".") and sub.name not in cls._WORKTREE_SKIP_DIRS and sub.is_file(follow_symlinks=False):
+                                    return True
+        except OSError:
+            return False
+        return False
+
+    @classmethod
+    def _list_worktree_files(cls, workspace_path: str | Path | None, *, limit: int = 12) -> list[str]:
         raw = str(workspace_path or "").strip()
         if not raw:
             return []
         root = Path(raw)
         if not root.is_dir():
             return []
-        skip_dirs = {".git", ".system_generated", "__pycache__", "node_modules", ".venv"}
         found: list[str] = []
         try:
             for entry in sorted(root.iterdir(), key=lambda p: p.name):
                 name = entry.name
-                if name.startswith(".") or name in skip_dirs:
+                if name.startswith(".") or name in cls._WORKTREE_SKIP_DIRS:
                     continue
                 if entry.is_file():
                     found.append(name)
                 elif entry.is_dir():
                     for sub in sorted(entry.iterdir(), key=lambda p: p.name):
-                        if sub.name.startswith(".") or sub.name in skip_dirs:
+                        if sub.name.startswith(".") or sub.name in cls._WORKTREE_SKIP_DIRS:
                             continue
                         if sub.is_file():
                             found.append(f"{name}/{sub.name}")
@@ -5749,7 +5781,7 @@ class SuperAgentGateway:
         if isinstance(created_at, (int, float)) and isinstance(rec.get("ended_at"), (int, float)):
             duration_s = max(0, int(round(float(rec["ended_at"]) - float(created_at))))
         msg_id = str(rec.get("message_id") or "").strip() or self._lookup_ticket_message_id(tid)
-        ws_files = self._list_worktree_files(rec.get("workspace_path"), limit=4) if status in ("failed", "interrupted", "incomplete") else []
+        has_ws_files = self._worktree_has_files(rec.get("workspace_path")) if status in ("failed", "interrupted", "incomplete") else False
         attachments = rec.get("attachments") if isinstance(rec.get("attachments"), list) else []
         item: dict = {
             "id": f"superagent:{tid}",
@@ -5777,7 +5809,7 @@ class SuperAgentGateway:
             "step_count": int(rec.get("step_count") or 0),
             "duration_s": duration_s,
             "has_attachments": bool(attachments),
-            "worktree_has_files": bool(ws_files),
+            "worktree_has_files": has_ws_files,
         }
         if attention_kind:
             item["attention_kind"] = attention_kind
@@ -5790,9 +5822,12 @@ class SuperAgentGateway:
         row = self.store.db.execute("SELECT content FROM messages WHERE id=?", (mid,)).fetchone()
         if row is None or not row["content"]:
             return None
+        content = str(row["content"])
+        if "choices" not in content.lower():
+            return None
         from momo_choices_parser import extract_momo_choices_blocks
 
-        specs = extract_momo_choices_blocks(str(row["content"]))
+        specs = extract_momo_choices_blocks(content)
         if not specs:
             return None
         decided = {
@@ -5822,7 +5857,9 @@ class SuperAgentGateway:
 
         cutoff = time.time() - max(1.0, float(window_hours)) * 3600.0
         rows = self.store.db.execute(
-            "SELECT id, content, created_at, work_ref_json FROM messages WHERE role='assistant' AND created_at >= ? ORDER BY seq DESC LIMIT 120",
+            "SELECT id, content, created_at, work_ref_json FROM messages "
+            "WHERE role='assistant' AND created_at >= ? AND instr(lower(content), 'choices') > 0 "
+            "ORDER BY seq DESC LIMIT 120",
             (cutoff,),
         ).fetchall()
         if not rows:
@@ -5920,13 +5957,11 @@ class SuperAgentGateway:
                 )
         return items
 
-    def attention_work(self, *, window_hours: float = 48.0) -> list[dict]:
+    def attention_work(self, *, window_hours: float = 48.0, active_work: list[dict] | None = None) -> list[dict]:
         cutoff = time.time() - max(1.0, float(window_hours)) * 3600.0
         dismissed = self.bridge.list_dismissed_attention_ids()
-        active_tids = {
-            str(w.get("id") or "").removeprefix("superagent:")
-            for w in self.background_work()
-        }
+        active_list = self.background_work() if active_work is None else active_work
+        active_tids = {self._strip_work_prefix(str(w.get("id") or "")) for w in active_list}
         items: list[dict] = []
         seen_tids: set[str] = set()
         claimed_message_ids: set[str] = set()
@@ -5947,8 +5982,7 @@ class SuperAgentGateway:
             seen_tids.add(tid)
             if msg_id:
                 claimed_message_ids.add(msg_id)
-            kind = "decision" if status == "blocked" else ("interrupted" if status == "interrupted" else ("incomplete" if status == "incomplete" else "failure"))
-            items.append(self._project_work_record(rec, attention_kind=kind))
+            items.append(self._project_work_record(rec, attention_kind=self._attention_kind_for_status(status)))
 
         for t in self._cached_tickets:
             if not isinstance(t, dict):
@@ -5972,7 +6006,7 @@ class SuperAgentGateway:
             if msg_id:
                 claimed_message_ids.add(msg_id)
             proj["message_id"] = msg_id
-            proj["attention_kind"] = "decision" if outcome == "blocked" else ("interrupted" if outcome == "interrupted" else ("incomplete" if outcome == "incomplete" else "failure"))
+            proj["attention_kind"] = self._attention_kind_for_status(outcome)
             items.append(proj)
 
         items.extend(
@@ -6004,9 +6038,10 @@ class SuperAgentGateway:
         items.sort(key=lambda w: float(w.get("updated_at") or w.get("created_at") or 0.0), reverse=True)
         return items
 
-    def recent_work(self, limit: int = 50) -> list[dict]:
+    def recent_work(self, limit: int = 50, *, active_work: list[dict] | None = None) -> list[dict]:
         lim = max(1, min(100, int(limit)))
-        active_tids = {str(w.get("id") or "").removeprefix("superagent:") for w in self.background_work()}
+        active_list = self.background_work() if active_work is None else active_work
+        active_tids = {self._strip_work_prefix(str(w.get("id") or "")) for w in active_list}
         by_tid: dict[str, dict] = {}
         for rec in self.bridge.list_work_records(limit=lim * 2):
             tid = str(rec.get("ticket_id") or "").strip()
@@ -6032,7 +6067,7 @@ class SuperAgentGateway:
         win_hours = max(1.0, min(168.0, float(hours)))
         cutoff = time.time() - win_hours * 3600.0
         active = self.background_work()
-        attention = self.attention_work(window_hours=max(win_hours, 48.0))
+        attention = self.attention_work(window_hours=max(win_hours, 48.0), active_work=active)
         records = self.bridge.list_work_records(since=cutoff, limit=100)
         completed: list[dict] = []
         cancelled_count = 0
@@ -6415,10 +6450,11 @@ class SuperAgentGateway:
         ).fetchall()
         page = rows[:limit]
         runs = [self._project_chat_run(r) for r in page]
+        bg_work = self.background_work() if include_work else []
         return {
             "data": runs,
-            "background_work": self.background_work() if include_work else [],
-            "attention_work": self.attention_work() if include_work else [],
+            "background_work": bg_work,
+            "attention_work": self.attention_work(active_work=bg_work) if include_work else [],
             "message_states": self.store.message_states([r["operation_id"] for r in page if r["operation_id"]]) if include_work else {},
             "provider_notice": self.current_provider_notice() if include_work else None,
             "next_cursor": int(rows[min(limit, len(rows)) - 1]["seq"]) if rows else after,
@@ -6434,10 +6470,11 @@ class SuperAgentGateway:
             if not page["has_more"]:
                 break
             cursor = page["next_cursor"]
+        bg_work = self.background_work()
         return {
             "runs": runs,
-            "background_work": self.background_work(),
-            "attention_work": self.attention_work(),
+            "background_work": bg_work,
+            "attention_work": self.attention_work(active_work=bg_work),
             "message_states": self.store.message_states(),
             "provider_notice": self.current_provider_notice(),
         }
@@ -6478,7 +6515,7 @@ class SuperAgentGateway:
         else:
             messages = {"data": [], "next_cursor": 0, "has_more": False, "message_feedback": {}, "choice_states": {}}
         background_work = self.background_work() if initial else []
-        attention_work = self.attention_work() if initial else []
+        attention_work = self.attention_work(active_work=background_work) if initial else []
         snapshot = {
             "conversation_id": self.store.identity["id"],
             "cursor": self.store.events.cursor,
@@ -6906,10 +6943,11 @@ class SuperAgentGateway:
                 if self.dsh_ready:
                     with suppress(Exception):
                         self._apply_dsh_projections(*(await asyncio.to_thread(self._fetch_dsh_snapshots)))
+                active = self.background_work()
                 return web.json_response({
-                    "attention": self.attention_work(),
-                    "active": self.background_work(),
-                    "recent": self.recent_work(limit=limit),
+                    "attention": self.attention_work(active_work=active),
+                    "active": active,
+                    "recent": self.recent_work(limit=limit, active_work=active),
                     "skipped": self.skipped_work(limit=limit),
                 })
             if method == "GET" and suffix.startswith("/work/") and "/" not in suffix[len("/work/") :]:
@@ -7497,19 +7535,17 @@ class SuperAgentGateway:
 
     def _dismiss_attention_keys_for(self, ident: str) -> list[str]:
         keys = [ident]
-        tid = ident.removeprefix("superagent:") if ident.startswith("superagent:") else (
-            ident.removeprefix("proactive-") if ident.startswith("proactive-") else ""
-        )
-        if tid and tid != ident:
+        tid = self._strip_work_prefix(ident)
+        if tid != ident:
             keys.append(tid)
         elif not ident.startswith("choice:"):
             keys.append(f"superagent:{ident}")
         if not ident.startswith("choice:"):
-            rec = self.bridge.get_work_record(tid or ident)
-            msg_id = (str(rec.get("message_id") or "").strip() if rec else "") or self._lookup_ticket_message_id(tid or ident)
+            rec = self.bridge.get_work_record(tid)
+            msg_id = (str(rec.get("message_id") or "").strip() if rec else "") or self._lookup_ticket_message_id(tid)
             if msg_id:
                 row = self.store.db.execute("SELECT content FROM messages WHERE id=?", (msg_id,)).fetchone()
-                if row and row["content"]:
+                if row and row["content"] and "choices" in str(row["content"]).lower():
                     from momo_choices_parser import extract_momo_choices_blocks
 
                     for idx, spec in enumerate(extract_momo_choices_blocks(str(row["content"]))):
@@ -7530,11 +7566,13 @@ class SuperAgentGateway:
     async def _handle_retry_work(self, ident: str, body: dict) -> web.Response:
         if set(body) - {"operation_id", "mode"}:
             raise ValueError("Invalid retry fields")
+        if ident.startswith("choice:"):
+            raise ValueError("Decision cards cannot be retried directly")
         op_id = str(uuid.UUID(str(body["operation_id"]))) if body.get("operation_id") else str(uuid.uuid4())
         mode = str(body.get("mode") or "resume").strip().lower()
         if mode not in ("resume", "fresh"):
             raise ValueError("mode must be 'resume' or 'fresh'")
-        tid = ident.removeprefix("superagent:") if ident.startswith("superagent:") else ident
+        tid = self._strip_work_prefix(ident)
         rec = self.bridge.get_work_record(tid)
         title = (str(rec.get("title") or "").strip() if rec else "") or tid
         self.bridge.dismiss_attention(self._dismiss_attention_keys_for(ident))

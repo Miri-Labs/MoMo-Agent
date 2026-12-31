@@ -38,9 +38,10 @@ from momo_choices_parser import extract_momo_choices_blocks
 class _FakeNudgeClient:
     """Minimal fake ACP client for testing AgyWorkerRunner single-nudge completion guard."""
 
-    def __init__(self, *, submit_on_nudge: bool, channel: WorkerCompletionChannel) -> None:
+    def __init__(self, *, submit_on_nudge: bool, channel: WorkerCompletionChannel, raise_on_nudge: Exception | None = None) -> None:
         self.submit_on_nudge = submit_on_nudge
         self.channel = channel
+        self.raise_on_nudge = raise_on_nudge
         self.prompts: list[str] = []
         self.closed = False
 
@@ -60,6 +61,8 @@ class _FakeNudgeClient:
         self.prompts.append(text)
         if len(self.prompts) == 1:
             return AcpTurnResult(text="初步查证结果：已核对主链路。", stop_reason="end_turn")
+        if self.raise_on_nudge is not None:
+            raise self.raise_on_nudge
         if self.submit_on_nudge:
             self.channel.submit(status="completed", summary="已核实并正式提交结案包。")
             return AcpTurnResult(text="已提交结案。", stop_reason="end_turn")
@@ -142,6 +145,26 @@ class TaskClosureTests(unittest.TestCase):
         self.assertFalse(res_b.used_complete_tool)
         self.assertIn("初步查证结果", res_b.summary)
 
+        # Case C: transient TimeoutError during the single nudge degrades cleanly to incomplete (preserves turn 1)
+        chan_c = WorkerCompletionChannel(allow_silent_drop=False)
+        fake_c = _FakeNudgeClient(submit_on_nudge=False, channel=chan_c, raise_on_nudge=TimeoutError("nudge_timeout"))
+        runner_c = AgyWorkerRunner(
+            self.data,
+            client_factory=lambda _cwd: fake_c,
+            mcp_servers=mcp,
+            timeout=120.0,
+        )
+        res_c = runner_c.run_task(
+            ticket_id="agy-chat-nudge-timeout",
+            title="超时保留测试",
+            scope="核验 nudge 超时不丢一轮结果",
+            is_explicit_chat=True,
+            reply_channel=chan_c,
+        )
+        self.assertEqual(len(fake_c.prompts), 2)
+        self.assertEqual(res_c.status, "incomplete")
+        self.assertIn("初步查证结果", res_c.summary)
+
     def test_restart_recovery_attention_digest_dismiss_and_choice_superseding(self) -> None:
         async def _run() -> None:
             gw = self._make_gateway()
@@ -161,6 +184,18 @@ class TaskClosureTests(unittest.TestCase):
                     "INSERT INTO chat_runs(run_id, operation_id, session_id, work_id, title, status, ticket_id, intent, cancellable, created_at, updated_at) "
                     "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                     ("run-orp-2", None, gw.store.identity["root"], "work-orp-2", "欧莱雅大纲对比", "started", "agy-chat-orphan2", "new", 1, now - 200, now - 30),
+                )
+                # Seed a plain quick-chat orphan (no ticket_id) and a cancel_requested orphan:
+                # neither should pollute work_records or the merged recovery card.
+                gw.bridge.db.execute(
+                    "INSERT INTO chat_runs(run_id, operation_id, session_id, work_id, title, status, ticket_id, intent, cancellable, created_at, updated_at) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                    ("run-quick-orphan", None, gw.store.identity["root"], "work-quick", "今天天气", "started", None, "new", 1, now - 150, now - 25),
+                )
+                gw.bridge.db.execute(
+                    "INSERT INTO chat_runs(run_id, operation_id, session_id, work_id, title, status, ticket_id, intent, cancellable, cancel_requested, created_at, updated_at) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                    ("run-cancelling", None, gw.store.identity["root"], "work-cancel", "正在取消任务", "started", "agy-chat-cancelling", "new", 1, 1, now - 120, now - 20),
                 )
                 # Also seed a completed work_record so digest sees it cleanly.
                 gw.bridge.upsert_work_record(
@@ -195,6 +230,18 @@ class TaskClosureTests(unittest.TestCase):
                 self.assertIsNotNone(rec1)
                 self.assertEqual(rec1["status"], "interrupted")
                 self.assertEqual(rec1["message_id"], recovery_msg["id"])
+                # Notified worker runs clear chat_runs.error symmetrically; quick-chat orphan keeps gateway_restarted; cancelling settles cancelled.
+                for rid in ("run-orp-1", "run-orp-2"):
+                    r = gw.bridge.db.execute("SELECT status, error FROM chat_runs WHERE run_id=?", (rid,)).fetchone()
+                    self.assertEqual(r["status"], "failed")
+                    self.assertIsNone(r["error"])
+                r_quick = gw.bridge.db.execute("SELECT status, error FROM chat_runs WHERE run_id='run-quick-orphan'").fetchone()
+                self.assertEqual(r_quick["status"], "failed")
+                self.assertEqual(r_quick["error"], "gateway_restarted")
+                r_cancel = gw.bridge.db.execute("SELECT status, error FROM chat_runs WHERE run_id='run-cancelling'").fetchone()
+                self.assertEqual(r_cancel["status"], "cancelled")
+                self.assertIsNone(r_cancel["error"])
+                self.assertIsNone(gw.bridge.get_work_record("agy-chat-cancelling"))
 
                 # 2. Add two standalone unresolved momo-choices cards with the SAME topic; only the newer one should surface.
                 older_card = json.dumps(
@@ -263,8 +310,12 @@ class TaskClosureTests(unittest.TestCase):
         async def _run() -> None:
             observed_cwds: list[Path] = []
             seen_files_on_resume: list[bool] = []
+            gate = threading.Event()
+            worker_started = threading.Event()
 
             class _ResumeAwareClient:
+                alive = True
+
                 def __init__(self, cwd: Path) -> None:
                     self.cwd = cwd
 
@@ -277,12 +328,18 @@ class TaskClosureTests(unittest.TestCase):
                 def new_session(self, cwd: Path, **kwargs) -> str:
                     observed_cwds.append(cwd)
                     seen_files_on_resume.append((cwd / "lombardgrid.json").is_file())
+                    worker_started.set()
                     return "sid-resume"
 
                 def set_session_model(self, sid: str, model: str, timeout: float = 30.0) -> None:
                     return None
 
                 def prompt(self, sid: str, text: str, **kwargs) -> AcpTurnResult:
+                    if "[后台子线程结案交接" in text:
+                        return AcpTurnResult(text="续跑完成啦，GSC Short 评测结果已更新。", stop_reason="end_turn")
+                    gate.wait(timeout=5.0)
+                    for ch in list(gw._worker_reply_channels.values()):
+                        ch.submit(status="completed", summary="已续跑完成 GSC Short 评测。")
                     return AcpTurnResult(text="已续跑完成 GSC Short。", stop_reason="end_turn")
 
                 def close_session(self, sid: str, timeout: float = 3.0) -> None:
@@ -338,23 +395,64 @@ class TaskClosureTests(unittest.TestCase):
                 )
 
                 # Retry in 'resume' mode must reuse the exact original worktree dir and dismiss old attention!
+                retry_op = str(uuid.uuid4())
                 retry_resp = await client.post(
                     f"/momo/v1/conversation/work/superagent:{orig_tid}/retry",
                     headers=self.headers,
-                    json={"operation_id": str(uuid.uuid4()), "mode": "resume"},
+                    json={"operation_id": retry_op, "mode": "resume"},
                 )
                 self.assertEqual(retry_resp.status, 200)
                 payload = await retry_resp.json()
                 self.assertTrue(payload["retried"])
                 self.assertEqual(payload["mode"], "resume")
+                new_tid = payload["ticket_id"]
 
-                # Wait briefly for background worker task to run new_session on reused cwd.
+                # Wait for worker to enter new_session (still blocked on gate so concurrency checks exercise live state).
                 deadline = time.monotonic() + 5.0
-                while not observed_cwds and time.monotonic() < deadline:
-                    await asyncio.sleep(0.05)
+                while not worker_started.is_set() and time.monotonic() < deadline:
+                    await asyncio.sleep(0.02)
                 self.assertTrue(observed_cwds, "Resumed worker did not start")
                 self.assertEqual(observed_cwds[0].resolve(), ws.resolve())
                 self.assertTrue(seen_files_on_resume[0], "Resumed worker must see preserved lombardgrid.json")
+
+                # Duplicate retry with the SAME operation_id must be idempotent (no second worker or ack).
+                dup_resp = await client.post(
+                    f"/momo/v1/conversation/work/superagent:{orig_tid}/retry",
+                    headers=self.headers,
+                    json={"operation_id": retry_op, "mode": "resume"},
+                )
+                self.assertEqual(dup_resp.status, 200)
+                dup_payload = await dup_resp.json()
+                self.assertTrue(dup_payload.get("duplicate"))
+                self.assertEqual(dup_payload["ticket_id"], new_tid)
+                self.assertEqual(len(observed_cwds), 1)
+
+                # Concurrent resume retry with a DIFFERENT operation_id targeting the same active worktree must return 409.
+                conflict_resp = await client.post(
+                    f"/momo/v1/conversation/work/superagent:{orig_tid}/retry",
+                    headers=self.headers,
+                    json={"operation_id": str(uuid.uuid4()), "mode": "resume"},
+                )
+                self.assertEqual(conflict_resp.status, 409)
+
+                # Release the worker and verify full E2E handoff delivery to the chat stream (NO 410 gone!).
+                gate.set()
+                if gw._worker_tasks:
+                    await asyncio.gather(*list(gw._worker_tasks))
+                delivered_msgs = gw.store.db.execute(
+                    "SELECT id, content FROM messages WHERE role='assistant' ORDER BY seq ASC"
+                ).fetchall()
+                self.assertTrue(
+                    any("GSC Short" in str(m["content"]) for m in delivered_msgs),
+                    f"Retried worker handoff did not land in chat messages: {[m['content'] for m in delivered_msgs]}",
+                )
+                new_rec = gw.bridge.get_work_record(new_tid)
+                self.assertIsNotNone(new_rec)
+                self.assertEqual(new_rec["status"], "completed")
+                self.assertTrue(new_rec["message_id"])
+                retry_run_row = gw.bridge.db.execute("SELECT status FROM chat_runs WHERE ticket_id=?", (new_tid,)).fetchone()
+                self.assertIsNotNone(retry_run_row)
+                self.assertEqual(retry_run_row["status"], "completed")
 
                 # Old failed item must be dismissed from attention immediately.
                 works = await (await client.get("/momo/v1/conversation/works", headers=self.headers)).json()
@@ -400,9 +498,11 @@ class TaskClosureTests(unittest.TestCase):
                 self.assertEqual(len(sched_cards), 1)
                 self.assertEqual(sched_cards[0]["kind"], "decision")
 
-                # Verify 'fresh' retry uses a clean new worktree (does NOT carry over lombardgrid.json).
+                # Verify 'fresh' retry uses a clean new worktree (does NOT carry over lombardgrid.json) and completes cleanly.
                 observed_cwds.clear()
                 seen_files_on_resume.clear()
+                worker_started.clear()
+                gate.set()
                 gw._client_factory = lambda cwd: _ResumeAwareClient(cwd)
                 fresh_resp = await client.post(
                     f"/momo/v1/conversation/work/superagent:{orig_tid}/retry",
@@ -410,9 +510,8 @@ class TaskClosureTests(unittest.TestCase):
                     json={"operation_id": str(uuid.uuid4()), "mode": "fresh"},
                 )
                 self.assertEqual(fresh_resp.status, 200)
-                deadline = time.monotonic() + 5.0
-                while not observed_cwds and time.monotonic() < deadline:
-                    await asyncio.sleep(0.05)
+                if gw._worker_tasks:
+                    await asyncio.gather(*list(gw._worker_tasks))
                 self.assertTrue(observed_cwds, "Fresh retry worker did not start")
                 self.assertNotEqual(observed_cwds[0].resolve(), ws.resolve())
                 self.assertFalse(seen_files_on_resume[0], "Fresh retry must start in a clean worktree")
