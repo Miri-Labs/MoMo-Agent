@@ -50,9 +50,35 @@ final class MoMoMacSpeechTests: XCTestCase {
     }
 
     func testReDimNetBucketSelection() {
-        XCTAssertEqual(ReDimNetMelFrontend.selectBucket(forSampleCount: 16_000 * 2), 200)
-        XCTAssertEqual(ReDimNetMelFrontend.selectBucket(forSampleCount: 16_000 * 4), 400)
-        XCTAssertEqual(ReDimNetMelFrontend.selectBucket(forSampleCount: 16_000 * 6), 600)
+        XCTAssertEqual(ReDimNetMelFrontend.targetSampleCount(forBucket: 200), 32_080)
+        XCTAssertEqual(ReDimNetMelFrontend.targetSampleCount(forBucket: 400), 64_080)
+        XCTAssertEqual(ReDimNetMelFrontend.targetSampleCount(forBucket: 600), 96_080)
+
+        let cases: [(samples: Int, expectedBucket: Int)] = [
+            // Degenerate & short clips -> 200
+            (-1, 200),
+            (0, 200),
+            (16_000 * 2, 200),
+            // Exact 200/400 ceiling boundary (32,080 = 2.005s) & former <3.0s midpoint
+            (32_080, 200),
+            (32_081, 400),
+            (16_000 * 3 - 1, 400),
+            // Exact 400/600 ceiling boundary (64,080 = 4.005s) & former <5.0s midpoint
+            (64_080, 400),
+            (64_081, 600),
+            (16_000 * 5 - 1, 600),
+            // 600 capacity & long-audio clamping
+            (96_080, 600),
+            (96_081, 600),
+            (16_000 * 60, 600),
+        ]
+        for (sampleCount, expected) in cases {
+            XCTAssertEqual(
+                ReDimNetMelFrontend.selectBucket(forSampleCount: sampleCount),
+                expected,
+                "selectBucket(\(sampleCount))"
+            )
+        }
     }
 
     func testBPEQwenTokenizerAddedAndSpecialTokens() throws {
@@ -91,6 +117,16 @@ final class MoMoMacSpeechTests: XCTestCase {
         XCTAssertTrue(w1.allSatisfy(\.isFinite))
 
         let rMel = try ReDimNetMelFrontend(melFilterbankURL: redimMelURL, windowURL: redimWinURL)
+        let maxBucketSamples = ReDimNetMelFrontend.targetSampleCount(forBucket: ReDimNetMelFrontend.supportedBuckets.last!)
+        let maxWave = (0..<maxBucketSamples).map { i in Float(sin(Double(i) * 0.03)) * 0.25 }
+        for bucket in ReDimNetMelFrontend.supportedBuckets {
+            let exactCount = ReDimNetMelFrontend.targetSampleCount(forBucket: bucket)
+            let exactWave = Array(maxWave[0..<exactCount])
+            let (rawMel, rawFrames) = rMel.extractRaw(exactWave)
+            XCTAssertEqual(rawFrames, bucket, "targetSampleCount(\(bucket)) must yield exact frame count")
+            XCTAssertEqual(rMel.extractRaw(Array(exactWave.dropLast())).frames, bucket - 1, "targetSampleCount(\(bucket)) must be the exact minimum sample count")
+            XCTAssertEqual(rMel.extractForBucket(exactWave, bucketFrames: bucket), rawMel, "extractForBucket at exact ceiling must neither crop nor tile")
+        }
         let r1 = rMel.extractForBucket(samples, bucketFrames: 600)
         let r2 = rMel.extractForBucket(samples, bucketFrames: 600)
         XCTAssertEqual(r1.count, 72 * 600)
