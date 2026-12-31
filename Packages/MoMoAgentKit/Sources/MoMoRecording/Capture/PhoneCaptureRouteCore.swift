@@ -8,6 +8,22 @@ public enum EarphoneRouteMode: Equatable, Sendable {
     case phoneBuiltIn
     /// A2DP standby keep-alive used while backing off after a transient active route failure.
     case standby
+
+    /// Requests that banner-style system alerts (such as incoming call banners) not interrupt
+    /// active recording; standby keep-alive is not saving audio and resets the preference to default.
+    public var prefersNoInterruptionsFromSystemAlerts: Bool {
+        switch self {
+        case .phoneBuiltIn: true
+        case .standby: false
+        }
+    }
+
+    public func expectedInput(highQualityEnabled: Bool) -> EarphoneInputGate.ExpectedInput {
+        switch self {
+        case .phoneBuiltIn: highQualityEnabled ? .phoneBuiltInOrBluetoothHQ : .phoneBuiltIn
+        case .standby: .none
+        }
+    }
 }
 
 public enum EarphoneRouteError: LocalizedError, Equatable, Sendable {
@@ -222,6 +238,63 @@ public enum OccupiedMicrophoneRetry {
                 throw error
             }
         }
+    }
+}
+
+public enum PhoneAudioSessionLifecycle {
+    /// Configures category, best-effort system-alert suppression, and activates the session,
+    /// falling back from iOS 26 Bluetooth HQ to plain A2DP + built-in mic on non-occupied errors.
+    /// Any abort or failure after enabling alert suppression resets the preference to `false`
+    /// so the shared `AVAudioSession` never leaks silenced alerts outside active recording.
+    public static func activate(
+        mode: EarphoneRouteMode,
+        supportsHighQualityAPI: Bool,
+        isAborted: () -> Bool,
+        isOccupied: (any Error) -> Bool,
+        setCategory: (_ enableHighQuality: Bool) throws -> Void,
+        setPrefersNoInterruptions: (Bool) throws -> Void,
+        setActive: () throws -> Void
+    ) throws -> (expected: EarphoneInputGate.ExpectedInput, highQualityEnabled: Bool) {
+        let wantsHQ = mode == .phoneBuiltIn && supportsHighQualityAPI
+        let prefersNoAlerts = mode.prefersNoInterruptionsFromSystemAlerts
+        var suppressedAlerts = false
+        var activated = false
+        defer {
+            if !activated, suppressedAlerts {
+                try? setPrefersNoInterruptions(false)
+            }
+        }
+
+        func apply(enableHQ: Bool) throws -> (expected: EarphoneInputGate.ExpectedInput, highQualityEnabled: Bool) {
+            try setCategory(enableHQ)
+            guard !isAborted() else { throw CancellationError() }
+            if (try? setPrefersNoInterruptions(prefersNoAlerts)) != nil {
+                suppressedAlerts = prefersNoAlerts
+            }
+            guard !isAborted() else { throw CancellationError() }
+            try setActive()
+            activated = true
+            return (expected: mode.expectedInput(highQualityEnabled: enableHQ), highQualityEnabled: enableHQ)
+        }
+
+        do {
+            return try apply(enableHQ: wantsHQ)
+        } catch {
+            guard wantsHQ, !isAborted(), !isOccupied(error) else { throw error }
+            return try apply(enableHQ: false)
+        }
+    }
+
+    /// Resets system-alert suppression and optional preferred input (best-effort) before
+    /// deactivating the shared `AVAudioSession`.
+    public static func deactivate(
+        setPrefersNoInterruptions: (Bool) throws -> Void,
+        clearPreferredInput: (() throws -> Void)? = nil,
+        setInactive: () throws -> Void
+    ) throws {
+        try? setPrefersNoInterruptions(false)
+        try? clearPreferredInput?()
+        try setInactive()
     }
 }
 

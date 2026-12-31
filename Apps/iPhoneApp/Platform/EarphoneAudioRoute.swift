@@ -173,13 +173,7 @@ final class EarphoneAudioRoute: CaptureRouteControlling {
     }
 
     nonisolated static func expectedInput(for mode: EarphoneRouteMode, enableIOS26HighQuality: Bool = true) -> EarphoneInputGate.ExpectedInput {
-        switch mode {
-        case .phoneBuiltIn:
-            if enableIOS26HighQuality, #available(iOS 26.0, *) { return .phoneBuiltInOrBluetoothHQ }
-            return .phoneBuiltIn
-        case .standby:
-            return .none
-        }
+        mode.expectedInput(highQualityEnabled: enableIOS26HighQuality && supportsBluetoothHighQualityAPI)
     }
 
     nonisolated static func microphoneIsOccupied(_ error: any Error) -> Bool {
@@ -267,7 +261,7 @@ final class EarphoneAudioRoute: CaptureRouteControlling {
                         gate.setExpected(.none, matched: false)
                         let session = AVAudioSession.sharedInstance()
                         if isSessionActiveFlag() {
-                            try? session.setActive(false, options: .notifyOthersOnDeactivation)
+                            try? Self.deactivateSession(on: session, clearPreferredInput: false)
                             setSessionActiveFlag(false)
                         }
                         guard !isAborted() else { throw CancellationError() }
@@ -326,8 +320,7 @@ final class EarphoneAudioRoute: CaptureRouteControlling {
                         gate.setExpected(.none, matched: false)
                         if activatedNow {
                             let session = AVAudioSession.sharedInstance()
-                            try? session.setPreferredInput(nil)
-                            try? session.setActive(false, options: .notifyOthersOnDeactivation)
+                            try? Self.deactivateSession(on: session, clearPreferredInput: true)
                             setSessionActiveFlag(false)
                         }
                         continuation.resume(throwing: error)
@@ -344,19 +337,32 @@ final class EarphoneAudioRoute: CaptureRouteControlling {
         for mode: EarphoneRouteMode,
         isAborted: () -> Bool
     ) throws -> (expected: EarphoneInputGate.ExpectedInput, highQualityEnabled: Bool) {
-        let wantsHQ = mode != .standby && supportsBluetoothHighQualityAPI
-        do {
-            try session.setCategory(.playAndRecord, mode: .default, options: categoryOptions(for: mode, enableIOS26HighQuality: wantsHQ))
-            guard !isAborted() else { throw CancellationError() }
-            try session.setActive(true)
-            return (expected: expectedInput(for: mode, enableIOS26HighQuality: wantsHQ), highQualityEnabled: wantsHQ)
-        } catch {
-            guard wantsHQ, !isAborted(), !microphoneIsOccupied(error) else { throw error }
-            try session.setCategory(.playAndRecord, mode: .default, options: categoryOptions(for: mode, enableIOS26HighQuality: false))
-            guard !isAborted() else { throw CancellationError() }
-            try session.setActive(true)
-            return (expected: expectedInput(for: mode, enableIOS26HighQuality: false), highQualityEnabled: false)
-        }
+        try PhoneAudioSessionLifecycle.activate(
+            mode: mode,
+            supportsHighQualityAPI: supportsBluetoothHighQualityAPI,
+            isAborted: isAborted,
+            isOccupied: microphoneIsOccupied,
+            setCategory: { enableHQ in
+                try session.setCategory(
+                    .playAndRecord,
+                    mode: .default,
+                    options: categoryOptions(for: mode, enableIOS26HighQuality: enableHQ)
+                )
+            },
+            setPrefersNoInterruptions: { try session.setPrefersNoInterruptionsFromSystemAlerts($0) },
+            setActive: { try session.setActive(true) }
+        )
+    }
+
+    nonisolated private static func deactivateSession(
+        on session: AVAudioSession,
+        clearPreferredInput: Bool
+    ) throws {
+        try PhoneAudioSessionLifecycle.deactivate(
+            setPrefersNoInterruptions: { try session.setPrefersNoInterruptionsFromSystemAlerts($0) },
+            clearPreferredInput: clearPreferredInput ? { try session.setPreferredInput(nil) } : nil,
+            setInactive: { try session.setActive(false, options: .notifyOthersOnDeactivation) }
+        )
     }
 
     func deactivate() async throws {
@@ -365,9 +371,7 @@ final class EarphoneAudioRoute: CaptureRouteControlling {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
             Self.operationQueue.async { @Sendable [self] in
                 do {
-                    let session = AVAudioSession.sharedInstance()
-                    try? session.setPreferredInput(nil)
-                    try session.setActive(false, options: .notifyOthersOnDeactivation)
+                    try Self.deactivateSession(on: AVAudioSession.sharedInstance(), clearPreferredInput: true)
                     setSessionActiveFlag(false)
                     continuation.resume()
                 } catch {
@@ -385,7 +389,8 @@ final class EarphoneAudioRoute: CaptureRouteControlling {
         let outputs = session.currentRoute.outputs.map(\.portType.rawValue).joined(separator: ",")
         let available = (session.availableInputs ?? []).map(\.portType.rawValue).joined(separator: ",")
         let hq = isBluetoothHighQualityActive ? " hq=1" : ""
-        return "in[\(inputs)] out[\(outputs)] available[\(available)]\(hq)"
+        let noAlerts = session.prefersNoInterruptionsFromSystemAlerts ? " noAlerts=1" : ""
+        return "in[\(inputs)] out[\(outputs)] available[\(available)]\(hq)\(noAlerts)"
     }
 
     nonisolated private static func waitUntil(
