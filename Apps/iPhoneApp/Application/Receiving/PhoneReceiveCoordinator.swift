@@ -44,9 +44,12 @@ final class PhoneReceiveCoordinator {
     private var statusPublishTask: Task<Void, Never>?
     private var statusPublishRequested = false
     private var statusPublishRefreshRequested = false
-    private var lastQueuedStopCapture: StopCapture?
+    private var initialActivationCompleted = false
+    private var completedWatchContextSequence: UInt64 = 0
+    private var initialWatchContextWaiters: [CheckedContinuation<Void, Never>] = []
     private let logger = Logger(subsystem: "com.momoagent.ios", category: "WatchStatus")
     var beginBackgroundSyncGrant: (() -> (@Sendable () -> Void)?)?
+    var currentCaptureLease: (@MainActor () -> CaptureLease)?
     var onChanged: @MainActor () async -> Void = {}
     var onAudioReceived: @MainActor (UUID) -> Void = { _ in }
     var onStatusChanged: @MainActor () async -> Void = {}
@@ -69,6 +72,7 @@ final class PhoneReceiveCoordinator {
         backgroundSyncHoldTask?.cancel()
         statusPublishTask?.cancel()
         backgroundSyncRelease?()
+        for waiter in initialWatchContextWaiters { waiter.resume() }
     }
 
     func attach(_ transport: WatchConnectivityTransport) {
@@ -78,9 +82,41 @@ final class PhoneReceiveCoordinator {
     func attachLocalSync(_ server: LocalSyncServer?) { self.localSyncServer = server }
     func ensureLocalSyncListening() { localSyncServer?.ensureListening() }
     var selectedWatchSourceDeviceID: UUID? { selectedWatchWatermark?.sourceDeviceID }
-    var currentWatchSessionID: UUID? {
-        guard let observation = currentWatchStatus, case .watch(let report) = observation.snapshot.payload else { return nil }
-        return report.sessionID
+
+    private var isInitialWatchContextReady: Bool {
+        guard initialActivationCompleted else { return false }
+        return completedWatchContextSequence >= (transport?.initialActivationStatusBarrierSequence ?? 0)
+    }
+
+    /// Waits briefly on cold launch for `WCSession` activation and any restored Watch context
+    /// (`SelectedWatchStatusFile` / `applicationContext`) to finish reconciling `CaptureLease`.
+    func waitForInitialWatchContext(timeout: Duration = .milliseconds(500)) async {
+        guard transport != nil, !isInitialWatchContextReady else { return }
+        let timer = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: timeout)
+            self?.resumeInitialWatchContextWaiters()
+        }
+        defer { timer.cancel() }
+        await withCheckedContinuation { continuation in
+            if isInitialWatchContextReady {
+                continuation.resume()
+            } else {
+                initialWatchContextWaiters.append(continuation)
+            }
+        }
+    }
+
+    private func noteWatchContextCompleted(_ sequence: UInt64) {
+        if sequence > completedWatchContextSequence {
+            completedWatchContextSequence = sequence
+        }
+        if isInitialWatchContextReady { resumeInitialWatchContextWaiters() }
+    }
+
+    private func resumeInitialWatchContextWaiters() {
+        let waiters = initialWatchContextWaiters
+        initialWatchContextWaiters.removeAll()
+        for waiter in waiters { waiter.resume() }
     }
 
     func holdBackgroundSyncWindow(seconds: TimeInterval = 15) {
@@ -299,16 +335,20 @@ final class PhoneReceiveCoordinator {
             await publishStatus(refreshObservation: true)
             return
         case .selectedWatchChanged(let context):
+            defer { noteWatchContextCompleted(context.sequence) }
             await selectWatch(context)
             return
         case .selectedWatchStatusReceived(let snapshot, let origin, let context):
             let previousSource = selectedWatchWatermark?.sourceDeviceID
-            await selectWatch(context)
-            let mayPresent = context.canPresentStatus(origin: origin)
-                && selectedWatchContext?.epoch == context.epoch
-                && context.sequence > pendingWatchStatusSequence
-            if mayPresent { pendingWatchStatusSequence = context.sequence }
-            await receiveStatus(snapshot, origin: origin, context: context)
+            do {
+                defer { noteWatchContextCompleted(context.sequence) }
+                await selectWatch(context)
+                let mayPresent = context.canPresentStatus(origin: origin)
+                    && selectedWatchContext?.epoch == context.epoch
+                    && context.sequence > pendingWatchStatusSequence
+                if mayPresent { pendingWatchStatusSequence = context.sequence }
+                await receiveStatus(snapshot, origin: origin, context: context)
+            }
             let watchHasPendingChunks: Bool = {
                 guard origin != .restoredApplicationContext,
                       case .watch(let report) = snapshot.payload else { return false }
@@ -324,6 +364,7 @@ final class PhoneReceiveCoordinator {
             }
             return
         case .selectedWatchStatusFailed(let failure, let context):
+            defer { noteWatchContextCompleted(context.sequence) }
             await selectWatch(context)
             logger.error("Watch status decoding failed: \(failure.domain, privacy: .public) / \(failure.code)")
             guard context.canExchangeLiveStatus, selectedWatchContext?.epoch == context.epoch,
@@ -337,6 +378,10 @@ final class PhoneReceiveCoordinator {
             return
         case .activationChanged(let state):
             active = state == .activated
+            if state == .activated || state == .failed {
+                initialActivationCompleted = true
+                if isInitialWatchContextReady { resumeInitialWatchContextWaiters() }
+            }
             if active {
                 receiverIdentityDispatch.markReplayRequired()
                 localSyncServer?.ensureListening()
@@ -344,15 +389,6 @@ final class PhoneReceiveCoordinator {
             }
         case .failed(let failure): reportTransportFailure(failure, context: String(localized: "设备传输失败"))
         case .controlTransportFinished(let message, let failure):
-            if case .stopCapture = message {
-                if failure != nil {
-                    try? transport?.stopRetryingControl(message)
-                } else {
-                    try? confirmControlDelivery(message)
-                    transport?.requestPeerStatus(viewing: false, passive: false)
-                }
-                return
-            }
             if message == .receiverIdentity(identity), failure != nil {
                 receiverIdentityDispatch.markReplayRequired()
             }
@@ -741,66 +777,23 @@ final class PhoneReceiveCoordinator {
         return true
     }
 
-    /// Requests Apple Watch to stop recording when iPhone or Bluetooth earphone takes over.
-    /// Sends interactively when reachable for immediate execution confirmation; queues a session-scoped
-    /// background control only if Watch advertises remote-stop support, was last known to be active,
-    /// and is currently unreachable.
-    func requestWatchStopCapture(takeoverDevice: CaptureDevice, now: Date = Date()) async -> WatchStopRequestResult {
-        cancelPendingWatchStop()
-        let plan = WatchStopRequestPolicy.plan(
-            snapshot: currentWatchStatus?.snapshot,
-            restored: currentWatchStatus?.restored ?? false,
-            observedAt: currentWatchStatus?.observedAt,
-            canSendToPeer: transport?.canSendToPeer ?? false,
-            isReachable: transport?.isReachable ?? false,
-            now: now
-        )
-        switch plan {
-        case .skip(let result):
-            return result
-        case .send(let targetSessionID, let fallbackToBackground, let watchKnownActive):
-            guard let transport else {
-                return WatchStopRequestResult(
-                    outcome: watchKnownActive ? .watchUnsupportedOrUnconfirmed : .notNeeded,
-                    targetSessionID: targetSessionID
-                )
-            }
-            let command = StopCapture(
-                receiverDeviceID: identity.receiverDeviceID,
-                libraryInstanceID: identity.libraryInstanceID,
-                targetSessionID: targetSessionID,
-                requestedAt: now,
-                takeoverDevice: takeoverDevice.rawValue
+    /// Publishes an updated `CaptureLease` inside `PhoneArchiveStatus` (`applicationContext` + optional
+    /// single-RTT interactive reply when claiming phone capture).
+    func publishCaptureLease(_ lease: CaptureLease, awaitPeerReply: Bool) async -> StatusSnapshot? {
+        if active { localSyncServer?.ensureListening() }
+        guard active, let transport, transport.canSendToPeer else { return nil }
+        do {
+            let snapshot = try await makePhoneStatusSnapshot(
+                captureLease: lease, refreshObservation: true, awaitEndpoint: false
             )
-            do {
-                let delivery = try await transport.sendUrgentControl(
-                    .stopCapture(command),
-                    fallbackToBackground: fallbackToBackground
-                )
-                if delivery == .queuedForBackground {
-                    lastQueuedStopCapture = command
-                } else if case .delivered = delivery {
-                    transport.requestPeerStatus(viewing: true, passive: false)
-                }
-                return WatchStopRequestPolicy.resolve(
-                    watchKnownActive: watchKnownActive,
-                    targetSessionID: targetSessionID,
-                    delivery: delivery
-                )
-            } catch {
-                logger.error("Remote Watch stop request failed: \(String(describing: error), privacy: .public)")
-                return WatchStopRequestResult(
-                    outcome: watchKnownActive ? .watchUnsupportedOrUnconfirmed : .notNeeded,
-                    targetSessionID: targetSessionID
-                )
-            }
+            guard active, transport.canSendToPeer else { return nil }
+            if awaitPeerReply { return try await transport.syncStatusWithPeer(snapshot) }
+            try transport.updateStatus(snapshot)
+            return nil
+        } catch {
+            reportTransportFailure(TransportFailure(error), context: String(localized: "手机录音状态尚未同步"))
+            return nil
         }
-    }
-
-    func cancelPendingWatchStop() {
-        guard let queued = lastQueuedStopCapture else { return }
-        lastQueuedStopCapture = nil
-        transport?.cancelPendingControl(.stopCapture(queued))
     }
 
     func dismissFailures() {
@@ -1018,6 +1011,24 @@ final class PhoneReceiveCoordinator {
         await task.value
     }
 
+    private func makePhoneStatusSnapshot(
+        captureLease: CaptureLease?,
+        refreshObservation: Bool,
+        awaitEndpoint: Bool
+    ) async throws -> StatusSnapshot {
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "development"
+        let endpoint = awaitEndpoint
+            ? await localSyncServer?.awaitCurrentEndpoint()
+            : localSyncServer?.currentEndpoint()
+        return try await archive.phoneStatus(
+            sourceBuild: build,
+            sourceDeviceID: selectedWatchWatermark?.sourceDeviceID,
+            localSync: endpoint,
+            captureLease: captureLease,
+            refreshObservation: refreshObservation
+        )
+    }
+
     private func performPublishStatus(refreshObservation: Bool) async {
         do { try await archive.writeSyncDiagnostic(minimumInterval: 600, skipIfUnchanged: !refreshObservation) }
         catch { logger.notice("Receive diagnostic deferred: \(String(describing: error), privacy: .public)") }
@@ -1028,15 +1039,9 @@ final class PhoneReceiveCoordinator {
         }
         guard active, let transport, transport.canSendToPeer else { return }
         do {
-            let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "development"
-            let endpoint: LocalSyncEndpoint?
-            if refreshObservation, let localSyncServer {
-                endpoint = await localSyncServer.awaitCurrentEndpoint()
-            } else {
-                endpoint = localSyncServer?.currentEndpoint()
-            }
-            let snapshot = try await archive.phoneStatus(sourceBuild: build, sourceDeviceID: selectedWatchWatermark?.sourceDeviceID,
-                localSync: endpoint, refreshObservation: refreshObservation)
+            let snapshot = try await makePhoneStatusSnapshot(
+                captureLease: currentCaptureLease?(), refreshObservation: refreshObservation, awaitEndpoint: refreshObservation
+            )
             guard active, transport.canSendToPeer else { return }
             try transport.updateStatus(snapshot)
         } catch { reportTransportFailure(TransportFailure(error), context: String(localized: "手机处理状态尚未同步")) }

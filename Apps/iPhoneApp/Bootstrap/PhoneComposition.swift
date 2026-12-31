@@ -131,15 +131,16 @@ enum PhoneComposition {
                 statusReplyProvider: { [weak localSync, weak receiver] _ in
                     let grant = PhoneConnectivityTask.beginSync()
                     defer { grant.finish() }
-                    let sourceDeviceID: UUID? = await MainActor.run {
+                    let (sourceDeviceID, captureLease): (UUID?, CaptureLease?) = await MainActor.run {
                         receiver?.holdBackgroundSyncWindow(seconds: 15)
-                        return receiver?.selectedWatchSourceDeviceID
+                        return (receiver?.selectedWatchSourceDeviceID, receiver?.currentCaptureLease?())
                     }
                     let endpoint = await localSync?.awaitCurrentEndpoint()
                     return try await archive.phoneStatus(
                         sourceBuild: phoneBuild,
                         sourceDeviceID: sourceDeviceID,
                         localSync: endpoint,
+                        captureLease: captureLease,
                         refreshObservation: true)
                 },
                 controlReplyProvider: { [weak receiver] message in
@@ -161,7 +162,7 @@ enum PhoneComposition {
         let earphone = EarphoneCaptureRuntime(
             store: try RecordingStore(rootURL: earphoneDirectory.appendingPathComponent("Ledger", isDirectory: true)),
             archive: archive, deviceID: deviceID, sourceBuild: phoneBuild, directory: earphoneDirectory,
-            settings: CaptureDeviceSettings())
+            settings: CaptureDeviceSettings(libraryInstanceID: archive.libraryInstanceID))
         earphone.beginBackgroundGrant = {
             PhoneConnectivityTask.beginHoldWindow {
                 Logger(subsystem: "com.momoagent.ios", category: "EarphoneCapture").notice("Background capture grant expired.")

@@ -3,6 +3,10 @@ import Foundation
 public enum DeviceRole: String, Codable, Sendable { case watch, phone }
 public enum WatchCaptureActivity: String, Codable, Sendable {
     case idle, preparing, recording, paused, interrupted, stopped, failed
+
+    public var isCaptureActive: Bool {
+        self == .recording || self == .preparing || self == .paused || self == .interrupted
+    }
 }
 
 /// Observed capture and queue state. It never grants receipt or deletion authority.
@@ -20,8 +24,8 @@ public struct WatchCaptureStatus: Codable, Equatable, Sendable {
     public let lastSampleAge: TimeInterval?
     /// Capability for explicit viewing requests; absent in older Watch builds.
     public let audioBatchVersion: Int?
-    /// Capability for Phone-to-Watch remote capture stop; absent in older Watch builds.
-    public let supportsRemoteStop: Bool?
+    /// Declarative single-owner capture lease; absent in older Watch builds.
+    public let captureLease: CaptureLease?
     public let batteryLevel: Double?
     public let batteryState: String?
     public let lowPowerMode: Bool?
@@ -38,7 +42,7 @@ public struct WatchCaptureStatus: Codable, Equatable, Sendable {
     public init(receiverLibraryInstanceID: UUID?, sessionID: UUID?, epochID: UUID?, activity: WatchCaptureActivity,
                 capturedDuration: TimeInterval, sealedDuration: TimeInterval, pendingChunkCount: Int, pendingBytes: Int64,
                 lastSampleFrame: Int64? = nil, timebaseHz: Double? = nil, lastSampleAge: TimeInterval? = nil,
-                audioBatchVersion: Int? = nil, supportsRemoteStop: Bool? = nil, batteryLevel: Double? = nil, batteryState: String? = nil,
+                audioBatchVersion: Int? = nil, captureLease: CaptureLease? = nil, batteryLevel: Double? = nil, batteryState: String? = nil,
                 lowPowerMode: Bool? = nil, thermalState: Int? = nil, freeStorageBytes: Int64? = nil,
                 locationLatitude: Double? = nil, locationLongitude: Double? = nil,
                 locationAccuracy: Double? = nil, locationSampledAt: TimeInterval? = nil) throws {
@@ -47,7 +51,7 @@ public struct WatchCaptureStatus: Codable, Equatable, Sendable {
         self.pendingChunkCount = pendingChunkCount; self.pendingBytes = pendingBytes
         self.lastSampleFrame = lastSampleFrame; self.timebaseHz = timebaseHz; self.lastSampleAge = lastSampleAge
         self.audioBatchVersion = audioBatchVersion
-        self.supportsRemoteStop = supportsRemoteStop
+        self.captureLease = captureLease
         self.batteryLevel = batteryLevel; self.batteryState = batteryState
         self.lowPowerMode = lowPowerMode; self.thermalState = thermalState
         self.freeStorageBytes = freeStorageBytes
@@ -99,7 +103,7 @@ public struct WatchCaptureStatus: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case receiverLibraryInstanceID, sessionID, epochID, activity, capturedDuration, sealedDuration
-        case pendingChunkCount, pendingBytes, lastSampleFrame, timebaseHz, lastSampleAge, audioBatchVersion, supportsRemoteStop
+        case pendingChunkCount, pendingBytes, lastSampleFrame, timebaseHz, lastSampleAge, audioBatchVersion, captureLease
         case batteryLevel, batteryState, lowPowerMode, thermalState, freeStorageBytes
         case locationLatitude, locationLongitude, locationAccuracy, locationSampledAt
     }
@@ -112,7 +116,7 @@ public struct WatchCaptureStatus: Codable, Equatable, Sendable {
                       pendingBytes: c.decode(Int64.self, forKey: .pendingBytes), lastSampleFrame: c.decodeIfPresent(Int64.self, forKey: .lastSampleFrame),
                       timebaseHz: c.decodeIfPresent(Double.self, forKey: .timebaseHz), lastSampleAge: c.decodeIfPresent(Double.self, forKey: .lastSampleAge),
                       audioBatchVersion: c.decodeIfPresent(Int.self, forKey: .audioBatchVersion),
-                      supportsRemoteStop: c.decodeIfPresent(Bool.self, forKey: .supportsRemoteStop),
+                      captureLease: c.decodeIfPresent(CaptureLease.self, forKey: .captureLease),
                       batteryLevel: c.decodeIfPresent(Double.self, forKey: .batteryLevel),
                       batteryState: c.decodeIfPresent(String.self, forKey: .batteryState),
                       lowPowerMode: c.decodeIfPresent(Bool.self, forKey: .lowPowerMode),
@@ -159,8 +163,10 @@ public struct PhoneArchiveStatus: Codable, Equatable, Sendable {
     public let audioBlockVersion: Int?
     public let binaryAudioBlocks: Bool?
     public let localSync: LocalSyncEndpoint?
+    public let captureLease: CaptureLease?
     public init(libraryInstanceID: UUID, recordingCount: Int, pendingAnalysisCount: Int, pendingReceiptCount: Int,
-                audioBlockVersion: Int? = nil, binaryAudioBlocks: Bool? = nil, localSync: LocalSyncEndpoint? = nil) throws {
+                audioBlockVersion: Int? = nil, binaryAudioBlocks: Bool? = nil, localSync: LocalSyncEndpoint? = nil,
+                captureLease: CaptureLease? = nil) throws {
         guard recordingCount >= 0, pendingAnalysisCount >= 0, pendingReceiptCount >= 0 else {
             throw ContractError.invalidField("phone_status_counts")
         }
@@ -169,10 +175,11 @@ public struct PhoneArchiveStatus: Codable, Equatable, Sendable {
         self.audioBlockVersion = audioBlockVersion
         self.binaryAudioBlocks = binaryAudioBlocks
         self.localSync = localSync
+        self.captureLease = captureLease
     }
     private enum CodingKeys: String, CodingKey {
         case libraryInstanceID, recordingCount, pendingAnalysisCount, pendingReceiptCount
-        case audioBlockVersion, binaryAudioBlocks, localSync
+        case audioBlockVersion, binaryAudioBlocks, localSync, captureLease
     }
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -180,7 +187,8 @@ public struct PhoneArchiveStatus: Codable, Equatable, Sendable {
                       pendingAnalysisCount: c.decode(Int.self, forKey: .pendingAnalysisCount), pendingReceiptCount: c.decode(Int.self, forKey: .pendingReceiptCount),
                       audioBlockVersion: c.decodeIfPresent(Int.self, forKey: .audioBlockVersion),
                       binaryAudioBlocks: c.decodeIfPresent(Bool.self, forKey: .binaryAudioBlocks),
-                      localSync: c.decodeIfPresent(LocalSyncEndpoint.self, forKey: .localSync))
+                      localSync: c.decodeIfPresent(LocalSyncEndpoint.self, forKey: .localSync),
+                      captureLease: c.decodeIfPresent(CaptureLease.self, forKey: .captureLease))
     }
 }
 

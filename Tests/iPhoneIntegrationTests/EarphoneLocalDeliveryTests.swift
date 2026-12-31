@@ -166,16 +166,26 @@ final class EarphoneLocalDeliveryTests: XCTestCase {
         defer { cleanup() }
 
         let watchSession = UUID()
-        var requestedTakeoverDevices: [CaptureDevice] = []
-        runtime.onRequestWatchStop = { device in
-            requestedTakeoverDevices.append(device)
-            return WatchStopRequestResult(outcome: .queuedForOfflineWatch, targetSessionID: watchSession)
+        let watchLease = CaptureLease(holder: .watch, lamport: 4, writer: .watch)
+        let activeWatchSnapshot = try makeWatchSnapshot(
+            libraryID: libraryID, sessionID: watchSession, epochID: UUID(), revision: 1,
+            activity: .recording, capturedDuration: 15, sealedDuration: 0,
+            captureLease: watchLease
+        )
+        let activeWatchObs = WatchStatusObservation(snapshot: activeWatchSnapshot, observedAt: Date(), restored: false)
+        runtime.handleWatchStatusObservation(activeWatchObs)
+        runtime.currentWatchObservation = { activeWatchObs }
+
+        var publishedLeases: [CaptureLease] = []
+        runtime.onPublishCaptureLease = { lease, _ in
+            publishedLeases.append(lease)
+            return nil // Simulate offline/unreachable Watch
         }
 
-        // Switching Watch -> iPhone when Watch is offline queues remote stop, warns clearly, and selects iPhone.
+        // Switching Watch -> iPhone when Watch is offline commits L=5 .phone after local start, warns clearly.
         await runtime.select(.phone)
         XCTAssertEqual(runtime.settings.device, .phone)
-        XCTAssertEqual(requestedTakeoverDevices, [.phone])
+        XCTAssertEqual(publishedLeases, [CaptureLease(holder: .phone, lamport: 5, writer: .phone)])
         XCTAssertEqual(runtime.switchNotice?.tone, .warning)
         XCTAssertEqual(runtime.switchNotice?.symbol, CaptureDevice.phone.symbol)
         XCTAssertNotNil(runtime.watchActiveWarning)
@@ -183,10 +193,11 @@ final class EarphoneLocalDeliveryTests: XCTestCase {
         let phonePresentation = EarphoneStatusPresentation(runtime)
         XCTAssertEqual(phonePresentation.device, .phone)
 
-        // Restored historical .stopped snapshot must NOT clear active warning or pending stop state.
+        // Restored historical .stopped snapshot must NOT clear active warning.
         let stoppedSnapshot = try makeWatchSnapshot(
             libraryID: libraryID, sessionID: watchSession, revision: 2,
-            activity: .stopped, capturedDuration: 10, sealedDuration: 10
+            activity: .stopped, capturedDuration: 10, sealedDuration: 10,
+            captureLease: CaptureLease(holder: .phone, lamport: 5, writer: .phone)
         )
         runtime.handleWatchStatusObservation(WatchStatusObservation(snapshot: stoppedSnapshot, observedAt: nil, restored: true))
         XCTAssertNotNil(runtime.watchActiveWarning, "Restored historical .stopped status must not clear active warning")
@@ -197,22 +208,25 @@ final class EarphoneLocalDeliveryTests: XCTestCase {
         XCTAssertNil(runtime.watchActiveWarning)
         XCTAssertEqual(runtime.switchNotice?.tone, .info)
 
-        // Concurrent select(.watch) superseding an in-flight select(.phone) must not clobber Watch state or notice.
-        var releaseWatchStop: CheckedContinuation<WatchStopRequestResult, Never>?
-        runtime.onRequestWatchStop = { _ in
-            await withCheckedContinuation { continuation in
-                releaseWatchStop = continuation
+        // Concurrent select(.watch) superseding an in-flight select(.phone) publish must not clobber Watch state or notice.
+        var releasePublish: CheckedContinuation<StatusSnapshot?, Never>?
+        runtime.onPublishCaptureLease = { _, awaitReply in
+            if awaitReply {
+                return await withCheckedContinuation { continuation in
+                    releasePublish = continuation
+                }
             }
+            return nil
         }
         await runtime.select(.watch)
         let pendingPhoneSwitch = Task { @MainActor in
             await runtime.select(.phone)
         }
-        while releaseWatchStop == nil {
+        while releasePublish == nil {
             await Task.yield()
         }
         await runtime.select(.watch)
-        releaseWatchStop?.resume(returning: WatchStopRequestResult(outcome: .queuedForOfflineWatch, targetSessionID: UUID()))
+        releasePublish?.resume(returning: nil)
         await pendingPhoneSwitch.value
         XCTAssertEqual(runtime.settings.device, .watch)
         XCTAssertNil(runtime.watchActiveWarning, "Superseded switch must not set warning on Watch mode")
@@ -417,48 +431,35 @@ final class EarphoneLocalDeliveryTests: XCTestCase {
                 claimGates.append(continuation)
             }
         }
-        var watchStopCalls: [CaptureDevice] = []
-        runtime.onRequestWatchStop = { device in
-            watchStopCalls.append(device)
-            return WatchStopRequestResult(outcome: .notNeeded, targetSessionID: nil)
+        var publishedLeases: [CaptureLease] = []
+        runtime.onPublishCaptureLease = { lease, _ in
+            publishedLeases.append(lease)
+            return nil
         }
 
-        // 1. select(.phone) suspends inside begin() at onWillClaimAudioSession; select(.watch) supersedes it.
+        // 1. select(.phone) suspends inside Make-before-Break at onWillClaimAudioSession; select(.watch) is a no-op
+        //    since settings.device is still .watch, while stop() supersedes it cleanly without mutating settings.device.
         let switchToPhone = Task { @MainActor in await runtime.select(.phone) }
         while claimGates.isEmpty { await Task.yield() }
-        await runtime.select(.watch)
-        XCTAssertEqual(runtime.status, .off, "Switching to Watch must immediately clear .starting status")
+        await runtime.stop()
+        XCTAssertEqual(runtime.status, .off, "Stopping during in-flight select(.phone) must clear .starting immediately")
         claimGates.removeFirst().resume()
         await switchToPhone.value
 
         XCTAssertEqual(runtime.settings.device, .watch)
-        XCTAssertFalse(runtime.isActive, "Superseded begin() must never commit a zombie session")
+        XCTAssertFalse(runtime.isActive, "Superseded Make-before-Break must never commit a zombie session")
         XCTAssertEqual(runtime.status, .off)
-        XCTAssertEqual(runtime.switchNotice?.symbol, CaptureDevice.watch.symbol)
 
         // 2. Re-selecting the already selected device is a clean no-op.
         let priorNoticeID = runtime.switchNotice?.id
-        let priorStopCalls = watchStopCalls.count
+        let priorPublishCount = publishedLeases.count
         await runtime.select(.watch)
         XCTAssertEqual(runtime.switchNotice?.id, priorNoticeID)
-        XCTAssertEqual(watchStopCalls.count, priorStopCalls)
+        XCTAssertEqual(publishedLeases.count, priorPublishCount)
 
-        // 3. stop() arriving while select(.phone) is mid-begin() immediately resets status to .off and prevents commit.
-        let secondPhoneSwitch = Task { @MainActor in await runtime.select(.phone) }
-        while claimGates.isEmpty { await Task.yield() }
-        await runtime.stop()
-        XCTAssertEqual(runtime.status, .off)
-        claimGates.removeFirst().resume()
-        await secondPhoneSwitch.value
-
-        XCTAssertEqual(runtime.settings.device, .phone)
-        XCTAssertTrue(runtime.settings.earphoneStoppedByUser)
-        XCTAssertFalse(runtime.isActive, "stop() during begin() must prevent committing a session")
-        XCTAssertEqual(runtime.status, .off)
-
-        // 4. Stale superseded begin() resuming while a newer start() is .starting must NOT clobber status to .off.
-        await runtime.select(.watch)
-        let stalePhone = Task { @MainActor in await runtime.select(.phone) }
+        // 3. Stale superseded start() resuming while a newer start() is .starting must NOT clobber status to .off.
+        runtime.settings.select(.phone)
+        let staleStart = Task { @MainActor in await runtime.start() }
         while claimGates.count < 1 { await Task.yield() }
         await runtime.stop()
         let newerStart = Task { @MainActor in await runtime.start() }
@@ -467,9 +468,9 @@ final class EarphoneLocalDeliveryTests: XCTestCase {
 
         let staleGate = claimGates.removeFirst()
         staleGate.resume()
-        await stalePhone.value
+        await staleStart.value
         XCTAssertEqual(runtime.settings.device, .phone)
-        XCTAssertEqual(runtime.status, .starting, "Superseded begin() must never reset a newer begin()'s status to .off")
+        XCTAssertEqual(runtime.status, .starting, "Superseded start() must never reset a newer start()'s status to .off")
 
         await runtime.stop()
         claimGates.removeFirst().resume()
@@ -536,43 +537,38 @@ final class EarphoneLocalDeliveryTests: XCTestCase {
         let oldWatchSession = UUID()
         let freshWatchSession = UUID()
 
-        // 1. Unsupported/unconfirmed Watch stop on switch shows warning tone and watchActiveWarning.
-        runtime.onRequestWatchStop = { _ in
-            WatchStopRequestResult(outcome: .watchUnsupportedOrUnconfirmed, targetSessionID: oldWatchSession)
-        }
+        // 1. Clean-cut legacy Watch (captureLease == nil) active on switch shows warning tone and watchActiveWarning.
+        let legacyActiveWatch = try makeWatchSnapshot(
+            libraryID: libraryID, sessionID: oldWatchSession, epochID: UUID(), revision: 1,
+            activity: .recording, capturedDuration: 20, sealedDuration: 0,
+            captureLease: nil
+        )
+        let legacyObs = WatchStatusObservation(snapshot: legacyActiveWatch, observedAt: Date(), restored: false)
+        runtime.currentWatchObservation = { legacyObs }
+        runtime.onPublishCaptureLease = { _, _ in nil }
         await runtime.select(.phone)
         XCTAssertEqual(runtime.switchNotice?.tone, .warning)
         XCTAssertNotNil(runtime.watchActiveWarning)
 
-        // 2. Paused Watch status neither kills iPhone capture nor falsely clears pending warning.
-        let pausedWatch = try makeWatchSnapshot(
-            libraryID: libraryID, sessionID: oldWatchSession, revision: 3,
-            activity: .paused, capturedDuration: 120, sealedDuration: 120
-        )
-        runtime.handleWatchStatusObservation(WatchStatusObservation(snapshot: pausedWatch, observedAt: Date(), restored: false))
-        XCTAssertEqual(runtime.settings.device, .phone)
-        XCTAssertNotNil(runtime.watchActiveWarning)
-
-        // 3. Seed an active iPhone session started 30s ago; a pre-existing Watch session (capturedDuration 300s)
-        //    reconnecting late must warn rather than kill iPhone capture.
+        // 2. Stale lower-Lamport Watch recording never hijacks active iPhone capture.
         let now = Date()
-        runtime.seedActiveSessionForTesting(startedAt: now.addingTimeInterval(-30))
+        runtime.seedActiveSessionForTesting()
         let olderWatchRecording = try makeWatchSnapshot(
             libraryID: libraryID, sessionID: UUID(), epochID: UUID(), revision: 4,
             sampledAt: now.addingTimeInterval(-1), activity: .recording,
-            capturedDuration: 300, sealedDuration: 240, pendingChunkCount: 1, pendingBytes: 1024
+            capturedDuration: 300, sealedDuration: 240, pendingChunkCount: 1, pendingBytes: 1024,
+            captureLease: CaptureLease(holder: .watch, lamport: 0, writer: .watch)
         )
         runtime.handleWatchStatusObservation(WatchStatusObservation(snapshot: olderWatchRecording, observedAt: now, restored: false))
-        XCTAssertEqual(runtime.settings.device, .phone, "Older Watch recording must not hijack active iPhone capture")
+        XCTAssertEqual(runtime.settings.device, .phone, "Lower-Lamport Watch recording must not hijack active iPhone capture")
         XCTAssertTrue(runtime.isActive)
-        XCTAssertNotNil(runtime.watchActiveWarning)
 
-        // 4. A fresh Watch session started after iPhone capture (capturedDuration 4s vs 30s local uptime)
-        //    auto-stops iPhone capture, switches active device back to Apple Watch, and posts an info notice.
+        // 3. Higher-Lamport Watch recording auto-stops iPhone capture, switches active device to Apple Watch, and posts info notice.
         let freshWatchRecording = try makeWatchSnapshot(
             libraryID: libraryID, sessionID: freshWatchSession, epochID: UUID(), revision: 5,
             sampledAt: now.addingTimeInterval(-1), activity: .recording,
-            capturedDuration: 4, sealedDuration: 0
+            capturedDuration: 4, sealedDuration: 0,
+            captureLease: runtime.settings.captureLease.next(holder: .watch, by: .watch)
         )
         runtime.handleWatchStatusObservation(WatchStatusObservation(snapshot: freshWatchRecording, observedAt: now, restored: false))
         XCTAssertEqual(runtime.settings.device, .watch)
@@ -620,11 +616,12 @@ final class EarphoneLocalDeliveryTests: XCTestCase {
         capturedDuration: TimeInterval,
         sealedDuration: TimeInterval,
         pendingChunkCount: Int = 0,
-        pendingBytes: Int64 = 0
+        pendingBytes: Int64 = 0,
+        captureLease: CaptureLease? = nil
     ) throws -> StatusSnapshot {
         try StatusSnapshot(
             sourceDeviceID: UUID(),
-            sourceBuild: "200",
+            sourceBuild: "215",
             sourceStoreInstanceID: UUID(),
             revision: revision,
             sampledAt: sampledAt,
@@ -636,7 +633,10 @@ final class EarphoneLocalDeliveryTests: XCTestCase {
                 capturedDuration: capturedDuration,
                 sealedDuration: sealedDuration,
                 pendingChunkCount: pendingChunkCount,
-                pendingBytes: pendingBytes
+                pendingBytes: pendingBytes,
+                lastSampleFrame: activity == .recording ? Int64(max(1, capturedDuration * 16_000)) : nil,
+                timebaseHz: activity == .recording ? 16_000 : nil,
+                captureLease: captureLease
             ))
         )
     }

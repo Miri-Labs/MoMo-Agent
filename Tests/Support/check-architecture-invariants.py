@@ -5648,11 +5648,17 @@ def _find_direct_capture_safety_violations(
     earphone_route_swift: str,
     earphone_runtime_swift: str,
     control_inbox_swift: str,
+    capture_lease_swift: str,
+    recording_status_swift: str,
+    phone_runtime_swift: str,
 ) -> list[str]:
     violations: list[str] = []
     route_code = _strip_swift_comments_and_strings(earphone_route_swift)
     runtime_code = _strip_swift_comments_and_strings(earphone_runtime_swift)
     inbox_code = _strip_swift_comments_and_strings(control_inbox_swift)
+    lease_code = _strip_swift_comments_and_strings(capture_lease_swift)
+    recording_status_code = _strip_swift_comments_and_strings(recording_status_swift)
+    phone_runtime_code = _strip_swift_comments_and_strings(phone_runtime_swift)
 
     if not (
         "gate.interruptionBegan()" in route_code
@@ -5670,11 +5676,37 @@ def _find_direct_capture_safety_violations(
             "EarphoneCaptureRuntime.prepare() must run CaptureSpool.recover before store.recoverInterruptedEpochs()"
         )
 
-    recv_pos = inbox_code.find("case .receiverIdentity:")
-    stop_pos = inbox_code.find(".stopCapture:")
-    if not (recv_pos != -1 and stop_pos != -1 and recv_pos < stop_pos):
+    if ".stopCapture" in inbox_code:
         violations.append(
-            "ControlInbox.priorityRank must rank .receiverIdentity ahead of .stopCapture"
+            "ControlInbox.swift must not retain legacy .stopCapture command-queue routing after CaptureLease clean cut"
+        )
+
+    if "writer == .watch" not in lease_code or "func supersedes(" not in lease_code:
+        violations.append(
+            "CaptureLease.swift must define strict total-order supersedes(_:) with deterministic .watch tie-break"
+        )
+
+    cold_idx = recording_status_code.find("func coldStatus(")
+    cold_body = recording_status_code[cold_idx : cold_idx + 800] if cold_idx != -1 else ""
+    if "captureLease:" not in cold_body:
+        violations.append(
+            "RecordingStore.coldStatus() must carry persisted captureLease into WatchCaptureStatus"
+        )
+
+    select_idx = runtime_code.find("func select(")
+    select_body = runtime_code[select_idx : select_idx + 1800] if select_idx != -1 else ""
+    mbb_pos = select_body.find("makeBeforeBreakStartPhone(")
+    commit_pos = select_body.find("commitPhoneCaptureClaim()")
+    if not (mbb_pos != -1 and commit_pos != -1 and mbb_pos < commit_pos):
+        violations.append(
+            "EarphoneCaptureRuntime.select(.phone) must complete makeBeforeBreakStartPhone before commitPhoneCaptureClaim()"
+        )
+
+    wait_pos = phone_runtime_code.find("waitForInitialWatchContext(")
+    fg_earphone_pos = phone_runtime_code.find("await earphone?.foreground()")
+    if not (wait_pos != -1 and fg_earphone_pos != -1 and wait_pos < fg_earphone_pos):
+        violations.append(
+            "PhoneRuntime.foreground() must await receiver.waitForInitialWatchContext before earphone?.foreground()"
         )
 
     return violations
@@ -7655,7 +7687,7 @@ def main() -> int:
         and "runtime?.cancelForegroundMaintenance()" in watch_delegate_swift,
         "WatchComposition.swift & WatchApplicationDelegate.swift: file-protection tree repair must be marker-gated, error-checked, foreground-only (no Task.detached in WatchComposition), and cancelled on background/grant",
     )
-    m_cold_status = re.search(r"public func coldStatus\([\s\S]{0,600}?\n    \}", recording_status_swift)
+    m_cold_status = re.search(r"public func coldStatus\([\s\S]{0,900}?\n    \}", recording_status_swift)
     check(
         bool(m_cold_status
              and "pendingByteSummary()" in m_cold_status.group(0)
@@ -8294,16 +8326,22 @@ def main() -> int:
     ):
         FAILURES.append(f"Voiceprint async rematch & per-source transaction hygiene: {violation}")
 
-    # Direct-capture audio safety & Phone<->Watch mutex invariants
+    # Direct-capture audio safety & declarative CaptureLease handoff invariants
     earphone_route_swift = read("Apps/iPhoneApp/Platform/EarphoneAudioRoute.swift")
     earphone_runtime_swift = read("Apps/iPhoneApp/Application/EarphoneCapture/EarphoneCaptureRuntime.swift")
     control_inbox_swift = read("Apps/Shared/ControlInbox.swift")
+    capture_lease_swift = read("Packages/MoMoAgentKit/Sources/MoMoContracts/Transfer/CaptureLease.swift")
+    recording_status_swift = read("Packages/MoMoAgentKit/Sources/MoMoRecording/Ledger/RecordingStatus.swift")
+    phone_runtime_swift = read("Apps/iPhoneApp/Bootstrap/PhoneRuntime.swift")
     for violation in _find_direct_capture_safety_violations(
         earphone_route_swift,
         earphone_runtime_swift,
         control_inbox_swift,
+        capture_lease_swift,
+        recording_status_swift,
+        phone_runtime_swift,
     ):
-        FAILURES.append(f"Direct-capture audio & mutex safety: {violation}")
+        FAILURES.append(f"Direct-capture audio & CaptureLease safety: {violation}")
 
     # 73. Custom notification sound (momo_notify.caf) single-source parity across iOS, Mac, and APNs gateways
     for violation in _find_custom_notification_sound_violations(

@@ -104,26 +104,24 @@ import MoMoContracts
     } catch { Issue.record("The deadline lost its typed origin: \(error)") }
 }
 
-@Test func stopCaptureWireMetadataAndDiagnosticKindRoundTrip() throws {
-    let cmd = StopCapture(
+@Test func deleteSessionWireMetadataAndDiagnosticKindRoundTrip() throws {
+    let cmd = try DeleteSession(
+        sessionID: UUID(),
+        generation: 1,
         receiverDeviceID: UUID(),
-        libraryInstanceID: UUID(),
-        targetSessionID: UUID(),
-        requestedAt: Date(timeIntervalSince1970: 1_800_000_123),
-        takeoverDevice: "phone"
+        libraryInstanceID: UUID()
     )
-    let message = ControlMessage.stopCapture(cmd)
-    #expect(ControlTransferDiagnostic.kind(message) == "stopCapture")
+    let message = ControlMessage.deleteSession(cmd)
+    #expect(ControlTransferDiagnostic.kind(message) == "deleteSession")
     let metadata = try LinkWireFormat.controlMetadata(message)
     let decoded = try LinkWireFormat.controlMessage(metadata)
     #expect(decoded == message)
 }
 
-@Test func stopCaptureSubmissionStateSupportsReserveConfirmAndStopRetrying() throws {
+@Test func controlSubmissionStateSupportsReserveConfirmAndStopRetrying() throws {
     var state = LinkControlSubmissionState()
-    let msg1 = ControlMessage.stopCapture(StopCapture(
-        receiverDeviceID: UUID(), libraryInstanceID: UUID(), targetSessionID: UUID(),
-        requestedAt: Date(timeIntervalSince1970: 1_800_000_200), takeoverDevice: "phone"
+    let msg1 = ControlMessage.deleteSession(try DeleteSession(
+        sessionID: UUID(), generation: 1, receiverDeviceID: UUID(), libraryInstanceID: UUID()
     ))
     #expect(try state.reserve(msg1, now: 10) == .submitted)
     #expect(try state.reserve(msg1, now: 11) == .alreadySubmitted)
@@ -131,10 +129,8 @@ import MoMoContracts
     #expect(try state.deliveryIsConfirmed(msg1))
     #expect(try state.reserve(msg1, now: 12) == .alreadySubmitted)
 
-    // Failed offline stop must be retired cleanly via stopRetrying so it never stalls later controls.
-    let msg2 = ControlMessage.stopCapture(StopCapture(
-        receiverDeviceID: UUID(), libraryInstanceID: UUID(), targetSessionID: UUID(),
-        requestedAt: Date(timeIntervalSince1970: 1_800_000_210), takeoverDevice: "earphone"
+    let msg2 = ControlMessage.deleteSession(try DeleteSession(
+        sessionID: UUID(), generation: 2, receiverDeviceID: UUID(), libraryInstanceID: UUID()
     ))
     #expect(try state.reserve(msg2, now: 20) == .submitted)
     _ = try state.didFinish(msg2, failed: true, channelFailure: false, now: 21)

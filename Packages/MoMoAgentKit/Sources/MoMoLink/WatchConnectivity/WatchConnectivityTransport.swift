@@ -64,8 +64,8 @@ private struct FileQueueDiagnostic: Encodable {
     nonisolated let preserveControl: @Sendable (ControlMessage) throws -> Void
     nonisolated let receiveAudioBlock: (@Sendable (AudioBlock) async throws -> AudioBlockReply)?
     private nonisolated let statusReplyProvider: (@Sendable (Bool) async throws -> StatusSnapshot)?
+    private nonisolated let statusSyncHandler: (@Sendable (StatusSnapshot) async -> StatusSnapshot?)?
     private nonisolated let controlReplyProvider: (@Sendable (ControlMessage) async throws -> ControlMessage?)?
-    private nonisolated let stopCaptureHandler: (@Sendable (StopCapture) async -> (StopCaptureAcknowledgement, UUID?))?
     nonisolated let receiverIdentity: ReceiverIdentity?
     var audioBlockTask: Task<Void, Never>?
     var activeAudioBlockGate: AudioBlockReplyGate?
@@ -80,6 +80,7 @@ private struct FileQueueDiagnostic: Encodable {
     nonisolated let event: @Sendable (LinkEvent) -> Void
     #if os(iOS)
     private nonisolated let selectedWatch = SelectedWatchEventClock()
+    public private(set) var initialActivationStatusBarrierSequence: UInt64 = 0
     #endif
 
     public init(preserveFile: @escaping @Sendable (URL, ManifestEnvelope) throws -> Void,
@@ -87,8 +88,8 @@ private struct FileQueueDiagnostic: Encodable {
                 event: @escaping @Sendable (LinkEvent) -> Void, diagnosticsURL: URL? = nil,
                 receiveAudioBlock: (@Sendable (AudioBlock) async throws -> AudioBlockReply)? = nil,
                 statusReplyProvider: (@Sendable (Bool) async throws -> StatusSnapshot)? = nil,
+                statusSyncHandler: (@Sendable (StatusSnapshot) async -> StatusSnapshot?)? = nil,
                 controlReplyProvider: (@Sendable (ControlMessage) async throws -> ControlMessage?)? = nil,
-                stopCaptureHandler: (@Sendable (StopCapture) async -> (StopCaptureAcknowledgement, UUID?))? = nil,
                 controlScopeID: UUID? = nil,
                 receiverIdentity: ReceiverIdentity? = nil) throws {
         guard WCSession.isSupported() else { throw LinkError.unsupported }
@@ -98,8 +99,8 @@ private struct FileQueueDiagnostic: Encodable {
         self.event = event
         self.receiveAudioBlock = receiveAudioBlock
         self.statusReplyProvider = statusReplyProvider
+        self.statusSyncHandler = statusSyncHandler
         self.controlReplyProvider = controlReplyProvider
-        self.stopCaptureHandler = stopCaptureHandler
         self.diagnosticsURL = diagnosticsURL
         self.controlDiagnosticsURL = diagnosticsURL?.deletingLastPathComponent().appendingPathComponent("control-transfer-diagnostic.json")
         self.attemptsURL = diagnosticsURL?.deletingLastPathComponent().appendingPathComponent("file-transfer-attempts.json")
@@ -278,22 +279,35 @@ private struct FileQueueDiagnostic: Encodable {
 
     /// Sends replaceable state. Success means accepted by WCSession, never peer delivery or durable receipt.
     @discardableResult public func updateStatus(_ snapshot: StatusSnapshot) throws -> Bool {
+        guard let staged = try stageAndPublishStatus(snapshot, forceInteractive: false) else { return false }
+        if staged.sendImmediately {
+            session.sendMessage(staged.metadata, replyHandler: nil, errorHandler: { @Sendable _ in })
+        }
+        return true
+    }
+
+    private func stageAndPublishStatus(
+        _ snapshot: StatusSnapshot,
+        forceInteractive: Bool
+    ) throws -> (metadata: [String: Any], sendImmediately: Bool)? {
         guard session.activationState == .activated else { throw LinkError.notActivated }
         try validateStatusRole(snapshot, fromPeer: false)
         let metadata = try LinkWireFormat.statusMetadata(snapshot)
-        guard canSendToPeer else { return false }
+        guard canSendToPeer else { return nil }
         var next = publishedStatuses
-        guard try next.accept(snapshot) else { return false }
+        guard try next.accept(snapshot) else { return nil }
         let now = ProcessInfo.processInfo.systemUptime
         let sendImmediately: Bool
         let commitState: () -> Void
         switch snapshot.payload {
         case .watch(let report):
             sendImmediately = canSendInteractive && (
-                lastPublishedWatchStatus?.activity != report.activity
+                forceInteractive
+                    || lastPublishedWatchStatus?.activity != report.activity
                     || lastPublishedWatchStatus?.sessionID != report.sessionID
                     || lastPublishedWatchStatus?.epochID != report.epochID
                     || lastPublishedWatchStatus?.receiverLibraryInstanceID != report.receiverLibraryInstanceID
+                    || lastPublishedWatchStatus?.captureLease != report.captureLease
                     || report.pendingChunkCount > (lastPublishedWatchStatus?.pendingChunkCount ?? 0)
                     || (!canSendBackground && lastPublishedWatchStatus?.pendingChunkCount != report.pendingChunkCount)
             )
@@ -301,29 +315,69 @@ private struct FileQueueDiagnostic: Encodable {
         case .phone(let payload):
             let signature = Self.phoneStatusSignature(for: payload)
             sendImmediately = canSendInteractive
-                && statusRequestBudget.shouldPushInteractivePhoneStatus(signature: signature, now: now)
+                && (forceInteractive || statusRequestBudget.shouldPushInteractivePhoneStatus(signature: signature, now: now))
             commitState = {
                 self.reachabilityPhoneStatusTask?.cancel()
                 self.reachabilityPhoneStatusTask = nil
                 self.reachabilityPhoneStatusTaskID = nil
                 self.lastPublishedPhoneStatusMetadata = metadata
                 self.lastPublishedPhoneStatusSignature = signature
+                if forceInteractive && self.canSendInteractive {
+                    self.statusRequestBudget.noteInteractivePhoneStatusPushed(signature: signature, now: now)
+                }
             }
         }
-        guard canSendBackground || sendImmediately else { return false }
+        guard canSendBackground || sendImmediately else { return nil }
         if canSendBackground { try session.updateApplicationContext(metadata) }
-        if sendImmediately {
-            session.sendMessage(metadata, replyHandler: nil, errorHandler: { @Sendable _ in })
-        }
         commitState()
         publishedStatuses = next
-        return true
+        return (metadata, sendImmediately)
     }
 
     private static func phoneStatusSignature(for payload: PhoneArchiveStatus) -> String {
         let localSyncSig = payload.localSync.map { "\($0.baseURLs.joined(separator: ","))|\($0.bearerToken)" } ?? ""
         let receiptBucket = StatusRequestBudget.pendingReceiptBucket(for: payload.pendingReceiptCount)
-        return "\(payload.libraryInstanceID.uuidString)|\(payload.audioBlockVersion ?? 0)|\(payload.binaryAudioBlocks ?? false)|\(receiptBucket)|\(localSyncSig)"
+        let leaseSig = payload.captureLease.map { "\($0.lamport):\($0.holder?.rawValue ?? "none"):\($0.writer.rawValue)" } ?? ""
+        return "\(payload.libraryInstanceID.uuidString)|\(payload.audioBlockVersion ?? 0)|\(payload.binaryAudioBlocks ?? false)|\(receiptBucket)|\(localSyncSig)|\(leaseSig)"
+    }
+
+    /// Publishes replaceable `StatusSnapshot` into `applicationContext` and, when the peer is reachable,
+    /// performs a single-RTT `sendMessage(..., replyHandler:)` exchange to return the peer's reconciled snapshot.
+    public func syncStatusWithPeer(
+        _ snapshot: StatusSnapshot,
+        timeout: Duration = .seconds(2.5)
+    ) async throws -> StatusSnapshot? {
+        guard let staged = try stageAndPublishStatus(snapshot, forceInteractive: true),
+              staged.sendImmediately else { return nil }
+        let gate = LinkReplyGate<StatusSnapshot?>()
+        do {
+            return try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { continuation in
+                    guard gate.install(continuation) else { return }
+                    gate.startDeadline(after: timeout, failure: ControlTransferReplyFailure.localDeadline)
+                    self.session.sendMessage(staged.metadata, replyHandler: { @Sendable [weak self] reply in
+                        let decoded: StatusSnapshot?
+                        if reply["status_snapshot"] != nil,
+                           let peerSnapshot = try? LinkWireFormat.statusSnapshot(reply) {
+                            self?.receivePeerStatusReply(reply)
+                            decoded = peerSnapshot
+                        } else {
+                            decoded = nil
+                        }
+                        _ = gate.finish(.success(decoded))
+                    }, errorHandler: { @Sendable error in
+                        _ = gate.finish(.failure(TransportFailure(error)))
+                    })
+                }
+            } onCancel: {
+                _ = gate.finish(.failure(CancellationError()))
+            }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            // `applicationContext` already persisted the state; interactive timeout/offline is non-fatal.
+            return nil
+        }
     }
 
     public var peerState: LinkPeerState {
@@ -479,14 +533,8 @@ private struct FileQueueDiagnostic: Encodable {
                 }
                 self.session.sendMessage(metadata, replyHandler: { @Sendable [weak self, session = self.session] reply in
                     let preserved = self?.ingestInteractiveControlReply(reply) ?? (reply["control_preserved"] as? Bool == true)
-                    let stopReply = LinkWireFormat.stopCaptureReply(reply)
                     let observation = Self.controlObservation(session)
-                    let transferReply = ControlTransferReply(
-                        preserved: preserved,
-                        observation: observation,
-                        stopAcknowledgement: stopReply?.acknowledgement,
-                        stoppedSessionID: stopReply?.stoppedSessionID
-                    )
+                    let transferReply = ControlTransferReply(preserved: preserved, observation: observation)
                     if !gate.finish(.success(transferReply)), preserved {
                         // A late persisted-Inbox reply still proves custody without finishing a newer attempt.
                         Task { @MainActor in
@@ -601,67 +649,6 @@ private struct FileQueueDiagnostic: Encodable {
                 event(.controlTransportFinished(message: message, failure: failure))
             } else { event(.controlSubmissionChanged) }
         } catch { event(.failed(TransportFailure(error))) }
-    }
-
-    /// Sends a time-sensitive control (such as remote capture stop) interactively when the peer
-    /// is reachable, awaiting its reply up to `timeout`. Falls back to background `transferUserInfo`
-    /// only when requested and the peer did not explicitly reject the message (e.g. older build).
-    public func sendUrgentControl(
-        _ message: ControlMessage,
-        fallbackToBackground: Bool,
-        timeout: Duration = .seconds(4.5)
-    ) async throws -> WatchStopControlDelivery {
-        guard session.activationState == .activated, canSendToPeer else {
-            return .peerUnavailable
-        }
-        try recoverAttemptsIfNeeded()
-        if attemptJournalNeedsSave {
-            try saveAttempts(fileAttempts, immediate: true)
-        }
-        var metadata = try LinkWireFormat.controlMetadata(message)
-        let generation = controlGeneration
-        metadata["control_generation"] = generation.uuidString
-        if canSendInteractive, session.isReachable {
-            do {
-                let result = try await sendInteractiveControl(
-                    message,
-                    metadata: metadata,
-                    generation: generation,
-                    timeout: timeout,
-                    notifyOnLatePreserved: true
-                )
-                guard controlGeneration == generation else { return .peerUnavailable }
-                return result.preserved
-                    ? .delivered(
-                        stopAcknowledgement: result.stopAcknowledgement,
-                        stoppedSessionID: result.stoppedSessionID
-                    )
-                    : .rejected
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch {
-                _ = recordInteractiveControlError(error, message: message, generation: generation)
-            }
-        }
-        guard controlGeneration == generation, fallbackToBackground, canSendBackground else {
-            return .peerUnavailable
-        }
-        if (try? controlSubmissions.deliveryIsConfirmed(message)) == true {
-            return .delivered(stopAcknowledgement: nil, stoppedSessionID: nil)
-        }
-        try? refreshControlQueue()
-        let reserved = try controlSubmissions.reserve(message, bypassChannelCooldownAndBudget: true)
-        if reserved == .submitted {
-            session.transferUserInfo(metadata)
-            return .queuedForBackground
-        }
-        return reserved == .alreadySubmitted ? .queuedForBackground : .peerUnavailable
-    }
-
-    /// Cancels an outstanding background `transferUserInfo` for a superseded urgent control.
-    public func cancelPendingControl(_ message: ControlMessage) {
-        try? confirmControlDelivery(message)
-        try? stopRetryingControl(message)
     }
 
     public func cancelTransfers(sessionID: UUID) throws {
@@ -896,10 +883,17 @@ private struct FileQueueDiagnostic: Encodable {
         let selection = captureSelection(session, activation: failure == nil && activated ? .activated : .inactive)
         event(.selectedWatchChanged(selection))
         // Capture the selected Watch's cached context before an actor hop can cross another activation.
-        if activated && failure == nil { receiveSelectedStatus(session.receivedApplicationContext, origin: .restoredApplicationContext) }
+        var barrierSequence = selection.sequence
+        if activated && failure == nil,
+           let restoredSequence = receiveSelectedStatus(session.receivedApplicationContext, origin: .restoredApplicationContext) {
+            barrierSequence = restoredSequence
+        }
         #endif
         Task { @MainActor [weak self] in
             guard let self else { return }
+            #if os(iOS)
+            self.initialActivationStatusBarrierSequence = max(self.initialActivationStatusBarrierSequence, barrierSequence)
+            #endif
             if let failure, self.peerState == .available {
                 self.activation = .failed
                 self.event(.activationChanged(.failed))
@@ -1065,19 +1059,37 @@ private struct FileQueueDiagnostic: Encodable {
             receiveAudioBlockData(data, replyHandler: replyHandler)
             return
         }
-        if message["control"] != nil, let stopCaptureHandler,
-           let incoming = try? LinkWireFormat.controlMessage(message),
-           case .stopCapture(let command) = incoming {
+        if message["status_snapshot"] != nil, let statusSyncHandler {
+            let incoming: StatusSnapshot
+            do {
+                incoming = try LinkWireFormat.statusSnapshot(message)
+            } catch {
+                replyHandler(["control_preserved": false])
+                event(.failed(TransportFailure(error)))
+                return
+            }
             let reply = LinkReplyHandler(replyHandler)
             Task {
-                let (ack, stoppedID) = await stopCaptureHandler(command)
-                do {
-                    reply.send(try LinkWireFormat.controlReplyMetadata(
-                        preserved: true,
-                        stopAcknowledgement: ack,
-                        stoppedSessionID: stoppedID
-                    ))
-                } catch {
+                let valid = await MainActor.run { [weak self] () -> Bool in
+                    guard let self else { return false }
+                    do {
+                        try self.validateStatusRole(incoming, fromPeer: true)
+                        _ = try self.receivedStatuses.accept(incoming)
+                        self.hasReceivedPeerStatus = true
+                        return true
+                    } catch {
+                        self.event(.failed(TransportFailure(error)))
+                        return false
+                    }
+                }
+                guard valid else {
+                    reply.send(["control_preserved": false])
+                    return
+                }
+                if let peerSnapshot = await statusSyncHandler(incoming),
+                   let responseMetadata = try? LinkWireFormat.statusMetadata(peerSnapshot) {
+                    reply.send(responseMetadata)
+                } else {
                     reply.send(["control_preserved": true])
                 }
             }
@@ -1181,8 +1193,9 @@ private struct FileQueueDiagnostic: Encodable {
             directoryURL: activation == .activated ? session.watchDirectoryURL : nil)
     }
 
-    private nonisolated func receiveSelectedStatus(_ metadata: [String: Any], origin: StatusReceptionOrigin) {
-        guard !metadata.isEmpty else { return }
+    @discardableResult
+    private nonisolated func receiveSelectedStatus(_ metadata: [String: Any], origin: StatusReceptionOrigin) -> UInt64? {
+        guard !metadata.isEmpty else { return nil }
         let context = selectedWatch.receive()
         do {
             let snapshot = try LinkWireFormat.statusSnapshot(metadata)
@@ -1193,6 +1206,7 @@ private struct FileQueueDiagnostic: Encodable {
             // The Archive owns validation and revision gates. Even an old scope can retain historical status.
             event(.selectedWatchStatusReceived(snapshot, origin: origin, context: context))
         } catch { event(.selectedWatchStatusFailed(TransportFailure(error), context: context)) }
+        return context.sequence
     }
     #endif
 

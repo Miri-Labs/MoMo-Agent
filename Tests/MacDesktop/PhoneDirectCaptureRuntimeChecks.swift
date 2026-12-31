@@ -180,7 +180,7 @@ private struct RuntimeHarness {
     var fakeUptime: TimeInterval = 100.0
     var fakeNow = Date(timeIntervalSince1970: 1_800_000_000)
 
-    init(tag: String) throws {
+    init(tag: String, startupTimeout: Duration = .seconds(3)) throws {
         root = FileManager.default.temporaryDirectory
             .appendingPathComponent("MoMoPhoneDirectChecks-\(tag)-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -189,7 +189,7 @@ private struct RuntimeHarness {
         archive = try ArchiveStore(rootURL: root.appendingPathComponent("Archive", isDirectory: true), receiverDeviceID: deviceID)
         defaultsSuite = "com.momoagent.macchecks.\(tag).\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: defaultsSuite)!
-        settings = CaptureDeviceSettings(defaults: defaults)
+        settings = CaptureDeviceSettings(defaults: defaults, libraryInstanceID: archive.libraryInstanceID)
         route = FakeCaptureRoute()
         let box = HarnessClockAndEngines()
         self.box = box
@@ -209,6 +209,7 @@ private struct RuntimeHarness {
             nowUptime: { box.uptime },
             nowDate: { box.now },
             sleep: { _ in try await Task.sleep(for: .seconds(3_600)) },
+            startupTimeout: startupTimeout,
             schedulePoll: false
         )
     }
@@ -228,20 +229,21 @@ private struct RuntimeHarness {
     }
 
     func makeWatchSnapshot(
-        sessionID: UUID,
+        sessionID: UUID?,
         epochID: UUID? = nil,
         revision: Int64,
         sampledAt: Date,
         activity: WatchCaptureActivity,
         capturedDuration: TimeInterval,
-        sealedDuration: TimeInterval = 0
+        sealedDuration: TimeInterval = 0,
+        captureLease: CaptureLease? = nil
     ) throws -> StatusSnapshot {
         let resolvedEpoch = activity == .recording ? (epochID ?? UUID()) : epochID
         let lastFrame: Int64? = activity == .recording ? Int64(max(1, capturedDuration * 16_000)) : nil
         let hz: Double? = activity == .recording ? 16_000 : nil
         return try StatusSnapshot(
             sourceDeviceID: UUID(),
-            sourceBuild: "210",
+            sourceBuild: "215",
             sourceStoreInstanceID: UUID(),
             revision: revision,
             sampledAt: sampledAt,
@@ -257,7 +259,7 @@ private struct RuntimeHarness {
                 lastSampleFrame: lastFrame,
                 timebaseHz: hz,
                 audioBatchVersion: 1,
-                supportsRemoteStop: true
+                captureLease: captureLease
             ))
         )
     }
@@ -281,12 +283,12 @@ enum PhoneDirectCaptureRuntimeChecks {
             try await testStalePreStartInterruptionDoesNotDeadlock()
             try await testMediaServicesResetWhileInterruptedRecoversPromptly()
             try await testDiscontinuousInputDoesNotFlashFailedAndResumes()
-            try await testPhoneBuiltInFailureKeepsStandbyKeepAliveAndRetries()
-            try await testPermissionDeniedSparesWatchAndShowsWarning()
-            try await testForegroundAutoStartStopsWatch()
-            try await testSwitchBackAndStopCancelPendingWatchStop()
+            try await testMakeBeforeBreakRollbackAndMidSessionStandbyKeepAlive()
+            try await testPermissionDeniedAndTimeoutRollBackWithoutMutatingLease()
+            try await testColdStartForegroundNeverIncrementsLamportAndYieldsToNewerWatch()
+            try await testSwitchBackAndStopPublishNilHolderLeaseForOfflineRecovery()
             try await testYieldDeactivatesAndEndWhileYieldedDoesNotDeactivate()
-            try await testMutualAnnihilationGuardAndLegitimateWatchTakeover()
+            try await testDeclarativeCaptureLeaseTakeoverTieBreakClockDriftAndReassert()
             try await testHotPlugHQWhileBusyConsumesPendingUpgrade()
             try await testPhoneImplicitHQFallbackDoesNotLoopEvenWithRouteFlicker()
             try await testLegacyEarphoneSettingMigratesToPhoneAndPreservesHQAcrossYield()
@@ -406,20 +408,45 @@ enum PhoneDirectCaptureRuntimeChecks {
         check(h.runtime.status == .recording, "Expected seamless recovery to .recording, got \(h.runtime.status)")
     }
 
-    // 5. Axis 1 P1 #8 & Axis 3 #2.2: .phoneBuiltIn failure keeps standby keep-alive running in background
-    static func testPhoneBuiltInFailureKeepsStandbyKeepAliveAndRetries() async throws {
-        let h = try RuntimeHarness(tag: "phone-keepalive")
+    // 5. Make-before-Break rolls back select(.phone) on initial configure failure;
+    //    mid-session .phoneBuiltIn failure on active phone still falls back to .standby keep-alive and retries.
+    static func testMakeBeforeBreakRollbackAndMidSessionStandbyKeepAlive() async throws {
+        let h = try RuntimeHarness(tag: "mbb-and-keepalive")
         defer { h.cleanup() }
 
-        // First active configure fails with a transient error; standby configure succeeds.
-        h.route.configurePlan = [.failure(FakeTransientError()), .success(())]
+        let watchLease = CaptureLease(holder: .watch, lamport: 5, writer: .watch)
+        h.settings.applyMergedLease(watchLease, switchToWatch: true)
+        var publishedLeases: [CaptureLease] = []
+        h.runtime.onPublishCaptureLease = { lease, _ in
+            publishedLeases.append(lease)
+            return nil
+        }
+
+        // Part A: select(.phone) fails during configure(.phoneBuiltIn) -> Make-before-Break rolls back cleanly!
+        h.route.configurePlan = [.failure(FakeTransientError())]
         await h.runtime.select(.phone)
         await h.settle()
 
-        check(h.route.mode == .standby, "Failed .phoneBuiltIn must fall back to .standby keep-alive, got \(String(describing: h.route.mode))")
+        check(h.settings.device == .watch, "Make-before-Break failure must preserve .watch preference")
+        check(h.settings.captureLease == watchLease, "Make-before-Break failure must NOT advance CaptureLease")
+        check(publishedLeases.isEmpty, "Make-before-Break failure must NOT publish a phone claim to Watch")
+        check(!h.runtime.isActive, "Failed select(.phone) must not leave an active session")
+        check(h.runtime.switchNotice?.tone == .warning, "Failed select(.phone) must post warning notice")
+
+        // Part B: Once select(.phone) succeeds, a later mid-session configure failure uses .standby keep-alive & retries.
+        await h.runtime.select(.phone)
+        await h.settle()
+        check(h.settings.device == .phone && h.runtime.status == .recording, "Expected active .phone recording")
+        check(h.settings.captureLease == CaptureLease(holder: .phone, lamport: 6, writer: .phone), "Expected lamport 6 phone claim")
+
+        // Simulate mid-session engine stop + transient configure failure -> standby keep-alive -> retry recovery.
+        h.route.configurePlan = [.failure(FakeTransientError()), .success(())]
+        h.box.engines.last?.simulateConfigChangeStop()
+        await h.settle()
+
+        check(h.route.mode == .standby, "Mid-session failed .phoneBuiltIn must fall back to .standby keep-alive, got \(String(describing: h.route.mode))")
         check(h.box.engines.last?.isRunning == true, "Standby keep-alive engine must remain running so iOS does not suspend background app")
 
-        // Advance uptime past 1s retry delay -> recovers to .recording!
         h.box.uptime += 2.0
         h.runtime.tickForTesting()
         await h.settle()
@@ -427,95 +454,155 @@ enum PhoneDirectCaptureRuntimeChecks {
         check(h.route.mode == .phoneBuiltIn, "Expected active phoneBuiltIn mode")
     }
 
-    // 6. Axis 1 P1 #12 & Axis 2 P1 #7: Denied permission during select(.phone) must NOT stop Watch
-    static func testPermissionDeniedSparesWatchAndShowsWarning() async throws {
+    // 6. P0-2: Permission denied or startup timeout during select(.phone) preserves Watch & CaptureLease.
+    static func testPermissionDeniedAndTimeoutRollBackWithoutMutatingLease() async throws {
         let h = try RuntimeHarness(tag: "perm-denied")
         defer { h.cleanup() }
 
+        let initialLease = CaptureLease(holder: .watch, lamport: 3, writer: .watch)
+        h.settings.applyMergedLease(initialLease, switchToWatch: true)
         h.route.permissionGranted = false
-        var watchStopCalls = 0
-        h.runtime.onRequestWatchStop = { _ in
-            watchStopCalls += 1
-            return WatchStopRequestResult(outcome: .stoppedWatch, targetSessionID: UUID())
+        var publishCalls = 0
+        h.runtime.onPublishCaptureLease = { _, _ in
+            publishCalls += 1
+            return nil
         }
 
         await h.runtime.select(.phone)
         await h.settle()
 
-        check(watchStopCalls == 0, "Denied mic permission must NOT stop active Apple Watch recording")
+        check(publishCalls == 0, "Denied mic permission must NOT publish a phone lease or stop Watch")
+        check(h.settings.device == .watch, "Denied mic permission must keep settings.device == .watch")
+        check(h.settings.captureLease == initialLease, "Denied mic permission must keep captureLease unchanged")
         check(!h.runtime.isActive, "iPhone session must not be active")
         if case .failed = h.runtime.status { } else {
             check(false, "Expected .failed status on permissionDenied, got \(h.runtime.status)")
         }
         check(h.runtime.switchNotice?.tone == .warning, "Must show .warning notice (not green .info) when start fails")
+
+        // Startup timeout rollback check.
+        let slow = try RuntimeHarness(tag: "startup-timeout", startupTimeout: .milliseconds(60))
+        defer { slow.cleanup() }
+        slow.settings.applyMergedLease(initialLease, switchToWatch: true)
+        var slowPublishes = 0
+        slow.runtime.onPublishCaptureLease = { _, _ in slowPublishes += 1; return nil }
+        slow.route.onConfigure = { _ in
+            try await Task.sleep(for: .seconds(5))
+        }
+        await slow.runtime.select(.phone)
+        await slow.settle()
+        check(slowPublishes == 0, "Startup timeout must NOT publish phone lease")
+        check(slow.settings.device == .watch, "Startup timeout must preserve .watch")
+        check(slow.settings.captureLease == initialLease, "Startup timeout must preserve CaptureLease")
+        check(!slow.runtime.isActive, "Startup timeout must roll back session")
+        check(slow.runtime.switchNotice?.tone == .warning, "Startup timeout must show warning notice")
     }
 
-    // 7. Axis 2 P1 #4: foreground() auto-start must invoke onRequestWatchStop
-    static func testForegroundAutoStartStopsWatch() async throws {
-        let h = try RuntimeHarness(tag: "fg-watch-stop")
-        defer { h.cleanup() }
+    // 7. P0-1a: Cold-start foreground() auto-resume never increments lamport; newer Watch preempts before or after launch.
+    static func testColdStartForegroundNeverIncrementsLamportAndYieldsToNewerWatch() async throws {
+        // Part A: Restored Watch applicationContext with higher lamport arrives before foreground() -> mic never opens.
+        let h1 = try RuntimeHarness(tag: "cold-preempt")
+        defer { h1.cleanup() }
+        h1.settings.applyMergedLease(CaptureLease(holder: .phone, lamport: 5, writer: .phone), switchToWatch: false)
+        h1.settings.select(.phone)
 
-        h.settings.select(.phone)
-        var requestedDevices: [CaptureDevice] = []
-        var releaseFirstStop: CheckedContinuation<Void, Never>?
-        h.runtime.onRequestWatchStop = { dev in
-            requestedDevices.append(dev)
-            if requestedDevices.count == 1 {
-                await withCheckedContinuation { releaseFirstStop = $0 }
-            }
-            return WatchStopRequestResult(outcome: .stoppedWatch, targetSessionID: UUID())
+        let newerWatchSnap = try h1.makeWatchSnapshot(
+            sessionID: UUID(),
+            revision: 2,
+            sampledAt: h1.box.now,
+            activity: .recording,
+            capturedDuration: 20,
+            captureLease: CaptureLease(holder: .watch, lamport: 6, writer: .watch)
+        )
+        h1.runtime.handleWatchStatusObservation(WatchStatusObservation(snapshot: newerWatchSnap, observedAt: nil, restored: true))
+        await h1.runtime.foreground()
+        await h1.settle()
+
+        check(h1.settings.device == .watch, "Restored newer Watch lease must switch settings to .watch before foreground()")
+        check(!h1.runtime.isActive, "Cold-start iPhone must NOT open microphone when restored Watch lease is newer")
+        check(h1.settings.captureLease == CaptureLease(holder: .watch, lamport: 6, writer: .watch), "Lease must converge to Watch L=6")
+
+        // Part B: Watch was offline during cold start -> foreground() resumes at L=5 WITHOUT incrementing lamport;
+        // when Watch reconnects with L=6, 6 > 5 immediately stops iPhone!
+        let h2 = try RuntimeHarness(tag: "cold-no-bump")
+        defer { h2.cleanup() }
+        let persisted = CaptureLease(holder: .phone, lamport: 5, writer: .phone)
+        h2.settings.applyMergedLease(persisted, switchToWatch: false)
+        h2.settings.select(.phone)
+        var published: [CaptureLease] = []
+        h2.runtime.onPublishCaptureLease = { lease, _ in
+            published.append(lease)
+            return nil
         }
 
-        let fgTask = Task { await h.runtime.foreground() }
-        while releaseFirstStop == nil { await Task.yield() }
-        // Concurrent start() while foreground() is awaiting onRequestWatchStop must be fenced by activeTransitionGeneration.
-        await h.runtime.start()
-        releaseFirstStop?.resume()
-        await fgTask.value
-        await h.settle()
+        await h2.runtime.foreground()
+        await h2.settle()
+        check(h2.runtime.status == .recording, "Expected cold-start foreground() auto-resume to .recording")
+        check(h2.settings.captureLease == persisted, "foreground() auto-resume MUST NOT increment CaptureLease.lamport")
+        check(published == [persisted], "foreground() should republish persisted L=5 lease without incrementing")
 
-        check(requestedDevices == [.phone], "foreground() auto-start must request Watch stop once without concurrent start() race, got \(requestedDevices)")
-        check(h.runtime.status == .recording, "Expected .recording after foreground auto-start")
+        // Now Watch reconnects with L=6 -> Phone immediately yields!
+        h2.runtime.handleWatchStatusObservation(WatchStatusObservation(
+            snapshot: newerWatchSnap,
+            observedAt: h2.box.now,
+            restored: false
+        ))
+        await h2.settle()
+        check(h2.settings.device == .watch, "Watch L=6 must immediately preempt cold-resumed Phone L=5")
+        check(!h2.runtime.isActive, "Phone must stop recording upon receiving Watch L=6")
     }
 
-    // 8. Axis 2 P1 #2: Switch-back to Watch & stop() cancel pending queued offline Watch stop
-    static func testSwitchBackAndStopCancelPendingWatchStop() async throws {
-        let h = try RuntimeHarness(tag: "cancel-watch-stop")
+    // 8. P0-3: Rapid offline select(.phone) -> select(.watch) / stop() advances lease to (L+1, nil, .phone),
+    //    overwriting applicationContext so Watch never receives an orphan stop.
+    static func testSwitchBackAndStopPublishNilHolderLeaseForOfflineRecovery() async throws {
+        let h = try RuntimeHarness(tag: "offline-toggle-lease")
         defer { h.cleanup() }
 
-        var cancelCalls = 0
-        h.runtime.onCancelPendingWatchStop = { cancelCalls += 1 }
-        h.runtime.onRequestWatchStop = { _ in
-            WatchStopRequestResult(outcome: .queuedForOfflineWatch, targetSessionID: UUID())
+        h.settings.applyMergedLease(CaptureLease(holder: .watch, lamport: 5, writer: .watch), switchToWatch: true)
+        var published: [(CaptureLease, Bool)] = []
+        h.runtime.onPublishCaptureLease = { lease, awaitReply in
+            published.append((lease, awaitReply))
+            return nil
         }
 
         await h.runtime.select(.phone)
         await h.settle()
-        check(cancelCalls == 0, "No cancel yet while capturing on iPhone")
+        check(h.settings.captureLease == CaptureLease(holder: .phone, lamport: 6, writer: .phone), "Expected L=6 .phone")
+        check(published.last?.0 == CaptureLease(holder: .phone, lamport: 6, writer: .phone) && published.last?.1 == true,
+              "Claiming phone must publish L=6 with awaitPeerReply=true")
 
         await h.runtime.select(.watch)
         await h.settle()
-        check(cancelCalls == 1, "Switching back to Watch must cancel pending offline stopCapture")
+        check(h.settings.captureLease == CaptureLease(holder: nil, lamport: 7, writer: .phone), "Switching back to Watch must write (7, nil, .phone)")
+        check(published.last?.0 == CaptureLease(holder: nil, lamport: 7, writer: .phone) && published.last?.1 == false,
+              "Release must publish (7, nil, .phone) to overwrite applicationContext")
 
         await h.runtime.select(.phone)
         await h.settle()
+        check(h.settings.captureLease == CaptureLease(holder: .phone, lamport: 8, writer: .phone), "Expected L=8 .phone")
+
         await h.runtime.stop()
         await h.settle()
-        check(cancelCalls == 2, "Stopping iPhone capture must cancel pending offline stopCapture")
+        check(h.settings.captureLease == CaptureLease(holder: nil, lamport: 9, writer: .phone), "Stopping phone must write (9, nil, .phone)")
+        check(published.last?.0 == CaptureLease(holder: nil, lamport: 9, writer: .phone), "stop() must publish nil-holder lease")
     }
 
-    // 9. Axis 1 P1 #10: Yield deactivates route; end() while yielded does NOT deactivate again
+    // 9. Axis 1 P1 #10: Yield deactivates route; end() while yielded does NOT deactivate again;
+    //    in-app audio yield NEVER releases CaptureLease!
     static func testYieldDeactivatesAndEndWhileYieldedDoesNotDeactivate() async throws {
         let h = try RuntimeHarness(tag: "yield-deactivate")
         defer { h.cleanup() }
 
         await h.runtime.select(.phone)
         await h.settle()
+        let activeLease = h.settings.captureLease
+        check(activeLease.holder == .phone, "Phone should hold CaptureLease")
         check(h.route.deactivateCount == 0, "No deactivate before yield")
 
         let lease = await h.runtime.acquireAudioSessionLease()
         check(h.route.deactivateCount == 1, "Yield shutdown must deactivate route so lease holder owns clean session")
         check(h.route.mode == nil, "Route mode must be nil while yielded")
+        check(h.settings.captureLease == activeLease, "In-app audio yield must NOT release CaptureLease")
 
         // Switch to Watch while another owner (e.g. Playback / Voiceprint) holds the lease.
         await h.runtime.select(.watch)
@@ -526,54 +613,94 @@ enum PhoneDirectCaptureRuntimeChecks {
         check(!h.runtime.isAudioSessionYielded, "Lease should clear cleanly")
     }
 
-    // 10. Axis 2 P0 #1: Stale Watch snapshot never kills iPhone; genuine fresh Watch session takes over
-    static func testMutualAnnihilationGuardAndLegitimateWatchTakeover() async throws {
-        let h = try RuntimeHarness(tag: "mutex-takeover")
+    // 10. Declarative CaptureLease: stale Watch snapshot reasserts Phone win; ±10 min clock drift & paused resume
+    //     take over immediately; offline equal-Lamport concurrent start awards Watch deterministically.
+    static func testDeclarativeCaptureLeaseTakeoverTieBreakClockDriftAndReassert() async throws {
+        let h = try RuntimeHarness(tag: "lease-takeover-tiebreak")
         defer { h.cleanup() }
 
-        let oldW1 = UUID()
-        h.runtime.currentPreexistingWatchSessionID = { oldW1 }
-        h.runtime.onRequestWatchStop = { _ in
-            WatchStopRequestResult(outcome: .notNeeded, targetSessionID: nil)
+        let oldWatchLease = CaptureLease(holder: .watch, lamport: 5, writer: .watch)
+        h.settings.applyMergedLease(oldWatchLease, switchToWatch: true)
+        var published: [CaptureLease] = []
+        h.runtime.onPublishCaptureLease = { lease, _ in
+            published.append(lease)
+            return nil
         }
+
         await h.runtime.select(.phone)
         await h.settle()
+        check(h.settings.captureLease == CaptureLease(holder: .phone, lamport: 6, writer: .phone), "Expected L=6 .phone")
         let t0 = h.box.now
 
-        // In-flight snapshot from W1 sampled at t0 arriving at t0+4 must NOT kill iPhone.
-        let inFlightW1 = try h.makeWatchSnapshot(
-            sessionID: oldW1,
+        // 1. Stale Watch snapshot (L=5 < 6) never kills Phone, and reasserts Phone's winning L=6 lease.
+        let countBeforeStale = published.count
+        let staleW1 = try h.makeWatchSnapshot(
+            sessionID: UUID(),
             revision: 1,
             sampledAt: t0,
             activity: .recording,
-            capturedDuration: 1.0
+            capturedDuration: 15,
+            captureLease: oldWatchLease
         )
-        h.runtime.handleWatchStatusObservation(WatchStatusObservation(
-            snapshot: inFlightW1,
-            observedAt: t0.addingTimeInterval(4.0),
-            restored: false
-        ))
+        h.runtime.handleWatchStatusObservation(WatchStatusObservation(snapshot: staleW1, observedAt: t0, restored: false))
         await h.settle()
-        check(h.runtime.settings.device == .phone && h.runtime.isActive, "Pre-existing/in-flight W1 snapshot must NOT cause mutual annihilation")
+        check(h.settings.device == .phone && h.runtime.isActive, "Stale L=5 Watch snapshot must NOT kill L=6 Phone")
+        check(published.count > countBeforeStale && published.last == CaptureLease(holder: .phone, lamport: 6, writer: .phone),
+              "Receiving stale Watch claim must reassert winning L=6 Phone lease")
 
-        // Fresh Watch session W2 started at t0+5, sampled at t0+6, observed at t0+6.5 -> cleanly takes over!
-        let freshW2 = UUID()
-        let freshSnap = try h.makeWatchSnapshot(
-            sessionID: freshW2,
+        // 2. Offline concurrent start at IDENTICAL lamport (6, .watch, .watch) vs (6, .phone, .phone)
+        //    with -10 minute Watch clock drift -> Watch wins tie-break deterministically!
+        let concurrentWatch = try h.makeWatchSnapshot(
+            sessionID: UUID(),
             revision: 2,
-            sampledAt: t0.addingTimeInterval(6.0),
+            sampledAt: t0.addingTimeInterval(-600), // Watch clock 10 minutes slow!
             activity: .recording,
-            capturedDuration: 1.0
+            capturedDuration: 3,
+            captureLease: CaptureLease(holder: .watch, lamport: 6, writer: .watch)
         )
-        h.runtime.handleWatchStatusObservation(WatchStatusObservation(
-            snapshot: freshSnap,
-            observedAt: t0.addingTimeInterval(6.5),
-            restored: false
-        ))
+        h.runtime.handleWatchStatusObservation(WatchStatusObservation(snapshot: concurrentWatch, observedAt: t0, restored: false))
         await h.settle()
-        check(h.runtime.settings.device == .watch, "Fresh Watch session W2 must take over cleanly")
-        check(!h.runtime.isActive, "iPhone capture must stop on legitimate Watch takeover")
-        check(h.runtime.switchNotice?.symbol == CaptureDevice.watch.symbol, "Expected Apple Watch switch notice")
+        check(h.settings.device == .watch && !h.runtime.isActive, "Equal-lamport concurrent tie-break must award Watch regardless of clock drift")
+        check(h.runtime.switchNotice?.symbol == CaptureDevice.watch.symbol, "Expected Watch switch notice on tie-break")
+        check(h.runtime.switchNotice?.detail?.contains("保留 Apple Watch 录音") == true, "Tie-break notice should explain Watch was preserved")
+
+        // 3. Switch back to Phone (L=7), then Watch resumes a 10-minute paused session (L=8, capturedDuration=600s)
+        //    1 second later with +10 minute clock skew -> Watch takes over immediately (zero 3s blind spot!).
+        await h.runtime.select(.phone)
+        await h.settle()
+        check(h.settings.captureLease == CaptureLease(holder: .phone, lamport: 7, writer: .phone), "Expected L=7 .phone")
+
+        let resumedOldWatchSession = try h.makeWatchSnapshot(
+            sessionID: UUID(),
+            revision: 3,
+            sampledAt: t0.addingTimeInterval(600), // Watch clock 10 minutes fast!
+            activity: .recording,
+            capturedDuration: 600, // 10-minute paused session resumed!
+            captureLease: CaptureLease(holder: .watch, lamport: 8, writer: .watch)
+        )
+        h.runtime.handleWatchStatusObservation(WatchStatusObservation(snapshot: resumedOldWatchSession, observedAt: t0.addingTimeInterval(1), restored: false))
+        await h.settle()
+        check(h.settings.device == .watch && !h.runtime.isActive, "Resumed 10m Watch session (L=8) must take over within 1s regardless of duration or clock skew")
+
+        // 4. Inline single-RTT tie-break reply from onPublishCaptureLease (L=9 .watch vs L=9 .phone)
+        //    must yield Phone immediately on the same turn even without an async WatchConnectivity callback.
+        let rttWatchWin = try h.makeWatchSnapshot(
+            sessionID: UUID(),
+            revision: 4,
+            sampledAt: t0.addingTimeInterval(2),
+            activity: .recording,
+            capturedDuration: 2,
+            captureLease: CaptureLease(holder: .watch, lamport: 9, writer: .watch)
+        )
+        h.runtime.onPublishCaptureLease = { lease, awaitReply in
+            published.append(lease)
+            return awaitReply ? rttWatchWin : nil
+        }
+        await h.runtime.select(.phone)
+        await h.settle()
+        check(h.settings.device == .watch && !h.runtime.isActive, "Inline RTT Watch tie-break reply must yield Phone immediately")
+        check(h.settings.captureLease == CaptureLease(holder: .watch, lamport: 9, writer: .watch), "Lease must converge to Watch L=9")
+        check(h.runtime.switchNotice?.detail?.contains("保留 Apple Watch 录音") == true, "Inline RTT tie-break must show Watch-preserved notice")
     }
 
     // 11. Axis 1 P2 #16: AirPods HQ hot-plugged while busy consumes pendingHQUpgrade once idle (implicitly, no toggle)
@@ -590,7 +717,7 @@ enum PhoneDirectCaptureRuntimeChecks {
             }
         }
 
-        await h.runtime.select(.phone)
+        let switchTask = Task { await h.runtime.select(.phone) }
         while gateCont == nil { await Task.yield() }
 
         // AirPods Pro 2 hot-plugs while first configure is still in flight (`pendingOperations == 1`)!
@@ -613,6 +740,7 @@ enum PhoneDirectCaptureRuntimeChecks {
             )
         }
         gateCont?.resume()
+        await switchTask.value
         await h.settle()
 
         check(h.route.configuredModes.count > countBeforeResume, "Hot-plugged HQ AirPods while busy must trigger pendingHQUpgrade once idle")
