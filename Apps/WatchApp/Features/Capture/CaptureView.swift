@@ -590,7 +590,7 @@ struct CaptureView: View {
                         Text("后台\(runtime.archiveState.description)，不影响当前录音。")
                             .font(.footnote).foregroundStyle(.secondary)
                     }
-                    if let failure = runtime.failure ?? runtime.archiveFailure ?? runtime.syncFailure {
+                    if let failure = runtime.failure ?? runtime.archiveFailure ?? runtime.syncFailure ?? runtime.remoteStopNotice {
                         Text(failure).font(.footnote).foregroundStyle(.orange)
                             .accessibilityIdentifier("capture.failure")
                         Button("关闭提示") { runtime.dismissFailure() }

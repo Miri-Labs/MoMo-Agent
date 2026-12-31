@@ -49,8 +49,19 @@ struct CaptureDeviceSettingsView: View {
                     }
                 }
                 .background(MoMoPalette.surface, in: RoundedRectangle(cornerRadius: 20))
-                if let warning = runtime.watchActiveWarning, runtime.settings.device.capturesOnPhone {
-                    warningBanner(warning)
+                if let warning = runtime.watchActiveWarning,
+                   runtime.settings.device.capturesOnPhone,
+                   runtime.switchNotice?.tone != .warning {
+                    CaptureSwitchNoticeView(
+                        notice: CaptureDeviceSwitchNotice(
+                            symbol: "applewatch.radiowaves.left.and.right",
+                            title: warning,
+                            tone: .warning
+                        ),
+                        style: .card,
+                        identifier: "settings.captureDevice.watchWarning",
+                        onDismiss: nil
+                    )
                 }
                 switch runtime.settings.device {
                 case .phone:
@@ -66,29 +77,6 @@ struct CaptureDeviceSettingsView: View {
         .phonePageSurface()
         .navigationTitle("录音设备")
         .navigationBarTitleDisplayMode(.inline)
-    }
-
-    @ViewBuilder
-    private func warningBanner(_ message: String) -> some View {
-        HStack(alignment: .top, spacing: 10) {
-            Image(systemName: "applewatch.radiowaves.left.and.right")
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(.orange)
-                .accessibilityHidden(true)
-            Text(message)
-                .phoneText(.metadata)
-                .foregroundStyle(MoMoPalette.ink)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(Color.orange.opacity(0.35), lineWidth: 0.75)
-        }
-        .accessibilityIdentifier("settings.captureDevice.watchWarning")
     }
 
     @ViewBuilder private var phoneDetails: some View {
@@ -134,7 +122,7 @@ struct CaptureDeviceSettingsView: View {
     }
 
     @ViewBuilder private var bluetoothHighQualityToggleSection: some View {
-        if EarphoneAudioRoute.supportsBluetoothHighQualityAPI {
+        if runtime.supportsBluetoothHighQualityAPI {
             PhoneSettingsSurface {
                 Toggle(isOn: Binding(
                     get: { runtime.settings.preferBluetoothHighQualityRecording },

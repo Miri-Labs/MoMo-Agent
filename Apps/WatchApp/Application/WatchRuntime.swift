@@ -228,7 +228,8 @@ final class WatchRuntime {
     @ObservationIgnored private var statusPublicationRequested = false
     @ObservationIgnored private var statusPublicationTask: Task<Void, Never>?
     @ObservationIgnored private var queuedStatusForce = false
-    @ObservationIgnored private var currentSessionStartedAt: Date?
+    @ObservationIgnored private var lastUserCaptureActivatedAt: Date?
+    @ObservationIgnored private var remoteStopNoticeSetAt: Date?
     @ObservationIgnored private var lastPublishedStatusSnapshot: StatusSnapshot?
     @ObservationIgnored private var lastPassiveRecordingStatusAt: TimeInterval = -.infinity
     @ObservationIgnored private var currentArchiveIssueSignature: Set<String> = []
@@ -460,6 +461,10 @@ final class WatchRuntime {
     }
 
     func foreground() async {
+        if let setAt = remoteStopNoticeSetAt, Date().timeIntervalSince(setAt) >= 15 * 60 {
+            remoteStopNotice = nil
+            remoteStopNoticeSetAt = nil
+        }
         if connectivityGrant { endConnectivityGrant() }
         transport.allowControlReplay()
         transport.allowAudioBlockReplay()
@@ -703,6 +708,7 @@ final class WatchRuntime {
         syncFailure = nil
         archiveFailure = nil
         remoteStopNotice = nil
+        remoteStopNoticeSetAt = nil
     }
 
     private var acknowledgedArchiveIssuesURL: URL {
@@ -945,8 +951,9 @@ final class WatchRuntime {
     func start() async throws {
         guard captureReady, startup == nil, worker == nil, !finalizing, !startupFailureCleanup else { throw WatchRuntimeError.busy }
         remoteStopNotice = nil
+        remoteStopNoticeSetAt = nil
         if sessionID != nil, captureState.intent != .stopped { try await resume(); return }
-        sessionID = UUID(); currentSessionStartedAt = Date(); completedSeconds = 0; sealedSeconds = 0
+        sessionID = UUID(); lastUserCaptureActivatedAt = Date(); completedSeconds = 0; sealedSeconds = 0
         captureMeter.reset()
         try await launchActiveCapture(resuming: false)
     }
@@ -954,6 +961,9 @@ final class WatchRuntime {
     func resume() async throws {
         guard captureReady, startup == nil, worker == nil, !finalizing, !startupFailureCleanup else { throw WatchRuntimeError.busy }
         guard sessionID != nil, captureState.intent != .stopped else { throw WatchRuntimeError.noActiveSession }
+        remoteStopNotice = nil
+        remoteStopNoticeSetAt = nil
+        lastUserCaptureActivatedAt = Date()
         try await launchActiveCapture(resuming: true)
     }
 
@@ -1041,55 +1051,67 @@ final class WatchRuntime {
         if let firstError { throw firstError }
     }
 
-    /// Processes an interactive Phone-to-Watch control immediately before `replyHandler` completes.
-    func inlineControlReply(for message: ControlMessage) async -> ControlMessage? {
-        guard case .stopCapture(let command) = message else { return nil }
-        _ = await handleRemoteStopCapture(command)
-        try? controls.remove(message)
-        return nil
+    /// Processes an interactive Phone-to-Watch `stopCapture` control before `replyHandler` completes
+    /// and returns an explicit execution acknowledgement instead of bare transport custody.
+    func handleInteractiveRemoteStopCapture(
+        _ command: StopCapture,
+        now: Date = Date()
+    ) async -> (StopCaptureAcknowledgement, UUID?) {
+        let outcome = await executeRemoteStopCapture(command, now: now)
+        try? controls.remove(.stopCapture(command))
+        return outcome
     }
 
     /// Stops active Watch capture when the paired iPhone takes over recording (iPhone or Bluetooth earphone).
-    /// Guards against foreign receivers and stale delayed background commands so a later manual Watch
-    /// session is never stopped unexpectedly.
+    /// Guards against foreign receivers, stale delayed background commands, and recently started/resumed
+    /// Watch sessions so a later manual Watch session is never stopped unexpectedly.
     @discardableResult
     func handleRemoteStopCapture(_ command: StopCapture, now: Date = Date()) async -> Bool {
+        let (ack, _) = await executeRemoteStopCapture(command, now: now)
+        return ack == .stopped
+    }
+
+    private func executeRemoteStopCapture(
+        _ command: StopCapture,
+        now: Date
+    ) async -> (StopCaptureAcknowledgement, UUID?) {
         if boundReceiver == nil {
             boundReceiver = try? await store.boundReceiver()
         }
-        guard let bound = boundReceiver,
-              bound.deviceID == command.receiverDeviceID,
-              bound.libraryInstanceID == command.libraryInstanceID else {
-            return false
-        }
-        guard let activeSessionID = sessionID, captureState.intent != .stopped else {
-            return false
-        }
-        if let targetSessionID = command.targetSessionID {
-            guard activeSessionID == targetSessionID else { return false }
-        } else {
-            let age = now.timeIntervalSince(command.requestedAt)
-            guard age >= -30, age <= 120 else { return false }
-            if let startedAt = currentSessionStartedAt, startedAt > command.requestedAt.addingTimeInterval(5) {
-                return false
+        let decision = WatchRemoteStopPolicy.evaluate(
+            command: command,
+            boundReceiverDeviceID: boundReceiver?.deviceID,
+            boundLibraryInstanceID: boundReceiver?.libraryInstanceID,
+            activeSessionID: sessionID,
+            isSessionActive: captureState.intent != .stopped,
+            lastUserActivatedAt: lastUserCaptureActivatedAt,
+            now: now
+        )
+        switch decision {
+        case .reject:
+            return (.rejected, nil)
+        case .alreadyIdle:
+            return (.alreadyIdle, nil)
+        case .stop(let activeSessionID):
+            do {
+                try await stop()
+            } catch {
+                logger.error("Remote stop capture finished with error: \(error.localizedDescription, privacy: .public)")
             }
-        }
-        do {
-            try await stop()
-        } catch {
-            logger.error("Remote stop capture finished with error: \(error.localizedDescription, privacy: .public)")
-        }
-        if sessionID == activeSessionID && captureState.intent == .stopped {
-            remoteStopNotice = switch command.takeoverDevice {
-            case "phone": String(localized: "已切至 iPhone 录音")
-            case "earphone": String(localized: "已切至蓝牙耳机录音")
-            default: String(localized: "已切换录音设备")
+            let didStop = (sessionID == activeSessionID && captureState.intent == .stopped)
+            if didStop {
+                remoteStopNotice = switch command.takeoverDevice {
+                case "phone": String(localized: "已切至 iPhone 录音")
+                case "earphone": String(localized: "已切至蓝牙耳机录音")
+                default: String(localized: "已切换录音设备")
+                }
+                remoteStopNoticeSetAt = now
             }
+            statusDirty = true
+            requestStatusPublication(force: true)
+            publishWidgetStatus()
+            return didStop ? (.stopped, activeSessionID) : (.rejected, nil)
         }
-        statusDirty = true
-        requestStatusPublication(force: true)
-        publishWidgetStatus()
-        return true
     }
 
     @discardableResult
@@ -3009,6 +3031,7 @@ final class WatchRuntime {
             lastSampleFrame: sampled ? observedFrames : nil, timebaseHz: sampled ? 16_000 : nil,
             lastSampleAge: sampled ? sampleUptime.map { max(0, sampledAtUptime - $0) } : nil,
             audioBatchVersion: 1,
+            supportsRemoteStop: true,
             batteryLevel: batteryLevel, batteryState: batteryState,
             lowPowerMode: lowPowerMode, thermalState: thermalState,
             freeStorageBytes: freeStorageBytes,
@@ -3138,8 +3161,8 @@ final class WatchRuntime {
 
     private static func controlPriority(_ message: ControlMessage) -> Int {
         switch message {
-        case .deleteSession, .stopCapture: 0
-        case .receiverIdentity: 1
+        case .receiverIdentity: 0
+        case .deleteSession, .stopCapture: 1
         default: 2
         }
     }

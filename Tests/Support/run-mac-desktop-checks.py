@@ -30,6 +30,7 @@ class DesktopCheck:
     sources: tuple[str, ...]
     needs_agent_client: bool = False
     needs_audio_dsp: bool = False
+    needs_agent_kit: bool = False
     frameworks: tuple[str, ...] = ()
     defines: tuple[str, ...] = ()
 
@@ -99,6 +100,19 @@ STANDALONE_CHECKS: tuple[DesktopCheck, ...] = (
             "Tests/MacDesktop/DesktopTopChromeLayoutChecks.swift",
         ),
         frameworks=("AppKit", "SwiftUI"),
+    ),
+    DesktopCheck(
+        name="PhoneDirectCaptureRuntimeChecks",
+        sources=(
+            "Apps/iPhoneApp/Application/EarphoneCapture/CaptureDeviceSettings.swift",
+            "Apps/iPhoneApp/Application/EarphoneCapture/EarphoneCaptureLog.swift",
+            "Apps/iPhoneApp/Application/EarphoneCapture/EarphoneLocalDelivery.swift",
+            "Apps/iPhoneApp/Application/EarphoneCapture/EarphoneCaptureRuntime.swift",
+            "Tests/MacDesktop/PhoneDirectCaptureRuntimeChecks.swift",
+        ),
+        needs_agent_kit=True,
+        frameworks=("AVFAudio", "Accelerate"),
+        defines=("DEBUG",),
     ),
 )
 
@@ -171,6 +185,56 @@ def _build_audio_dsp(tmp_root: Path) -> tuple[Path, Path]:
     ]
     _run(cmd)
     return dsp_dir, lib_path
+
+
+def _build_agent_kit(tmp_root: Path) -> tuple[list[Path], list[Path]]:
+    """Compile pure-Swift MoMoAgentKit core modules directly without pulling SherpaOnnx binaries."""
+    kit_dir = tmp_root / "momo-agent-kit"
+    kit_dir.mkdir(parents=True, exist_ok=True)
+    csqlite_dir = ROOT / "Packages/MoMoAgentKit/Sources/CSQLite"
+    modules = (
+        ("MoMoContracts", ()),
+        ("MoMoLink", ("MoMoContracts",)),
+        ("MoMoRecording", ("MoMoContracts",)),
+        ("MoMoArchive", ("MoMoContracts",)),
+    )
+    bundle_stub = kit_dir / "BundleModuleStub.swift"
+    bundle_stub.write_text("import Foundation\nextension Bundle { static let module = Bundle.main }\n")
+    libs: list[Path] = []
+    for name, deps in modules:
+        sources = sorted((ROOT / "Packages/MoMoAgentKit/Sources" / name).rglob("*.swift"))
+        if not sources:
+            print(f"ERROR: Missing Swift sources for {name}", file=sys.stderr)
+            raise SystemExit(1)
+        if name == "MoMoContracts":
+            sources.append(bundle_stub)
+        lib_path = kit_dir / f"lib{name}.a"
+        mod_path = kit_dir / f"{name}.swiftmodule"
+        cmd = [
+            "swiftc",
+            "-swift-version",
+            "6",
+            "-parse-as-library",
+            "-module-name",
+            name,
+            "-emit-library",
+            "-static",
+            "-emit-module",
+            "-emit-module-path",
+            str(mod_path),
+            "-I",
+            str(kit_dir),
+            "-Xcc",
+            f"-fmodule-map-file={csqlite_dir / 'module.modulemap'}",
+            "-o",
+            str(lib_path),
+            *(str(p) for p in sources),
+        ]
+        if deps:
+            cmd.extend(str(kit_dir / f"lib{dep}.a") for dep in deps)
+        _run(cmd)
+        libs.append(lib_path)
+    return [kit_dir], libs
 
 
 def _resolve_agent_client_link_inputs(bin_path: Path, scratch_path: Path) -> tuple[list[Path], list[Path]]:
@@ -255,6 +319,11 @@ def main(argv: list[str] | None = None) -> int:
         if any(c.needs_audio_dsp for c in selected):
             audio_dsp_include, audio_dsp_obj = _build_audio_dsp(tmp_root)
 
+        agent_kit_includes: list[Path] = []
+        agent_kit_links: list[Path] = []
+        if any(c.needs_agent_kit for c in selected):
+            agent_kit_includes, agent_kit_links = _build_agent_kit(tmp_root.resolve())
+
         for check in selected:
             out_bin = tmp_root / check.name
             cmd = ["swiftc", "-parse-as-library", "-o", str(out_bin)]
@@ -264,6 +333,13 @@ def main(argv: list[str] | None = None) -> int:
                 cmd.extend(str(p) for p in agent_client_links)
             if check.needs_audio_dsp and audio_dsp_include is not None and audio_dsp_obj is not None:
                 cmd.extend(["-I", str(audio_dsp_include), str(audio_dsp_obj)])
+            if check.needs_agent_kit:
+                csqlite_map = ROOT / "Packages/MoMoAgentKit/Sources/CSQLite/module.modulemap"
+                cmd.extend(["-swift-version", "6", "-Xcc", f"-fmodule-map-file={csqlite_map}"])
+                for inc in agent_kit_includes:
+                    cmd.extend(["-I", str(inc)])
+                cmd.extend(str(p) for p in agent_kit_links)
+                cmd.append("-lsqlite3")
             for fw in check.frameworks:
                 cmd.extend(["-framework", fw])
             for flag in check.defines:

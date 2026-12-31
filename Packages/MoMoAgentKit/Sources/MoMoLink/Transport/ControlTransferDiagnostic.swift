@@ -87,6 +87,20 @@ struct ControlTransferDiagnostic: Codable, Sendable {
 struct ControlTransferReply: Sendable {
     let preserved: Bool
     let observation: ControlTransferDiagnostic.Observation
+    let stopAcknowledgement: StopCaptureAcknowledgement?
+    let stoppedSessionID: UUID?
+
+    init(
+        preserved: Bool,
+        observation: ControlTransferDiagnostic.Observation,
+        stopAcknowledgement: StopCaptureAcknowledgement? = nil,
+        stoppedSessionID: UUID? = nil
+    ) {
+        self.preserved = preserved
+        self.observation = observation
+        self.stopAcknowledgement = stopAcknowledgement
+        self.stoppedSessionID = stoppedSessionID
+    }
 }
 
 enum ControlTransferReplyFailure: Error {

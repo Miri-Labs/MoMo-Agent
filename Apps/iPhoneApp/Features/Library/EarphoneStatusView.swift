@@ -24,25 +24,19 @@ struct EarphoneStatusPresentation {
         let inputLabel = runtime.activeInputDisplayName
         let headsetLabel = runtime.headsetName ?? String(localized: "蓝牙耳机")
         if isPhone {
-            footerNote = runtime.settings.preferBluetoothHighQualityRecording && EarphoneAudioRoute.supportsBluetoothHighQualityAPI
+            footerNote = runtime.settings.preferBluetoothHighQualityRecording && runtime.supportsBluetoothHighQualityAPI
                 ? String(localized: "已开启 AirPods 高音质优先；不支持时自动使用 iPhone 麦克风，听歌保持高音质。")
                 : String(localized: "使用 iPhone 麦克风持续录音；听歌或看视频时蓝牙耳机保持高音质。")
             switch runtime.status {
             case .off:
                 title = String(localized: "iPhone 录音已停止"); indicator = .yellow
                 subtitle = String(localized: "点按开始录音")
-            case .starting:
+            case .starting, .otherAudioPlaying, .headsetUnavailable:
                 title = String(localized: "正在开始 iPhone 录音"); indicator = .yellow
                 subtitle = inputLabel
             case .recording:
                 title = String(localized: "iPhone 正在录音"); indicator = .green
                 subtitle = String(localized: "\(inputLabel) · 已录 \(Self.duration(runtime.savedSeconds))")
-            case .otherAudioPlaying:
-                title = String(localized: "iPhone 录音已暂停"); indicator = .yellow
-                subtitle = String(localized: "稍后自动继续录音")
-            case .headsetUnavailable:
-                title = String(localized: "iPhone 麦克风暂不可用"); indicator = .yellow
-                subtitle = String(localized: "请稍后重试")
             case .interrupted:
                 title = String(localized: "iPhone 录音已中断"); indicator = .red
                 subtitle = String(localized: "通话等占用麦克风，结束后自动恢复")
@@ -51,7 +45,7 @@ struct EarphoneStatusPresentation {
                 subtitle = message
             }
         } else {
-            footerNote = runtime.settings.preferBluetoothHighQualityRecording && EarphoneAudioRoute.supportsBluetoothHighQualityAPI
+            footerNote = runtime.settings.preferBluetoothHighQualityRecording && runtime.supportsBluetoothHighQualityAPI
                 ? String(localized: "已开启 AirPods 高音质优先；不支持时自动回退标准蓝牙麦，其他 App 播放时暂停保存。")
                 : String(localized: "只保存耳机麦克风的声音；其他 App 播放声音时暂停保存。")
             switch runtime.status {
@@ -155,7 +149,7 @@ struct CaptureSwitchNoticeView: View {
     let style: Style
     let identifier: String
     var dismissIdentifier: String? = nil
-    let onDismiss: () -> Void
+    let onDismiss: (() -> Void)?
 
     var body: some View {
         let isCard = style == .card
@@ -179,16 +173,18 @@ struct CaptureSwitchNoticeView: View {
                 }
             }
             Spacer(minLength: 8)
-            Button(action: onDismiss) {
-                Image(systemName: "xmark")
-                    .font(.system(size: isCard ? 12 : 11, weight: .semibold))
-                    .foregroundStyle(MoMoPalette.muted)
-                    .frame(width: 28, height: 28)
-                    .contentShape(Rectangle())
+            if let onDismiss {
+                Button(action: onDismiss) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: isCard ? 12 : 11, weight: .semibold))
+                        .foregroundStyle(MoMoPalette.muted)
+                        .frame(width: 28, height: 28)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("关闭提示")
+                .accessibilityIdentifier(dismissIdentifier ?? "\(identifier).dismiss")
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("关闭提示")
-            .accessibilityIdentifier(dismissIdentifier ?? "\(identifier).dismiss")
         }
         .padding(.horizontal, isCard ? 16 : 14)
         .padding(.vertical, isCard ? 12 : 10)

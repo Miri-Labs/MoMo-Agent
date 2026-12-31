@@ -8131,6 +8131,29 @@ def main() -> int:
     ):
         FAILURES.append(f"Voiceprint async rematch & per-source transaction hygiene: {violation}")
 
+    # Direct-capture audio safety & Phone<->Watch mutex invariants
+    earphone_route_swift = read("Apps/iPhoneApp/Platform/EarphoneAudioRoute.swift")
+    earphone_runtime_swift = read("Apps/iPhoneApp/Application/EarphoneCapture/EarphoneCaptureRuntime.swift")
+    control_inbox_swift = read("Apps/Shared/ControlInbox.swift")
+    check(
+        "gate.interruptionBegan()" in earphone_route_swift
+        and "gate.interruptionEnded(" in earphone_route_swift
+        and "gate.mediaServicesReset()" in earphone_route_swift,
+        "EarphoneAudioRoute.swift must commit interruptionBegan, interruptionEnded, and mediaServicesReset synchronously on EarphoneInputGate",
+    )
+    spool_pos = earphone_runtime_swift.find("CaptureSpool.recover(")
+    interrupted_pos = earphone_runtime_swift.find("store.recoverInterruptedEpochs()")
+    check(
+        spool_pos != -1 and interrupted_pos != -1 and spool_pos < interrupted_pos,
+        "EarphoneCaptureRuntime.prepare() must run CaptureSpool.recover before store.recoverInterruptedEpochs()",
+    )
+    recv_pos = control_inbox_swift.find("case .receiverIdentity:")
+    stop_pos = control_inbox_swift.find(".stopCapture:")
+    check(
+        recv_pos != -1 and stop_pos != -1 and recv_pos < stop_pos,
+        "ControlInbox.priorityRank must rank .receiverIdentity ahead of .stopCapture",
+    )
+
     if FAILURES:
         print(f"FAIL: {len(FAILURES)} architecture invariant(s) violated:", file=sys.stderr)
         for item in FAILURES:

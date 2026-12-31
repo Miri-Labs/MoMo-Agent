@@ -2,6 +2,7 @@ import AVFAudio
 import XCTest
 import MoMoArchive
 import MoMoContracts
+import MoMoLink
 import MoMoRecording
 @testable import MoMoAgent
 
@@ -130,9 +131,9 @@ final class EarphoneLocalDeliveryTests: XCTestCase {
         }
 
         // Input gate matching across built-in mic, degraded HFP, and iOS 26 full-bandwidth BT HQ.
-        let builtIn = [EarphoneInputGate.InputPortSnapshot(portType: .builtInMic, highQualityRecordingEnabled: false)]
-        let hfp = [EarphoneInputGate.InputPortSnapshot(portType: .bluetoothHFP, highQualityRecordingEnabled: false)]
-        let btHQ = [EarphoneInputGate.InputPortSnapshot(portType: .bluetoothHFP, highQualityRecordingEnabled: true)]
+        let builtIn = [EarphoneInputGate.InputPortSnapshot(portKind: .builtInMic, highQualityRecordingEnabled: false)]
+        let hfp = [EarphoneInputGate.InputPortSnapshot(portKind: .bluetoothHFP, highQualityRecordingEnabled: false)]
+        let btHQ = [EarphoneInputGate.InputPortSnapshot(portKind: .bluetoothHFP, highQualityRecordingEnabled: true)]
 
         XCTAssertFalse(EarphoneInputGate.matches(builtIn, expected: .none))
         XCTAssertFalse(EarphoneInputGate.matches([], expected: .phoneBuiltIn))
@@ -393,9 +394,9 @@ final class EarphoneLocalDeliveryTests: XCTestCase {
 
         // 5. Live EarphoneInputGate transitions across built-in, H2 HQ, degraded HFP rejection, and interruption.
         let gate = EarphoneInputGate()
-        let builtIn = [EarphoneInputGate.InputPortSnapshot(portType: .builtInMic, highQualityRecordingEnabled: false)]
-        let btHQ = [EarphoneInputGate.InputPortSnapshot(portType: .bluetoothHFP, highQualityRecordingEnabled: true)]
-        let degradedHFP = [EarphoneInputGate.InputPortSnapshot(portType: .bluetoothHFP, highQualityRecordingEnabled: false)]
+        let builtIn = [EarphoneInputGate.InputPortSnapshot(portKind: .builtInMic, highQualityRecordingEnabled: false)]
+        let btHQ = [EarphoneInputGate.InputPortSnapshot(portKind: .bluetoothHFP, highQualityRecordingEnabled: true)]
+        let degradedHFP = [EarphoneInputGate.InputPortSnapshot(portKind: .bluetoothHFP, highQualityRecordingEnabled: false)]
 
         gate.setExpected(.phoneBuiltInOrBluetoothHQ, matched: true)
         XCTAssertTrue(gate.allowsInput())
@@ -405,10 +406,12 @@ final class EarphoneLocalDeliveryTests: XCTestCase {
         XCTAssertFalse(gate.allowsInput(), "Route drop to degraded HFP must close phone HQ gate synchronously")
         gate.updateRoute(with: builtIn)
         XCTAssertTrue(gate.allowsInput(), "Fallback to built-in mic must reopen phone HQ gate")
-        gate.setInterrupted(true)
+        gate.interruptionBegan()
         XCTAssertFalse(gate.allowsInput())
         XCTAssertTrue(gate.interruptionActive)
-        gate.setInterrupted(false)
+        gate.interruptionEnded(shouldResume: true)
+        XCTAssertFalse(gate.interruptionActive)
+        gate.setExpected(.phoneBuiltInOrBluetoothHQ, matched: true)
         XCTAssertTrue(gate.allowsInput())
         gate.updateRoute(with: [])
         XCTAssertFalse(gate.allowsInput())

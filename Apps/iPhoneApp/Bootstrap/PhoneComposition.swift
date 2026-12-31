@@ -162,6 +162,11 @@ enum PhoneComposition {
             store: try RecordingStore(rootURL: earphoneDirectory.appendingPathComponent("Ledger", isDirectory: true)),
             archive: archive, deviceID: deviceID, sourceBuild: phoneBuild, directory: earphoneDirectory,
             settings: CaptureDeviceSettings())
+        earphone.beginBackgroundGrant = {
+            PhoneConnectivityTask.beginHoldWindow {
+                Logger(subsystem: "com.momoagent.ios", category: "EarphoneCapture").notice("Background capture grant expired.")
+            }
+        }
         let automaticUpdateChecksEnabled: Bool
 #if DEBUG
         automaticUpdateChecksEnabled = (testConfiguration == nil)

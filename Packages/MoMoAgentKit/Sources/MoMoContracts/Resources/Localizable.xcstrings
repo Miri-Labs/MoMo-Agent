@@ -109100,36 +109100,6 @@
         }
       }
     },
-    "iPhone 录音已暂停": {
-      "extractionState": "manual",
-      "generatesSymbol": false,
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "iPhone Recording Paused"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "iPhone の録音を一時停止しました"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "iPhone 녹음 일시 정지됨"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "iPhone 录音已暂停"
-          }
-        }
-      }
-    },
     "iPhone 正在录音": {
       "extractionState": "manual",
       "generatesSymbol": false,
@@ -109186,36 +109156,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "iPhone 麦克风"
-          }
-        }
-      }
-    },
-    "iPhone 麦克风暂不可用": {
-      "extractionState": "manual",
-      "generatesSymbol": false,
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "iPhone Microphone Unavailable"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "iPhone マイクを利用できません"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "iPhone 마이크를 사용할 수 없음"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "iPhone 麦克风暂不可用"
           }
         }
       }
@@ -110090,36 +110030,6 @@
         }
       }
     },
-    "手表暂未确认远程停止，请在手表手动停止。": {
-      "extractionState": "manual",
-      "generatesSymbol": false,
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Remote stop not confirmed on Watch. Please stop recording on your Watch."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Watch 側のリモート停止を確認できませんでした。Watch 上で手動停止してください。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Watch에서 원격 중지가 확인되지 않았습니다. Watch에서 직접 중지해 주세요."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "手表暂未确认远程停止，请在手表手动停止。"
-          }
-        }
-      }
-    },
     "手表正在录音但暂未确认远程停止，请在手表手动停止。": {
       "extractionState": "manual",
       "generatesSymbol": false,
@@ -110420,36 +110330,6 @@
         }
       }
     },
-    "稍后自动继续录音": {
-      "extractionState": "manual",
-      "generatesSymbol": false,
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Recording will resume automatically shortly"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "まもなく自動的に録音を再開します"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "잠시 후 녹음이 자동으로 재개됩니다"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "稍后自动继续录音"
-          }
-        }
-      }
-    },
     "蓝牙耳机已开始录音": {
       "extractionState": "manual",
       "generatesSymbol": false,
@@ -110536,36 +110416,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "请在 Apple Watch 上开始录音。"
-          }
-        }
-      }
-    },
-    "请稍后重试": {
-      "extractionState": "manual",
-      "generatesSymbol": false,
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Please try again later"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "しばらくしてからもう一度お試しください"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "잠시 후 다시 시도해 주세요"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "请稍后重试"
           }
         }
       }
@@ -110686,6 +110536,238 @@
           "stringUnit": {
             "state": "translated",
             "value": "需要 iOS 26 及支持的 AirPods（如 AirPods Pro 2/3、AirPods 4），开启后收音与耳机立体声播放可同时保持高音质；其他耳机或旧机型将自动平滑回退，不会降质。"
+          }
+        }
+      }
+    },
+    "iPhone 录音启动失败": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Failed to Start iPhone Recording"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone 录音启动失败"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone録音の開始に失敗しました"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone 녹음 시작 실패"
+          }
+        }
+      }
+    },
+    "当前麦克风音频格式不受支持，正在重试。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Current microphone audio format is unsupported. Retrying."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前麦克风音频格式不受支持，正在重试。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "現在のマイクのオーディオ形式はサポートされていません。再試行しています。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "현재 마이크 오디오 형식이 지원되지 않습니다. 다시 시도 중입니다."
+          }
+        }
+      }
+    },
+    "录音引擎尚未启动。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Audio capture engine is not running."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "录音引擎尚未启动。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "録音エンジンが起動していません。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "녹음 엔진이 실행 중이 아닙니다."
+          }
+        }
+      }
+    },
+    "录音引擎已在运行。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Audio capture engine is already running."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "录音引擎已在运行。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "録音エンジンはすでに稼働中です。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "녹음 엔진이 이미 실행 중입니다."
+          }
+        }
+      }
+    },
+    "蓝牙耳机录音启动失败": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Failed to Start Bluetooth Earphone Recording"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "蓝牙耳机录音启动失败"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bluetoothイヤホン録音の開始に失敗しました"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "블루투스 이어폰 녹음 시작 실패"
+          }
+        }
+      }
+    },
+    "音频流发生切换，正在无缝续录。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Audio stream switched. Seamlessly continuing recording."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "音频流发生切换，正在无缝续录。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "オーディオストリームが切り替わりました。シームレスに録音を続けます。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "오디오 스트림이 전환되었습니다. 끊김 없이 녹음을 이어갑니다."
+          }
+        }
+      }
+    },
+    "音频缓冲区溢出，正在重建录音会话。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Audio buffer overflowed. Rebuilding recording session."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "音频缓冲区溢出，正在重建录音会话。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "オーディオバッファが溢れました。録音セッションを再構築しています。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "오디오 버퍼가 초과되었습니다. 녹음 세션을 다시 구성하고 있습니다."
+          }
+        }
+      }
+    },
+    "音频输入路由已切换。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Audio input route changed."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "音频输入路由已切换。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "オーディオ入力ルートが切り替わりました。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "오디오 입력 경로가 변경되었습니다."
           }
         }
       }

@@ -108,7 +108,7 @@ struct SettingsView: View {
                         onSpeakersChanged: onSpeakersChanged,
                         onBeforePreviewPlayback: onBeforePreviewPlayback,
                         acquireAudioSessionLease: earphone.map { runtime in { await runtime.acquireAudioSessionLease() } },
-                        releaseAudioSessionLease: earphone.map { runtime in { runtime.releaseAudioSessionLease($0) } }
+                        releaseAudioSessionLease: earphone.map { runtime in { @MainActor in runtime.releaseAudioSessionLease($0) } }
                     )
                 }
             }

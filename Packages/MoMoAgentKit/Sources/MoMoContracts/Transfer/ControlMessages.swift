@@ -204,6 +204,12 @@ public struct DeleteSession: Codable, Equatable, Sendable {
     }
 }
 
+public enum StopCaptureAcknowledgement: String, Codable, Equatable, Sendable {
+    case stopped
+    case alreadyIdle = "already_idle"
+    case rejected
+}
+
 public struct StopCapture: Codable, Equatable, Sendable {
     public let messageID: UUID
     public let receiverDeviceID: UUID

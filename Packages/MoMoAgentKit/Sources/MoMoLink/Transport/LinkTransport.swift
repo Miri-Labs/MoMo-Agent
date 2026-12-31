@@ -619,15 +619,39 @@ public enum LinkWireFormat {
         return try WireJSON.decode(ControlMessage.self, from: data)
     }
 
-    public static func controlReplyMetadata(preserved: Bool, reply: ControlMessage? = nil) throws -> [String: Any] {
-        guard preserved, let reply else { return ["control_preserved": preserved] }
-        var metadata = try controlMetadata(reply)
-        metadata["control_preserved"] = true
+    public static func controlReplyMetadata(
+        preserved: Bool,
+        reply: ControlMessage? = nil,
+        stopAcknowledgement: StopCaptureAcknowledgement? = nil,
+        stoppedSessionID: UUID? = nil
+    ) throws -> [String: Any] {
+        var metadata: [String: Any]
+        if preserved, let reply {
+            metadata = try controlMetadata(reply)
+            metadata["control_preserved"] = true
+        } else {
+            metadata = ["control_preserved": preserved]
+        }
+        if preserved, let stopAcknowledgement {
+            metadata["stop_capture_outcome"] = stopAcknowledgement.rawValue
+            if let stoppedSessionID {
+                metadata["stopped_session_id"] = stoppedSessionID.uuidString
+            }
+        }
         return metadata
     }
 
     public static func controlReplyMessage(_ metadata: [String: Any]) throws -> ControlMessage? {
         guard metadata["control"] != nil else { return nil }
         return try controlMessage(metadata)
+    }
+
+    public static func stopCaptureReply(_ metadata: [String: Any]) -> (acknowledgement: StopCaptureAcknowledgement, stoppedSessionID: UUID?)? {
+        guard let raw = metadata["stop_capture_outcome"] as? String,
+              let acknowledgement = StopCaptureAcknowledgement(rawValue: raw) else {
+            return nil
+        }
+        let stoppedSessionID = (metadata["stopped_session_id"] as? String).flatMap(UUID.init(uuidString:))
+        return (acknowledgement, stoppedSessionID)
     }
 }

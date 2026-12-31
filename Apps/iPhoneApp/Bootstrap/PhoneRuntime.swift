@@ -229,6 +229,12 @@ final class PhoneRuntime {
             guard let receiver else { return WatchStopRequestResult(outcome: .notNeeded, targetSessionID: nil) }
             return await receiver.requestWatchStopCapture(takeoverDevice: takeoverDevice)
         }
+        earphone?.onCancelPendingWatchStop = { [weak receiver] in
+            receiver?.cancelPendingWatchStop()
+        }
+        earphone?.currentPreexistingWatchSessionID = { [weak receiver] in
+            receiver?.currentWatchSessionID
+        }
         receiver.onStatusFailure = { [weak self] message in self?.setStatusFailure(message) }
         receiver.onStatusChanged = { [weak self] in
             guard let self, !self.libraryPresentationDeferred else { return }
@@ -536,6 +542,14 @@ final class PhoneRuntime {
         audioMaintenanceFollowUp = nil
         uploader.background()
         remoteAgent.leavingForeground()
+        if earphone?.isActive == true, earphone?.isAudioSessionYielded == true {
+            // Hand audio session back to continuous capture while still leaving foreground
+            // so reclaiming the microphone does not hit background inactive-session restrictions.
+            Task { @MainActor [weak self] in
+                guard let self, !self.isForeground else { return }
+                await self.playback.stop(deactivateImmediately: true)
+            }
+        }
     }
 
     func background() async {

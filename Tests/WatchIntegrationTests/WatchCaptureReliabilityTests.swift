@@ -1479,8 +1479,8 @@ final class WatchCaptureReliabilityTests: XCTestCase {
         let chunks = try await fixture.store.pendingChunks()
         XCTAssertFalse(chunks.isEmpty, "Stopping remotely must preserve already captured audio")
 
-        // 5. Starting a fresh Watch session clears remoteStopNotice, and inlineControlReply stops
-        //    the session immediately and drains the preserved control from ControlInbox.
+        // 5. Starting a fresh Watch session clears remoteStopNotice, and handleInteractiveRemoteStopCapture
+        //    stops the session immediately, returns explicit .stopped ACK, and drains ControlInbox.
         try await runtime.start()
         try await waitForSamples(runtime, store: fixture.store)
         XCTAssertNil(runtime.remoteStopNotice)
@@ -1495,11 +1495,12 @@ final class WatchCaptureReliabilityTests: XCTestCase {
         let inbox = try ControlInbox(directory: fixture.rootURL.appendingPathComponent("ControlInbox", isDirectory: true))
         try inbox.preserve(.stopCapture(inlineCommand))
         XCTAssertTrue(try inbox.hasPending())
-        let reply = await runtime.inlineControlReply(for: .stopCapture(inlineCommand))
-        XCTAssertNil(reply)
+        let (ack, stoppedID) = await runtime.handleInteractiveRemoteStopCapture(inlineCommand)
+        XCTAssertEqual(ack, .stopped)
+        XCTAssertEqual(stoppedID, secondSession)
         XCTAssertEqual(runtime.captureState.intent, .stopped)
         XCTAssertNotNil(runtime.remoteStopNotice)
-        XCTAssertFalse(try inbox.hasPending(), "inlineControlReply must remove handled stopCapture from ControlInbox")
+        XCTAssertFalse(try inbox.hasPending(), "handleInteractiveRemoteStopCapture must remove handled stopCapture from ControlInbox")
 
         // 6. Duplicate stopCapture arriving after Watch is already stopped returns false cleanly.
         let duplicateStop = await runtime.handleRemoteStopCapture(inlineCommand)
@@ -1513,8 +1514,8 @@ final class WatchCaptureReliabilityTests: XCTestCase {
         let libraryID = UUID()
         try await fixture.store.bindReceiver(deviceID: phoneID, libraryInstanceID: libraryID)
 
-        // 1. ControlInbox must sort .stopCapture (rank 0) strictly ahead of receiverIdentity (1),
-        //    reconcileRequest (2), and receipt (3).
+        // 1. ControlInbox must sort .receiverIdentity (rank 0) ahead of .stopCapture (rank 1),
+        //    reconcileRequest (2), and receipt (3) so fresh receiver binding completes before stop validation.
         let inbox = try ControlInbox(directory: fixture.rootURL.appendingPathComponent("PriorityInbox", isDirectory: true))
         let receipt = ControlMessage.receipt(try Receipt(
             receiverDeviceID: phoneID, libraryInstanceID: libraryID, chunkID: UUID(),
@@ -1538,7 +1539,7 @@ final class WatchCaptureReliabilityTests: XCTestCase {
         try inbox.preserve(reconcile)
         try inbox.preserve(identity)
         try inbox.preserve(stopMsg)
-        XCTAssertEqual(try inbox.pending(), [stopMsg, identity, reconcile, receipt])
+        XCTAssertEqual(try inbox.pending(), [identity, stopMsg, reconcile, receipt])
 
         // 2. Start a fresh Watch recording and test unscoped clock-skew & session-freshness anti-kill boundaries.
         try await runtime.start()

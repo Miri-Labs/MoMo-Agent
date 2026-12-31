@@ -146,7 +146,6 @@ struct PhoneRootView: View {
         }
         .tint(MoMoPalette.ink)
         .phonePageSurface()
-        .environment(runtime.earphone)
         .environment(runtime.remoteAgent)
         .environment(runtime.uploader)
         .sheet(isPresented: $showingSettings) {
