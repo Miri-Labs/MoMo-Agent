@@ -5680,6 +5680,133 @@ def _find_direct_capture_safety_violations(
     return violations
 
 
+def _yaml_target_section(yml_text: str, target_name: str) -> str:
+    m_targets = re.search(r"^targets:\n([\s\S]*?)(?=^\S|\Z)", yml_text, re.M)
+    if not m_targets:
+        return ""
+    m = re.search(rf"^  {re.escape(target_name)}:\n([\s\S]*?)(?=^  [A-Za-z0-9_]+:\n|\Z)", m_targets.group(1), re.M)
+    return m.group(1) if m else ""
+
+
+def _pbx_target_block(pbx_text: str, target_name: str) -> str:
+    m = re.search(rf"/\* {re.escape(target_name)} \*/ = \{{\s*isa = PBXNativeTarget;", pbx_text)
+    if not m:
+        return ""
+    extracted = _extract_brace_block(pbx_text, pbx_text.index("{", m.start()))
+    return extracted[0] if extracted else ""
+
+
+def _pbx_resources_phase(pbx_text: str, target_name: str) -> str:
+    m_res = re.search(r"\b([0-9A-Fa-f]{24})\s*/\*\s*Resources\s*\*/", _pbx_target_block(pbx_text, target_name))
+    m_phase = re.search(rf"\b{m_res.group(1)}\s*/\*\s*Resources\s*\*/\s*=\s*\{{", pbx_text) if m_res else None
+    extracted = _extract_brace_block(pbx_text, m_phase.end() - 1) if m_phase else None
+    return extracted[0] if extracted else ""
+
+
+def _find_custom_notification_sound_violations(
+    notify_caf: Path,
+    project_yml: str,
+    pbxproj: str,
+    desktop_notifications_swift: str,
+    py_push_gw: str,
+    cf_push_gw: str,
+) -> list[str]:
+    violations: list[str] = []
+    caf_ok = False
+    if notify_caf.is_file():
+        size = notify_caf.stat().st_size
+        if 0 < size <= 512 * 1024:
+            with notify_caf.open("rb") as fh:
+                caf_ok = fh.read(4) == b"caff"
+    if not caf_ok:
+        violations.append(
+            "Apps/iPhoneApp/Resources/momo_notify.caf must exist as a valid Core Audio (.caf) file (<= 512 KB)"
+        )
+
+    ios_yml = _yaml_target_section(project_yml, "MoMoAgent")
+    mac_yml = _yaml_target_section(project_yml, "MoMoAgentMac")
+    if not (
+        re.search(r"^\s*-\s+(?:path:\s+)?Apps/iPhoneApp\s*$", ios_yml, re.M)
+        and "momo_notify.caf" not in ios_yml
+        and re.search(r"^\s*-\s+(?:path:\s+)?Apps/iPhoneApp/Resources/momo_notify\.caf\s*$", mac_yml, re.M)
+        and "momo_notify.caf in Resources" in _pbx_resources_phase(pbxproj, "MoMoAgent")
+        and "momo_notify.caf in Resources" in _pbx_resources_phase(pbxproj, "MoMoAgentMac")
+    ):
+        violations.append(
+            "project.yml & project.pbxproj: momo_notify.caf must be bundled in both MoMoAgent (iOS) and MoMoAgentMac (macOS) Resources"
+        )
+
+    for watch_target in ("MoMoAgentWatch", "MoMoAgentWatchWidget"):
+        yml_sec = _yaml_target_section(project_yml, watch_target)
+        res_phase = _pbx_resources_phase(pbxproj, watch_target)
+        if not (
+            bool(yml_sec)
+            and bool(res_phase)
+            and "momo_notify.caf" not in yml_sec
+            and "momo_notify.caf" not in res_phase
+        ):
+            violations.append(
+                f"project.yml & project.pbxproj: {watch_target} must NOT bundle momo_notify.caf (UNNotificationSound(named:) is unavailable on watchOS)"
+            )
+
+    swift_ok = (
+        bool(
+            re.search(
+                r'^\s*(?:(?:private|fileprivate|internal|public)\s+)?static\s+let\s+notificationSoundFilename(?:\s*:\s*String)?\s*=\s*"momo_notify\.caf"\s*(?://.*)?$',
+                desktop_notifications_swift,
+                re.M,
+            )
+        )
+        and _has_swift_call_site(desktop_notifications_swift, "resolveNotificationSound")
+    )
+
+    py_ok = False
+    try:
+        py_tree = ast.parse(py_push_gw)
+    except SyntaxError:
+        violations.append("Services/NotificationGateway/gateway.py: failed to parse Python AST")
+        py_tree = None
+    if py_tree is not None:
+        py_sound_val: object = None
+        for stmt in py_tree.body:
+            if isinstance(stmt, ast.Assign) and any(
+                isinstance(t, ast.Name) and t.id == "NOTIFICATION_SOUND" for t in stmt.targets
+            ):
+                py_sound_val = stmt.value.value if isinstance(stmt.value, ast.Constant) else None
+            elif (
+                isinstance(stmt, ast.AnnAssign)
+                and isinstance(stmt.target, ast.Name)
+                and stmt.target.id == "NOTIFICATION_SOUND"
+            ):
+                py_sound_val = stmt.value.value if isinstance(stmt.value, ast.Constant) else None
+        send_fn = _find_func_ast(py_tree, "send", class_name="APNs")
+        has_py_sound_wire = send_fn is not None and any(
+            isinstance(node, ast.Dict)
+            and any(
+                isinstance(k, ast.Constant)
+                and k.value == "sound"
+                and isinstance(v, ast.Name)
+                and v.id == "NOTIFICATION_SOUND"
+                for k, v in zip(node.keys, node.values)
+            )
+            for node in ast.walk(send_fn)
+        )
+        py_ok = py_sound_val == "momo_notify.caf" and has_py_sound_wire
+
+    cf_clean = _strip_js_comments(cf_push_gw)
+    cf_ok = bool(
+        re.search(r"""\bconst\s+NOTIFICATION_SOUND\s*=\s*(['"])momo_notify\.caf\1""", cf_clean)
+        and re.search(r"""(?:['"]sound['"]|\bsound)\s*:\s*NOTIFICATION_SOUND\b""", cf_clean)
+    )
+
+    if not (swift_ok and (py_tree is None or py_ok) and cf_ok):
+        violations.append(
+            "Custom notification sound filename (momo_notify.caf) must stay aligned across DesktopNotifications.swift, Services/NotificationGateway/gateway.py, and Services/NotificationGateway/cloudflare/worker.js"
+        )
+
+    return violations
+
+
 def main() -> int:
     # 1. HTTP/1.1 keep-alive & explicit Content-Length on 416 in context_server.py
     ctx = read("Apps/MacApp/Context/context_server.py")
@@ -7627,17 +7754,6 @@ def main() -> int:
         "Packages/MoMoAgentKit/Package.swift: MoMoAudioDSP must be exported as a zero-third-party-dependency library product",
     )
 
-    def _yaml_target_section(yml_text: str, target_name: str) -> str:
-        m = re.search(rf"^  {re.escape(target_name)}:\n([\s\S]*?)(?=^  [A-Za-z0-9_]+:\n|^schemes:\n|\Z)", yml_text, re.M)
-        return m.group(1) if m else ""
-
-    def _pbx_target_block(pbx_text: str, target_name: str) -> str:
-        m = re.search(rf"/\* {re.escape(target_name)} \*/ = \{{", pbx_text)
-        if not m:
-            return ""
-        extracted = _extract_brace_block(pbx_text, m.end() - 1)
-        return extracted[0] if extracted else ""
-
     for app_target in ("MoMoAgentMac", "MoMoAgent"):
         yml_sec = _yaml_target_section(project_yml, app_target)
         pbx_blk = _pbx_target_block(pbxproj, app_target)
@@ -8190,48 +8306,15 @@ def main() -> int:
         FAILURES.append(f"Direct-capture audio & mutex safety: {violation}")
 
     # 73. Custom notification sound (momo_notify.caf) single-source parity across iOS, Mac, and APNs gateways
-    notify_caf = ROOT / "Apps/iPhoneApp/Resources/momo_notify.caf"
-    check(
-        notify_caf.is_file() and notify_caf.read_bytes()[:4] == b"caff" and 0 < notify_caf.stat().st_size <= 512 * 1024,
-        "Apps/iPhoneApp/Resources/momo_notify.caf must exist as a valid Core Audio (.caf) file (<= 512 KB)",
-    )
-
-    def _pbx_resources_phase(pbx_text: str, target_name: str) -> str:
-        m_res = re.search(r"\b([0-9A-F]{24})\s*/\*\s*Resources\s*\*/", _pbx_target_block(pbx_text, target_name))
-        m_phase = re.search(rf"\b{m_res.group(1)}\s*/\*\s*Resources\s*\*/\s*=\s*\{{", pbx_text) if m_res else None
-        extracted = _extract_brace_block(pbx_text, m_phase.end() - 1) if m_phase else None
-        return extracted[0] if extracted else ""
-
-    ios_yml = _yaml_target_section(project_yml, "MoMoAgent")
-    check(
-        "- path: Apps/iPhoneApp\n" in ios_yml
-        and "momo_notify.caf" not in ios_yml
-        and "Apps/iPhoneApp/Resources/momo_notify.caf" in _yaml_target_section(project_yml, "MoMoAgentMac")
-        and "momo_notify.caf in Resources" in _pbx_resources_phase(pbxproj, "MoMoAgent")
-        and "momo_notify.caf in Resources" in _pbx_resources_phase(pbxproj, "MoMoAgentMac"),
-        "project.yml & project.pbxproj: momo_notify.caf must be bundled in both MoMoAgent (iOS) and MoMoAgentMac (macOS) Resources",
-    )
-    for watch_target in ("MoMoAgentWatch", "MoMoAgentWatchWidget"):
-        yml_sec = _yaml_target_section(project_yml, watch_target)
-        res_phase = _pbx_resources_phase(pbxproj, watch_target)
-        check(
-            bool(yml_sec) and bool(res_phase)
-            and "momo_notify.caf" not in yml_sec
-            and "momo_notify.caf" not in res_phase,
-            f"project.yml & project.pbxproj: {watch_target} must NOT bundle momo_notify.caf (UNNotificationSound(named:) is unavailable on watchOS)",
-        )
-    desktop_notifications_swift = read("Apps/MacApp/Desktop/DesktopNotifications.swift")
-    py_push_gw = read("Services/NotificationGateway/gateway.py")
-    cf_push_gw = read("Services/NotificationGateway/cloudflare/worker.js")
-    check(
-        'notificationSoundFilename = "momo_notify.caf"' in desktop_notifications_swift
-        and "resolveNotificationSound(" in desktop_notifications_swift
-        and "NOTIFICATION_SOUND = 'momo_notify.caf'" in py_push_gw
-        and "'sound':NOTIFICATION_SOUND" in py_push_gw
-        and 'const NOTIFICATION_SOUND = "momo_notify.caf";' in cf_push_gw
-        and "sound: NOTIFICATION_SOUND" in cf_push_gw,
-        "Custom notification sound filename (momo_notify.caf) must stay aligned across DesktopNotifications.swift, Services/NotificationGateway/gateway.py, and Services/NotificationGateway/cloudflare/worker.js",
-    )
+    for violation in _find_custom_notification_sound_violations(
+        ROOT / "Apps/iPhoneApp/Resources/momo_notify.caf",
+        project_yml,
+        pbxproj,
+        read("Apps/MacApp/Desktop/DesktopNotifications.swift"),
+        read("Services/NotificationGateway/gateway.py"),
+        read("Services/NotificationGateway/cloudflare/worker.js"),
+    ):
+        FAILURES.append(f"Custom notification sound parity: {violation}")
 
     if FAILURES:
         print(f"FAIL: {len(FAILURES)} architecture invariant(s) violated:", file=sys.stderr)

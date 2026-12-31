@@ -3489,6 +3489,77 @@ def nested_def_ok(conn, key, lock):
             any("ControlInbox.priorityRank" in v for v in INV._find_direct_capture_safety_violations(route_src, runtime_src, m3))
         )
 
+    def test_custom_notification_sound_guard_is_falsifiable(self) -> None:
+        caf_path = ROOT / "Apps/iPhoneApp/Resources/momo_notify.caf"
+        yml_src = (ROOT / "project.yml").read_text(encoding="utf-8")
+        pbx_src = (ROOT / "MoMoAgent.xcodeproj/project.pbxproj").read_text(encoding="utf-8")
+        desktop_src = (ROOT / "Apps/MacApp/Desktop/DesktopNotifications.swift").read_text(encoding="utf-8")
+        py_gw_src = (ROOT / "Services/NotificationGateway/gateway.py").read_text(encoding="utf-8")
+        cf_gw_src = (ROOT / "Services/NotificationGateway/cloudflare/worker.js").read_text(encoding="utf-8")
+
+        def run(
+            caf: Path = caf_path,
+            yml: str = yml_src,
+            pbx: str = pbx_src,
+            desktop: str = desktop_src,
+            py_gw: str = py_gw_src,
+            cf_gw: str = cf_gw_src,
+        ) -> list[str]:
+            return INV._find_custom_notification_sound_violations(caf, yml, pbx, desktop, py_gw, cf_gw)
+
+        self.assertEqual(run(), [])
+
+        # Mutation 1: missing, bad-magic, or oversized (> 512 KB) .caf fails.
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_caf = Path(tmp) / "momo_notify.caf"
+            self.assertTrue(any("Core Audio (.caf)" in v for v in run(caf=bad_caf)))
+            bad_caf.write_bytes(b"RIFF" + b"\x00" * 64)
+            self.assertTrue(any("Core Audio (.caf)" in v for v in run(caf=bad_caf)))
+            bad_caf.write_bytes(b"caff" + b"\x00" * (512 * 1024))
+            self.assertTrue(any("Core Audio (.caf)" in v for v in run(caf=bad_caf)))
+
+        # Mutation 2: iOS or Mac bundle omission (including commented-out Mac entry) fails.
+        m_mac_commented = yml_src.replace(
+            "- path: Apps/iPhoneApp/Resources/momo_notify.caf",
+            "# - path: Apps/iPhoneApp/Resources/momo_notify.caf",
+            1,
+        )
+        self.assertTrue(any("MoMoAgentMac" in v for v in run(yml=m_mac_commented)))
+        m_ios_pbx = pbx_src.replace("A8F1B2C3D4E5F60718293A4B /* momo_notify.caf in Resources */,\n", "", 1)
+        self.assertTrue(any("MoMoAgent (iOS)" in v for v in run(pbx=m_ios_pbx)))
+
+        # Mutation 3: leaking momo_notify.caf into MoMoAgentWatch (project.yml) or MoMoAgentWatchWidget (pbxproj) fails.
+        m_watch_yml = yml_src.replace(
+            "  MoMoAgentWatch:\n    type: application\n    platform: watchOS\n    sources:\n",
+            "  MoMoAgentWatch:\n    type: application\n    platform: watchOS\n    sources:\n      - path: Apps/iPhoneApp/Resources/momo_notify.caf\n",
+            1,
+        )
+        self.assertTrue(any("MoMoAgentWatch must NOT bundle" in v for v in run(yml=m_watch_yml)))
+        m_widget_pbx = pbx_src.replace(
+            "488B230126FA44A9F8524C72 /* Localizable.xcstrings in Resources */,",
+            "488B230126FA44A9F8524C72 /* Localizable.xcstrings in Resources */,\n\t\t\t\tA8F1B2C3D4E5F60718293A4B /* momo_notify.caf in Resources */,",
+            1,
+        )
+        self.assertTrue(any("MoMoAgentWatchWidget must NOT bundle" in v for v in run(pbx=m_widget_pbx)))
+
+        # Mutation 4: Swift call-site drop (declaration still present), Python gateway drift/SyntaxError, and JS drift/commenting fail.
+        m_swift_uncall = desktop_src.replace("content.sound = resolveNotificationSound(in: bundle)", "content.sound = .default", 1)
+        self.assertTrue(any("must stay aligned" in v for v in run(desktop=m_swift_uncall)))
+
+        # Python formatting variance stays green; sound drift and SyntaxError fail closed.
+        py_reformatted = py_gw_src.replace("NOTIFICATION_SOUND = 'momo_notify.caf'", 'NOTIFICATION_SOUND = "momo_notify.caf"', 1).replace(
+            "'sound':NOTIFICATION_SOUND", '"sound": NOTIFICATION_SOUND', 1
+        )
+        self.assertEqual(run(py_gw=py_reformatted), [])
+        m_py_drift = py_gw_src.replace("'sound':NOTIFICATION_SOUND", "'sound': 'default'", 1)
+        self.assertTrue(any("must stay aligned" in v for v in run(py_gw=m_py_drift)))
+        self.assertTrue(any("failed to parse Python AST" in v for v in run(py_gw="def broken(:\n")))
+
+        m_cf_drift = cf_gw_src.replace('const NOTIFICATION_SOUND = "momo_notify.caf";', 'const NOTIFICATION_SOUND = "default";', 1)
+        self.assertTrue(any("must stay aligned" in v for v in run(cf_gw=m_cf_drift)))
+        m_cf_commented = cf_gw_src.replace('const NOTIFICATION_SOUND = "momo_notify.caf";', '// const NOTIFICATION_SOUND = "momo_notify.caf";', 1)
+        self.assertTrue(any("must stay aligned" in v for v in run(cf_gw=m_cf_commented)))
+
 
 if __name__ == "__main__":
     unittest.main()
