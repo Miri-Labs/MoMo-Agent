@@ -6061,6 +6061,109 @@ class ActionDisclosurePromptContractTests(unittest.TestCase):
             self.assertTrue(strip_delivery_directives(choice_bubbles[0]).endswith("整理在下面文档里了。"))
             self.assertTrue(choice_bubbles[1].startswith("```momo-choices"))
 
+    def test_prompt_config_defaults_interactive_html_preview_for_design_ui_and_architecture(self) -> None:
+        from backends.agy.segmented_reply import (
+            SEGMENTED_REPLY_PROMPT_HINT,
+            SegmentedReplyConfig,
+            split_into_bubbles,
+        )
+        from conversation_store import collect_deliverable_attachments, strip_delivery_directives
+        from superagent_runtime import (
+            DEFAULT_PROACTIVE_RULES,
+            MOMO_PROMPT_CONFIG,
+            _upgrade_prompt_defaults,
+        )
+
+        comm = MOMO_PROMPT_CONFIG["communication"]
+        delivery = MOMO_PROMPT_CONFIG["delivery"]
+        momo_skill = MOMO_PROMPT_CONFIG["skills"]["momo"]
+        orch_ov = MOMO_PROMPT_CONFIG["overrides"]["runtime/orchestrator"]["text"]
+        adm_ov = MOMO_PROMPT_CONFIG["overrides"]["runtime/admission"]["text"]
+        worker_ov = MOMO_PROMPT_CONFIG["overrides"]["runtime/worker"]["text"]
+        rec_rule = DEFAULT_PROACTIVE_RULES[0]["instruction"]
+
+        # Contradictions that routed multi-option / architecture comparisons to static .md are removed.
+        self.assertNotIn("根因排障、架构/多方案对比、多源规则核对", comm)
+        self.assertNotIn("排障/方案对比", delivery)
+        self.assertNotIn("长方案、正式报告、排障细节或代码拆解写入 `.md` 附件", SEGMENTED_REPLY_PROMPT_HINT)
+        self.assertNotIn("生成结构化 `.md` 报告或自包含单文件 `.html`", momo_skill)
+
+        # Canonical communication contract owns the full HTML-by-default taxonomy & .md boundary.
+        self.assertIn("产品设计、交互形态取舍、UI/审美改造、多方案对比或系统架构拆解", comm)
+        self.assertIn("自适应手机与桌面", comm)
+        self.assertIn("零外部 CDN", comm)
+        self.assertIn("接口字段对照", comm)
+        self.assertIn("不为套壳把纯清单硬包成空洞网页", comm)
+
+        # Stacked layers reinforce role-specific dispatch/delivery anchors without contradicting SSoT.
+        self.assertIn("单文件离线可交互 `.html` 预览", delivery)
+        self.assertIn("不为套壳把纯清单硬包成空洞网页", delivery)
+        self.assertIn("任务详情页改造方案对比.html", delivery)
+        self.assertIn("单文件离线可交互 `.html` 预览", momo_skill)
+        self.assertIn("不要默认写死 `.md`", orch_ov)
+        self.assertIn("单文件离线可交互 `.html` 预览", adm_ov)
+        self.assertIn("严禁用静态 `.md` 代替", worker_ov)
+        self.assertIn("设计预览、≥3 项批量明细", worker_ov)
+        self.assertIn("单文件离线可交互 `.html` 预览", SEGMENTED_REPLY_PROMPT_HINT)
+
+        # Proactive rule keeps full HTML criteria (AGY proactive triage excludes communication/delivery)
+        # and stays safely within Vendor/SuperAgent LIMITS.ruleInstruction (2000 chars).
+        self.assertIn("产品设计、交互形态取舍、UI/审美改造、多方案对比", rec_rule)
+        self.assertIn("自适应手机与桌面、零外部 CDN", rec_rule)
+        self.assertLessEqual(len(rec_rule), 2000)
+
+        # Three-way merge upgrades untouched stock sections while preserving customized ones.
+        old_defaults = {
+            "communication": "old-comm",
+            "delivery": "old-delivery",
+            "skills": {"momo": "old-momo-skill"},
+            "overrides": {
+                "runtime/orchestrator": {"text": "old-orch"},
+                "runtime/worker": {"text": "old-worker"},
+            },
+        }
+        live_with_custom_skill = {
+            "communication": "old-comm",
+            "delivery": "old-delivery",
+            "skills": {"momo": "custom-momo-skill"},
+            "overrides": {
+                "runtime/orchestrator": {"text": "old-orch", "base": "sha-1"},
+                "runtime/worker": {"text": "old-worker", "base": "sha-2"},
+            },
+        }
+        upgraded = _upgrade_prompt_defaults(old_defaults, live_with_custom_skill, MOMO_PROMPT_CONFIG)
+        self.assertEqual(upgraded["communication"], comm)
+        self.assertEqual(upgraded["delivery"], delivery)
+        self.assertEqual(upgraded["overrides"]["runtime/orchestrator"]["text"], orch_ov)
+        self.assertEqual(upgraded["overrides"]["runtime/worker"]["text"], worker_ov)
+        self.assertEqual(upgraded["skills"]["momo"], "custom-momo-skill")
+
+        # Real behavioral boundary: .html interactive preview summary + same-bubble attachment + choices card.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "workspace"
+            ticket = root / "ticket"
+            ticket.mkdir(parents=True)
+            (ticket / "任务详情页改造方案对比.html").write_text(
+                "<!doctype html><html><body><main>方案对比</main></body></html>",
+                encoding="utf-8",
+            )
+            reply = (
+                "任务详情页整理了两版改造方案，重点把内部指令折叠降噪并修掉了悬浮红字，点开下面预览可切换深浅色和三态。\n\n"
+                "附件：[预览任务详情页两版改造方案](<任务详情页改造方案对比.html>)"
+                '<message_break/>```momo-choices\n{"kind":"choice","title":"选哪一版落地？","multi":false,'
+                '"options":[{"id":"a","label":"按方案 A 落地","reply":"按方案 A 落地"}]}\n```'
+            )
+            bubbles = split_into_bubbles(reply, SegmentedReplyConfig(enabled=True))
+            self.assertEqual(len(bubbles), 2)
+            errors: list[str] = []
+            atts = collect_deliverable_attachments(
+                bubbles[0], allowed_roots=[root], extra_dirs=[ticket], delivery_errors=errors, allow_legacy_scan=False
+            )
+            self.assertEqual(errors, [])
+            self.assertEqual([a["name"] for a in (atts or [])], ["任务详情页改造方案对比.html"])
+            self.assertNotIn("附件：", strip_delivery_directives(bubbles[0]))
+            self.assertTrue(bubbles[1].startswith("```momo-choices"))
+
 
 class BenchmarkContributeSkillContractTests(unittest.TestCase):
     def test_prompt_config_registers_benchmark_contribute_skill_with_privacy_gate_and_confirmation(self) -> None:

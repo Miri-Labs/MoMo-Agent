@@ -271,7 +271,15 @@ CHAT_ROUTER_MCP_TOOL_SPECS: list[dict[str, Any]] = [
         ),
         {
             "title": _p("string", description="Short task title faithfully summarizing the user's request (<= 64 chars, no implementation plan)."),
-            "scope": _p("string", description="Clear execution scope for the background Worker (goal, targets, expected deliverable)."),
+            "scope": _p(
+                "string",
+                description=(
+                    "Clear execution scope for the background Worker (goal, targets, expected deliverable). "
+                    "For product/UX/UI design, multi-option comparisons, or architecture breakdowns, explicitly "
+                    "request a self-contained offline single-file .html preview (responsive, zero external CDN) "
+                    "instead of defaulting to .md; keep .md for pure logs, batch checklists, copy, or API tables."
+                ),
+            ),
             "acknowledgement": _p("string", description="One warm, concrete sentence in the user's language (<= 80 chars) naming what you are about to check or do (sent immediately to chat). Avoid generic '收到，正在处理'."),
             "supersedes_ticket_ids": _p("array", items=_p("string"), description="Optional active worker ticket IDs superseded and stopped by this replacement task."),
         },
@@ -344,7 +352,7 @@ WORKER_MCP_TOOL_SPECS: list[dict[str, Any]] = [
             "deliverables": _p(
                 "array",
                 items=_p("string"),
-                description="Optional relative file paths created or copied in this task worktree (e.g. ['报告.md', '原型.html', '演示.mp4']) to attach to the chat bubble (<= 50 MiB per file).",
+                description="Optional relative file paths created or copied in this task worktree (e.g. ['方案预览.html', '核验报告.md', '演示.mp4']) to attach to the chat bubble (<= 50 MiB per file).",
             ),
             "choices": _p(
                 "object",

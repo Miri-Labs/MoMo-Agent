@@ -1405,17 +1405,35 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(gw._chat_worker_sem._value, 3)
         self.assertIsNotNone(gw._proactive_session_lock)
 
-        # Chat Orchestrator (Router) prompt strictly delegates work via the 3 router MCP tools.
+        # Chat Orchestrator (Router) prompt strictly delegates work via the 3 router MCP tools
+        # and defaults product/UI/architecture comparisons to single-file interactive .html previews.
+        from backends.agy.mcp_bridge import CHAT_ROUTER_MCP_TOOL_SPECS, WORKER_MCP_TOOL_SPECS
+
         chat_prompt = gw._build_main_chat_system_prompt(memory_snapshot="")
         self.assertIn("momo_dispatch_worker", chat_prompt)
         self.assertIn("momo_attach_worker", chat_prompt)
         self.assertIn("momo_manage_worker", chat_prompt)
         self.assertIn("acknowledgement", chat_prompt)
         self.assertIn("绝不自己动手干重活", chat_prompt)
+        self.assertIn("单文件离线可交互 `.html` 预览", chat_prompt)
+        self.assertIn("不要默认写死 `.md`", chat_prompt)
         self.assertNotIn("直接动手执行", chat_prompt)
 
+        dispatch_spec = next(s for s in CHAT_ROUTER_MCP_TOOL_SPECS if s["name"] == "momo_dispatch_worker")
+        scope_desc = dispatch_spec["inputSchema"]["properties"]["scope"]["description"]
+        self.assertIn(".html", scope_desc)
+        self.assertIn("zero external CDN", scope_desc)
+        self.assertIn("batch checklists", scope_desc)
+
+        complete_spec = next(s for s in WORKER_MCP_TOOL_SPECS if s["name"] == "momo_complete_task")
+        deliv_desc = complete_spec["inputSchema"]["properties"]["deliverables"]["description"]
+        self.assertIn("方案预览.html", deliv_desc)
+
         # Explicit Chat Worker prompt carries full tool/execution/recording-reference guidance and forbids silent drops.
+        from backends.agy.triage import WorkerCompletionChannel
+
         captured_worker_sys: list[str] = []
+        cap_channel = WorkerCompletionChannel(allow_silent_drop=False)
 
         class _CaptureWorkerClient:
             def start(self, **kwargs):
@@ -1426,6 +1444,8 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
                 return "cap-sid"
 
             def prompt(self, sid, text, **kwargs):
+                if kwargs.get("completion_submitted_at") is not None:
+                    cap_channel.submit(status="completed", summary="ok")
                 return Mock(text="ok", stop_reason="end_turn")
 
             def close(self):
@@ -1436,12 +1456,23 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
             client_factory=lambda cwd: _CaptureWorkerClient(),
             mcp_servers=gw._mcp_servers(read_only=False),
         )
-        cap_worker.run_task(ticket_id="cap-1", title="Check", scope="check", is_explicit_chat=True)
-        self.assertEqual(len(captured_worker_sys), 1)
+        cap_worker.run_task(
+            ticket_id="cap-1",
+            title="Check",
+            scope="check",
+            is_explicit_chat=True,
+            reply_channel=cap_channel,
+        )
+        cap_worker.run_task(ticket_id="cap-2", title="Proactive", scope="proactive", is_explicit_chat=False)
+        self.assertEqual(len(captured_worker_sys), 2)
         self.assertIn("momo_recording_reference", captured_worker_sys[0])
         self.assertIn("直接动手执行", captured_worker_sys[0])
         self.assertIn("git push", captured_worker_sys[0])
         self.assertIn("严禁静默丢单", captured_worker_sys[0])
+        self.assertIn("方案预览.html", captured_worker_sys[0])
+        self.assertIn("单文件离线可交互 `.html` 预览", captured_worker_sys[0])
+        self.assertIn("单文件离线可交互 `.html` 预览", captured_worker_sys[1])
+        self.assertIn("零外部 CDN", captured_worker_sys[1])
 
         op_id = str(uuid.uuid4())
         agy_rec_hint = gw._format_recording_reference_prompt(op_id)
@@ -3707,6 +3738,8 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("12 分钟独立预算", triage_prompt)
         self.assertIn("0–2 次轻量查证", triage_prompt)
         self.assertIn("decision='attach'", triage_prompt)
+        self.assertIn("不要默认写死 `.md`", triage_prompt)
+        self.assertIn("零外部 CDN", triage_prompt)
         self.assertNotIn("decision='deposit'", triage_prompt)
         self.assertNotIn("后台巡检、例行评估或核查期间默认保持静默", triage_prompt)
 
