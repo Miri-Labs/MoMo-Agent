@@ -1,43 +1,13 @@
-MoMoAgent local speech models and runtime
-
-SenseVoiceSmall — Alibaba / FunAudioLLM.
-Model: sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.
-Original model: https://huggingface.co/FunAudioLLM/SenseVoiceSmall
-Published ONNX: https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models
-The weights use the FunASR Model Open Source License Agreement v1.1.
-See FunASR-MODEL-LICENSE-v1.1.txt. MoMoAgent does not requantize them.
-
-FunASR Nano — Alibaba / FunAudioLLM. Apache License 2.0.
-Original model: https://huggingface.co/FunAudioLLM/Fun-ASR-Nano-2512
-Published CoreML ANE bundle: https://github.com/Miri-Labs/MoMo-Agent/releases/tag/models-funasr-nano-coreml-v1
-Identifier: momo-funasr-nano-2512-coreml-ane-int8-v1.
-Exported directly from FunAudioLLM/Fun-ASR-Nano-2512 via Tools/FunASRNanoCoreML/export_funasr_nano_coreml.py.
-The Apache 2.0 license text is in sherpa-onnx-APACHE-2.0.txt.
-
-X-ASR-zh-en — X-ASR contributors. Apache License 2.0.
-Original model: https://github.com/Gilgamesh-J/X-ASR
-Published CoreML ANE bundle: https://github.com/Miri-Labs/MoMo-Agent/releases/tag/models-x-asr-coreml-v1
-Identifier: momo-x-asr-zipformer-coreml-ane-int8-v1.
-Exported directly from Gilgamesh-J/X-ASR fintuned_with_punctuation.pt via Tools/XASRCoreML/export_xasr_coreml.py.
-The Apache 2.0 license text is in sherpa-onnx-APACHE-2.0.txt.
-
-Silero VAD — Silero Team. See Silero-MIT.txt.
-Source: https://github.com/snakers4/silero-vad
-
-sherpa-onnx — k2-fsa contributors. See sherpa-onnx-APACHE-2.0.txt.
-Source: https://github.com/k2-fsa/sherpa-onnx
-Revision: 11afbd009a7f8c08f4bcf2fc1b265d0df4670fbf.
-MoMoAgent modifies provider configuration and Nano stage selection.
-The rebuild script and provenance identify these changes.
+MoMoAgent local speech models (Apple Silicon Mac Core ML)
 
 The model manifests contain the fixed SHA-256 values used by MoMoAgent.
-The model weights have separate terms from the runtime source code.
+The model weights have separate terms from the application source code.
 
 MOSS-Transcribe-Diarize 0.9B — OpenMOSS Team. Apache License 2.0.
 Original model: https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize
 Published CoreML ANE bundle: https://huggingface.co/xilanhua12138/MoMo-Agent-Mac-Speech-CoreML
 Exported via Tools/MOSSCoreML/export_moss_coreml.py and pinned in Packages/MoMoMacSpeech/Sources/MoMoMacSpeech/Resources/mac-speech-coreml-v1.json.
-The Apache 2.0 license text is in sherpa-onnx-APACHE-2.0.txt.
+The Apache 2.0 license text is in APACHE-2.0.txt.
 
 ReDimNet2+ LMFT B6 — Lab260. MIT License.
 Original model: https://github.com/IDRnD/ReDimNet / lab260/redimnet2-plus

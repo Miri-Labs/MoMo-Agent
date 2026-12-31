@@ -43,7 +43,6 @@ uvx --from huggingface_hub hf download xilanhua12138/MoMo-Agent-Mac-Speech-CoreM
    - `Tools/MOSSCoreML/export_moss_coreml.py`
    - `Tools/AudioSetASTCoreML/export_ast_audioset_coreml.py`
 
-> 说明：`Native/SpeechVendor/prepare-models.py` 准备的是旧端侧 ONNX 模型到仓库 `Models/Speech/`；Mac 端 Apple Silicon CoreML 语音服务读取的是上述 `speech-coreml-v1` 目录。
 
 ## Mac 内置运行环境（2026-10-30）
 
@@ -216,13 +215,7 @@ CODE_SIGN_STYLE = Automatic
 
 `Config/App.xcconfig` 统一管理手机、手表与 Widget 的版本。用户看到的版本为 `x.x.x`；内部构建号用于系统识别。交付新产物时按 [版本规则](AGENTS.md#应用版本管理) 更新，不通过命令行临时覆盖。
 
-首次构建先准备 sherpa 运行库，再准备模型。运行库脚本从公开的 sherpa-onnx 和 ONNX Runtime 归档构建 iOS 和 macOS 框架。两份脚本都会校验和复用有效资源，说明见[语音依赖](Native/SpeechVendor/README.md)：
-
-```sh
-uv run Native/SpeechVendor/prepare-runtime.py --scratch-directory "$momo_run/runtime-download"
-uv run Native/SpeechVendor/prepare-models.py Models/Speech \
-  --scratch-directory "$momo_run/model-download"
-```
+语音模型统一由 Mac 端按需自动下载至 `speech-coreml-v1`，详见[语音依赖](Native/SpeechVendor/README.md)；打开 Xcode 构建前无需准备旧版 sherpa 运行库或手机端 ONNX 模型。
 
 Mac 源码开发模式还需要 Node.js（22.19 或更高的 22.x，或 24 及以上）和 pnpm。运行目录固定使用 pnpm 10.33.0，可用 `npm install -g pnpm@10.33.0` 安装对应版本。准备中断后，可在 App 中重试。
 

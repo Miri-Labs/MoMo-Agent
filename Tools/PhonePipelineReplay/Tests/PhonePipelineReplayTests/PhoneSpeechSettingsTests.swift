@@ -1,1 +1,0 @@
-../../../../Tests/iPhoneIntegrationTests/PhoneSpeechSettingsTests.swift

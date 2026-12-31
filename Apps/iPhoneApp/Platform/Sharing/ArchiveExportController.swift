@@ -76,8 +76,6 @@ final class ArchiveExportController {
         Task { await cleanActive() }
     }
 
-    func requestPresentationDismissal() { presented = nil }
-
     func presentationDismissed(id: UUID? = nil, fallbackCleanupDelay: Duration = .seconds(15)) {
         if let id, let activeID = active?.artifact.id, activeID != id { return }
         presented = nil

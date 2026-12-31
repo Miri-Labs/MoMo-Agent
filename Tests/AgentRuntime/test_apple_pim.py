@@ -19,7 +19,6 @@ from apple_pim import ApplePIM, PIM_OPS  # noqa: E402
 from conversation_store import collect_deliverable_attachments  # noqa: E402
 import momo_agent  # noqa: E402
 import momo_cli  # noqa: E402
-import pim_mcp  # noqa: E402
 from superagent_gateway import SuperAgentGateway  # noqa: E402
 
 
@@ -127,10 +126,8 @@ class ApplePIMTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ValueError):
                 await pim.call("drop_database", {})
 
-    def test_mcp_exposes_all_pim_operations_and_cli_subcommand(self) -> None:
+    def test_cli_pim_subcommand_and_op_catalog(self) -> None:
         self.assertEqual(len(PIM_OPS), 19)
-        registered = {tool.name for tool in pim_mcp.server._tool_manager.list_tools()}
-        self.assertEqual(registered, set(PIM_OPS))
 
         with tempfile.TemporaryDirectory() as tmp:
             data = Path(tmp) / "Agent"

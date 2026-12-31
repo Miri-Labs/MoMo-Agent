@@ -62,9 +62,8 @@ python3 -B Tests/Support/sync-chat-localization.py
   ```sh
   swift test --package-path Packages/MoMoAgentAgentClient --cache-path ~/Library/Caches/org.swift.swiftpm
   ```
-- **`Packages/MoMoAgentKit`** (`MoMoRecordingTests`, `MoMoLinkTests`, `MoMoArchiveTests`, `MoMoContractsTests`) and **`MoMoAgentWatch`** Xcode builds depend on local gitignored XCFrameworks in `Vendor/SherpaOnnx/Binaries` (`ios.xcframework`, `macos.xcframework`) because `MoMoAgentKit/Package.swift` declares `SherpaOnnx` at package scope. Symlink them from the primary checkout before running `swift test` or watchOS `xcodebuild`:
+- **`Packages/MoMoAgentKit`** (`MoMoRecordingTests`, `MoMoLinkTests`, `MoMoArchiveTests`, `MoMoContractsTests`, `MoMoAudioDSPTests`) runs standalone with zero native binary symlinks:
   ```sh
-  ln -s <primary-checkout>/Vendor/SherpaOnnx/Binaries Vendor/SherpaOnnx/Binaries
   swift test --package-path Packages/MoMoAgentKit --filter MoMoRecordingTests
   ```
 - **Tailnet lifecycle & transport recovery (`EmbeddedTailnet` / `EmbeddedTailnetTransport`)** runs standalone against an offline `TailscaleKit` SDK double inside a self-cleaning temp directory:
@@ -77,9 +76,9 @@ python3 -B Tests/Support/sync-chat-localization.py
   python3 -B Tests/Support/run-mac-desktop-checks.py DesktopAudioTimelineChecks
   ```
   (`DesktopTranscriptSelectionChecks.swift` uses `@testable import MoMo_Agent` and requires a full Xcode `MoMoAgentMac` build.)
-- **Xcode iOS / macOS / watchOS builds** also require gitignored `Vendor/TailscaleKit/Build` (plus `libtailscale*.a` and `libtailscale_ios.h`, or rebuilding via `Vendor/TailscaleKit/Makefile`) and `Models` when bundling ASR weights. Symlink `Vendor/TailscaleKit/Build` and `Models` from the primary checkout as needed (`Vendor/SherpaOnnx/.gitignore`, `Vendor/TailscaleKit/.gitignore`, and root `.gitignore` ignore both directories and symlinks). If a symlinked `Vendor/TailscaleKit/Build/TailscaleKit.xcframework` is older than `Vendor/TailscaleKit/swift/` (e.g. missing newly added APIs like `TailscaleNode.create`), rebuild it via `make -C Vendor/TailscaleKit` rather than debugging Swift call sites.
+- **Xcode iOS / macOS / watchOS builds** require gitignored `Vendor/TailscaleKit/Build` (plus `libtailscale*.a` and `libtailscale_ios.h`, or rebuilding via `Vendor/TailscaleKit/Makefile`). Symlink `Vendor/TailscaleKit/Build` from the primary checkout as needed (`Vendor/TailscaleKit/.gitignore` and root `.gitignore` ignore both directories and symlinks). If a symlinked `Vendor/TailscaleKit/Build/TailscaleKit.xcframework` is older than `Vendor/TailscaleKit/swift/` (e.g. missing newly added APIs like `TailscaleNode.create`), rebuild it via `make -C Vendor/TailscaleKit` rather than debugging Swift call sites.
 - **Compile `[test]`-only Xcode targets (`build-for-testing`)**: `project.yml` binds `MoMoAgentIntegrationTests`, `MoMoAgentUITests`, `MoMoAgentWatchIntegrationTests`, and `MoMoAgentWatchUITests` strictly to `[test]`, so plain `xcodebuild -scheme MoMoAgent build` skips them. Whenever changing app-layer types, stored properties, or memberwise initializers under `Apps/iPhoneApp/` or `Apps/WatchApp/`, run `xcodebuild -scheme MoMoAgent ... build-for-testing` (or grep `Tests/iPhoneIntegrationTests/` and `Tests/WatchIntegrationTests/` for call sites).
-- **Keep `-derivedDataPath` and `--scratch-path` out of `/tmp`**: macOS symlinks `/tmp -> /private/tmp`, which breaks SwiftPM `onnxruntime-libs` XCFramework extraction (`Paths differ`). Stage temporary `DerivedData` under `~/Library/Caches/...` and delete it once verification finishes.
+- **Keep `-derivedDataPath` and `--scratch-path` out of `/tmp`**: macOS symlinks `/tmp -> /private/tmp`, which can break SwiftPM XCFramework extraction (`Paths differ`). Stage temporary `DerivedData` under `~/Library/Caches/...` and delete it once verification finishes.
 - **CI Release Xcode alignment & Swift 6.2 compatibility**: CI releases build on `xcode-27` with the latest stable Xcode 27.x (iOS 27+ / macOS 27+ SDK, avoiding `ITMS-90725` and prerelease RC/beta toolchains). `Tests/Support/check-architecture-invariants.py` still statically guards against plain `private var` stored properties that synthesize a `private` memberwise `init` under older Swift 6.2 / Xcode 26.6 toolchains.
 - **Clean up before finishing**: remove temporary symlinks and SPM `.build` / `DerivedData` directories inside temporary worktrees once verification completes.
 

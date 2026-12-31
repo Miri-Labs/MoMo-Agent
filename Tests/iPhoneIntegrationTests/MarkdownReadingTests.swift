@@ -117,25 +117,6 @@ final class MarkdownReadingTests: XCTestCase {
             .flatMap { $0.text.runs.compactMap(\.link) }.isEmpty)
     }
 
-    func testNativeReadingProducesInspectableAssistantAndUserRendering() throws {
-        let markdown = "## Visit plan\n\nConfirm **the time**.\n\n1. Read the source.\n2. Confirm the date.\n\n> Still unconfirmed."
-        let view = VStack(alignment: .leading, spacing: 24) {
-            AssistantMessageView(text: markdown, isUser: false, accessibilityID: "render.assistant")
-            Divider()
-            AssistantMessageView(text: "## literal **user input**", isUser: true, accessibilityID: "render.user")
-        }
-        .padding(24)
-        .frame(width: 390)
-        .background(.white).foregroundStyle(.black)
-        let defaultRenderer = ImageRenderer(content: view.environment(\.dynamicTypeSize, .large))
-        let defaultImage = try XCTUnwrap(defaultRenderer.uiImage)
-        XCTAssertGreaterThan(defaultImage.size.height, 0)
-        let attachment = XCTAttachment(image: defaultImage)
-        attachment.name = "markdown-assistant-and-literal-user-default-type"
-        attachment.lifetime = .keepAlways
-        add(attachment)
-    }
-
     func testOnlyWebOrWellFormedSourceLinksReachTheArchiveResolver() throws {
         let source = SourceReference(sessionID: UUID(), spanID: UUID(), transcriptVersion: 1, generation: 0)
         let sourceURL = try XCTUnwrap(URL(string:

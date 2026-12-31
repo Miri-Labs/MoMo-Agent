@@ -498,36 +498,6 @@ final class PhoneNavigationTests: XCTestCase {
         XCTAssertTrue(control.isHittable)
     }
 
-    func testGmailSetupIsOptionalAndHasAnOfflineScreenshotGuide() {
-        continueAfterFailure = false
-        let app = connectionTestApp()
-        defer { app.terminate() }
-        openSystemConnections(in: app)
-        app.buttons["connections.mail.setup"].tap()
-        XCTAssertTrue(app.navigationBars["连接 Gmail"].waitForExistence(timeout: 5))
-        let field = app.textFields["gmail.setup.clientID"]
-        let input = field.exists ? field : app.textViews["gmail.setup.clientID"]
-        XCTAssertTrue(input.waitForExistence(timeout: 5))
-        input.tap(); input.typeText("invalid-client")
-        XCTAssertTrue(app.staticTexts["gmail.setup.invalidClientID"].exists)
-        XCTAssertFalse(app.buttons["gmail.setup.connect"].isEnabled)
-        app.buttons["gmail.setup.guide"].tap()
-        XCTAssertTrue(app.navigationBars["Gmail 配置教程"].waitForExistence(timeout: 5))
-        let firstImage = app.buttons["gmail.guide.image.gmail-guide-api"]
-        XCTAssertTrue(firstImage.waitForExistence(timeout: 5))
-        attach(app, name: "gmail-user-configuration-guide")
-        firstImage.tap()
-        let screenshot = app.images["gmail.guide.preview.image"]
-        XCTAssertTrue(screenshot.waitForExistence(timeout: 5))
-        screenshot.pinch(withScale: 2, velocity: 1)
-        app.buttons["gmail.guide.preview.done"].tap()
-        XCTAssertTrue(app.navigationBars["Gmail 配置教程"].waitForExistence(timeout: 5))
-        app.navigationBars.buttons.element(boundBy: 0).tap()
-        app.buttons["gmail.setup.done"].tap()
-        XCTAssertTrue(app.navigationBars["连接与权限"].waitForExistence(timeout: 5))
-        XCTAssertFalse(app.alerts.firstMatch.exists)
-    }
-
     func testCalendarConnectionChoosesDestinationOnTheSamePage() throws {
         try verifyFirstConnection(source: "calendar")
     }

@@ -101,11 +101,9 @@ MOMO_PHONE_BUNDLE_ID = com.example.yourname.momo
 MOMO_WATCH_APP_GROUP = group.com.example.yourname.momo.watch
 ```
 
-Prepare the speech frameworks, models, and network framework before you open the Xcode project.
+Prepare the network framework before you open the Xcode project.
 
 ```bash
-uv run Native/SpeechVendor/prepare-runtime.py --scratch-directory tmp_agent_output/runtime-download
-uv run Native/SpeechVendor/prepare-models.py Models/Speech --scratch-directory tmp_agent_output/model-download
 bash Scripts/build-tailscale-kit.sh
 ```
 
@@ -138,7 +136,7 @@ Sign in to your Apple developer account in Xcode. Enable Developer Mode on the i
 
 ## Acknowledgments
 
-We thank the contributors to [DeepSeek SuperAgent](https://github.com/deepseek-ai/dsh-superagent-prototype), [MOSS-Transcribe-Diarize](https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize), [ReDimNet](https://github.com/IDRnD/ReDimNet), [Audio Spectrogram Transformer (MIT AST)](https://huggingface.co/MIT/ast-finetuned-audioset-10-10-0.4593), [Sherpa-ONNX](https://github.com/k2-fsa/sherpa-onnx), [SenseVoice](https://github.com/FunAudioLLM/SenseVoice), **X-ASR**, **FunASR-Nano**, [Silero VAD](https://github.com/snakers4/silero-vad), [libfvad](https://github.com/dpirch/libfvad), [Tailscale](https://github.com/tailscale/tailscale), and [Hermes Agent](https://github.com/NousResearch/hermes-agent).
+We thank the contributors to [DeepSeek SuperAgent](https://github.com/deepseek-ai/dsh-superagent-prototype), [MOSS-Transcribe-Diarize](https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize), [ReDimNet](https://github.com/IDRnD/ReDimNet), [Audio Spectrogram Transformer (MIT AST)](https://huggingface.co/MIT/ast-finetuned-audioset-10-10-0.4593), [Silero VAD](https://github.com/snakers4/silero-vad), [Tailscale](https://github.com/tailscale/tailscale), and [Hermes Agent](https://github.com/NousResearch/hermes-agent).
 
 ---
 

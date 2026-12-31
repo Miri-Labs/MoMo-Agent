@@ -1,1 +1,0 @@
-../../../../Tests/iPhoneIntegrationTests/TranscriptionIntegrationScenario.swift

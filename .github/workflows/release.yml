@@ -167,19 +167,6 @@ jobs:
           bash Scripts/build-tailscale-kit.sh
           rm -rf Vendor/TailscaleKit/Build/{macos,ios,simulator} Vendor/TailscaleKit/Build/libtailscale-*.a Vendor/TailscaleKit/libtailscale*.a
 
-      - name: Cache SherpaOnnx native frameworks
-        id: cache-sherpa
-        uses: actions/cache@v4
-        with:
-          path: Vendor/SherpaOnnx/Binaries
-          key: sherpa-binaries-xcode27-${{ hashFiles('Native/SpeechVendor/runtime-manifest.json', 'Native/SpeechVendor/build-coreml-runtime.py', 'Native/SpeechVendor/runtime-build-provenance.json', 'Native/SpeechVendor/prepare-runtime.py') }}
-
-      - name: Prepare SherpaOnnx native frameworks
-        if: steps.cache-sherpa.outputs.cache-hit != 'true'
-        run: |
-          uv run --no-project --python 3.14 python Native/SpeechVendor/prepare-runtime.py \
-            --scratch-directory "$RUNNER_TEMP/speech-runtime"
-
       - name: Prepare standalone Python 3.14 and Node 22 arm64
         id: runtimes
         run: |
@@ -486,20 +473,6 @@ jobs:
         run: |
           bash Scripts/build-tailscale-kit.sh
           rm -rf Vendor/TailscaleKit/Build/{macos,ios,simulator} Vendor/TailscaleKit/Build/libtailscale-*.a Vendor/TailscaleKit/libtailscale*.a
-
-      - name: Cache SherpaOnnx native frameworks
-        id: cache-sherpa
-        if: steps.has_ios.outputs.ready == 'true'
-        uses: actions/cache@v4
-        with:
-          path: Vendor/SherpaOnnx/Binaries
-          key: sherpa-binaries-xcode27-${{ hashFiles('Native/SpeechVendor/runtime-manifest.json', 'Native/SpeechVendor/build-coreml-runtime.py', 'Native/SpeechVendor/runtime-build-provenance.json', 'Native/SpeechVendor/prepare-runtime.py') }}
-
-      - name: Prepare SherpaOnnx native frameworks
-        if: steps.has_ios.outputs.ready == 'true' && steps.cache-sherpa.outputs.cache-hit != 'true'
-        run: |
-          uv run --no-project --python 3.14 python Native/SpeechVendor/prepare-runtime.py \
-            --scratch-directory "$RUNNER_TEMP/speech-runtime"
 
       - name: Import Distribution certificate & provisioning profiles
         if: steps.has_ios.outputs.ready == 'true'

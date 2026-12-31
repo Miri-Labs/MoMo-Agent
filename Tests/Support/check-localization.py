@@ -84,7 +84,6 @@ def main():
             "Packages/MoMoAgentKit/Sources",
             "Packages/MoMoAgentAgentClient/Sources",
             "Packages/MoMoMacSpeech/Sources",
-            "Packages/MoMoAgentWeb/Sources",
         ]
         sources = [path for folder in source_folders
                    for path in (ROOT / folder).rglob("*.swift") if "UITest" not in path.name]

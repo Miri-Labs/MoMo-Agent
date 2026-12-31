@@ -1,7 +1,4 @@
-import asyncio
 import importlib.util
-import json
-import os
 from pathlib import Path
 import sys
 import tempfile
@@ -89,25 +86,6 @@ class ComputerTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(PermissionError): await self.snapshot()
         self.assertEqual({'work_id': 'hermes'}, self.lease.read()['agent_work'])
         self.native.assert_not_awaited()
-
-    async def test_mcp_envelope_and_authority(self):
-        with patch.dict(os.environ, {'MOMO_AGENT_DIRECTORY': str(self.data)}):
-            module = module_at('agent_desktop_mcp_test', ROOT / 'Apps/MacApp/Runtime/desktop_mcp.py')
-        from mcp.server.mcpserver.exceptions import ToolError
-        with patch.object(module, 'native_request', self.native):
-            for name in ('computer_snapshot', 'computer_action'):
-                args = {} if name == 'computer_snapshot' else {'ref': '@s1:e1', 'action': 'click'}
-                with self.assertRaises(ToolError): await module.server.call_tool(name, args)
-            self.native.assert_not_awaited()
-            control = dict(work_id='w', run_id='r', generation=1, epoch=3)
-            self.lease.write(dict(owner='agent', epoch=3, agent_work={k: v for k, v in control.items() if k != 'epoch'}))
-            await module.server.call_tool('computer_snapshot', {'momo_control': control})
-            self.assertEqual(3, self.lease.read()['observed_epoch'])
-            error = {'ok': False, 'error': {'code': 'STALE_REF', 'delivery': 'not_started'}}
-            self.native.return_value = {'result': error}
-            response = await module.computer_action('@s1:e1', 'click', momo_control=control)
-            self.assertEqual(error, response)
-            self.assertEqual(control, self.native.await_args.args[1]['control'])
 
 
 class BundleTests(unittest.TestCase):

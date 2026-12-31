@@ -1,6 +1,5 @@
 import Foundation
 import Observation
-import MoMoArchive
 import MoMoContracts
 
 /// Minimal iPhone-side reading boundary preference (`dayStartHour`).

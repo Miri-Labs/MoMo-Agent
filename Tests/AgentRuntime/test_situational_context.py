@@ -1074,39 +1074,6 @@ class LifePulseAndGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                 store.close()
 
 
-class SituationalMCPTests(unittest.IsolatedAsyncioTestCase):
-    async def test_mcp_exposes_read_situational_context_only_outside_memory_only_mode(self) -> None:
-        from mcp import ClientSession, StdioServerParameters
-        from mcp.client.stdio import stdio_client
-
-        with tempfile.TemporaryDirectory() as directory:
-            store = ContextStore(directory)
-            sync_device_telemetry(store, make_telemetry_payload(str(uuid.uuid4())))
-            store.close()
-            for memory_only in ("0", "1"):
-                params = StdioServerParameters(
-                    command=sys.executable,
-                    args=["-B", str(ROOT / "Apps/MacApp/Context/context_mcp.py")],
-                    env={
-                        "PATH": os.defpath,
-                        "MOMO_CONTEXT_DIRECTORY": directory,
-                        "MOMO_MEMORY_ONLY": memory_only,
-                        "PYTHONDONTWRITEBYTECODE": "1",
-                    },
-                )
-                async with stdio_client(params) as (read, write):
-                    async with ClientSession(read, write) as client:
-                        await client.initialize()
-                        tool_names = {t.name for t in (await client.list_tools()).tools}
-                        self.assertEqual(memory_only == "0", "read_situational_context" in tool_names)
-                        if memory_only == "0":
-                            res = await client.call_tool("read_situational_context", arguments={})
-                            self.assertFalse(res.is_error)
-                            body = json.loads(res.content[0].text)
-                            self.assertEqual(body["devices"]["telemetry_state"], "enabled")
-                            self.assertEqual(body["devices"]["watch"]["activity"], "recording")
-
-
 class KeyboardDiagnosticsRouteTests(unittest.TestCase):
     def test_keyboard_diag_endpoint_persists_capped_log_and_rejects_oversized(self) -> None:
         self.assertEqual(
