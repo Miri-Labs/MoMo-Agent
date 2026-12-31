@@ -1,6 +1,8 @@
+import AVFAudio
 import Network
 import Security
 import UIKit
+import UserNotifications
 import XCTest
 import MoMoAgentClient
 import MoMoArchive
@@ -633,5 +635,25 @@ final class PhoneNotificationBadgeTests: XCTestCase {
         agent.notifications.clearAppBadge()
         await eventually { appliedBadges.last == 0 }
         XCTAssertEqual(appliedBadges.last, 0)
+    }
+
+    func testCustomNotificationSoundBundledAndDecodable() throws {
+        let soundURL = try XCTUnwrap(
+            Bundle.main.url(forResource: "momo_notify", withExtension: "caf"),
+            "momo_notify.caf must be bundled in MoMoAgent.app root for APNs custom sound playback"
+        )
+        XCTAssertEqual(
+            soundURL.deletingLastPathComponent().standardizedFileURL,
+            Bundle.main.bundleURL.standardizedFileURL,
+            "iOS APNs requires custom notification sounds at the top level of the main app bundle"
+        )
+        let audioFile = try AVAudioFile(forReading: soundURL)
+        XCTAssertEqual(audioFile.fileFormat.sampleRate, 48_000, accuracy: 1.0)
+        XCTAssertEqual(audioFile.fileFormat.channelCount, 2)
+        let duration = Double(audioFile.length) / audioFile.fileFormat.sampleRate
+        XCTAssertGreaterThan(duration, 0.05)
+        XCTAssertLessThan(duration, 30.0, "Apple notification sounds must stay strictly under 30 seconds")
+        let customSound = UNNotificationSound(named: UNNotificationSoundName(rawValue: "momo_notify.caf"))
+        XCTAssertNotEqual(customSound, UNNotificationSound.default)
     }
 }

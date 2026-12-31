@@ -252,6 +252,7 @@ test("enroll is first-write-wins, isolates instances, and delivers verified APNs
   assert.equal(apnsCalls[0].init.headers["apns-id"], deliveryId);
   const apnsJson = JSON.parse(apnsCalls[0].init.body);
   assert.deepEqual(apnsJson.aps.alert, { title: "MoMo", body: "MoMo 有新回复" });
+  assert.equal(apnsJson.aps.sound, "momo_notify.caf");
 
   // Admin revoke blocks further calls immediately.
   const rev = await call(`/admin/instances/${instanceA}/revoke`, {

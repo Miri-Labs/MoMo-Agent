@@ -172,9 +172,26 @@ protocol DesktopNotificationDelivery: AnyObject {
 
 @MainActor
 final class SystemDesktopNotificationDelivery: DesktopNotificationDelivery {
+    static let notificationSoundFilename = "momo_notify.caf"
+
     static func canUseUserNotificationCenter(bundleURL: URL, bundleIdentifier: String?) -> Bool {
         bundleURL.pathExtension.lowercased() == "app"
             && bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+    }
+
+    static func resolveNotificationSound(in bundle: Bundle = .main) -> UNNotificationSound {
+        bundle.url(forResource: notificationSoundFilename, withExtension: nil) != nil
+            ? UNNotificationSound(named: UNNotificationSoundName(rawValue: notificationSoundFilename))
+            : .default
+    }
+
+    static func makeNotificationContent(for payload: DesktopNotificationPayload, bundle: Bundle = .main) -> UNMutableNotificationContent {
+        let content = UNMutableNotificationContent()
+        content.title = payload.title; content.body = payload.body
+        content.sound = resolveNotificationSound(in: bundle)
+        content.threadIdentifier = payload.threadIdentifier
+        content.userInfo = ["momo": payload.target.userInfoPayload()]
+        return content
     }
 
     private var center: UNUserNotificationCenter? {
@@ -195,10 +212,7 @@ final class SystemDesktopNotificationDelivery: DesktopNotificationDelivery {
     }
     func deliver(_ payload: DesktopNotificationPayload) async throws {
         guard let center else { return }
-        let content = UNMutableNotificationContent()
-        content.title = payload.title; content.body = payload.body; content.sound = .default
-        content.threadIdentifier = payload.threadIdentifier
-        content.userInfo = ["momo": payload.target.userInfoPayload()]
+        let content = Self.makeNotificationContent(for: payload)
         try await center.add(UNNotificationRequest(identifier: payload.identifier, content: content, trigger: nil))
     }
     func removeDelivered(identifiers: [String]) {

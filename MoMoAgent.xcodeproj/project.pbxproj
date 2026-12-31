@@ -71,6 +71,8 @@
 		2B653EB6162141CE1C4AA3EF /* RemoteMemoryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D051E9487F264E5C1CACC813 /* RemoteMemoryView.swift */; };
 		2DE206C003146B999989E723 /* PhonePlayerReducedMotionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E9E8225F3F964C66826D42F /* PhonePlayerReducedMotionTests.swift */; };
 		2F0FDAF5AB4B17190FFB41B8 /* WebRTC-LICENSE.txt in Resources */ = {isa = PBXBuildFile; fileRef = FBF62052F630ECE3983EC58E /* WebRTC-LICENSE.txt */; };
+		A8F1B2C3D4E5F60718293A4B /* momo_notify.caf in Resources */ = {isa = PBXBuildFile; fileRef = C8F1B2C3D4E5F60718293A4D /* momo_notify.caf */; };
+		B8F1B2C3D4E5F60718293A4C /* momo_notify.caf in Resources */ = {isa = PBXBuildFile; fileRef = C8F1B2C3D4E5F60718293A4D /* momo_notify.caf */; };
 		313E0C0F7849FF331E77A672 /* README.md in Resources */ = {isa = PBXBuildFile; fileRef = 8AC4FF337952EBAC49A2F9E3 /* README.md */; };
 		32065BE6BDDF041BBF8EFBFF /* ClientPageSurface.swift in Sources */ = {isa = PBXBuildFile; fileRef = E813D1B4605B824B5EE06EC9 /* ClientPageSurface.swift */; };
 		33C64B3C32092FF338A7FCA0 /* MarkdownReadingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 79FDAB5C178766B6F42F74BC /* MarkdownReadingView.swift */; };
@@ -756,6 +758,7 @@
 		FB96412A3D84E6F03E706C53 /* PhoneReplyContinuation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneReplyContinuation.swift; sourceTree = "<group>"; };
 		FBCAC3E57A15A5971B29F5DB /* DesktopInputDriver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopInputDriver.swift; sourceTree = "<group>"; };
 		FBF62052F630ECE3983EC58E /* WebRTC-LICENSE.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = "WebRTC-LICENSE.txt"; sourceTree = "<group>"; };
+		C8F1B2C3D4E5F60718293A4D /* momo_notify.caf */ = {isa = PBXFileReference; lastKnownFileType = audio.caf; path = momo_notify.caf; sourceTree = "<group>"; };
 		FD6404DE4EDBD7A77BB2CEF5 /* TranscriptDetailComponents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranscriptDetailComponents.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -844,6 +847,7 @@
 				4F38AF37111A8018C2D0A456 /* MoMoAgentLocal.entitlements */,
 				35F5CFA88027304605679E1A /* PrivacyInfo.xcprivacy */,
 				FBF62052F630ECE3983EC58E /* WebRTC-LICENSE.txt */,
+				C8F1B2C3D4E5F60718293A4D /* momo_notify.caf */,
 			);
 			path = Resources;
 			sourceTree = "<group>";
@@ -1842,6 +1846,7 @@
 				8C96E7619003970336AFE5CE /* PrivacyInfo.xcprivacy in Resources */,
 				D56606E04D6597D58CF7CE61 /* Web in Resources */,
 				2F0FDAF5AB4B17190FFB41B8 /* WebRTC-LICENSE.txt in Resources */,
+				A8F1B2C3D4E5F60718293A4B /* momo_notify.caf in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -1886,6 +1891,7 @@
 				FE955783F8DD46312CDC3541 /* Localizable.xcstrings in Resources */,
 				276E8A2A35EF6C1582E09FB4 /* MacAppIcon.icon in Resources */,
 				56084C4D76C0BFA22109EAF2 /* Web in Resources */,
+				B8F1B2C3D4E5F60718293A4C /* momo_notify.caf in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

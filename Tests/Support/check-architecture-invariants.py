@@ -8189,6 +8189,50 @@ def main() -> int:
     ):
         FAILURES.append(f"Direct-capture audio & mutex safety: {violation}")
 
+    # 73. Custom notification sound (momo_notify.caf) single-source parity across iOS, Mac, and APNs gateways
+    notify_caf = ROOT / "Apps/iPhoneApp/Resources/momo_notify.caf"
+    check(
+        notify_caf.is_file() and notify_caf.read_bytes()[:4] == b"caff" and 0 < notify_caf.stat().st_size <= 512 * 1024,
+        "Apps/iPhoneApp/Resources/momo_notify.caf must exist as a valid Core Audio (.caf) file (<= 512 KB)",
+    )
+
+    def _pbx_resources_phase(pbx_text: str, target_name: str) -> str:
+        m_res = re.search(r"\b([0-9A-F]{24})\s*/\*\s*Resources\s*\*/", _pbx_target_block(pbx_text, target_name))
+        m_phase = re.search(rf"\b{m_res.group(1)}\s*/\*\s*Resources\s*\*/\s*=\s*\{{", pbx_text) if m_res else None
+        extracted = _extract_brace_block(pbx_text, m_phase.end() - 1) if m_phase else None
+        return extracted[0] if extracted else ""
+
+    ios_yml = _yaml_target_section(project_yml, "MoMoAgent")
+    check(
+        "- path: Apps/iPhoneApp\n" in ios_yml
+        and "momo_notify.caf" not in ios_yml
+        and "Apps/iPhoneApp/Resources/momo_notify.caf" in _yaml_target_section(project_yml, "MoMoAgentMac")
+        and "momo_notify.caf in Resources" in _pbx_resources_phase(pbxproj, "MoMoAgent")
+        and "momo_notify.caf in Resources" in _pbx_resources_phase(pbxproj, "MoMoAgentMac"),
+        "project.yml & project.pbxproj: momo_notify.caf must be bundled in both MoMoAgent (iOS) and MoMoAgentMac (macOS) Resources",
+    )
+    for watch_target in ("MoMoAgentWatch", "MoMoAgentWatchWidget"):
+        yml_sec = _yaml_target_section(project_yml, watch_target)
+        res_phase = _pbx_resources_phase(pbxproj, watch_target)
+        check(
+            bool(yml_sec) and bool(res_phase)
+            and "momo_notify.caf" not in yml_sec
+            and "momo_notify.caf" not in res_phase,
+            f"project.yml & project.pbxproj: {watch_target} must NOT bundle momo_notify.caf (UNNotificationSound(named:) is unavailable on watchOS)",
+        )
+    desktop_notifications_swift = read("Apps/MacApp/Desktop/DesktopNotifications.swift")
+    py_push_gw = read("Services/NotificationGateway/gateway.py")
+    cf_push_gw = read("Services/NotificationGateway/cloudflare/worker.js")
+    check(
+        'notificationSoundFilename = "momo_notify.caf"' in desktop_notifications_swift
+        and "resolveNotificationSound(" in desktop_notifications_swift
+        and "NOTIFICATION_SOUND = 'momo_notify.caf'" in py_push_gw
+        and "'sound':NOTIFICATION_SOUND" in py_push_gw
+        and 'const NOTIFICATION_SOUND = "momo_notify.caf";' in cf_push_gw
+        and "sound: NOTIFICATION_SOUND" in cf_push_gw,
+        "Custom notification sound filename (momo_notify.caf) must stay aligned across DesktopNotifications.swift, Services/NotificationGateway/gateway.py, and Services/NotificationGateway/cloudflare/worker.js",
+    )
+
     if FAILURES:
         print(f"FAIL: {len(FAILURES)} architecture invariant(s) violated:", file=sys.stderr)
         for item in FAILURES:
