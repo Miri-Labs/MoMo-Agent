@@ -269,5 +269,20 @@ class ConversationEventsTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(forced_close)
         self.assertFalse(self.store.events.listeners)
 
+    def test_append_assistant_emits_and_persists_optional_notification_kind(self):
+        self.store.append_assistant('superagent:ack-1', '好嘞，我去查一下～', 100.0, run_id='run_1', notification_kind='acknowledgement')
+        self.store.append_assistant('superagent:res-1', '已经查清啦。', 101.0, run_id='run_1', notification_kind='result')
+        self.store.append_assistant('superagent:legacy-1', '普通消息', 102.0, run_id='run_1')
+        rows = self.store.db.execute("SELECT payload FROM conversation_events WHERE kind='message.created' ORDER BY cursor").fetchall()
+        msgs = [json.loads(r['payload'])['message'] for r in rows[-3:]]
+        self.assertEqual(msgs[0].get('notification_kind'), 'acknowledgement')
+        self.assertEqual(msgs[1].get('notification_kind'), 'result')
+        self.assertNotIn('notification_kind', msgs[2])
+        # Snapshot / history recovery via store.page() must preserve notification_kind so acknowledgements/progress never bypass suppression.
+        page_msgs = self.store.page(after=0, limit=10)['data'][-3:]
+        self.assertEqual(page_msgs[0].get('notification_kind'), 'acknowledgement')
+        self.assertEqual(page_msgs[1].get('notification_kind'), 'result')
+        self.assertNotIn('notification_kind', page_msgs[2])
+
 
 if __name__=='__main__':unittest.main()

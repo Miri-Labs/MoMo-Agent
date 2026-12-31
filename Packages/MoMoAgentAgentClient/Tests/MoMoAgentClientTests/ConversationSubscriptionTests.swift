@@ -2081,6 +2081,43 @@ import XCTest
         await wire.setHoldInboxPage(false)
         try await eventually { !store.hasPendingNotificationCatchUp && !store.hasPendingForegroundChatSync }
     }
+
+    @MainActor
+    func testSnapshotRecoveryPromotesProgressNotificationKindAndFiresCallback() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("momo-notif-promo-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let connection = AgentConnection(workspaceID: UUID(), assistantID: UUID(), instanceID: UUID(), baseURL: URL(string: "http://127.0.0.1:8787")!)
+        let wire = LiveWire(connection)
+        let client = try AgentClient(baseURL: connection.baseURL, credential: "secret", assistantID: connection.assistantID, transport: wire)
+        let store = try RemoteTaskStore(file: dir.appendingPathComponent("tasks.json"), connection: connection, client: client)
+        var created: [(id: String, kind: String?)] = []
+        store.onAssistantMessageCreated = { msg in created.append((msg.id, msg.notificationKind)) }
+        store.foreground()
+        defer { store.background() }
+        try await eventually { store.initialMessagesSynced }
+
+        await wire.appendRawMessage([
+            "id": "assistant-seg-1",
+            "seq": 1,
+            "role": "assistant",
+            "content": "分段收尾内容",
+            "created_at": 100,
+            "run_id": "run_seg_1",
+            "source_key": "superagent:agy-router-run_seg_1-seg-0",
+            "notification_kind": "progress",
+        ])
+        try await eventually { store.messages.first(where: { $0.id == "assistant-seg-1" })?.notificationKind == "progress" }
+        XCTAssertEqual(created.map(\.kind), ["progress"])
+
+        // Simulate SSE disconnect while backend retroactively promotes notification_kind -> result in SQLite.
+        await wire.promoteMessageNotificationKind(id: "assistant-seg-1", kind: "result")
+        await wire.disconnect()
+        await store.refresh()
+
+        try await eventually { store.messages.first(where: { $0.id == "assistant-seg-1" })?.notificationKind == "result" }
+        XCTAssertEqual(created.map(\.kind), ["progress", "result"])
+    }
 }
 
 private actor LiveWire: AgentTransport {
@@ -2173,6 +2210,14 @@ private actor LiveWire: AgentTransport {
         message["source_key"] = sourceKey
         message["run_id"] = run; message["operation_id"] = operation
         messages.append(message); emit("message.created", ["message":message], broadcast: broadcast)
+    }
+    func appendRawMessage(_ message: [String: Any], broadcast: Bool = true) {
+        messages.append(message); emit("message.created", ["message": message], broadcast: broadcast)
+    }
+    func promoteMessageNotificationKind(id: String, kind: String) {
+        if let idx = messages.firstIndex(where: { ($0["id"] as? String) == id }) {
+            messages[idx]["notification_kind"] = kind
+        }
     }
     func appendMessageWithoutCursorAdvance(_ content: String) -> String {
         let id = UUID().uuidString

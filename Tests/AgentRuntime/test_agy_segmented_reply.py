@@ -1051,10 +1051,12 @@ class TestAgyGatewaySegmentedIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(proactive_delivered, 2)
         proactive_run_id = f"run_proactive_{proactive_tid}"
         proactive_rows = self.gateway.store.db.execute(
-            "SELECT content FROM messages WHERE run_id=? AND role='assistant' ORDER BY seq",
+            "SELECT content, notification_kind FROM messages WHERE run_id=? AND role='assistant' ORDER BY seq",
             (proactive_run_id,),
         ).fetchall()
         self.assertEqual(len(proactive_rows), 2)
+        self.assertEqual(proactive_rows[0]["notification_kind"], "progress")
+        self.assertEqual(proactive_rows[1]["notification_kind"], "proactive")
         proactive_run = self.gateway.bridge.db.execute(
             "SELECT status, wait_reason FROM chat_runs WHERE run_id=?",
             (proactive_run_id,),

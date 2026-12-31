@@ -450,25 +450,35 @@ struct DesktopCompanionAttachment: View {
     let companion: DesktopCompanionController
     @Environment(\.openWindow) private var openWindow
 
+    private func revealMainWindow() {
+        if NSApplication.shared.isHidden { NSApplication.shared.unhide(nil) }
+        NSApplication.shared.activate(ignoringOtherApps: true)
+        if !companion.focusMainWindow() { openWindow(id: "main") }
+    }
+
     var body: some View {
-        CompanionMainWindowReader { companion.mainWindow = $0 }.frame(width: 0, height: 0).onAppear {
+        CompanionMainWindowReader { window in
+            companion.mainWindow = window
+            model.attachMainWindow(window)
+        }.frame(width: 0, height: 0).onAppear {
+            model.notifications.installMainWindowOpener {
+                model.selection = "chat"
+                revealMainWindow()
+            }
             companion.install(
                 model: model,
                 openChat: {
                     model.selection = "chat"
-                    if !companion.focusMainWindow() { openWindow(id: "main") }
-                    NSApplication.shared.activate(ignoringOtherApps: true)
+                    revealMainWindow()
                 },
                 openToday: {
                     model.selection = "today"
                     Task { @MainActor in await model.interestReading.selectLatestDay() }
-                    if !companion.focusMainWindow() { openWindow(id: "main") }
-                    NSApplication.shared.activate(ignoringOtherApps: true)
+                    revealMainWindow()
                 },
                 dispatchTodo: { todo in
                     model.dispatchTodoToChat(todo)
-                    if !companion.focusMainWindow() { openWindow(id: "main") }
-                    NSApplication.shared.activate(ignoringOtherApps: true)
+                    revealMainWindow()
                 }
             )
         }

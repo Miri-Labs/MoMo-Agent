@@ -1909,6 +1909,7 @@ struct DesktopChat: View {
                         DesktopChatTranscriptStage(
                             store: store,
                             readingPosition: model.readingPosition,
+                            notificationTarget: model.notifications.focusedTarget,
                             composerScroll: composerScroll,
                             headerInset: DesktopChatFloatingHeaderLayout.transcriptHeaderInset,
                             isChatVisible: isActive && previewAttachment == nil,
@@ -2093,6 +2094,12 @@ struct DesktopChat: View {
         }
         .onChange(of: previewAttachment != nil) { _, presenting in
             if !presenting { previewAttachmentAction = .preview }
+        }
+        .onChange(of: model.notifications.scrollToLatestRevision, initial: true) { _, _ in
+            if isActive, model.notifications.consumePendingScrollToLatest() { composerScroll.requestLatest() }
+        }
+        .onChange(of: isActive) { _, active in
+            if active, model.notifications.consumePendingScrollToLatest() { composerScroll.requestLatest() }
         }
         .clientAttachmentPreviewPresenter($previewAttachment, initialAction: previewAttachmentAction) { item in
             guard let store = model.taskStore else { return item }
@@ -2321,6 +2328,7 @@ private struct DesktopMascotStatusAnchor: View {
 private struct DesktopChatTranscriptStage: View {
     let store: RemoteTaskStore
     let readingPosition: ChatReadingPosition?
+    let notificationTarget: AgentNotificationTarget?
     let composerScroll: ComposerScroll
     let headerInset: CGFloat
     let isChatVisible: Bool
@@ -2334,7 +2342,8 @@ private struct DesktopChatTranscriptStage: View {
     var body: some View {
         let snapshot = ChatRenderSnapshot(
             store: store,
-            readingPosition: readingPosition
+            readingPosition: readingPosition,
+            notificationTarget: notificationTarget
         )
         ChatRendererView(
             snapshot: snapshot,
@@ -2953,6 +2962,10 @@ struct DesktopSettings: View {
             }
         }
         .formStyle(.grouped)
+        .task(id: page == .proactive) {
+            guard page == .proactive else { return }
+            await model.notifications.refreshAuthorizationStatus()
+        }
         .task(id: page == .proactive || page == .advanced) {
             guard page == .proactive || page == .advanced else { return }
             while !Task.isCancelled {
@@ -3008,6 +3021,70 @@ struct DesktopSettings: View {
             if let error = model.lifePulseSaveError {
                 Text(error).foregroundStyle(MoMoPalette.failure)
             }
+            Toggle(isOn: Binding(
+                get: { model.notifications.preferences.enabled },
+                set: { model.notifications.setEnabled($0) }
+            )) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("桌面通知").font(.system(size: 14))
+                    Text("窗口在后台或未停留在聊天页时，提醒任务结果、定时任务、主动提醒与需确认事项。")
+                        .font(.system(size: 12)).foregroundStyle(.secondary)
+                }
+            }
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            .accessibilityIdentifier("settings.desktopNotifications.enabled")
+
+            if model.notifications.preferences.enabled {
+                if model.notifications.isDenied {
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("系统通知权限已关闭")
+                                .font(.system(size: 13.5, weight: .medium))
+                                .foregroundStyle(MoMoPalette.failure)
+                            Text("请在 macOS「系统设置 → 通知」中允许 MoMo Agent 发送通知。")
+                                .font(.system(size: 12)).foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 16)
+                        Button("打开系统设置") {
+                            model.notifications.openSystemNotificationSettings()
+                        }
+                        .buttonStyle(.bordered)
+                        .accessibilityIdentifier("settings.desktopNotifications.openSystemSettings")
+                    }
+                } else if model.notifications.isNotDetermined {
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("尚未授予系统通知权限")
+                                .font(.system(size: 13.5, weight: .medium))
+                            Text("授权后即可在后台弹出原生横幅通知并点击直达消息。")
+                                .font(.system(size: 12)).foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 16)
+                        Button(model.notifications.requestingAuthorization ? "请求中…" : "授权通知") {
+                            Task { await model.notifications.requestAuthorization() }
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(model.notifications.requestingAuthorization)
+                        .accessibilityIdentifier("settings.desktopNotifications.requestAuthorization")
+                    }
+                }
+
+                Toggle(isOn: Binding(
+                    get: { model.notifications.preferences.briefingsEnabled },
+                    set: { model.notifications.preferences.briefingsEnabled = $0 }
+                )) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("简报与周记提醒").font(.system(size: 14))
+                        Text("今日简报和每周周记送达时也弹出桌面通知。")
+                            .font(.system(size: 12)).foregroundStyle(.secondary)
+                    }
+                }
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .accessibilityIdentifier("settings.desktopNotifications.briefings")
+            }
+
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("主动检查间隔").font(.system(size: 14))

@@ -61,6 +61,15 @@ STANDALONE_CHECKS: tuple[DesktopCheck, ...] = (
         needs_agent_client=True,
     ),
     DesktopCheck(
+        name="DesktopNotificationsChecks",
+        sources=(
+            "Apps/MacApp/Desktop/DesktopNotifications.swift",
+            "Tests/MacDesktop/DesktopNotificationsChecks.swift",
+        ),
+        needs_agent_client=True,
+        frameworks=("AppKit", "UserNotifications"),
+    ),
+    DesktopCheck(
         name="DesktopAudioTimelineChecks",
         sources=(
             "Apps/MacApp/Desktop/DesktopAudioPlayer.swift",

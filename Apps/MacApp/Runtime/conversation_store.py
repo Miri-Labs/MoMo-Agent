@@ -746,6 +746,7 @@ class ProductStore:
                 ('messages', 'source_session', 'TEXT'), ('messages', 'attachments_json', 'TEXT'),
                 ('messages', 'confirmation_json', 'TEXT'), ('messages', 'reply_to_json', 'TEXT'),
                 ('messages', 'work_ref_json', 'TEXT'),
+                ('messages', 'notification_kind', 'TEXT'),
                 ('inputs', 'work_id', 'TEXT'), ('inputs', 'intent', "TEXT NOT NULL DEFAULT 'legacy'"),
                 ('inputs', 'delivery_state', "TEXT NOT NULL DEFAULT 'pending'"),
                 ('inputs', 'attachments_json', 'TEXT'), ('inputs', 'reply_to_json', 'TEXT'),
@@ -987,6 +988,8 @@ class ProductStore:
     @staticmethod
     def _format_message(row):
         item = dict(row)
+        if item.get('notification_kind') is None:
+            item.pop('notification_kind', None)
         for src, dst, dict_only in (
             ('attachments_json', 'attachments', False),
             ('confirmation_json', 'confirmation', False),
@@ -1308,10 +1311,11 @@ class ProductStore:
             return {'ok': True, 'idempotent': False, 'changed': True, 'already_decided': False, 'choice_state': self._format_choice_state(row),
                     **({'_recovery_reply': {'reply_op': p_op, 'reply_text': p_txt}} if persist_send else {})}
 
-    def append_assistant(self, key, content, created, run_id=None, attachments=None, confirmation=None, work_ref=None):
+    def append_assistant(self, key, content, created, run_id=None, attachments=None, confirmation=None, work_ref=None, notification_kind=None):
         prepared = self._prepare_message_attachments(attachments)
         atts_json = json.dumps(prepared, ensure_ascii=False) if prepared else None
         work_ref_json = _compact_json(work_ref) if isinstance(work_ref, dict) and work_ref else None
+        norm_kind = str(notification_kind).strip() or None if notification_kind else None
         with self.db:
             if (found := self.db.execute('SELECT id, attachments_json, work_ref_json FROM messages WHERE source_key=?', (key,)).fetchone()):
                 if atts_json and not found['attachments_json']:
@@ -1321,8 +1325,8 @@ class ProductStore:
                 return found['id']
             ident = 'assistant-' + hashlib.sha256(key.encode()).hexdigest()[:32]
             self.db.execute(
-                'INSERT INTO messages(id,role,content,created_at,run_id,source_key,attachments_json,confirmation_json,work_ref_json) VALUES(?,?,?,?,?,?,?,?,?)',
-                (ident, 'assistant', content, created, run_id, key, atts_json, json.dumps(confirmation, ensure_ascii=False) if confirmation else None, work_ref_json),
+                'INSERT INTO messages(id,role,content,created_at,run_id,source_key,attachments_json,confirmation_json,work_ref_json,notification_kind) VALUES(?,?,?,?,?,?,?,?,?,?)',
+                (ident, 'assistant', content, created, run_id, key, atts_json, json.dumps(confirmation, ensure_ascii=False) if confirmation else None, work_ref_json, norm_kind),
             )
             self.message_event(ident)
         return ident

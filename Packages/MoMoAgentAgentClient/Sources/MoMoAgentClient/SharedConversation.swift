@@ -178,11 +178,33 @@ public struct ChatWorkReference: Codable, Sendable, Equatable {
 
 public struct ConversationMessage: Codable, Sendable, Equatable, Identifiable {
     public let id: String, seq: Int, role: String, content: String, createdAt: Double, operationID: UUID?, runID: String?
-    var sourceKey: String? = nil
+    public var sourceKey: String? = nil
+    public var notificationKind: String? = nil
     public var sourceSession: String? = nil, deliveryState: String? = nil, attachments: [AgentAttachment]? = nil, replyTo: ChatReplyReference? = nil, workRef: ChatWorkReference? = nil
     enum CodingKeys: String, CodingKey {
         case id, seq, role, content, createdAt = "created_at", operationID = "operation_id", runID = "run_id"
-        case sourceSession = "source_session", sourceKey = "source_key", deliveryState = "delivery_state", attachments, replyTo = "reply_to", workRef = "work_ref"
+        case sourceSession = "source_session", sourceKey = "source_key", notificationKind = "notification_kind", deliveryState = "delivery_state", attachments, replyTo = "reply_to", workRef = "work_ref"
+    }
+    public init(
+        id: String,
+        seq: Int,
+        role: String,
+        content: String,
+        createdAt: Double,
+        operationID: UUID?,
+        runID: String?,
+        sourceKey: String? = nil,
+        notificationKind: String? = nil,
+        sourceSession: String? = nil,
+        deliveryState: String? = nil,
+        attachments: [AgentAttachment]? = nil,
+        replyTo: ChatReplyReference? = nil,
+        workRef: ChatWorkReference? = nil
+    ) {
+        self.id = id; self.seq = seq; self.role = role; self.content = content; self.createdAt = createdAt
+        self.operationID = operationID; self.runID = runID; self.sourceKey = sourceKey
+        self.notificationKind = notificationKind; self.sourceSession = sourceSession
+        self.deliveryState = deliveryState; self.attachments = attachments; self.replyTo = replyTo; self.workRef = workRef
     }
 }
 
