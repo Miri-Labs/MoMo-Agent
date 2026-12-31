@@ -213,6 +213,7 @@ private struct SpeakerPicker: View {
                     }
                     if macClient != nil {
                         Toggle("记住声纹", isOn: $enrollVoiceprint)
+                            .toggleStyle(.momoInkSwitch)
                             .accessibilityIdentifier("speaker.enroll.toggle")
                     }
                 }

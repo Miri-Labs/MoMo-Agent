@@ -551,6 +551,9 @@ struct LifeIllustrationSettingsControls: View {
         Toggle("生活插画", isOn: Binding(get: { store.settings.enabled }, set: {
             save(enabled: $0, interval: store.settings.intervalHours)
         }))
+        #if os(iOS)
+        .toggleStyle(.momoInkSwitch)
+        #endif
         .disabled(!store.settings.supported || saving)
         .accessibilityIdentifier("lifeIllustration.settings.enabled")
         Text("对话转录完成约 10 分钟后自动绘制当日插画，关闭后已保存的插画仍会保留。")

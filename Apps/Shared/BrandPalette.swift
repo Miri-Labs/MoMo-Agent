@@ -67,6 +67,27 @@ enum MoMoPalette {
     /// Warm amber section label for pending attention (#945812 Light / #E6AE5E Dark).
     static let amberText = dynamicColor(light: (148, 88, 18), dark: (230, 174, 94))
 
+    /// Calm live-status green micro-indicator (#267A4B Light / #58B87E Dark).
+    static let liveDot = dynamicColor(light: (38, 122, 75), dark: (88, 184, 126))
+
+    /// Warm grouped sheet canvas (#F6F5F1 Light / #161615 Dark) paired with `sheetCard`.
+    static let sheetBackdrop = dynamicColor(light: (246, 245, 241), dark: (22, 22, 21))
+
+    /// Elevated inset card fill (#FFFFFF Light / #1F1F1D Dark).
+    static let sheetCard = dynamicColor(light: (255, 255, 255), dark: (31, 31, 29))
+
+    /// Segmented control & header action pill fill (#ECEAE3 Light / #252522 Dark).
+    static let sheetPill = dynamicColor(light: (236, 234, 227), dark: (37, 37, 34))
+
+    /// Selected segment pill fill (#FFFFFF Light / #32322E Dark).
+    static let sheetSegmentActive = dynamicColor(light: (255, 255, 255), dark: (50, 50, 46))
+
+    /// High-contrast inverted paper-ink switch palette (Light: charcoal track + white knob; Dark: paper track + charcoal knob).
+    static let switchTrackOn = dynamicColor(light: (28, 28, 26), dark: (237, 234, 228))
+    static let switchKnobOn = dynamicColor(light: (255, 255, 255), dark: (22, 22, 20))
+    static let switchTrackOff = dynamicColor(light: (216, 214, 208), dark: (52, 52, 50))
+    static let switchKnobOff = Color.white
+
     static var tertiaryInk: Color { ink.opacity(0.42) }
     static var hoverFill: Color { ink.opacity(0.05) }
     static var activeFill: Color { ink.opacity(0.085) }
@@ -188,5 +209,99 @@ extension View {
             }
         }
     }
+}
+
+/// High-contrast inverted paper-ink monochrome switch that avoids iOS dark-mode
+/// white-on-white `UISwitch` capsules when `.tint(MoMoPalette.ink)` is active.
+struct MoMoInkSwitchToggleStyle: ToggleStyle {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.labelsVisibility) private var labelsVisibility
+
+    private var trackWidth: CGFloat {
+        #if os(macOS)
+        34
+        #else
+        46
+        #endif
+    }
+
+    private var trackHeight: CGFloat {
+        #if os(macOS)
+        20
+        #else
+        27
+        #endif
+    }
+
+    private var knobInset: CGFloat { 2 }
+    private var knobSize: CGFloat { trackHeight - knobInset * 2 }
+    private var hitInset: CGFloat {
+        #if os(macOS)
+        6
+        #else
+        8.5
+        #endif
+    }
+
+    func makeBody(configuration: Configuration) -> some View {
+        Group {
+            if labelsVisibility == .hidden {
+                switchButton(configuration: configuration)
+            } else {
+                HStack(spacing: 12) {
+                    configuration.label
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    switchButton(configuration: configuration)
+                }
+            }
+        }
+        .accessibilityRepresentation {
+            Toggle(isOn: configuration.$isOn) {
+                configuration.label
+            }
+            .toggleStyle(.switch)
+        }
+    }
+
+    private func switchButton(configuration: Configuration) -> some View {
+        let isOn = configuration.isOn
+        let isDark = colorScheme == .dark
+        let trackFill = isOn ? MoMoPalette.switchTrackOn : MoMoPalette.switchTrackOff
+        let knobFill = isOn ? MoMoPalette.switchKnobOn : MoMoPalette.switchKnobOff
+        let knobShadow: Color = (isOn && isDark) ? .clear : Color.black.opacity(isDark ? 0.28 : 0.16)
+        let borderStroke: Color = isOn
+            ? .clear
+            : (isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.06))
+
+        return Button {
+            configuration.isOn.toggle()
+        } label: {
+            ZStack(alignment: isOn ? .trailing : .leading) {
+                Capsule(style: .continuous)
+                    .fill(trackFill)
+                    .overlay {
+                        Capsule(style: .continuous)
+                            .strokeBorder(borderStroke, lineWidth: 0.5)
+                    }
+                Circle()
+                    .fill(knobFill)
+                    .frame(width: knobSize, height: knobSize)
+                    .shadow(color: knobShadow, radius: 1.8, x: 0, y: 1)
+                    .padding(knobInset)
+            }
+            .frame(width: trackWidth, height: trackHeight)
+            .animation(reduceMotion ? nil : .spring(duration: 0.2, bounce: 0.08), value: isOn)
+            .opacity(isEnabled ? 1.0 : 0.42)
+            .contentShape(Rectangle().inset(by: -hitInset))
+        }
+        .buttonStyle(.borderless)
+        .disabled(!isEnabled)
+    }
+}
+
+extension ToggleStyle where Self == MoMoInkSwitchToggleStyle {
+    static var momoInkSwitch: Self { .init() }
 }
 #endif

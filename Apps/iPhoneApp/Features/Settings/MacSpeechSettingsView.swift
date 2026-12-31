@@ -109,6 +109,7 @@ struct MacSpeechSettingsView: View {
                     Task { await save() }
                 }
             ))
+            .toggleStyle(.momoInkSwitch)
             Picker("主要语言", selection: Binding(
                 get: { settings.languageHint },
                 set: { val in

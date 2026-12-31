@@ -44,7 +44,7 @@ struct PhoneSourcesSettingsView: View {
                         Toggle("同步给 MoMo", isOn: Binding(get: { preference.enabled }, set: { value in
                         Task { if value { await sources.enable(kind) } else { await sources.disable(kind) } }
                     }))
-                    .labelsHidden().tint(MoMoPalette.ink).disabled(busy)
+                    .labelsHidden().toggleStyle(.momoInkSwitch).disabled(busy)
                     .accessibilityIdentifier("source.\(kind.rawValue).enabled")
                     }.padding(.horizontal, 18).frame(minHeight: 58)
                 }
@@ -130,7 +130,7 @@ struct PhoneDeviceTelemetrySettingsView: View {
                                 }
                             }
                         ))
-                        .labelsHidden().tint(MoMoPalette.ink)
+                        .labelsHidden().toggleStyle(.momoInkSwitch)
                         .disabled(telemetry.isSyncing || telemetry.deletionPending)
                         .accessibilityIdentifier("deviceTelemetry.enabled")
                     }.padding(.horizontal, 18).frame(minHeight: 58)

@@ -310,7 +310,7 @@ struct PhoneConnectorsView: View {
 
             Toggle("已连接", isOn: $connectedOnly)
                 .labelsHidden()
-                .tint(MoMoPalette.ink)
+                .toggleStyle(.momoInkSwitch)
                 .accessibilityLabel("仅看已连接")
                 .accessibilityIdentifier("connectors.filter.connectedOnly")
         }
