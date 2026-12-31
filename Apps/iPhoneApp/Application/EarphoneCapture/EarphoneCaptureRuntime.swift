@@ -291,7 +291,7 @@ final class EarphoneCaptureRuntime {
             postNotice(CaptureDeviceSwitchNotice(
                 symbol: CaptureDevice.phone.symbol,
                 title: String(localized: "已切换到 iPhone 录音"),
-                detail: detail ?? String(localized: "使用 iPhone 麦克风录制，蓝牙耳机听歌保持高音质。"),
+                detail: detail,
                 tone: tone
             ))
         } else if let detail {
