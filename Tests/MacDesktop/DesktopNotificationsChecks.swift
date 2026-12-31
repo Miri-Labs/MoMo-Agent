@@ -132,20 +132,18 @@ enum DesktopNotificationsChecks {
         precondition(!DesktopNotificationQuietHours(enabled: false, start: "00:00", end: "23:30").contains(date: date(hour: 3, minute: 0, calendar: cal), calendar: cal))
         precondition(!DesktopNotificationQuietHours(enabled: true, start: "08:00", end: "08:00").contains(date: date(hour: 8, minute: 0, calendar: cal), calendar: cal))
 
-        // 3. Policy decision matrix
+        // 3. Policy decision matrix (system authorization as single source of truth)
         let daytime = date(hour: 15, minute: 0, calendar: cal)
         let night = date(hour: 2, minute: 30, calendar: cal)
-        let defaultPrefs = DesktopNotificationPreferences(enabled: true, briefingsEnabled: false)
-        let briefingPrefs = DesktopNotificationPreferences(enabled: true, briefingsEnabled: true)
-        let offPrefs = DesktopNotificationPreferences(enabled: false, briefingsEnabled: true)
 
-        precondition(DesktopNotificationPolicy.evaluate(category: .taskResult, preferences: offPrefs, quietHours: earlyMorning, isChatActivelyViewed: false, now: daytime, calendar: cal) == .suppress)
-        precondition(DesktopNotificationPolicy.evaluate(category: .taskResult, preferences: defaultPrefs, quietHours: earlyMorning, isChatActivelyViewed: true, now: daytime, calendar: cal) == .suppress)
-        precondition(DesktopNotificationPolicy.evaluate(category: .briefing, preferences: defaultPrefs, quietHours: earlyMorning, isChatActivelyViewed: false, now: daytime, calendar: cal) == .suppress)
-        precondition(DesktopNotificationPolicy.evaluate(category: .weeklyWrapped, preferences: defaultPrefs, quietHours: earlyMorning, isChatActivelyViewed: false, now: daytime, calendar: cal) == .suppress)
-        precondition(DesktopNotificationPolicy.evaluate(category: .briefing, preferences: briefingPrefs, quietHours: earlyMorning, isChatActivelyViewed: false, now: daytime, calendar: cal) == .bannerAndBadge)
-        precondition(DesktopNotificationPolicy.evaluate(category: .taskResult, preferences: defaultPrefs, quietHours: earlyMorning, isChatActivelyViewed: false, now: night, calendar: cal) == .badgeOnly)
-        precondition(DesktopNotificationPolicy.evaluate(category: .proactive, preferences: defaultPrefs, quietHours: earlyMorning, isChatActivelyViewed: false, now: daytime, calendar: cal) == .bannerAndBadge)
+        precondition(DesktopNotificationPolicy.evaluate(category: .taskResult, systemAuthorization: .denied, briefingsEnabled: true, quietHours: earlyMorning, isChatActivelyViewed: false, now: daytime, calendar: cal) == .suppress)
+        precondition(DesktopNotificationPolicy.evaluate(category: .taskResult, systemAuthorization: .authorized, briefingsEnabled: false, quietHours: earlyMorning, isChatActivelyViewed: true, now: daytime, calendar: cal) == .suppress)
+        precondition(DesktopNotificationPolicy.evaluate(category: .briefing, systemAuthorization: .authorized, briefingsEnabled: false, quietHours: earlyMorning, isChatActivelyViewed: false, now: daytime, calendar: cal) == .suppress)
+        precondition(DesktopNotificationPolicy.evaluate(category: .weeklyWrapped, systemAuthorization: .authorized, briefingsEnabled: false, quietHours: earlyMorning, isChatActivelyViewed: false, now: daytime, calendar: cal) == .suppress)
+        precondition(DesktopNotificationPolicy.evaluate(category: .briefing, systemAuthorization: .authorized, briefingsEnabled: true, quietHours: earlyMorning, isChatActivelyViewed: false, now: daytime, calendar: cal) == .bannerAndBadge)
+        precondition(DesktopNotificationPolicy.evaluate(category: .taskResult, systemAuthorization: .authorized, briefingsEnabled: false, quietHours: earlyMorning, isChatActivelyViewed: false, now: night, calendar: cal) == .badgeOnly)
+        precondition(DesktopNotificationPolicy.evaluate(category: .proactive, systemAuthorization: .provisional, briefingsEnabled: false, quietHours: earlyMorning, isChatActivelyViewed: false, now: daytime, calendar: cal) == .bannerAndBadge)
+        precondition(DesktopNotificationPolicy.evaluate(category: .proactive, systemAuthorization: .notDetermined, briefingsEnabled: false, quietHours: earlyMorning, isChatActivelyViewed: false, now: daytime, calendar: cal) == .bannerAndBadge)
 
         // 4. Preview body cleanup (strips momo-choices, markdown syntax, momoagent://source/ URLs)
         let messy = "## **检查完成**\n请查看 [详情](https://example.com) momoagent://source/abc/def\n```momo-choices\n{\"kind\":\"decision\"}\n```"
@@ -559,6 +557,84 @@ enum DesktopNotificationsChecks {
         precondition(quietLookups == 1)
         precondition(observedUnreadChange.withLock { $0 } && controller.unreadCount > 0)
         controller.quietHoursProvider = { earlyMorning }
+
+        // 6w. System authorization as single source of truth:
+        // - Revoking system permission clears active Dock badge & delivered banners immediately and suppresses subsequent alerts with zero quiet-hours disk reads.
+        // - Fresh install with completed setup auto-requests system permission once without requiring any in-app toggle.
+        // - Launch-race message arriving while cached status is .notDetermined silently promotes to badge+banner once async refresh confirms .authorized, and stays silent when still unauthorized.
+        viewingChat = false
+        precondition(controller.unreadCount > 0)
+        fakeDelivery.status = .denied
+        await controller.refreshAuthorizationStatus()
+        precondition(controller.isDenied && controller.unreadCount == 0 && dockBadges.last == Optional<String>.none)
+        quietLookups = 0
+        controller.quietHoursProvider = { quietLookups += 1; return earlyMorning }
+        controller.handleIncomingAssistantMessage(makeMessage(id: "assistant-denied-1", seq: 25, createdAt: currentNow.timeIntervalSince1970, notificationKind: "result"))
+        try await Task.sleep(for: .milliseconds(30))
+        precondition(quietLookups == 0 && controller.unreadCount == 0 && fakeDelivery.delivered.filter { $0.target.messageID == "assistant-denied-1" }.isEmpty)
+        controller.quietHoursProvider = { earlyMorning }
+        fakeDelivery.status = .authorized
+        await controller.refreshAuthorizationStatus()
+
+        let autoSuite = "com.momoagent.tests.desktop-notifications.auto.\(UUID().uuidString)"
+        let autoDefaults = UserDefaults(suiteName: autoSuite)!
+        defer { autoDefaults.removePersistentDomain(forName: autoSuite) }
+        let autoDelivery = FakeNotificationDelivery()
+        autoDelivery.status = .notDetermined
+        autoDelivery.nextRequestedStatus = .authorized
+        let autoController = DesktopNotifications(
+            delivery: autoDelivery,
+            defaults: autoDefaults,
+            now: { currentNow },
+            calendar: cal,
+            setDockBadge: { _ in },
+            openURL: { _ in true }
+        )
+        autoController.configure(isPreview: false)
+        autoController.start(setupCompleted: true)
+        try await Task.sleep(for: .milliseconds(40))
+        precondition(autoDelivery.requestCount == 1 && autoController.authorizationStatus == .authorized)
+
+        let raceAuthDelivery = FakeNotificationDelivery()
+        raceAuthDelivery.status = .authorized // OS already authorized, controller hasn't refreshed yet (.notDetermined)
+        var raceBadges: [String?] = []
+        let raceAuthController = DesktopNotifications(
+            delivery: raceAuthDelivery,
+            defaults: autoDefaults,
+            now: { currentNow },
+            calendar: cal,
+            setDockBadge: { raceBadges.append($0) },
+            openURL: { _ in true }
+        )
+        raceAuthController.configure(isPreview: false)
+        raceAuthController.isChatActivelyViewed = { false }
+        raceAuthController.quietHoursProvider = { earlyMorning }
+        raceAuthController.attach(store: store)
+        precondition(raceAuthController.authorizationStatus == .notDetermined)
+        raceAuthController.handleIncomingAssistantMessage(makeMessage(id: "assistant-race-auth-ok", seq: 26, createdAt: currentNow.timeIntervalSince1970, notificationKind: "result"))
+        precondition(raceAuthController.unreadCount == 0 && raceBadges.isEmpty) // does not speculatively badge while .notDetermined
+        try await Task.sleep(for: .milliseconds(40))
+        precondition(raceAuthController.authorizationStatus == .authorized && raceAuthController.unreadCount == 1 && raceBadges.last == "1")
+        precondition(raceAuthDelivery.delivered.filter { $0.target.messageID == "assistant-race-auth-ok" }.count == 1)
+
+        let unauthDelivery = FakeNotificationDelivery()
+        unauthDelivery.status = .notDetermined
+        var unauthBadges: [String?] = []
+        let unauthController = DesktopNotifications(
+            delivery: unauthDelivery,
+            defaults: autoDefaults,
+            now: { currentNow },
+            calendar: cal,
+            setDockBadge: { unauthBadges.append($0) },
+            openURL: { _ in true }
+        )
+        unauthController.configure(isPreview: false)
+        unauthController.isChatActivelyViewed = { false }
+        unauthController.quietHoursProvider = { earlyMorning }
+        unauthController.attach(store: store)
+        unauthController.handleIncomingAssistantMessage(makeMessage(id: "assistant-unauth-still", seq: 27, createdAt: currentNow.timeIntervalSince1970, notificationKind: "result"))
+        try await Task.sleep(for: .milliseconds(40))
+        precondition(unauthController.unreadCount == 0 && unauthBadges.isEmpty && unauthDelivery.delivered.isEmpty)
 
         print("PASS: DesktopNotificationsChecks")
     }

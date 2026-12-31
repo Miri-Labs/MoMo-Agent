@@ -20,11 +20,6 @@ enum DesktopNotificationCategory: Equatable, Sendable {
     }
 }
 
-struct DesktopNotificationPreferences: Equatable, Sendable {
-    var enabled: Bool = true
-    var briefingsEnabled: Bool = false
-}
-
 struct DesktopNotificationQuietHours: Equatable, Sendable {
     let enabled: Bool
     let start: String
@@ -82,14 +77,15 @@ enum DesktopNotificationPolicy {
 
     static func evaluate(
         category: DesktopNotificationCategory,
-        preferences: DesktopNotificationPreferences,
+        systemAuthorization: UNAuthorizationStatus,
+        briefingsEnabled: Bool,
         quietHours: @autoclosure () -> DesktopNotificationQuietHours,
         isChatActivelyViewed: Bool,
         now: Date,
         calendar: Calendar = .current
     ) -> DesktopNotificationDecision {
-        guard preferences.enabled, category != .suppressed, !isChatActivelyViewed else { return .suppress }
-        if (category == .briefing || category == .weeklyWrapped) && !preferences.briefingsEnabled { return .suppress }
+        guard systemAuthorization != .denied, category != .suppressed, !isChatActivelyViewed else { return .suppress }
+        if (category == .briefing || category == .weeklyWrapped) && !briefingsEnabled { return .suppress }
         return quietHours().contains(date: now, calendar: calendar) ? .badgeOnly : .bannerAndBadge
     }
 
@@ -246,7 +242,6 @@ final class DesktopNotifications: NSObject {
         }
     }
 
-    private static let enabledDefaultsKey = "desktopNotifications.enabled.v1"
     private static let briefingsDefaultsKey = "desktopNotifications.briefingsEnabled.v1"
     private static let autoPromptedDefaultsKey = "desktopNotifications.autoPrompted.v1"
 
@@ -256,12 +251,10 @@ final class DesktopNotifications: NSObject {
     private(set) var scrollToLatestRevision = 0
     private(set) var unreadCount = 0
 
-    var preferences: DesktopNotificationPreferences {
+    var briefingsEnabled: Bool {
         didSet {
-            guard preferences != oldValue else { return }
-            defaults.set(preferences.enabled, forKey: Self.enabledDefaultsKey)
-            defaults.set(preferences.briefingsEnabled, forKey: Self.briefingsDefaultsKey)
-            if !preferences.enabled { clearUnreadAndDelivered() }
+            guard briefingsEnabled != oldValue else { return }
+            defaults.set(briefingsEnabled, forKey: Self.briefingsDefaultsKey)
         }
     }
 
@@ -298,10 +291,7 @@ final class DesktopNotifications: NSObject {
         self.defaults = defaults; self.now = now; self.calendar = calendar
         self.setDockBadge = setDockBadge ?? { NSApplication.shared.dockTile.badgeLabel = $0 }
         self.openURL = openURL; self.failureCoalesceDelay = failureCoalesceDelay
-        self.preferences = DesktopNotificationPreferences(
-            enabled: defaults.object(forKey: Self.enabledDefaultsKey) as? Bool ?? true,
-            briefingsEnabled: defaults.object(forKey: Self.briefingsDefaultsKey) as? Bool ?? false
-        )
+        self.briefingsEnabled = defaults.object(forKey: Self.briefingsDefaultsKey) as? Bool ?? false
         super.init()
     }
 
@@ -323,7 +313,7 @@ final class DesktopNotifications: NSObject {
         Task { @MainActor [weak self] in
             guard let self, !self.rt.disabledForPreview else { return }
             await self.refreshAuthorizationStatus()
-            if setupCompleted, self.preferences.enabled { await self.autoRequestAuthorizationIfNeeded(onlyOnce: true) }
+            if setupCompleted { await self.autoRequestAuthorizationIfNeeded() }
             self.reconcileViewingState()
         }
     }
@@ -354,22 +344,14 @@ final class DesktopNotifications: NSObject {
         guard !rt.disabledForPreview else { return }
         let status = await delivery.authorizationStatus()
         if authorizationStatus != status { authorizationStatus = status }
-    }
-
-    func setEnabled(_ enabled: Bool) {
-        preferences.enabled = enabled
-        guard enabled, !rt.disabledForPreview else { return }
-        Task { @MainActor [weak self] in
-            guard let self, !self.rt.disabledForPreview else { return }
-            await self.refreshAuthorizationStatus()
-            await self.autoRequestAuthorizationIfNeeded(onlyOnce: false)
-        }
+        if status == .denied { clearUnreadAndDelivered() }
     }
 
     func requestAuthorization() async {
         guard !rt.disabledForPreview, !requestingAuthorization else { return }
         requestingAuthorization = true; defer { requestingAuthorization = false }
         authorizationStatus = await delivery.requestAuthorization()
+        if authorizationStatus == .denied { clearUnreadAndDelivered() }
     }
 
     func openSystemNotificationSettings() {
@@ -508,9 +490,9 @@ final class DesktopNotifications: NSObject {
         if !rt.disabledForPreview { setDockBadge(nil) }
     }
 
-    private func autoRequestAuthorizationIfNeeded(onlyOnce: Bool) async {
-        guard authorizationStatus == .notDetermined else { return }
-        if onlyOnce, defaults.bool(forKey: Self.autoPromptedDefaultsKey) { return }
+    private func autoRequestAuthorizationIfNeeded() async {
+        guard authorizationStatus == .notDetermined,
+              !defaults.bool(forKey: Self.autoPromptedDefaultsKey) else { return }
         defaults.set(true, forKey: Self.autoPromptedDefaultsKey)
         await requestAuthorization()
     }
@@ -552,31 +534,41 @@ final class DesktopNotifications: NSObject {
         content: String, attachments: [AgentAttachment]?, messageSeq: Int?, connection: AgentConnection, now currentDate: Date
     ) {
         let decision = DesktopNotificationPolicy.evaluate(
-            category: category, preferences: preferences, quietHours: quietHoursProvider(),
-            isChatActivelyViewed: isChatActivelyViewed(), now: currentDate, calendar: calendar
+            category: category, systemAuthorization: authorizationStatus, briefingsEnabled: briefingsEnabled,
+            quietHours: quietHoursProvider(), isChatActivelyViewed: isChatActivelyViewed(), now: currentDate, calendar: calendar
         )
         guard decision != .suppress else {
             if category != .suppressed { rt.recordNotifiedKey(dedupKey) }
             return
         }
         rt.recordNotifiedKey(dedupKey)
-        rt.unreadEntries[dedupKey] = UnreadEntry(seq: messageSeq, deliveredID: nil)
-        syncDockBadge()
-        guard decision == .bannerAndBadge else { return }
+        let alreadyAuthorized = isAuthorized
+        if alreadyAuthorized {
+            rt.unreadEntries[dedupKey] = UnreadEntry(seq: messageSeq, deliveredID: nil)
+            syncDockBadge()
+            guard decision == .bannerAndBadge else { return }
+        }
 
-        let payload = DesktopNotificationPayload(
+        let payload = decision == .bannerAndBadge ? DesktopNotificationPayload(
             identifier: identifier, title: category.title,
             body: DesktopNotificationPolicy.previewBody(content: content, attachments: attachments, category: category),
             threadIdentifier: "momo-chat-\(connection.assistantID.uuidString.lowercased())", target: target
-        )
+        ) : nil
         Task { @MainActor [weak self] in
             guard let self, !self.rt.disabledForPreview else { return }
             await self.refreshAuthorizationStatus()
-            guard self.isAuthorized, self.preferences.enabled, !self.isChatActivelyViewed(),
-                  self.rt.unreadEntries[dedupKey] != nil,
+            guard self.isAuthorized, !self.isChatActivelyViewed(),
                   self.taskStore?.connection.hasSameIdentity(as: connection) == true else { return }
+            if !alreadyAuthorized {
+                if let seq = messageSeq, let seen = self.taskStore?.lastSeenMessageSequence, seq <= seen { return }
+                self.rt.unreadEntries[dedupKey] = UnreadEntry(seq: messageSeq, deliveredID: nil)
+                self.syncDockBadge()
+            } else if self.rt.unreadEntries[dedupKey] == nil {
+                return
+            }
+            guard let payload else { return }
             guard (try? await self.delivery.deliver(payload)) != nil else { return }
-            if var entry = self.rt.unreadEntries[dedupKey], self.preferences.enabled, !self.isChatActivelyViewed(),
+            if var entry = self.rt.unreadEntries[dedupKey], self.isAuthorized, !self.isChatActivelyViewed(),
                self.taskStore?.connection.hasSameIdentity(as: connection) == true {
                 entry.deliveredID = identifier
                 self.rt.unreadEntries[dedupKey] = entry
@@ -622,7 +614,7 @@ extension DesktopNotifications: UNUserNotificationCenterDelegate {
         Task { @MainActor [weak self] in
             guard let self, !self.rt.disabledForPreview, let target,
                   let connection = self.taskStore?.connection, target.matches(connection),
-                  self.preferences.enabled, !self.isChatActivelyViewed() else { finish([]); return }
+                  !self.isChatActivelyViewed() else { finish([]); return }
             finish([.banner, .sound, .list])
         }
     }

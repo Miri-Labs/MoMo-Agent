@@ -2749,6 +2749,7 @@ struct DesktopSettings: View {
     @State private var permissions = DesktopPermissionsController()
     @State private var showingEngineTasks = false
     @State private var showingServiceDetails = false
+    @State private var showingNotificationDetails = false
     @State private var showingProactivePromptEditor = false
     private var location: Location { history[index] }
     private var page: Page { location.page }
@@ -2872,7 +2873,7 @@ struct DesktopSettings: View {
             case .general:
                 terms = [String(localized: "通用"), String(localized: "时间线"), String(localized: "新的一天起始时间"), String(localized: "凌晨记录默认折叠至"), String(localized: "生活插画"), String(localized: "应用更新"), String(localized: "自动更新"), String(localized: "检查更新"), String(localized: "版本"), "Updates"]
             case .proactive:
-                terms = [String(localized: "主动守护"), String(localized: "主动检查间隔"), String(localized: "巡检频率"), String(localized: "触发频率"), String(localized: "勿扰时段"), String(localized: "守护偏好"), String(localized: "守护规则"), String(localized: "提示词"), String(localized: "录音自动整理"), String(localized: "录音初筛"), "Life Pulse", "Proactive", "Token"]
+                terms = [String(localized: "主动守护"), String(localized: "主动检查间隔"), String(localized: "巡检频率"), String(localized: "触发频率"), String(localized: "勿扰时段"), String(localized: "守护偏好"), String(localized: "守护规则"), String(localized: "提示词"), String(localized: "录音自动整理"), String(localized: "录音初筛"), String(localized: "桌面通知"), String(localized: "通知"), "Notifications", "Life Pulse", "Proactive", "Token"]
             case .model:
                 terms = [String(localized: "模型"), String(localized: "额度"), String(localized: "用量"), String(localized: "配额"), "Quota", "Usage", String(localized: "对话方式"), String(localized: "日常对话"), String(localized: "扩展创作"), String(localized: "聊天模式"), String(localized: "创作"), "Creator", "API", "Codex", "Claude", "Antigravity", "Gemini", "agy", "MiniMax", "DeepSeek", "Kimi", "GLM", String(localized: "智谱")]
             case .speech:
@@ -3021,68 +3022,38 @@ struct DesktopSettings: View {
             if let error = model.lifePulseSaveError {
                 Text(error).foregroundStyle(MoMoPalette.failure)
             }
-            Toggle(isOn: Binding(
-                get: { model.notifications.preferences.enabled },
-                set: { model.notifications.setEnabled($0) }
-            )) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("桌面通知").font(.system(size: 14))
-                    Text("窗口在后台或未停留在聊天页时，提醒任务结果、定时任务、主动提醒与需确认事项。")
-                        .font(.system(size: 12)).foregroundStyle(.secondary)
-                }
-            }
-            .toggleStyle(.switch)
-            .controlSize(.small)
-            .accessibilityIdentifier("settings.desktopNotifications.enabled")
-
-            if model.notifications.preferences.enabled {
-                if model.notifications.isDenied {
-                    HStack(spacing: 12) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text("系统通知权限已关闭")
-                                .font(.system(size: 13.5, weight: .medium))
-                                .foregroundStyle(MoMoPalette.failure)
-                            Text("请在 macOS「系统设置 → 通知」中允许 MoMo Agent 发送通知。")
-                                .font(.system(size: 12)).foregroundStyle(.secondary)
-                        }
-                        Spacer(minLength: 16)
-                        Button("打开系统设置") {
-                            model.notifications.openSystemNotificationSettings()
-                        }
-                        .buttonStyle(.bordered)
-                        .accessibilityIdentifier("settings.desktopNotifications.openSystemSettings")
-                    }
-                } else if model.notifications.isNotDetermined {
-                    HStack(spacing: 12) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text("尚未授予系统通知权限")
-                                .font(.system(size: 13.5, weight: .medium))
-                            Text("授权后即可在后台弹出原生横幅通知并点击直达消息。")
-                                .font(.system(size: 12)).foregroundStyle(.secondary)
-                        }
-                        Spacer(minLength: 16)
-                        Button(model.notifications.requestingAuthorization ? "请求中…" : "授权通知") {
-                            Task { await model.notifications.requestAuthorization() }
-                        }
-                        .buttonStyle(.bordered)
-                        .disabled(model.notifications.requestingAuthorization)
-                        .accessibilityIdentifier("settings.desktopNotifications.requestAuthorization")
-                    }
-                }
-
-                Toggle(isOn: Binding(
-                    get: { model.notifications.preferences.briefingsEnabled },
-                    set: { model.notifications.preferences.briefingsEnabled = $0 }
-                )) {
+            if model.notifications.isDenied {
+                HStack(spacing: 12) {
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("简报与周记提醒").font(.system(size: 14))
-                        Text("今日简报和每周周记送达时也弹出桌面通知。")
+                        Text("系统通知权限已关闭")
+                            .font(.system(size: 13.5, weight: .medium))
+                            .foregroundStyle(MoMoPalette.failure)
+                        Text("请在 macOS「系统设置 → 通知」中允许 MoMo Agent 发送通知。")
                             .font(.system(size: 12)).foregroundStyle(.secondary)
                     }
+                    Spacer(minLength: 16)
+                    Button("打开系统设置") {
+                        model.notifications.openSystemNotificationSettings()
+                    }
+                    .buttonStyle(.bordered)
+                    .accessibilityIdentifier("settings.desktopNotifications.openSystemSettings")
                 }
-                .toggleStyle(.switch)
-                .controlSize(.small)
-                .accessibilityIdentifier("settings.desktopNotifications.briefings")
+            } else if model.notifications.isNotDetermined {
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("尚未授予系统通知权限")
+                            .font(.system(size: 13.5, weight: .medium))
+                        Text("授权后即可在后台弹出原生横幅通知并点击直达消息。")
+                            .font(.system(size: 12)).foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 16)
+                    Button(model.notifications.requestingAuthorization ? "请求中…" : "授权通知") {
+                        Task { await model.notifications.requestAuthorization() }
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(model.notifications.requestingAuthorization)
+                    .accessibilityIdentifier("settings.desktopNotifications.requestAuthorization")
+                }
             }
 
             HStack(spacing: 12) {
@@ -3187,6 +3158,37 @@ struct DesktopSettings: View {
                     .buttonStyle(.bordered)
                     .accessibilityIdentifier("settings.lifePulse.editPrompt")
             }
+
+            DisclosureGroup("桌面通知", isExpanded: $showingNotificationDetails) {
+                Toggle(isOn: Binding(
+                    get: { model.notifications.briefingsEnabled },
+                    set: { model.notifications.briefingsEnabled = $0 }
+                )) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("简报与周记提醒").font(.system(size: 14))
+                        Text("今日简报和每周周记送达时也弹出桌面通知。")
+                            .font(.system(size: 12)).foregroundStyle(.secondary)
+                    }
+                }
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .accessibilityIdentifier("settings.desktopNotifications.briefings")
+
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("系统通知设置").font(.system(size: 14))
+                        Text("在 macOS「系统设置 → 通知」中管理横幅样式、提示音或关闭通知。")
+                            .font(.system(size: 12)).foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 16)
+                    Button("打开系统设置") {
+                        model.notifications.openSystemNotificationSettings()
+                    }
+                    .buttonStyle(.bordered)
+                    .accessibilityIdentifier("settings.desktopNotifications.systemSettings")
+                }
+            }
+            .accessibilityIdentifier("settings.desktopNotifications.disclosure")
         }
 
         Section("录音自动整理") {
