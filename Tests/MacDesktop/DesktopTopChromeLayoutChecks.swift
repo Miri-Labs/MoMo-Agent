@@ -28,50 +28,33 @@ private struct TopChromeHarnessView: View {
     }
 }
 
-/// Mirrors the production non-empty desktop chat transcript stage with the centered floating badge overlay.
+/// Mirrors the production non-empty desktop chat transcript stage with the borderless floating badge overlay.
 private struct FloatingBadgeHarnessView: View {
     let paneWidth: CGFloat
     let paneHeight: CGFloat
-    let showsStatusLine: Bool
     let transcriptProbe: NSView
     let avatarProbe: NSView
-    let nameplateProbe: NSView
+    let wordmarkProbe: NSView
 
     var body: some View {
         LayoutProbe(view: transcriptProbe)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .overlay(alignment: .top) {
-                VStack(spacing: -DesktopChatFloatingHeaderLayout.nameplateOverlap) {
+                VStack(spacing: DesktopChatFloatingHeaderLayout.wordmarkSpacing) {
                     LayoutProbe(view: avatarProbe)
                         .frame(
-                            width: DesktopChatFloatingHeaderLayout.avatarDiscSize,
-                            height: DesktopChatFloatingHeaderLayout.avatarDiscSize
+                            width: DesktopChatFloatingHeaderLayout.avatarSize,
+                            height: DesktopChatFloatingHeaderLayout.avatarSize
                         )
-                        .zIndex(2)
 
-                    VStack(spacing: 2) {
-                        Text("MoMo")
-                            .font(.system(size: 11, weight: .medium))
-                            .lineLimit(1)
-                        if showsStatusLine {
-                            HStack(spacing: 3) {
-                                Image(systemName: "sparkles")
-                                    .font(.system(size: 8.5, weight: .semibold))
-                                Text("正在思考")
-                                    .font(.system(size: 10, weight: .medium))
-                                    .lineLimit(1)
-                            }
-                        }
-                    }
-                    .padding(.top, DesktopChatFloatingHeaderLayout.nameplateOverlap + 2)
-                    .padding(.bottom, 5)
-                    .padding(.horizontal, 11)
-                    .frame(minWidth: DesktopChatFloatingHeaderLayout.nameplateMinWidth)
-                    .background { LayoutProbe(view: nameplateProbe) }
-                    .allowsHitTesting(false)
-                    .zIndex(1)
+                    Text("MoMo")
+                        .font(.system(size: DesktopChatFloatingHeaderLayout.wordmarkSize, weight: .medium))
+                        .lineLimit(1)
+                        .background { LayoutProbe(view: wordmarkProbe) }
+                        .allowsHitTesting(false)
                 }
                 .fixedSize()
+                .background { DesktopChatFloatingHeaderLayout.featherHalo }
                 .padding(.top, DesktopChatFloatingHeaderLayout.topOffset)
             }
             .frame(width: paneWidth, height: paneHeight)
@@ -97,13 +80,13 @@ enum DesktopTopChromeLayoutChecks {
     }
 
     private static func checkFloatingHeaderGeometryInvariants() {
-        precondition(DesktopChatFloatingHeaderLayout.avatarSize < DesktopChatFloatingHeaderLayout.avatarDiscSize,
-                     "Avatar disc must softly frame the mascot without clipping it")
         let jumpTopOverflow = DesktopChatFloatingHeaderLayout.avatarSize * 0.25
-        let discTopMargin = DesktopChatFloatingHeaderLayout.topOffset
-            + (DesktopChatFloatingHeaderLayout.avatarDiscSize - DesktopChatFloatingHeaderLayout.avatarSize) / 2
-        precondition(discTopMargin >= jumpTopOverflow,
+        precondition(DesktopChatFloatingHeaderLayout.topOffset >= jumpTopOverflow,
                      "Avatar jump viewport (size * 1.5) must have headroom inside the top of the chat stage")
+        precondition(DesktopChatFloatingHeaderLayout.haloWidth > DesktopChatFloatingHeaderLayout.avatarSize,
+                     "Soft feather halo must smoothly exceed the mascot width so scrolled text never hard-clips")
+        precondition(DesktopChatFloatingHeaderLayout.haloHeight > DesktopChatFloatingHeaderLayout.avatarSize,
+                     "Soft feather halo must smoothly cover both mascot and wordmark")
     }
 
     @MainActor private static func checkTopChromeDragAndTrailingHitTesting() {
@@ -147,14 +130,13 @@ enum DesktopTopChromeLayoutChecks {
         _ = NSApplication.shared
         let transcriptProbe = NSView()
         let avatarProbe = NSView()
-        let nameplateProbe = NSView()
+        let wordmarkProbe = NSView()
         let host = NSHostingView(rootView: FloatingBadgeHarnessView(
             paneWidth: 940,
             paneHeight: 620,
-            showsStatusLine: false,
             transcriptProbe: transcriptProbe,
             avatarProbe: avatarProbe,
-            nameplateProbe: nameplateProbe
+            wordmarkProbe: wordmarkProbe
         ))
         host.frame = CGRect(x: 0, y: 0, width: 940, height: 620)
         let window = NSWindow(
@@ -166,53 +148,53 @@ enum DesktopTopChromeLayoutChecks {
         window.contentView = host
         window.isReleasedWhenClosed = false
 
-        for showsStatusLine in [false, true] {
-            for width: CGFloat in [940, 572, 420] {
-                window.setContentSize(NSSize(width: width, height: 620))
-                host.rootView = FloatingBadgeHarnessView(
-                    paneWidth: width,
-                    paneHeight: 620,
-                    showsStatusLine: showsStatusLine,
-                    transcriptProbe: transcriptProbe,
-                    avatarProbe: avatarProbe,
-                    nameplateProbe: nameplateProbe
-                )
-                host.layoutSubtreeIfNeeded()
-                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        for width: CGFloat in [940, 572, 420] {
+            window.setContentSize(NSSize(width: width, height: 620))
+            host.rootView = FloatingBadgeHarnessView(
+                paneWidth: width,
+                paneHeight: 620,
+                transcriptProbe: transcriptProbe,
+                avatarProbe: avatarProbe,
+                wordmarkProbe: wordmarkProbe
+            )
+            host.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
 
-                let transcriptFrame = transcriptProbe.convert(transcriptProbe.bounds, to: host)
-                let avatarFrame = avatarProbe.convert(avatarProbe.bounds, to: host)
-                let nameplateFrame = nameplateProbe.convert(nameplateProbe.bounds, to: host)
-                let avatarInSuper = avatarProbe.convert(avatarProbe.bounds, to: host.superview)
-                let nameplateInSuper = nameplateProbe.convert(nameplateProbe.bounds, to: host.superview)
-                let badgeMaxY = max(avatarFrame.maxY, nameplateFrame.maxY)
-                let badgeWidth = max(avatarFrame.width, nameplateFrame.width)
+            let transcriptFrame = transcriptProbe.convert(transcriptProbe.bounds, to: host)
+            let avatarFrame = avatarProbe.convert(avatarProbe.bounds, to: host)
+            let wordmarkFrame = wordmarkProbe.convert(wordmarkProbe.bounds, to: host)
+            let avatarInSuper = avatarProbe.convert(avatarProbe.bounds, to: host.superview)
+            let wordmarkInSuper = wordmarkProbe.convert(wordmarkProbe.bounds, to: host.superview)
+            let badgeMaxY = max(avatarFrame.maxY, wordmarkFrame.maxY)
+            let badgeWidth = max(avatarFrame.width, wordmarkFrame.width)
 
-                precondition(abs(transcriptFrame.width - width) < 1.0 && abs(transcriptFrame.height - 620) < 1.0,
-                             "Transcript must occupy the full chat card height without a dedicated top banner row")
-                precondition(abs(avatarFrame.midX - width / 2) < 1.0 && abs(nameplateFrame.midX - width / 2) < 1.0,
-                             "Floating badge must stay horizontally centered in pane width \(width)")
-                precondition(abs(avatarFrame.minY - DesktopChatFloatingHeaderLayout.topOffset) < 1.0,
-                             "Avatar disc must stay anchored at topOffset=\(DesktopChatFloatingHeaderLayout.topOffset) across status states, got \(avatarFrame.minY)")
-                precondition(badgeWidth < width * 0.25,
-                             "Floating badge must stay compact rather than spanning the row: \(badgeWidth) in \(width)")
-                precondition(badgeMaxY <= DesktopChatFloatingHeaderLayout.transcriptHeaderInset + 8.0,
-                             "transcriptHeaderInset (\(DesktopChatFloatingHeaderLayout.transcriptHeaderInset)) + 8 must clear badge bottom (\(badgeMaxY)) for showsStatusLine=\(showsStatusLine)")
+            precondition(abs(transcriptFrame.width - width) < 1.0 && abs(transcriptFrame.height - 620) < 1.0,
+                         "Transcript must occupy the full chat card height without a dedicated top banner row")
+            precondition(abs(avatarFrame.midX - width / 2) < 1.0 && abs(wordmarkFrame.midX - width / 2) < 1.0,
+                         "Floating badge must stay horizontally centered in pane width \(width)")
+            precondition(abs(avatarFrame.minY - DesktopChatFloatingHeaderLayout.topOffset) < 1.0,
+                         "Avatar must stay anchored at topOffset=\(DesktopChatFloatingHeaderLayout.topOffset), got \(avatarFrame.minY)")
+            precondition(badgeWidth < width * 0.20,
+                         "Borderless floating badge must stay compact rather than spanning the row: \(badgeWidth) in \(width)")
+            precondition(badgeMaxY <= DesktopChatFloatingHeaderLayout.transcriptHeaderInset,
+                         "transcriptHeaderInset (\(DesktopChatFloatingHeaderLayout.transcriptHeaderInset)) must clear badge bottom (\(badgeMaxY))")
 
-                let leftHit = host.hitTest(NSPoint(x: max(16, nameplateInSuper.minX - 24), y: avatarInSuper.midY))
-                let avatarHit = host.hitTest(NSPoint(x: avatarInSuper.midX, y: avatarInSuper.midY))
-                let rightHit = host.hitTest(NSPoint(x: min(width - 16, nameplateInSuper.maxX + 24), y: avatarInSuper.midY))
-                let nameplateHit = host.hitTest(NSPoint(x: nameplateInSuper.midX, y: nameplateInSuper.minY + 4))
+            // Points just outside the mascot (even inside the soft feather halo) must pass through to transcript.
+            let nearLeftHaloHit = host.hitTest(NSPoint(x: avatarInSuper.minX - 10, y: avatarInSuper.midY))
+            let leftHit = host.hitTest(NSPoint(x: max(16, avatarInSuper.minX - 40), y: avatarInSuper.midY))
+            let avatarHit = host.hitTest(NSPoint(x: avatarInSuper.midX, y: avatarInSuper.midY))
+            let nearRightHaloHit = host.hitTest(NSPoint(x: avatarInSuper.maxX + 10, y: avatarInSuper.midY))
+            let rightHit = host.hitTest(NSPoint(x: min(width - 16, avatarInSuper.maxX + 40), y: avatarInSuper.midY))
+            let wordmarkHit = host.hitTest(NSPoint(x: wordmarkInSuper.midX, y: wordmarkInSuper.midY))
 
-                precondition(leftHit === transcriptProbe,
-                             "Left side beside floating badge must pass pointer events through to transcript at width \(width)")
-                precondition(avatarHit === avatarProbe,
-                             "Avatar disc must receive pointer events at width \(width)")
-                precondition(rightHit === transcriptProbe,
-                             "Right side beside floating badge must pass pointer events through to transcript at width \(width)")
-                precondition(nameplateHit === transcriptProbe,
-                             "Non-interactive nameplate area must pass pointer events through to transcript at width \(width)")
-            }
+            precondition(nearLeftHaloHit === transcriptProbe && leftHit === transcriptProbe,
+                         "Left side (including soft halo) must pass pointer events through to transcript at width \(width)")
+            precondition(avatarHit === avatarProbe,
+                         "Avatar must receive pointer events at width \(width)")
+            precondition(nearRightHaloHit === transcriptProbe && rightHit === transcriptProbe,
+                         "Right side (including soft halo) must pass pointer events through to transcript at width \(width)")
+            precondition(wordmarkHit === transcriptProbe,
+                         "Non-interactive wordmark area must pass pointer events through to transcript at width \(width)")
         }
         window.close()
     }
