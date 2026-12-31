@@ -323,6 +323,7 @@ class EmbeddedTests(unittest.IsolatedAsyncioTestCase):
         upstream_app.router.add_get('/v1/capabilities', upstream_ok)
         upstream_app.router.add_post('/v1/audio/chunks', upstream_ok)
         upstream_app.router.add_post('/momo/v1/conversation/attachments', upstream_ok)
+        upstream_app.router.add_post('/momo/v1/conversation/work/{tail:.*}', upstream_ok)
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -423,5 +424,17 @@ class EmbeddedTests(unittest.IsolatedAsyncioTestCase):
                             self.assertEqual(resp.headers.get('Connection', '').lower(), 'close')
                             body = await resp.json()
                             self.assertEqual(body['error']['code'], 'request_timeout')
+
+                        # 4) Dynamic prefix routes log only static prefix tokens (never work/card IDs or unauth paths).
+                        attempt_id = '11111111-2222-3333-4444-555555555555'
+                        async with client.post(
+                            '/momo/v1/conversation/work/choice:msg-1:secret-card/dismiss-attention',
+                            headers={**auth, 'X-MoMo-Connection-Attempt': attempt_id},
+                            json={'operation_id': '22222222-3333-4444-5555-666666666666'},
+                        ) as resp:
+                            self.assertEqual(resp.status, 200)
+                        phone_log = (root / 'access/phone-link.log').read_text(encoding='utf-8')
+                        self.assertIn(f'{attempt_id} received /momo/v1/conversation/work/*', phone_log)
+                        self.assertNotIn('secret-card', phone_log)
 
 if __name__ == '__main__': unittest.main()

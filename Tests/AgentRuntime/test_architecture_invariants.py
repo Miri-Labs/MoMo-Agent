@@ -3584,6 +3584,93 @@ def nested_def_ok(conn, key, lock):
         m_cf_commented = cf_gw_src.replace('const NOTIFICATION_SOUND = "momo_notify.caf";', '// const NOTIFICATION_SOUND = "momo_notify.caf";', 1)
         self.assertTrue(any("must stay aligned" in v for v in run(cf_gw=m_cf_commented)))
 
+    def test_remote_route_allowlist_and_prefix_observability_guard_is_falsifiable(self) -> None:
+        swift_client_root = ROOT / "Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient"
+        swift_sources = {
+            p.name: p.read_text(encoding="utf-8")
+            for p in sorted(swift_client_root.glob("*.swift"))
+        }
+        android_api_src = (ROOT / "Apps/AndroidApp/app/src/main/java/com/momoagent/android/data/AgentApi.kt").read_text(
+            encoding="utf-8"
+        )
+        rtc_src = (ROOT / "Apps/MacApp/Access/rtc_transport.py").read_text(encoding="utf-8")
+        access_src = (ROOT / "Apps/MacApp/Access/access_server.py").read_text(encoding="utf-8")
+        diag_src = (ROOT / "Apps/ClientUI/Network/TailnetDiagnostics.swift").read_text(encoding="utf-8")
+
+        def run(
+            swift: dict[str, str] = swift_sources,
+            android: str = android_api_src,
+            rtc: str = rtc_src,
+            access: str = access_src,
+            diag: str = diag_src,
+        ) -> list[str]:
+            return INV._find_remote_route_allowlist_and_prefix_observability_violations(
+                swift, android, rtc, access, diag
+            )
+
+        self.assertEqual(run(), [])
+
+        # Mutation 1: adding an unpermitted Swift route (exact PR #546 /work/{id}/message bug) fails immediately.
+        mut_swift = dict(swift_sources)
+        mut_swift["SharedConversation.swift"] = swift_sources["SharedConversation.swift"].replace(
+            'path: ["momo", "v1", "conversation", "work", id, "cancel"], method: "POST"',
+            'path: ["momo", "v1", "conversation", "work", id, "message"], method: "POST"',
+            1,
+        )
+        self.assertTrue(any("/momo/v1/conversation/work/sample-id-1/message" in v for v in run(swift=mut_swift)))
+
+        # Mutation 2: adding an unpermitted Android route in AgentApi.kt fails immediately.
+        mut_android = android_api_src.replace(
+            'fullUrl = join(connection.baseURL, "momo/v1/conversation/work/${encodeSegment(workID)}/cancel")',
+            'fullUrl = join(connection.baseURL, "momo/v1/conversation/work/${encodeSegment(workID)}/message")',
+            1,
+        )
+        self.assertTrue(any("Android client route POST /momo/v1/conversation/work/10/message" in v for v in run(android=mut_android)))
+
+        # Mutation 3: removing `retry` from rtc_transport.py fails on existing Swift `retryWork` caller.
+        mut_rtc = rtc_src.replace("cancel|report-retry|retry|dismiss-attention", "cancel|report-retry", 1)
+        self.assertTrue(any("/momo/v1/conversation/work/sample-id-1/retry" in v for v in run(rtc=mut_rtc)))
+
+        # Mutation 4: SyntaxError in rtc_transport.py or access_server.py fails closed.
+        self.assertTrue(any("failed to parse Python AST" in v for v in run(rtc="def broken(:\n")))
+        self.assertTrue(any("failed to parse Python AST" in v for v in run(access="def broken(:\n")))
+
+        # Mutation 5: one-sided dynamic prefix drop or dynamic reassignment in access_server.py / TailnetDiagnostics.swift fails.
+        mut_access = access_src.replace("'/momo/v1/conversation/work/'", "", 1).replace(", )", ")")
+        self.assertTrue(any("Dynamic prefix observability mismatch" in v for v in run(access=mut_access)))
+        mut_access_dyn = access_src + "\n_LOGGED_PREFIXES = tuple(extra_prefixes)\n"
+        self.assertTrue(any("dynamically reassigned _LOGGED_PREFIXES" in v for v in run(access=mut_access_dyn)))
+        mut_diag = diag_src.replace('if p.hasPrefix("/momo/v1/conversation/work/") { return "work-action" }', "", 1)
+        self.assertTrue(any("Dynamic prefix observability mismatch" in v for v in run(diag=mut_diag)))
+
+        # Mutation 6: Swift ternary path (`approval`/`clarify`), ternary method (`POST /mode`), and dynamic `todoAction` are enforced.
+        mut_swift_ternary = dict(swift_sources)
+        mut_swift_ternary["SharedConversation.swift"] = swift_sources["SharedConversation.swift"].replace(
+            'isApproval ? "approval" : "clarify"', 'isApproval ? "approval" : "bogus-clarify"', 1
+        )
+        self.assertTrue(any("/v1/runs/sample-id-1/bogus-clarify" in v for v in run(swift=mut_swift_ternary)))
+        mut_rtc_no_post_mode = rtc_src.replace("'/mode', ", "", 1)
+        self.assertTrue(any("Swift client route POST /momo/v1/conversation/mode" in v for v in run(rtc=mut_rtc_no_post_mode)))
+        mut_swift_todo = dict(swift_sources)
+        mut_swift_todo["InterestReadingClient.swift"] = swift_sources["InterestReadingClient.swift"].replace(
+            'todoAction("confirm"', 'todoAction("bogus-todo"', 1
+        )
+        self.assertTrue(any("/momo/v1/briefing/todos/bogus-todo" in v for v in run(swift=mut_swift_todo)))
+
+        # Mutation 7: Android `postOperation`, positional `executeJson`, and local-var `val url = join(...)` are enforced.
+        mut_android_post_op = android_api_src.replace(
+            '"momo/v1/conversation/choices/respond"', '"momo/v1/conversation/choices/bogus"', 1
+        )
+        self.assertTrue(any("Android client route POST /momo/v1/conversation/choices/bogus" in v for v in run(android=mut_android_post_op)))
+        mut_android_pos = android_api_src.replace(
+            '"momo/v1/memories/learned-preferences"', '"momo/v1/memories/learned-bogus"', 1
+        )
+        self.assertTrue(any("Android client route GET /momo/v1/memories/learned-bogus" in v for v in run(android=mut_android_pos)))
+        mut_android_local = android_api_src.replace(
+            '"momo/v1/conversation/subscribe?after=$after&domains=1"', '"momo/v1/conversation/subscribe-bogus?after=$after"', 1
+        )
+        self.assertTrue(any("Android client route GET /momo/v1/conversation/subscribe-bogus" in v for v in run(android=mut_android_local)))
+
 
 if __name__ == "__main__":
     unittest.main()

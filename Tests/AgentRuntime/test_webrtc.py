@@ -53,6 +53,7 @@ class RouteTests(unittest.TestCase):
     def test_shared_conversation_and_exact_native_controls_share_the_allowlist(self):
         for method, path in [('GET','/momo/v1/conversation'),('GET','/momo/v1/conversation/runs'),
             ('POST','/momo/v1/conversation/work/process:example/report-retry'),('POST','/momo/v1/conversation/work/work-example/cancel'),
+            ('POST','/momo/v1/conversation/work/work-example/retry'),('POST','/momo/v1/conversation/work/work-example/dismiss-attention'),
             ('GET','/momo/v1/conversation/messages?after=10&limit=100'),('POST','/momo/v1/conversation/messages'),
             ('GET','/momo/v1/conversation/push'),('POST','/momo/v1/conversation/push'),
             ('POST','/momo/v1/conversation/push/revoke'),('POST','/momo/v1/conversation/push/visible'),('POST','/momo/v1/conversation/adopt'),('POST','/momo/v1/conversation/read'),
@@ -60,6 +61,8 @@ class RouteTests(unittest.TestCase):
             self.assertIsNotNone(permitted_route(method,path),path)
         for method,path in [('GET','/momo/v1/conversation/push?device_id=spoof'),('PUT','/momo/v1/conversation/push'),
             ('GET','/momo/v1/conversation/work/process:example/report-retry'),('POST','/momo/v1/conversation/work/process:example/report-retry?owner=spoof'),
+            ('GET','/momo/v1/conversation/work/work-example/retry'),('POST','/momo/v1/conversation/work/work-example/retry?owner=spoof'),
+            ('GET','/momo/v1/conversation/work/work-example/dismiss-attention'),('POST','/momo/v1/conversation/work/../cancel'),
             ('POST','/momo/v1/conversation/push/other'),('POST','/momo/v1/conversation/complete'),('POST','/v1/runs/run-safe/steer'),
             ('GET','/momo/v1/conversation/messages?after=1&before=4'),('GET','/momo/v1/conversation/messages?after=1&after=2'),
             ('GET','/momo/v1/conversation/messages?owner=other')]:
