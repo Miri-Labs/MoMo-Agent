@@ -305,7 +305,7 @@ struct NanoOneHourBenchmarkTests {
 
         // ---------------------------------------------------------------------
         // Part 2: Full SpeechEngine 1-hour (3,600.0s = 60 x 60.0s PCM16 chunks)
-        //         Silero VAD v6 + DiariZen WavLM ANE + ERes2NetV2 ANE + FunASR-Nano CoreML ANE
+        //         Silero VAD v6 + FunASR-Nano CoreML ANE
         // ---------------------------------------------------------------------
         let workRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("momo-1h-bench-\(UUID().uuidString)", isDirectory: true)
@@ -346,22 +346,19 @@ struct NanoOneHourBenchmarkTests {
         let totalFrames: Int64 = 60 * 960_000
 
         let cacheDir = workRoot.appendingPathComponent("coreml-cache", isDirectory: true)
-        let speakersDir = speechDir.appendingPathComponent("Speakers", isDirectory: true)
         let engine = try SpeechEngine(
             bundle: bundle,
             configuration: SpeechConfiguration(),
             continuousArchive: true,
             recognitionBackend: .sherpaCoreML,
             coreMLCacheDirectory: cacheDir,
-            speakerDirectory: speakersDir,
-            speakerSegmentationModel: .diariZenWavLMBase,
             downloadedModel: .init(directory: nanoDir, catalog: catalog)
         )
         #expect(engine.configurationFingerprint == "d51e7ae14ac59455c77f473070d80d53263718d6773856eb0421f65ad9428afd")
 
-        // Warm up both FunASR-Nano CoreML ANE and DiariZen + ERes2NetV2 CoreML caches once before timing 1h steady-state
+        // Warm up FunASR-Nano CoreML ANE caches once before timing 1h steady-state
         try await engine.warmUp()
-        // Trigger 1 short prepare+transcribe on the first minute so ORT CoreML EP compiles DiariZen + ERes2NetV2 into cacheDir
+        // Trigger 1 short prepare+transcribe on the first minute so caches warm into cacheDir
         do {
             let warmInputs = [inputs[0]]
             let warmBatch = try await engine.prepare(inputs: warmInputs, boundary: .captureEnd(960_000))
@@ -381,7 +378,6 @@ struct NanoOneHourBenchmarkTests {
         let sequence = try engine.makeTranscriptionSequence(inputs: inputs, anchor: 0)
         let transStart = DispatchTime.now().uptimeNanoseconds
         var nonEmptyWindows = 0
-        var speakerTurnCount = 0
         let step = engine.coordinatorWindowBatchSize
         var idx = 0
         while idx < batch.windows.count {
@@ -390,8 +386,6 @@ struct NanoOneHourBenchmarkTests {
             let recognitions = try await engine.transcribe(windows: slice, sequence: sequence)
             for r in recognitions {
                 if !r.text.isEmpty { nonEmptyWindows += 1 }
-                speakerTurnCount += (r.speakerTurns?.count ?? max(1, r.speakers?.count ?? 0))
-                #expect(r.speakerFailure == nil)
             }
             idx = end
         }
@@ -402,14 +396,13 @@ struct NanoOneHourBenchmarkTests {
         let rssEnd = Self.currentAndMaxRSSMiB()
         let cpuUsed = (cpuEnd.user - cpuStart.user) + (cpuEnd.sys - cpuStart.sys)
 
-        print(String(format: "[1H_FULL_SPEECH_ENGINE] audio=3600.0s prepare=%.2fs transcribe=%.2fs totalWall=%.2fs RTF=%.4f RTFx=%.1fx windows=%d nonEmpty=%d speakerTurns=%d cpuUser=%.2fs cpuSys=%.2fs avgCores=%.2f curRSS=%.1fMiB maxRSS=%.1fMiB",
+        print(String(format: "[1H_FULL_SPEECH_ENGINE] audio=3600.0s prepare=%.2fs transcribe=%.2fs totalWall=%.2fs RTF=%.4f RTFx=%.1fx windows=%d nonEmpty=%d cpuUser=%.2fs cpuSys=%.2fs avgCores=%.2f curRSS=%.1fMiB maxRSS=%.1fMiB",
                      prepSec, transSec, totalWallSec, totalWallSec / 3600.0, 3600.0 / totalWallSec,
-                     batch.windows.count, nonEmptyWindows, speakerTurnCount,
+                     batch.windows.count, nonEmptyWindows,
                      cpuEnd.user - cpuStart.user, cpuEnd.sys - cpuStart.sys, cpuUsed / totalWallSec,
                      rssEnd.currentMiB, rssEnd.maxMiB))
 
         #expect(nonEmptyWindows == batch.windows.count)
-        #expect(speakerTurnCount >= batch.windows.count)
         #expect(totalWallSec <= 300.0)
     }
 }
@@ -522,7 +515,7 @@ struct XASROneHourBenchmarkTests {
         }
 
         // Part 2: Full SpeechEngine 1-hour (3,600.0s = 60 x 60.0s PCM16 chunks)
-        //         Silero VAD v6 + DiariZen WavLM ANE + ERes2NetV2 ANE + X-ASR CoreML ANE (timestamp-aligned speaker turns!)
+        //         Silero VAD v6 + X-ASR CoreML ANE
         let workRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("momo-xasr-1h-bench-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: workRoot, withIntermediateDirectories: true)
@@ -560,15 +553,12 @@ struct XASROneHourBenchmarkTests {
         let totalFrames: Int64 = 60 * 960_000
 
         let cacheDir = workRoot.appendingPathComponent("coreml-cache", isDirectory: true)
-        let speakersDir = speechDir.appendingPathComponent("Speakers", isDirectory: true)
         let engine = try SpeechEngine(
             bundle: bundle,
             configuration: SpeechConfiguration(),
             continuousArchive: true,
             recognitionBackend: .sherpaCoreML,
             coreMLCacheDirectory: cacheDir,
-            speakerDirectory: speakersDir,
-            speakerSegmentationModel: .diariZenWavLMBase,
             downloadedModel: .init(directory: xasrDir, catalog: catalog)
         )
         #expect(engine.configurationFingerprint == "d51e7ae14ac59455c77f473070d80d53263718d6773856eb0421f65ad9428afd")
@@ -593,7 +583,6 @@ struct XASROneHourBenchmarkTests {
         let sequence = try engine.makeTranscriptionSequence(inputs: inputs, anchor: 0)
         let transStart = DispatchTime.now().uptimeNanoseconds
         var nonEmptyWindows = 0
-        var speakerTurnCount = 0
         let step = engine.coordinatorWindowBatchSize
         var idx = 0
         while idx < batch.windows.count {
@@ -602,8 +591,6 @@ struct XASROneHourBenchmarkTests {
             let recognitions = try await engine.transcribe(windows: slice, sequence: sequence)
             for r in recognitions {
                 if !r.text.isEmpty { nonEmptyWindows += 1 }
-                speakerTurnCount += (r.speakerTurns?.count ?? max(1, r.speakers?.count ?? 0))
-                #expect(r.speakerFailure == nil)
             }
             idx = end
         }
@@ -614,14 +601,13 @@ struct XASROneHourBenchmarkTests {
         let rssEnd = Self.currentAndMaxRSSMiB()
         let cpuUsed = (cpuEnd.user - cpuStart.user) + (cpuEnd.sys - cpuStart.sys)
 
-        print(String(format: "[XASR_1H_FULL_SPEECH_ENGINE] audio=3600.0s prepare=%.2fs transcribe=%.2fs totalWall=%.2fs RTF=%.4f RTFx=%.1fx windows=%d nonEmpty=%d speakerTurns=%d cpuUser=%.2fs cpuSys=%.2fs avgCores=%.2f curRSS=%.1fMiB maxRSS=%.1fMiB",
+        print(String(format: "[XASR_1H_FULL_SPEECH_ENGINE] audio=3600.0s prepare=%.2fs transcribe=%.2fs totalWall=%.2fs RTF=%.4f RTFx=%.1fx windows=%d nonEmpty=%d cpuUser=%.2fs cpuSys=%.2fs avgCores=%.2f curRSS=%.1fMiB maxRSS=%.1fMiB",
                      prepSec, transSec, totalWallSec, totalWallSec / 3600.0, 3600.0 / totalWallSec,
-                     batch.windows.count, nonEmptyWindows, speakerTurnCount,
+                     batch.windows.count, nonEmptyWindows,
                      cpuEnd.user - cpuStart.user, cpuEnd.sys - cpuStart.sys, cpuUsed / totalWallSec,
                      rssEnd.currentMiB, rssEnd.maxMiB))
 
         #expect(nonEmptyWindows == batch.windows.count)
-        #expect(speakerTurnCount >= batch.windows.count)
         #expect(totalWallSec <= 300.0)
     }
 }

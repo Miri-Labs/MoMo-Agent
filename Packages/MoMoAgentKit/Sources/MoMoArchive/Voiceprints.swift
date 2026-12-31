@@ -66,7 +66,7 @@ public enum VoiceprintError: Error, LocalizedError {
 
 enum VoiceprintPolicy {
     static let minLearnableCleanSeconds: Double = 0.8
-    static let minEres2NetCleanSeconds: Double = 0.42
+    static let min192DimCleanSeconds: Double = 0.42
     static let minNegativeCleanSeconds: Double = 1.2
     static let maxCleanSeconds: Double = 30.0
     static let legacyWeSpeakerRevision = "32fc906500b8e828c4602fd4e5caf8e38ed20e7ee7ab1b5e3719a6a4d6d4ec88"
@@ -76,7 +76,7 @@ enum VoiceprintPolicy {
     }
 
     static func minLearnableSeconds(forDim dim: Int) -> Double {
-        dim == 192 ? minEres2NetCleanSeconds : minLearnableCleanSeconds
+        dim == 192 ? min192DimCleanSeconds : minLearnableCleanSeconds
     }
 
     static func effectiveCleanSeconds(_ evidence: SpeakerEvidence, positive: Bool = false) -> Double {
@@ -1307,7 +1307,7 @@ extension ArchiveStore {
                     [person.map { .text($0.uuidString) } ?? .null, .integer(ownerRejected ? 1 : 0), .double(now), span])
 
                 // If confirming a legacy/unseeded/short span whose audio may still be retained, enqueue a
-                // reconciled=1 seed anchor so ERes2NetV2 extracts a pristine 192-dim voiceprint in the background.
+                // reconciled=1 seed anchor so a 192-dim voiceprint can be extracted in the background.
                 if let person {
                     let existingEv = row.flatMap { try? $0.requireData(3) }.flatMap { try? WireJSON.decode(SpeakerEvidence?.self, from: $0) }
                     let alreadyHas192Learnable = existingEv.map { $0.embedding.count == 192 && VoiceprintPolicy.isLearnable($0, positive: true) } ?? false
@@ -1549,7 +1549,7 @@ extension ArchiveStore {
 
     private func enqueueSeedAnchorsForRetainedConfirmedSpans() throws {
         // Snapshot reconciled=1 seed anchors for confirmed spans in partially-retained or legacy
-        // sessions so ERes2NetV2 can extract 192-dim voiceprint seeds from any surviving audio chunks.
+        // sessions so 192-dim voiceprint seeds can be extracted from any surviving audio chunks.
         let sessionRows = try database.rows("""
             SELECT DISTINCT o.session_id
             FROM speaker_observations o
@@ -1609,7 +1609,7 @@ extension ArchiveStore {
 
     private func migrateLegacySpeakerSessionsForV6() throws {
         // Snapshot manual speaker feedback into speaker_feedback_anchors and re-queue all retained
-        // legacy WeSpeaker (or unattributed) sessions for clean DiariZen + ERes2NetV2 re-diarization.
+        // legacy WeSpeaker (or unattributed) sessions for clean 192-dim re-diarization.
         let candidates = try database.rows("""
             SELECT s.id FROM sessions s
             WHERE s.deleted=0 AND s.generation=0 AND s.projection_blocked=0

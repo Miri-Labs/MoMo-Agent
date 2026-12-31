@@ -137,9 +137,6 @@ public struct SpeechRecognition: Codable, Equatable, Sendable {
     public let configurationFingerprint: String
     /// Recognition artifact identity is separate from persisted VAD/window identity.
     public internal(set) var recognitionFingerprint: String? = nil
-    public internal(set) var speakers: [SpeakerEvidence]? = nil
-    public internal(set) var speakerFailure: String? = nil
-    public internal(set) var speakerTurns: [SpeakerTurnTranscript]? = nil
 }
 
 public enum SpeechExecutionEvent: Sendable {

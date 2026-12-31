@@ -587,7 +587,7 @@ extension ArchiveStore {
                     guard let first = sources.first else { throw ArchiveError.invalidTranscript }
                     let id = try spanID(windowID: index == 0 ? ticket.window.id : ContentHash.sha256(Data("\(ticket.window.id):speaker:\(index)".utf8)))
                     let localSpeaker = part.evidence?.localSpeaker
-                    // Local IDs encode the 4-speaker DiariZen segmentation window. Different windows
+                    // Local IDs encode a 4-speaker local segmentation window. Different windows
                     // may number the same voice differently; only one window supplies cannot-links.
                     let excluded = Set(localClusters.filter { entry in
                         guard let localSpeaker, localSpeaker > 0, entry.key > 0 else { return false }

@@ -5,7 +5,7 @@ import MoMoContracts
 
 struct ArchivePerformanceAndBatchTests {
     private let fingerprint = ContentHash.sha256(Data("perf-batch-model".utf8))
-    private let eresRevision = ContentHash.sha256(Data("momo-speakers-2/pyannote-seg3+3dspeaker-eres2netv2/v1".utf8))
+    private let speaker192Revision = ContentHash.sha256(Data("momo-speakers-192d/v1".utf8))
 
     private func unit192(_ a: Float, _ b: Float = 0, _ c: Float = 0) -> [Float] {
         let norm = sqrt(a * a + b * b + c * c)
@@ -114,16 +114,16 @@ struct ArchivePerformanceAndBatchTests {
         try await store.correctSpeaker(seededDoc.source(for: seededDoc.spans[0]), feedback: .person("林老师"))
 
         // Unrelated historical sessions already carry 192-dim observations awaiting a 192-dim seed.
-        let h1Before = try await appendSpeakerWindow(unit192(0.96, 0.28, 0), fixture: h1, store: store, revision: eresRevision)
-        let h2Before = try await appendSpeakerWindow(unit192(0.95, 0.31, 0), fixture: h2, store: store, revision: eresRevision)
+        let h1Before = try await appendSpeakerWindow(unit192(0.96, 0.28, 0), fixture: h1, store: store, revision: speaker192Revision)
+        let h2Before = try await appendSpeakerWindow(unit192(0.95, 0.31, 0), fixture: h2, store: store, revision: speaker192Revision)
         #expect(h1Before.spans[0].speaker != "林老师")
         #expect(h2Before.spans[0].speaker != "林老师")
 
-        let candidate = try #require(await store.claimNextVoiceprintSeedCandidate(modelRevision: eresRevision))
+        let candidate = try #require(await store.claimNextVoiceprintSeedCandidate(modelRevision: speaker192Revision))
         #expect(candidate.sessionID == seededSession.sessionID)
         try await store.completeVoiceprintSeedCandidate(
             candidate,
-            modelRevision: eresRevision,
+            modelRevision: speaker192Revision,
             extracted: (embedding: unit192(1, 0, 0), cleanSeconds: 3.4)
         )
 
@@ -467,7 +467,7 @@ struct ArchivePerformanceAndBatchTests {
 
     private func appendSpeakerWindow(_ embedding: [Float], fixture: Fixture, store: ArchiveStore,
                                      index: Int = 0, revision: String? = nil) async throws -> TranscriptDocument {
-        let rev = revision ?? eresRevision
+        let rev = revision ?? speaker192Revision
         let envelope = try fixture.envelope(startFrame: Int64(index) * 64_000, frameCount: 64_000, sequence: Int64(index))
         _ = try await store.commitReceivedChunk(fixture.deliver(envelope, to: store))
         let ticket = try #require(await store.claimEpochAnalysis(
@@ -655,7 +655,7 @@ struct ArchivePerformanceAndBatchTests {
             let parts = [SpeakerTranscriptPart(
                 text: "批次句子 \(index)",
                 frames: winTicket.window.coreFrames,
-                evidence: .init(start: 0, end: 4, localSpeaker: index % 2 + 1, embedding: vec, cleanSeconds: 3.5, modelRevision: eresRevision)
+                evidence: .init(start: 0, end: 4, localSpeaker: index % 2 + 1, embedding: vec, cleanSeconds: 3.5, modelRevision: speaker192Revision)
             )]
             return ArchiveStore.WindowTranscriptCommit(
                 ticket: winTicket,
