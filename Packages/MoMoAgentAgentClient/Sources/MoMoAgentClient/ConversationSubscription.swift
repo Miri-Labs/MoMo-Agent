@@ -2,21 +2,21 @@ import Foundation
 
 struct ConversationSnapshot: Decodable, Sendable {
     let conversationID: String, cursor: Int, messages: ConversationPage, runs: [AgentRun]
-    let runsBefore: Int?, messagesAfterSeq: Int?, backgroundWork: [ConversationWork], messageStates: [String: String]
+    let runsBefore: Int?, messagesAfterSeq: Int?, backgroundWork: [ConversationWork], attentionWork: [ConversationWork]?, messageStates: [String: String]
     let providerNotice: ProviderServiceNotice?, messageFeedback: [String: String]?, choiceStates: [String: ChatChoiceState]?, feedbackServerTs: Double?
     enum CodingKeys: String, CodingKey {
         case cursor, messages, runs, runsBefore = "runs_before", messagesAfterSeq = "messages_after_seq"
-        case conversationID = "conversation_id", backgroundWork = "background_work", messageStates = "message_states"
+        case conversationID = "conversation_id", backgroundWork = "background_work", attentionWork = "attention_work", messageStates = "message_states"
         case providerNotice = "provider_notice", messageFeedback = "message_feedback", choiceStates = "choice_states", feedbackServerTs = "feedback_server_ts"
     }
 }
 
 struct ConversationEvent: Decodable, Sendable {
     let conversationID: String, cursor: Int?, headCursor: Int?, kind: String, message: ConversationMessage?, run: AgentRun?
-    let runEvent: AgentRunEvent?, backgroundWork: [ConversationWork]?, messageStates: [String: String]?, providerNotice: ProviderServiceNotice?, resource: String?
+    let runEvent: AgentRunEvent?, backgroundWork: [ConversationWork]?, attentionWork: [ConversationWork]?, messageStates: [String: String]?, providerNotice: ProviderServiceNotice?, resource: String?
     enum CodingKeys: String, CodingKey {
         case headCursor = "head_cursor", cursor, kind, message, run, resource, conversationID = "conversation_id"
-        case runEvent = "run_event", backgroundWork = "background_work", messageStates = "message_states", providerNotice = "provider_notice"
+        case runEvent = "run_event", backgroundWork = "background_work", attentionWork = "attention_work", messageStates = "message_states", providerNotice = "provider_notice"
     }
 }
 

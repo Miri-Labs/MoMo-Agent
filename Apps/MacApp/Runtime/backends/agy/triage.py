@@ -396,7 +396,7 @@ class WorkerResult:
     """Outcome of an isolated AGY worktree worker run."""
 
     ticket_id: str
-    status: str  # "completed" | "dropped" | "blocked" | "cancelled" | "failed"
+    status: str  # "completed" | "dropped" | "blocked" | "cancelled" | "failed" | "incomplete"
     summary: str
     reply_text: str
     worktree_path: Path
@@ -836,6 +836,7 @@ class AgyWorkerRunner:
         memory_snapshot: str = "",
         is_explicit_chat: bool = False,
         chat_mode: str = "standard",
+        worktree_dir: Path | None = None,
         stop: threading.Event | None = None,
         on_trace: Callable[[WorkerTrace], None] | None = None,
         followup_queue: queue.Queue[tuple[int | None, str]] | None = None,
@@ -849,7 +850,7 @@ class AgyWorkerRunner:
 
         tid = ticket_id or f"agy-{uuid.uuid4().hex[:12]}"
         self._worktrees_root.mkdir(parents=True, exist_ok=True, mode=0o700)
-        worktree_root = self._worktrees_root / tid
+        worktree_root = Path(worktree_dir) if worktree_dir is not None else (self._worktrees_root / tid)
         worktree_root.mkdir(parents=True, exist_ok=True, mode=0o700)
         trace = WorkerTrace(ticket_id=tid, worktree_path=str(worktree_root))
         has_complete_tool = bool(reply_channel is not None and self._mcp_servers)
@@ -1076,6 +1077,56 @@ class AgyWorkerRunner:
 
             latest_packet: WorkerCompletionPacket | None = None
             settled_by_recovery = False
+            nudged_for_completion = False
+
+            def _run_single_nudge() -> bool:
+                """Run at most one host completion nudge; returns True if cancelled."""
+                nonlocal turn, latest_packet, settled_by_recovery, nudged_for_completion
+                if (
+                    nudged_for_completion
+                    or latest_packet is not None
+                    or not is_explicit_chat
+                    or not has_complete_tool
+                    or turn.stop_reason == "cancelled"
+                    or (stop is not None and stop.is_set())
+                ):
+                    return False
+                nudge_timeout: float | None = self._timeout
+                if deadline is not None:
+                    rem = deadline - time.monotonic()
+                    if rem < 25.0:
+                        nudged_for_completion = True
+                        return False
+                    nudge_timeout = rem
+                nudged_for_completion = True
+                trace.bump_turn()
+                if on_trace is not None:
+                    on_trace(trace)
+                log.info("agy.worker_completion_nudge ticket_id=%s", tid)
+                nudge_prompt = (
+                    "你刚结束回合，但尚未调用 `momo_complete_task` 提交结案包。"
+                    "请核实当前任务是否已完成：若已完成或需要主人拍板，立刻调用 `momo_complete_task`（"
+                    "`status='completed'` 或 `'blocked'`，附简洁 `summary` 及可选 `full_report` / `deliverables` / `choices`）；"
+                    "若尚未完成，请补完关键步骤后再调用 `momo_complete_task`。"
+                )
+                try:
+                    nudge_turn, nudge_pkt, nudge_recovered = _prompt_turn(nudge_prompt, turn_timeout=nudge_timeout)
+                except (AcpError, TimeoutError) as exc:
+                    if (isinstance(exc, AcpTimeoutError) and exc.reason == "cancelled") or (stop is not None and stop.is_set()):
+                        turn = AcpTurnResult(text="", stop_reason="cancelled")
+                        return True
+                    log.warning("agy.worker_completion_nudge_error ticket_id=%s err=%s", tid, exc)
+                    settled_by_recovery = True
+                    return False
+                if nudge_pkt is not None:
+                    latest_packet, turn, settled_by_recovery = nudge_pkt, nudge_turn, nudge_recovered
+                elif nudge_turn.stop_reason == "cancelled" or (stop is not None and stop.is_set()):
+                    turn = nudge_turn
+                    return True
+                elif not turn.text.strip() and nudge_turn.text.strip():
+                    turn, settled_by_recovery = nudge_turn, nudge_recovered
+                return False
+
             try:
                 turn, latest_packet, settled_by_recovery = _prompt_turn(prompt, turn_timeout=self._timeout)
                 followup_turns = 0
@@ -1101,6 +1152,10 @@ class AgyWorkerRunner:
                                 break
                             if chunk_text and chunk_text.strip():
                                 chunks.append(chunk_text.strip())
+                    if not chunks and is_explicit_chat and has_complete_tool and latest_packet is None and not nudged_for_completion:
+                        if _run_single_nudge():
+                            break
+                        continue
                     if not chunks and seal_followup is not None:
                         # Atomically check & seal under the gateway's attach lock so no follow-up
                         # can slip in between an empty queue poll and closing the ACP session.
@@ -1177,6 +1232,7 @@ class AgyWorkerRunner:
                         latest_packet = None
                         turn = followup_turn
                     settled_by_recovery = followup_recovered
+                _run_single_nudge()
             finally:
                 if on_closing is not None:
                     with contextlib.suppress(Exception):
@@ -1255,10 +1311,11 @@ class AgyWorkerRunner:
                         break
             prose_without_choices = strip_momo_choices_blocks(raw_turn_text).strip()
             fallback_summary = sanitize_message_breaks(prose_without_choices or raw_turn_text, replacement=" ").strip()
+            fallback_status = "incomplete" if (is_explicit_chat and has_complete_tool) else "completed"
             return WorkerResult(
                 ticket_id=tid,
-                status="completed",
-                summary=fallback_summary[:1200] or f"已完成：{title}",
+                status=fallback_status,
+                summary=fallback_summary[:1200] or (f"未完整收口：{title}" if fallback_status == "incomplete" else f"已完成：{title}"),
                 reply_text=raw_turn_text,
                 worktree_path=worktree_root,
                 trace=trace,

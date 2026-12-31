@@ -25,6 +25,7 @@ struct PhoneRemoteView: View {
     @State private var showingDesktop = false
     @State private var reconnecting = false
     @State private var pendingPrefillPrompt: String?
+    @State private var pendingJumpMessageID: String?
 
     var body: some View {
         Group {
@@ -62,9 +63,18 @@ struct PhoneRemoteView: View {
             }
         }
         .onChange(of: showingDesktop) { _, value in agent.notifications.desktopVisible = value }
-        .onChange(of: agent.notifications.navigationRevision) { _, _ in showingDesktop = false; showingTasks = false }
+        .onChange(of: agent.notifications.navigationRevision) { _, _ in
+            pendingJumpMessageID = nil
+            pendingPrefillPrompt = nil
+            showingDesktop = false
+            showingTasks = false
+        }
         .sheet(isPresented: $showingTasks, onDismiss: {
             tasksSheetDetent = .medium
+            if let msgID = pendingJumpMessageID {
+                pendingJumpMessageID = nil
+                agent.store?.requestMessageFocus(msgID)
+            }
             if let prompt = pendingPrefillPrompt {
                 pendingPrefillPrompt = nil
                 agent.store?.prefillDraftAndFocus(prompt)
@@ -72,6 +82,10 @@ struct PhoneRemoteView: View {
         }) {
             AgentActiveTasksSheet(
                 store: agent.store,
+                onJumpToMessage: { msgID in
+                    pendingJumpMessageID = msgID
+                    showingTasks = false
+                },
                 onPrefillChat: { prompt in
                     pendingPrefillPrompt = prompt
                     showingTasks = false
@@ -133,33 +147,50 @@ private struct PhoneTasksHeaderButton: View {
     let store: RemoteTaskStore?
     let reduceTransparency: Bool
     let action: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let snapshot = AgentActiveTasksSnapshot(store: store)
         let badge = snapshot.badgeText
         Button(action: action) {
             if let badge {
-                tasksBadgeCapsule(badge)
+                tasksBadgeCapsule(badge, count: snapshot.count, hasAttention: snapshot.hasAttention)
             } else {
                 headerSymbol("checklist")
             }
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(snapshot.count > 0 ? LocalizedStringKey("正在进行的任务，\(snapshot.count) 项") : LocalizedStringKey("正在进行的任务"))
+        .accessibilityLabel(snapshot.tooltipText)
         .accessibilityIdentifier("remote.tasks")
     }
 
-    @ViewBuilder private func tasksBadgeCapsule(_ badge: String) -> some View {
+    @ViewBuilder private func tasksBadgeCapsule(_ badge: String, count: Int, hasAttention: Bool) -> some View {
         let content = HStack(spacing: 6) {
             Image(systemName: "checklist")
                 .font(.system(size: 18, weight: .regular))
                 .foregroundStyle(MoMoPalette.ink)
             Text(badge)
-                .font(.system(size: 11, weight: .bold))
+                .font(.system(size: 11, weight: .bold).monospacedDigit())
                 .foregroundStyle(MoMoPalette.canvas)
+                .contentTransition(.numericText(value: Double(count)))
+                .animation(
+                    reduceMotion ? nil : .timingCurve(0.22, 1, 0.36, 1, duration: 0.22),
+                    value: count
+                )
                 .padding(.horizontal, 6)
-                .frame(minWidth: 18, minHeight: 18)
+                .frame(minWidth: 19, minHeight: 19)
                 .background(MoMoPalette.ink, in: Capsule())
+                .overlay(alignment: .topTrailing) {
+                    if hasAttention {
+                        Circle()
+                            .fill(MoMoPalette.amberDot)
+                            .frame(width: 6.5, height: 6.5)
+                            .overlay {
+                                Circle().stroke(MoMoPalette.paper, lineWidth: 1.5)
+                            }
+                            .offset(x: 2.5, y: -2.5)
+                    }
+                }
         }
         .padding(.horizontal, 12)
         .frame(height: 44)
@@ -222,6 +253,7 @@ private struct RemoteConversationView: View {
     @State private var dismissedBriefingCardIDs: Set<String> = DreamDismissedCardsStore.load()
     @State private var previewingMemoryNote: ContextMemory?
     @State private var inspectingWorkDetail: PresentedWorkDetail?
+    @State private var pendingWorkJumpMessageID: String?
     @State private var reportingTarget: ContentReportTarget?
     @State private var safetyBlockAlert: String?
 
@@ -402,7 +434,9 @@ private struct RemoteConversationView: View {
             if presenting { composerController.blur(reason: "previewMemory") }
         }
         .onChange(of: agent.notifications.navigationRevision) { _, _ in
-            if agent.notifications.focusedTarget?.messageID == nil { composerScroll.requestLatest() }
+            if agent.notifications.focusedTarget?.messageID == nil && store.pendingMessageFocus == nil {
+                composerScroll.requestLatest()
+            }
         }
         .task {
             guard agent.connectionManager.state == .ready else { return }
@@ -423,12 +457,21 @@ private struct RemoteConversationView: View {
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
         }
-        .sheet(item: $inspectingWorkDetail) { item in
+        .sheet(item: $inspectingWorkDetail, onDismiss: {
+            if let msgID = pendingWorkJumpMessageID {
+                pendingWorkJumpMessageID = nil
+                store.requestMessageFocus(msgID)
+            }
+        }) { item in
             AgentTaskDetailView(
                 store: store,
                 workID: item.id,
                 title: item.title,
                 status: item.status,
+                onJumpToMessage: { msgID in
+                    pendingWorkJumpMessageID = msgID
+                    inspectingWorkDetail = nil
+                },
                 onDismissSheet: { inspectingWorkDetail = nil }
             )
             .presentationDetents([.large])

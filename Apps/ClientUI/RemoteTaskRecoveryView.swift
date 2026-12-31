@@ -469,19 +469,40 @@ struct AgentActiveTasksSnapshot: Equatable {
         let isUrgent: Bool
         let isStopping: Bool
         let isHistorical: Bool
+        let isAttention: Bool
+        let isFailureAttention: Bool
+        let messageID: String?
+        let stepCount: Int
         let canStop: Bool
         var backing: Backing { .work(work) }
     }
 
     let items: [Item]
-    var count: Int { items.count }
+    let attentionItems: [Item]
+    var runningCount: Int { items.count }
+    var attentionCount: Int { attentionItems.count }
+    var count: Int { attentionCount + runningCount }
+    var hasAttention: Bool { attentionCount > 0 }
     var badgeText: String? {
         guard count > 0 else { return nil }
         return count > 9 ? "9+" : "\(count)"
     }
 
+    var tooltipText: String {
+        if attentionCount > 0 && runningCount > 0 {
+            return String(localized: "\(attentionCount) 项等你点一下 · \(runningCount) 项进行中")
+        }
+        if attentionCount > 0 {
+            return String(localized: "\(attentionCount) 项等你点一下")
+        }
+        if runningCount > 0 {
+            return String(localized: "\(runningCount) 项进行中")
+        }
+        return String(localized: "任务")
+    }
+
     @MainActor
-    static func makeItem(from work: ConversationWork, store: RemoteTaskStore?, isRecent: Bool) -> Item {
+    static func makeItem(from work: ConversationWork, store: RemoteTaskStore?, isRecent: Bool, isAttention: Bool = false) -> Item {
         let parent = store?.sharedRuns.first {
             (work.workID != nil && $0.workID == work.workID) || $0.runID == work.originRunID
         }
@@ -489,16 +510,17 @@ struct AgentActiveTasksSnapshot: Equatable {
         let fallbackTitle = (parent?.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedTitle = !rawTitle.isEmpty ? rawTitle : (!fallbackTitle.isEmpty ? fallbackTitle : String(localized: "后台任务"))
 
-        let terminalStates: Set<String> = ["completed", "dropped", "failed", "cancelled", "unknown"]
-        let terminalWork = isRecent || terminalStates.contains(work.state)
+        let terminalStates: Set<String> = ["completed", "dropped", "failed", "interrupted", "incomplete", "cancelled", "blocked", "unknown"]
+        let terminalWork = isRecent || isAttention || terminalStates.contains(work.state)
         let stopping = (store?.isControlInFlight(work.id) == true) || (work.cancelRequested == true && !terminalWork)
-        let urgent = !isRecent && (
+        let failureAttention = isAttention && work.isFailureAttention
+        let urgent = isAttention || (!isRecent && (
             work.waitReason == "computer_human"
             || work.waitReason == "clarify"
             || work.state == "failed"
             || work.reportState == "failed"
-        )
-        let isWaitingExternal = !isRecent && (
+        ))
+        let isWaitingExternal = !isRecent && !isAttention && (
             work.waitReason == "external"
             || work.nativeState == "idle"
             || work.nativeState == "proactive:idle"
@@ -506,14 +528,30 @@ struct AgentActiveTasksSnapshot: Equatable {
         let statusLabel: String
         if stopping {
             statusLabel = String(localized: "正在停止")
+        } else if isAttention {
+            if work.attentionKind == "interrupted" || work.state == "interrupted" {
+                statusLabel = String(localized: "重启中断")
+            } else if work.attentionKind == "incomplete" || work.state == "incomplete" {
+                statusLabel = String(localized: "未完整收口")
+            } else if failureAttention {
+                statusLabel = String(localized: "执行中断")
+            } else {
+                statusLabel = String(localized: "等你拍板")
+            }
         } else if isRecent {
             switch work.state {
             case "dropped":
-                statusLabel = String(localized: "核查后跳过")
+                statusLabel = String(localized: "核查跳过")
             case "cancelled":
                 statusLabel = String(localized: "已停止")
+            case "interrupted":
+                statusLabel = String(localized: "重启中断")
+            case "incomplete":
+                statusLabel = String(localized: "未完整收口")
             case "failed":
-                statusLabel = String(localized: "无法完成")
+                statusLabel = String(localized: "执行中断")
+            case "blocked":
+                statusLabel = String(localized: "等你拍板")
             default:
                 statusLabel = String(localized: "已完成")
             }
@@ -524,47 +562,38 @@ struct AgentActiveTasksSnapshot: Equatable {
         } else if work.state == "queued" || work.waitReason == "computer_task" {
             statusLabel = String(localized: "排队中")
         } else if work.state == "finalizing" {
-            statusLabel = String(localized: "正在整理结果")
+            statusLabel = String(localized: "整理结果")
         } else if work.reportState == "failed" {
             statusLabel = String(localized: "结果未送达")
         } else if work.state == "failed" {
-            statusLabel = String(localized: "无法完成")
+            statusLabel = String(localized: "执行中断")
         } else if isWaitingExternal {
-            statusLabel = String(localized: "等待外部进展")
+            statusLabel = String(localized: "等待进展")
         } else {
-            statusLabel = String(localized: "正在执行")
+            statusLabel = String(localized: "进行中")
         }
 
         let cal = Calendar.current
-        let refTime = work.createdAt ?? work.updatedAt ?? Date().timeIntervalSince1970
+        let refTime = work.updatedAt ?? work.createdAt ?? Date().timeIntervalSince1970
         let refDate = Date(timeIntervalSince1970: refTime)
         var isCrossDay = false
         let dateBadge: String?
         if let recTs = work.sourceRecordedAt, recTs > 0 {
             let recDate = Date(timeIntervalSince1970: recTs)
             isCrossDay = !cal.isDate(recDate, inSameDayAs: refDate)
-            if isCrossDay {
-                dateBadge = String(localized: "源录音 \(AgentTaskDateFormatter.monthDay(recDate))")
-            } else {
-                dateBadge = AgentTaskDateFormatter.shortTimestamp(refDate)
-            }
-        } else if let updated = work.updatedAt, updated > 0 {
-            let formatted = AgentTaskDateFormatter.shortTimestamp(Date(timeIntervalSince1970: updated))
-            if let created = work.createdAt, created > 0, (updated - created) >= 60 {
-                dateBadge = String(localized: "更新 \(formatted)")
-            } else {
-                dateBadge = formatted
-            }
-        } else if let created = work.createdAt, created > 0 {
-            dateBadge = AgentTaskDateFormatter.shortTimestamp(Date(timeIntervalSince1970: created))
+            dateBadge = isCrossDay
+                ? String(localized: "源录音 \(AgentTaskDateFormatter.monthDay(recDate))")
+                : AgentTaskDateFormatter.shortTimestamp(refDate)
+        } else if let ts = work.updatedAt ?? work.createdAt, ts > 0 {
+            dateBadge = AgentTaskDateFormatter.shortTimestamp(Date(timeIntervalSince1970: ts))
         } else {
             dateBadge = nil
         }
 
         let cleanSummary = (work.summary ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let canStop = !isRecent && work.cancellable == true && !stopping && !terminalWork
+        let canStop = !isRecent && !isAttention && work.cancellable == true && !stopping && !terminalWork
         return Item(
-            id: "work:\(work.id)",
+            id: isAttention ? "att:\(work.id)" : "work:\(work.id)",
             work: work,
             title: resolvedTitle,
             statusLabel: statusLabel,
@@ -575,6 +604,10 @@ struct AgentActiveTasksSnapshot: Equatable {
             isUrgent: urgent,
             isStopping: stopping,
             isHistorical: isRecent,
+            isAttention: isAttention,
+            isFailureAttention: failureAttention,
+            messageID: work.messageID,
+            stepCount: work.stepCount ?? 0,
             canStop: canStop
         )
     }
@@ -583,14 +616,17 @@ struct AgentActiveTasksSnapshot: Equatable {
     init(store: RemoteTaskStore?) {
         guard let store else {
             self.items = []
+            self.attentionItems = []
             return
         }
-        // Only surface non-main-thread background tasks (SuperAgent Worker tickets,
-        // delegated subagents, and background processes) — never main-thread chat turns.
         let activeWorks = store.backgroundWork.filter { work in
             work.isPending && !(work.state == "cancelled" && work.reportState == "cancelled")
         }
+        let activeIDs = Set(activeWorks.map(\.id))
         self.items = activeWorks.map { Self.makeItem(from: $0, store: store, isRecent: false) }
+        self.attentionItems = store.attentionWork
+            .filter { !activeIDs.contains($0.id) }
+            .map { Self.makeItem(from: $0, store: store, isRecent: false, isAttention: true) }
     }
 }
 
@@ -664,6 +700,25 @@ enum ScheduledTaskPromptBuilder {
     }
 }
 
+private struct CalmRunningDot: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var pulse = false
+
+    var body: some View {
+        Circle()
+            .fill(MoMoPalette.ink)
+            .frame(width: 6, height: 6)
+            .opacity(reduceMotion ? 0.68 : (pulse ? 0.86 : 0.28))
+            .onAppear {
+                guard !reduceMotion else { return }
+                withAnimation(.easeInOut(duration: 1.6).repeatForever(autoreverses: true)) {
+                    pulse = true
+                }
+            }
+            .accessibilityHidden(true)
+    }
+}
+
 struct AgentActiveTasksSheet: View {
     private enum PanelTab: String, Hashable {
         case live
@@ -672,14 +727,18 @@ struct AgentActiveTasksSheet: View {
 
     let store: RemoteTaskStore?
     var isPopover = false
+    var isPinned: Bool? = nil
+    var onTogglePin: (() -> Void)? = nil
+    var onJumpToMessage: ((String) -> Void)? = nil
     var onPrefillChat: ((String) -> Void)? = nil
     var onDetailPresentedChange: ((Bool) -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
     @State private var activeTab: PanelTab = .live
     @State private var selectedWork: ConversationWork?
     @State private var selectedScheduledTaskID: String?
+    @State private var expandedRowID: String?
+    @State private var isEarlierExpanded = false
     @State private var isSkippedExpanded = false
-    @State private var isIncompleteExpanded = false
     @State private var overviewFailed = false
     @State private var scheduledFailed = false
     @State private var scheduledRetryNonce: UInt64 = 0
@@ -704,16 +763,41 @@ struct AgentActiveTasksSheet: View {
                 if merged.createdAt == nil { merged.createdAt = rich.createdAt }
                 if merged.updatedAt == nil { merged.updatedAt = rich.updatedAt }
                 if merged.summary == nil { merged.summary = rich.summary }
+                if merged.messageID == nil { merged.messageID = rich.messageID }
+                if merged.stepCount == nil { merged.stepCount = rich.stepCount }
             }
             return AgentActiveTasksSnapshot.makeItem(from: merged, store: store, isRecent: false)
         }
     }
 
-    private var recentItems: [AgentActiveTasksSnapshot.Item] {
+    private var attentionItems: [AgentActiveTasksSnapshot.Item] {
         let activeIDs = Set(activeItems.map { $0.work.id })
+        return (store?.attentionWork ?? [])
+            .filter { !activeIDs.contains($0.id) }
+            .map { AgentActiveTasksSnapshot.makeItem(from: $0, store: store, isRecent: false, isAttention: true) }
+    }
+
+    private var recentItems: [AgentActiveTasksSnapshot.Item] {
+        let excludedIDs = Set(activeItems.map { $0.work.id }).union(attentionItems.map { $0.work.id })
         return (store?.workOverview?.recent ?? [])
-            .filter { !activeIDs.contains($0.id) && $0.state != "dropped" }
+            .filter { !excludedIDs.contains($0.id) && $0.state != "dropped" }
             .map { AgentActiveTasksSnapshot.makeItem(from: $0, store: store, isRecent: true) }
+    }
+
+    private var todayDoneItems: [AgentActiveTasksSnapshot.Item] {
+        let cal = Calendar.current
+        return recentItems.filter { item in
+            guard let ts = item.work.updatedAt ?? item.work.createdAt, ts > 0 else { return true }
+            return cal.isDateInToday(Date(timeIntervalSince1970: ts))
+        }
+    }
+
+    private var earlierDoneItems: [AgentActiveTasksSnapshot.Item] {
+        let cal = Calendar.current
+        return recentItems.filter { item in
+            guard let ts = item.work.updatedAt ?? item.work.createdAt, ts > 0 else { return false }
+            return !cal.isDateInToday(Date(timeIntervalSince1970: ts))
+        }
     }
 
     private var skippedItems: [AgentActiveTasksSnapshot.Item] {
@@ -741,6 +825,10 @@ struct AgentActiveTasksSheet: View {
         selectedWork != nil || selectedScheduledTask != nil
     }
 
+    private var liveBadgeCount: Int {
+        attentionItems.count + activeItems.count
+    }
+
     var body: some View {
         Group {
             if let work = selectedWork {
@@ -748,6 +836,7 @@ struct AgentActiveTasksSheet: View {
                     store: store,
                     initialWork: work,
                     isPopover: isPopover,
+                    onJumpToMessage: onJumpToMessage,
                     onBack: { selectedWork = nil },
                     onDismissSheet: { dismiss() }
                 )
@@ -787,12 +876,10 @@ struct AgentActiveTasksSheet: View {
         .phoneScrollHeader {
             VStack(spacing: 0) {
                 headerBar
-                #if os(macOS)
-                Rectangle().fill(MoMoPalette.borderSubtle).frame(height: 0.5)
-                #endif
+                Rectangle().fill(MoMoPalette.line).frame(height: 0.5)
             }
         }
-        .phonePageSurface(background: isPopover ? MoMoPalette.pane : MoMoPalette.canvas)
+        .phonePageSurface(background: isPopover ? MoMoPalette.pane : MoMoPalette.paper)
         .task(id: store.map(ObjectIdentifier.init)) {
             overviewFailed = false
             guard let store else { return }
@@ -831,66 +918,160 @@ struct AgentActiveTasksSheet: View {
 
     @ViewBuilder
     private var liveTabContent: some View {
-        let history = self.recentItems
-        let recentItems = history.filter { $0.work.state != "failed" }
-        let incomplete = history.filter { $0.work.state == "failed" }
-        if activeItems.isEmpty && history.isEmpty && skippedItems.isEmpty {
+        let attention = self.attentionItems
+        let running = self.activeItems
+        let todayDone = self.todayDoneItems
+        let earlierDone = self.earlierDoneItems
+        let skipped = self.skippedItems
+
+        if attention.isEmpty && running.isEmpty && todayDone.isEmpty && earlierDone.isEmpty && skipped.isEmpty {
             emptyState
         } else {
             ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    if !activeItems.isEmpty {
-                        VStack(alignment: .leading, spacing: 9) {
-                            sectionTitle("正在进行", count: activeItems.count)
-                            ForEach(activeItems) { item in
-                                ActiveTaskItemRow(store: store, item: item) {
-                                    selectedWork = item.work
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    if !attention.isEmpty {
+                        VStack(alignment: .leading, spacing: 0) {
+                            sectionTitle("等你点一下 · \(attention.count)", isAttention: true)
+                            ForEach(Array(attention.enumerated()), id: \.element.id) { idx, item in
+                                if idx > 0 { insetHairline }
+                                AttentionTaskRow(
+                                    store: store,
+                                    item: item,
+                                    expanded: expandedRowID == item.id,
+                                    onToggleExpand: {
+                                        withAnimation(.easeOut(duration: 0.16)) {
+                                            expandedRowID = expandedRowID == item.id ? nil : item.id
+                                        }
+                                    },
+                                    onJumpToMessage: { msgID in
+                                        onJumpToMessage?(msgID)
+                                    },
+                                    onSelectDetail: { selectedWork = item.work }
+                                )
+                            }
+                        }
+                        .padding(.top, 8)
+                        .padding(.bottom, 4)
+
+                        Rectangle().fill(MoMoPalette.line).frame(height: 0.5)
+                            .padding(.vertical, 6)
+                    }
+
+                    VStack(alignment: .leading, spacing: 0) {
+                        sectionTitle("今日脉络", isAttention: false)
+                        let stream = running + todayDone
+                        if stream.isEmpty {
+                            Text("今天还没有进行中或已完成的记录")
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(MoMoPalette.tertiaryInk)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 14)
+                        } else {
+                            ForEach(Array(stream.enumerated()), id: \.element.id) { idx, item in
+                                if idx > 0 { insetHairline }
+                                StreamTaskRow(
+                                    store: store,
+                                    item: item,
+                                    onSelect: { selectedWork = item.work }
+                                )
+                            }
+                        }
+                    }
+                    .padding(.top, attention.isEmpty ? 8 : 2)
+
+                    if !earlierDone.isEmpty || !skipped.isEmpty {
+                        Rectangle().fill(MoMoPalette.line).frame(height: 0.5)
+                            .padding(.top, 10)
+                            .padding(.bottom, 4)
+
+                        if !earlierDone.isEmpty {
+                            quietDisclosureHeader(
+                                title: "更早 · \(earlierDone.count) 项已完成",
+                                isExpanded: $isEarlierExpanded,
+                                id: "activeTasks.earlier"
+                            )
+                            if isEarlierExpanded {
+                                ForEach(Array(earlierDone.enumerated()), id: \.element.id) { idx, item in
+                                    if idx > 0 { insetHairline }
+                                    StreamTaskRow(
+                                        store: store,
+                                        item: item,
+                                        onSelect: { selectedWork = item.work }
+                                    )
                                 }
                             }
                         }
-                    }
-                    if !recentItems.isEmpty {
-                        VStack(alignment: .leading, spacing: 9) {
-                            sectionTitle("最近派发记录", count: recentItems.count)
-                            ForEach(recentItems) { item in
-                                ActiveTaskItemRow(store: store, item: item) {
-                                    selectedWork = item.work
+
+                        if !skipped.isEmpty {
+                            quietDisclosureHeader(
+                                title: "核查跳过 · \(skipped.count)",
+                                isExpanded: $isSkippedExpanded,
+                                id: "activeTasks.skippedCategory"
+                            )
+                            if isSkippedExpanded {
+                                ForEach(skipped) { item in
+                                    Button {
+                                        selectedWork = item.work
+                                    } label: {
+                                        HStack(alignment: .firstTextBaseline, spacing: 10) {
+                                            Text(item.summaryPreview.map { "\(item.title) · \($0)" } ?? item.title)
+                                                .font(.system(size: 12))
+                                                .foregroundStyle(MoMoPalette.tertiaryInk)
+                                                .lineLimit(1)
+                                            Spacer(minLength: 8)
+                                            if let time = item.dateBadge {
+                                                Text(time)
+                                                    .font(.system(size: 11).monospacedDigit())
+                                                    .foregroundStyle(MoMoPalette.tertiaryInk)
+                                            }
+                                        }
+                                        .padding(.leading, 36)
+                                        .padding(.trailing, 16)
+                                        .padding(.vertical, 6)
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
                                 }
                             }
                         }
-                    }
-                    if activeItems.isEmpty && history.isEmpty {
-                        HStack(spacing: 8) {
-                            Image(systemName: "checklist")
-                                .font(.system(size: 13, weight: .medium))
-                                .foregroundStyle(MoMoPalette.muted)
-                                .accessibilityHidden(true)
-                            Text("当前没有正在进行或已执行的任务")
-                                .font(.system(size: 13))
-                                .foregroundStyle(MoMoPalette.muted)
-                            Spacer(minLength: 0)
-                        }
-                        .padding(.horizontal, 4)
-                        .padding(.top, 2)
-                    }
-                    if !incomplete.isEmpty {
-                        DisclosureGroup(isExpanded: $isIncompleteExpanded) {
-                            ForEach(incomplete) { item in
-                                ActiveTaskItemRow(store: store, item: item) { selectedWork = item.work }
-                            }
-                        } label: {
-                            sectionTitle("未完成的任务", count: incomplete.count)
-                        }
-                        .accessibilityIdentifier("activeTasks.incomplete")
-                    }
-                    if !skippedItems.isEmpty {
-                        skippedCategorySection
                     }
                 }
-                .padding(16)
+                .padding(.bottom, 14)
             }
             .scrollBounceBehavior(.basedOnSize)
         }
+    }
+
+    private var insetHairline: some View {
+        Rectangle()
+            .fill(MoMoPalette.line)
+            .frame(height: 0.5)
+            .padding(.leading, 40)
+            .padding(.trailing, 16)
+    }
+
+    private func quietDisclosureHeader(title: String, isExpanded: Binding<Bool>, id: String) -> some View {
+        Button {
+            withAnimation(.easeOut(duration: 0.16)) {
+                isExpanded.wrappedValue.toggle()
+            }
+        } label: {
+            HStack {
+                Text(title)
+                    .font(.system(size: 12))
+                    .foregroundStyle(MoMoPalette.tertiaryInk)
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(MoMoPalette.tertiaryInk)
+                    .rotationEffect(.degrees(isExpanded.wrappedValue ? 90 : 0))
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier(id)
     }
 
     @ViewBuilder
@@ -900,35 +1081,7 @@ struct AgentActiveTasksSheet: View {
             scheduledEmptyState
         } else {
             ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack(spacing: 8) {
-                        let activeCount = tasks.filter(\.enabled).count
-                        Text("已启用 \(activeCount) / \(tasks.count)")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(MoMoPalette.muted)
-                        Spacer(minLength: 8)
-                        if let onPrefillChat {
-                            Button {
-                                onPrefillChat(ScheduledTaskPromptBuilder.newTaskDraft())
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Text("+ 定时")
-                                    Image(systemName: "arrow.up.right")
-                                        .font(.system(size: 10, weight: .semibold))
-                                }
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(MoMoPalette.canvas)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 5)
-                                .background(MoMoPalette.ink, in: Capsule())
-                                .contentShape(Capsule())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityIdentifier("activeTasks.scheduled.new")
-                        }
-                    }
-                    .padding(.horizontal, 2)
-
+                LazyVStack(alignment: .leading, spacing: 0) {
                     if let err = scheduledActionError, !err.isEmpty {
                         HStack(spacing: 8) {
                             Text(err)
@@ -940,41 +1093,54 @@ struct AgentActiveTasksSheet: View {
                                 .buttonStyle(.plain)
                                 .foregroundStyle(MoMoPalette.muted)
                         }
-                        .padding(10)
-                        .background(MoMoPalette.failure.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
                     }
 
-                    VStack(alignment: .leading, spacing: 9) {
-                        ForEach(tasks) { task in
-                            ScheduledTaskItemRow(
-                                task: task,
-                                busy: togglingTaskIDs.contains(task.id),
-                                canContactServer: store?.canContactServer == true,
-                                onSelect: { selectedScheduledTaskID = task.id },
-                                onToggle: { enabled in
-                                    guard let store else { return }
-                                    togglingTaskIDs.insert(task.id)
-                                    scheduledActionError = nil
-                                    Task {
-                                        defer { togglingTaskIDs.remove(task.id) }
-                                        do {
-                                            try await store.toggleScheduledTask(task, enabled: enabled)
-                                        } catch {
-                                            scheduledActionError = ScheduledTaskPromptBuilder.userFacingError(error)
-                                        }
+                    ForEach(Array(tasks.enumerated()), id: \.element.id) { idx, task in
+                        if idx > 0 {
+                            Rectangle()
+                                .fill(MoMoPalette.line)
+                                .frame(height: 0.5)
+                                .padding(.horizontal, 16)
+                        }
+                        ScheduledTaskItemRow(
+                            task: task,
+                            busy: togglingTaskIDs.contains(task.id),
+                            canContactServer: store?.canContactServer == true,
+                            onSelect: { selectedScheduledTaskID = task.id },
+                            onToggle: { enabled in
+                                guard let store else { return }
+                                togglingTaskIDs.insert(task.id)
+                                scheduledActionError = nil
+                                Task {
+                                    defer { togglingTaskIDs.remove(task.id) }
+                                    do {
+                                        try await store.toggleScheduledTask(task, enabled: enabled)
+                                    } catch {
+                                        scheduledActionError = ScheduledTaskPromptBuilder.userFacingError(error)
                                     }
                                 }
-                            )
-                        }
+                            }
+                        )
                     }
 
-                    Text("在聊天里直接告诉 MoMo 即可新建、改时间或调整内容。")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(MoMoPalette.muted)
-                        .padding(.horizontal, 4)
-                        .padding(.top, 2)
+                    if let onPrefillChat {
+                        Button {
+                            onPrefillChat(ScheduledTaskPromptBuilder.newTaskDraft())
+                        } label: {
+                            Text("+ 新建定时")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(MoMoPalette.muted)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 12)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("activeTasks.scheduled.new")
+                    }
                 }
-                .padding(16)
+                .padding(.vertical, 6)
             }
             .scrollBounceBehavior(.basedOnSize)
         }
@@ -984,7 +1150,7 @@ struct AgentActiveTasksSheet: View {
         VStack(spacing: 12) {
             if scheduledFailed && store?.scheduledTasksLoaded != true || store?.canContactServer != true {
                 Text("暂时无法同步")
-                    .font(.system(size: 14))
+                    .font(.system(size: 13.5))
                     .foregroundStyle(MoMoPalette.muted)
                 if let store, store.canContactServer {
                     Button("重试") {
@@ -996,41 +1162,26 @@ struct AgentActiveTasksSheet: View {
                     .foregroundStyle(MoMoPalette.ink)
                 }
             } else if store?.scheduledTasksLoaded != true {
-                ProgressView().controlSize(.regular)
-                Text("正在同步定时任务…")
-                    .font(.system(size: 14))
+                Text("同步中…")
+                    .font(.system(size: 13.5))
                     .foregroundStyle(MoMoPalette.muted)
             } else {
-                Image(systemName: "clock")
-                    .font(.system(size: 26, weight: .regular))
-                    .foregroundStyle(MoMoPalette.muted)
-                    .accessibilityHidden(true)
                 Text("还没有定时任务")
-                    .font(.system(size: 15, weight: .medium))
-                    .foregroundStyle(MoMoPalette.ink)
-                Text("告诉 MoMo 时间和想做的事，它会结合你的录音与记忆按时主动推送。")
-                    .font(.system(size: 12))
+                    .font(.system(size: 14, weight: .medium))
                     .foregroundStyle(MoMoPalette.muted)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: 248)
                 if let onPrefillChat {
                     Button {
                         onPrefillChat(ScheduledTaskPromptBuilder.newTaskDraft())
                     } label: {
-                        HStack(spacing: 5) {
-                            Text("告诉 MoMo 新建")
-                            Image(systemName: "arrow.up.right")
-                                .font(.system(size: 11, weight: .semibold))
-                        }
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(MoMoPalette.canvas)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 9)
-                        .background(MoMoPalette.ink, in: Capsule())
-                        .contentShape(Capsule())
+                        Text("+ 新建定时")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(MoMoPalette.canvas)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 7)
+                            .background(MoMoPalette.ink, in: Capsule())
+                            .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
-                    .padding(.top, 4)
                     .accessibilityIdentifier("activeTasks.scheduled.emptyNew")
                 }
             }
@@ -1041,209 +1192,109 @@ struct AgentActiveTasksSheet: View {
         .accessibilityIdentifier("activeTasks.scheduled.empty")
     }
 
-    private var skippedCategorySection: some View {
-        VStack(alignment: .leading, spacing: 9) {
-            sectionTitle("已归档分类", count: nil)
-            Button {
-                withAnimation(.snappy(duration: 0.2)) {
-                    isSkippedExpanded.toggle()
-                }
-            } label: {
-                HStack(spacing: 10) {
-                    Image(systemName: "tray.2")
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(MoMoPalette.muted)
-                        .frame(width: 28, height: 28)
-                        .background(MoMoPalette.ink.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
-                        .accessibilityHidden(true)
-
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack(spacing: 6) {
-                            Text("核查跳过")
-                                .font(.system(size: 14, weight: .medium))
-                                .foregroundStyle(MoMoPalette.ink)
-                            Text("\(skippedItems.count)")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(MoMoPalette.muted)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 1.5)
-                                .background(MoMoPalette.ink.opacity(0.07), in: Capsule())
-                        }
-                        if let latest = skippedItems.first {
-                            Text(isSkippedExpanded ? String(localized: "已核查无需执行的触发记录，点击收起") : "最新：\(latest.title)")
-                                .font(.system(size: 12))
-                                .foregroundStyle(MoMoPalette.muted)
-                                .lineLimit(1)
-                        }
-                    }
-
-                    Spacer(minLength: 4)
-
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(MoMoPalette.muted.opacity(0.75))
-                        .rotationEffect(.degrees(isSkippedExpanded ? 90 : 0))
-                        .frame(width: 20, height: 28)
-                        .accessibilityHidden(true)
-                }
-                .padding(14)
-                .momoElevatedCard(cornerRadius: 12, shadowStrength: 0.6)
-                .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("核查跳过，共 \(skippedItems.count) 项，\(isSkippedExpanded ? "已展开" : "点击展开")")
-            .accessibilityIdentifier("activeTasks.skippedCategory")
-
-            if isSkippedExpanded {
-                VStack(alignment: .leading, spacing: 9) {
-                    ForEach(skippedItems) { item in
-                        ActiveTaskItemRow(store: store, item: item) {
-                            selectedWork = item.work
-                        }
-                    }
-                }
-                .padding(.leading, 10)
-            }
-        }
-    }
-
-    private func sectionTitle(_ title: LocalizedStringKey, count: Int?) -> some View {
-        HStack(spacing: 6) {
-            Text(title)
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(MoMoPalette.muted)
-            if let count, count > 0 {
-                Text("\(count)")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(MoMoPalette.muted)
-            }
-            Spacer()
-        }
-        .padding(.horizontal, 2)
+    private func sectionTitle(_ title: String, isAttention: Bool) -> some View {
+        Text(title)
+            .font(.system(size: 11.5, weight: .semibold))
+            .foregroundStyle(isAttention ? MoMoPalette.amberText : MoMoPalette.tertiaryInk)
+            .padding(.horizontal, 16)
+            .padding(.top, 4)
+            .padding(.bottom, 6)
     }
 
     private var headerBar: some View {
-        VStack(spacing: 10) {
-            if !isPopover {
-                HStack(spacing: 10) {
-                    Text("任务")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(MoMoPalette.ink)
-                        .accessibilityAddTraits(.isHeader)
-                    if activeItems.count > 0 {
-                        Text("\(activeItems.count)")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(MoMoPalette.canvas)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(MoMoPalette.ink, in: Capsule())
-                            .accessibilityLabel("共 \(activeItems.count) 项正在进行")
-                    }
-                    Spacer()
-                    Button {
-                        dismiss()
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(MoMoPalette.muted)
-                            .frame(width: 30, height: 30)
-                            .background(MoMoPalette.ink.opacity(0.06), in: Circle())
-                            .contentShape(Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("关闭")
-                    .accessibilityIdentifier("activeTasks.close")
-                }
-            }
-
-            segmentedControl
-        }
-        .padding(.horizontal, isPopover ? 14 : 18)
-        .padding(.top, isPopover ? 10 : 14)
-        .padding(.bottom, isPopover ? 10 : 12)
-    }
-
-    private var segmentedControl: some View {
-        HStack(spacing: 3) {
-            segmentButton(
+        HStack(spacing: 18) {
+            underlineTab(
                 tab: .live,
-                title: "实时动态",
-                badge: activeItems.count > 0 ? "\(activeItems.count)" : nil,
+                title: "动态",
+                badge: liveBadgeCount > 0 ? "\(liveBadgeCount)" : nil,
                 id: "activeTasks.tab.live"
             )
-            segmentButton(
+            underlineTab(
                 tab: .scheduled,
-                title: "定时任务",
-                badge: scheduledTasks.isEmpty ? nil : "\(scheduledTasks.count)",
+                title: "定时",
+                badge: scheduledTasks.isEmpty ? nil : "\(scheduledTasks.filter(\.enabled).count)",
                 id: "activeTasks.tab.scheduled"
             )
+            Spacer(minLength: 8)
+            if let onTogglePin {
+                let pinned = isPinned == true
+                Button(action: onTogglePin) {
+                    Image(systemName: "sidebar.right")
+                        .font(.system(size: 13, weight: .regular))
+                        .foregroundStyle(pinned ? MoMoPalette.ink : MoMoPalette.tertiaryInk)
+                        .frame(width: 26, height: 26)
+                        .background(pinned ? MoMoPalette.activeFill : Color.clear, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .padding(.bottom, 8)
+                .help(pinned ? "恢复轻浮层" : "固定到右侧")
+                .accessibilityLabel(pinned ? "恢复轻浮层" : "固定到右侧")
+                .accessibilityIdentifier("activeTasks.pin")
+            } else if !isPopover {
+                Button {
+                    dismiss()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(MoMoPalette.tertiaryInk)
+                        .frame(width: 28, height: 28)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .padding(.bottom, 8)
+                .accessibilityLabel("关闭")
+                .accessibilityIdentifier("activeTasks.close")
+            }
         }
-        .padding(3)
-        .background(MoMoPalette.ink.opacity(0.06), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .padding(.leading, 16)
+        .padding(.trailing, 12)
+        .padding(.top, isPopover ? 12 : 10)
     }
 
-    private func segmentButton(tab: PanelTab, title: LocalizedStringKey, badge: String?, id: String) -> some View {
+    private func underlineTab(tab: PanelTab, title: LocalizedStringKey, badge: String?, id: String) -> some View {
         let selected = activeTab == tab
         return Button {
-            withAnimation(.snappy(duration: 0.18)) {
+            withAnimation(.easeOut(duration: 0.16)) {
                 activeTab = tab
             }
         } label: {
-            HStack(spacing: 5) {
-                Text(title)
-                    .font(.system(size: 12.5, weight: selected ? .semibold : .medium))
-                if let badge {
-                    Text(badge)
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(selected ? MoMoPalette.ink.opacity(0.7) : MoMoPalette.muted.opacity(0.8))
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
-                        .background(
-                            MoMoPalette.ink.opacity(selected ? 0.08 : 0.05),
-                            in: Capsule()
-                        )
+            VStack(spacing: 9) {
+                HStack(spacing: 5) {
+                    Text(title)
+                        .font(.system(size: 13.5, weight: selected ? .semibold : .medium))
+                        .foregroundStyle(selected ? MoMoPalette.ink : MoMoPalette.muted)
+                    if let badge {
+                        Text(badge)
+                            .font(.system(size: 11, weight: .medium).monospacedDigit())
+                            .foregroundStyle(selected ? MoMoPalette.muted : MoMoPalette.tertiaryInk)
+                    }
                 }
+                Rectangle()
+                    .fill(selected ? MoMoPalette.ink : Color.clear)
+                    .frame(height: 1.5)
             }
-            .foregroundStyle(selected ? MoMoPalette.ink : MoMoPalette.muted)
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 6)
-            .background {
-                if selected {
-                    RoundedRectangle(cornerRadius: 7.5, style: .continuous)
-                        .fill(MoMoPalette.paper)
-                        .shadow(color: MoMoPalette.ink.opacity(0.08), radius: 2, y: 1)
-                }
-            }
-            .contentShape(RoundedRectangle(cornerRadius: 7.5, style: .continuous))
+            .fixedSize(horizontal: true, vertical: false)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier(id)
     }
 
     private var emptyState: some View {
-        VStack(spacing: 10) {
+        VStack(spacing: 8) {
             if overviewFailed || store?.canContactServer != true {
                 Text("暂时无法同步")
-                    .font(.system(size: 14))
+                    .font(.system(size: 13.5))
                     .foregroundStyle(MoMoPalette.muted)
             } else if store?.workOverview == nil {
-                ProgressView().controlSize(.regular)
-                Text("正在同步任务列表…")
-                    .font(.system(size: 14, weight: .regular))
+                Text("同步中…")
+                    .font(.system(size: 13.5))
                     .foregroundStyle(MoMoPalette.muted)
             } else {
-                Image(systemName: "checklist")
-                    .font(.system(size: 28, weight: .regular))
-                    .foregroundStyle(MoMoPalette.muted)
-                    .accessibilityHidden(true)
-                Text("当前没有正在进行的任务")
-                    .font(.system(size: 15, weight: .medium))
-                    .foregroundStyle(MoMoPalette.ink)
-                Text("SuperAgent 主动派发或后台执行的子任务会在这里实时展示，点进任意任务可查看具体执行步骤。")
-                    .font(.system(size: 12))
-                    .foregroundStyle(MoMoPalette.muted)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: 260)
+                Text("今天还没有任务记录")
+                    .font(.system(size: 13.5))
+                    .foregroundStyle(MoMoPalette.tertiaryInk)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1253,122 +1304,203 @@ struct AgentActiveTasksSheet: View {
     }
 }
 
-private struct ActiveTaskItemRow: View {
+private struct AttentionTaskRow: View {
     let store: RemoteTaskStore?
     let item: AgentActiveTasksSnapshot.Item
-    let onSelect: () -> Void
+    let expanded: Bool
+    let onToggleExpand: () -> Void
+    let onJumpToMessage: (String) -> Void
+    let onSelectDetail: () -> Void
     @State private var hovered = false
 
-    private var dotColor: Color {
-        if item.isHistorical {
-            switch item.work.state {
-            case "failed": return MoMoPalette.failure
-            case "dropped", "cancelled": return MoMoPalette.muted.opacity(0.55)
-            default: return MoMoPalette.ink.opacity(0.75)
-            }
-        }
-        if item.isUrgent { return Color.orange }
-        if item.work.waitReason == "external" || item.work.nativeState == "idle" || item.work.nativeState == "proactive:idle" {
-            return MoMoPalette.muted.opacity(0.65)
-        }
-        return MoMoPalette.ink
+    private var busy: Bool {
+        store?.isControlInFlight(item.work.id) == true
+    }
+
+    private var showSecondary: Bool {
+        hovered || expanded
     }
 
     var body: some View {
-        HStack(spacing: 10) {
-            Button(action: onSelect) {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(item.title)
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(MoMoPalette.ink)
-                        .lineLimit(2)
-                        .multilineTextAlignment(.leading)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .top, spacing: 10) {
+                Circle()
+                    .fill(item.isFailureAttention ? MoMoPalette.failure : MoMoPalette.amberDot)
+                    .frame(width: 6, height: 6)
+                    .padding(.top, 6)
+                    .frame(width: 14)
+                    .accessibilityHidden(true)
 
-                    HStack(spacing: 6) {
-                        if item.isStopping {
-                            ProgressView().controlSize(.mini)
-                        } else {
-                            Circle()
-                                .fill(dotColor)
-                                .frame(width: 6, height: 6)
-                                .accessibilityHidden(true)
-                        }
-                        Text(item.statusLabel)
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(item.isUrgent ? Color.orange : MoMoPalette.muted)
-
-                        if let origin = item.originLabel, !origin.isEmpty {
-                            Text("·")
-                                .font(.system(size: 12))
-                                .foregroundStyle(MoMoPalette.muted.opacity(0.6))
-                            Text(origin)
-                                .font(.system(size: 11, weight: .regular))
-                                .foregroundStyle(MoMoPalette.muted)
-                                .lineLimit(1)
-                        }
-
-                        if let badge = item.dateBadge {
-                            Spacer(minLength: 4)
-                            Text(badge)
-                                .font(.system(size: 11, weight: item.isCrossDaySource ? .semibold : .regular))
-                                .foregroundStyle(item.isCrossDaySource ? Color.orange : MoMoPalette.muted)
-                                .padding(.horizontal, item.isCrossDaySource ? 6 : 0)
-                                .padding(.vertical, item.isCrossDaySource ? 2 : 0)
-                                .background(
-                                    item.isCrossDaySource ? Color.orange.opacity(0.12) : Color.clear,
-                                    in: Capsule()
-                                )
-                        }
-                    }
-
-                    if let summary = item.summaryPreview {
-                        Text(summary)
+                Button(action: onToggleExpand) {
+                    VStack(alignment: .leading, spacing: 2.5) {
+                        Text(item.title)
+                            .font(.system(size: 13.5, weight: .medium))
+                            .foregroundStyle(MoMoPalette.ink)
+                            .lineLimit(1)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Text(item.summaryPreview ?? item.statusLabel)
                             .font(.system(size: 12))
                             .foregroundStyle(MoMoPalette.muted)
                             .lineLimit(1)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                if item.isFailureAttention {
+                    Button {
+                        guard let store else { return }
+                        Task { await store.retryBackgroundWork(item.work, fresh: false) }
+                    } label: {
+                        Text("接着跑")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(MoMoPalette.canvas)
+                            .padding(.horizontal, 11)
+                            .frame(height: 25)
+                            .background(MoMoPalette.ink, in: Capsule())
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(busy || store?.canContactServer != true)
+                    .accessibilityIdentifier("activeTasks.resume.\(item.id)")
+                } else {
+                    Button {
+                        if let msgID = item.messageID, !msgID.isEmpty {
+                            onJumpToMessage(msgID)
+                        } else {
+                            onSelectDetail()
+                        }
+                    } label: {
+                        Text("去拍板")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(MoMoPalette.canvas)
+                            .padding(.horizontal, 11)
+                            .frame(height: 25)
+                            .background(MoMoPalette.ink, in: Capsule())
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("activeTasks.decide.\(item.id)")
+                }
+            }
+
+            if showSecondary {
+                HStack(spacing: 14) {
+                    if item.isFailureAttention, let msgID = item.messageID, !msgID.isEmpty {
+                        secondaryLink("回原消息") { onJumpToMessage(msgID) }
+                    }
+                    if item.isFailureAttention {
+                        secondaryLink("从头重跑") {
+                            guard let store else { return }
+                            Task { await store.retryBackgroundWork(item.work, fresh: true) }
+                        }
+                    }
+                    secondaryLink("先搁置") {
+                        guard let store else { return }
+                        Task { await store.dismissWorkAttention(item.work) }
+                    }
+                    if !item.work.id.hasPrefix("choice:") {
+                        secondaryLink("详情", action: onSelectDetail)
+                    }
+                }
+                .padding(.leading, 24)
+                .padding(.top, 7)
+                .transition(.opacity)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(hovered ? MoMoPalette.hoverFill : Color.clear)
+        #if os(macOS)
+        .onHover { isHovering in
+            withAnimation(.easeOut(duration: 0.14)) { hovered = isHovering }
+        }
+        #endif
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("activeTasks.attention.\(item.id)")
+    }
+
+    private func secondaryLink(_ label: LocalizedStringKey, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(label)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(MoMoPalette.muted)
+        }
+        .buttonStyle(.plain)
+        .disabled(busy)
+    }
+}
+
+private struct StreamTaskRow: View {
+    let store: RemoteTaskStore?
+    let item: AgentActiveTasksSnapshot.Item
+    let onSelect: () -> Void
+    @State private var hovered = false
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Group {
+                if !item.isHistorical {
+                    CalmRunningDot()
+                        .padding(.top, 6)
+                } else {
+                    Image(systemName: item.work.state == "cancelled" ? "minus" : "checkmark")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(MoMoPalette.tertiaryInk)
+                        .padding(.top, 4)
+                }
+            }
+            .frame(width: 14)
+            .accessibilityHidden(true)
+
+            Button(action: onSelect) {
+                VStack(alignment: .leading, spacing: 2.5) {
+                    Text(item.title)
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(MoMoPalette.ink)
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Text(item.summaryPreview ?? item.statusLabel)
+                        .font(.system(size: 12))
+                        .foregroundStyle(MoMoPalette.muted)
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("\(item.title)，\(item.statusLabel)，点击查看任务详情")
+            .accessibilityLabel("\(item.title)，\(item.statusLabel)")
 
-            if item.canStop, let store {
+            if item.canStop, let store, hovered {
                 Button {
-                    Task {
-                        await store.cancelBackgroundWork(item.work)
-                    }
+                    Task { await store.cancelBackgroundWork(item.work) }
                 } label: {
                     Text("停止")
-                        .font(.system(size: 12, weight: .medium))
+                        .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(MoMoPalette.ink)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(MoMoPalette.ink.opacity(0.08), in: Capsule())
+                        .padding(.horizontal, 9)
+                        .frame(height: 24)
+                        .background(MoMoPalette.activeFill, in: Capsule())
                         .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
                 .disabled(!store.canContactServer || item.isStopping)
-                .accessibilityLabel("停止任务：\(item.title)")
                 .accessibilityIdentifier("activeTasks.stop.\(item.id)")
+            } else if let time = item.dateBadge {
+                Text(time)
+                    .font(.system(size: 11).monospacedDigit())
+                    .foregroundStyle(MoMoPalette.tertiaryInk)
+                    .padding(.top, 2)
             }
-
-            Button(action: onSelect) {
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(MoMoPalette.muted.opacity(0.75))
-                    .frame(width: 20, height: 28)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityHidden(true)
         }
-        .padding(14)
-        .momoElevatedCard(cornerRadius: 12, isFocused: hovered, shadowStrength: hovered ? 0.95 : 0.55)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(hovered ? MoMoPalette.hoverFill : Color.clear)
         #if os(macOS)
-        .onHover { hovered = $0 }
+        .onHover { isHovering in
+            withAnimation(.easeOut(duration: 0.12)) { hovered = isHovering }
+        }
         #endif
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("activeTasks.item.\(item.id)")
@@ -1417,6 +1549,7 @@ struct AgentTaskDetailView: View {
     let store: RemoteTaskStore?
     let initialWork: ConversationWork
     let isPopover: Bool
+    let onJumpToMessage: ((String) -> Void)?
     let onBack: (() -> Void)?
     let onDismissSheet: () -> Void
 
@@ -1424,6 +1557,7 @@ struct AgentTaskDetailView: View {
     @State private var loading = true
     @State private var loadError: String?
     @State private var stopping = false
+    @State private var retrying = false
     @State private var previewAttachment: AgentAttachment?
     @State private var isActivitiesExpanded = false
 
@@ -1431,12 +1565,14 @@ struct AgentTaskDetailView: View {
         store: RemoteTaskStore?,
         initialWork: ConversationWork,
         isPopover: Bool = false,
+        onJumpToMessage: ((String) -> Void)? = nil,
         onBack: (() -> Void)? = nil,
         onDismissSheet: @escaping () -> Void
     ) {
         self.store = store
         self.initialWork = initialWork
         self.isPopover = isPopover
+        self.onJumpToMessage = onJumpToMessage
         self.onBack = onBack
         self.onDismissSheet = onDismissSheet
     }
@@ -1447,6 +1583,7 @@ struct AgentTaskDetailView: View {
         title: String? = nil,
         status: String? = nil,
         isPopover: Bool = false,
+        onJumpToMessage: ((String) -> Void)? = nil,
         onDismissSheet: @escaping () -> Void
     ) {
         var placeholder = ConversationWork(
@@ -1459,6 +1596,7 @@ struct AgentTaskDetailView: View {
             store: store,
             initialWork: placeholder,
             isPopover: isPopover,
+            onJumpToMessage: onJumpToMessage,
             onBack: nil,
             onDismissSheet: onDismissSheet
         )
@@ -1468,13 +1606,31 @@ struct AgentTaskDetailView: View {
         detail?.title ?? initialWork.title ?? String(localized: "后台任务")
     }
 
+    private var effectiveStatus: String {
+        detail?.status ?? initialWork.state
+    }
+
     private var effectiveStatusLabel: String {
         if stopping || store?.isControlInFlight(initialWork.id) == true {
             return String(localized: "正在停止")
         }
         if let detail { return detail.statusLabel }
-        if initialWork.state == "failed" { return String(localized: "无法完成") }
-        return initialWork.isPending ? String(localized: "正在执行") : String(localized: "已结束")
+        switch initialWork.state {
+        case "interrupted": return String(localized: "重启中断")
+        case "incomplete": return String(localized: "未完整收口")
+        case "failed": return String(localized: "执行中断")
+        case "blocked": return String(localized: "等你拍板")
+        default: return initialWork.isPending ? String(localized: "进行中") : String(localized: "已结束")
+        }
+    }
+
+    private var canResume: Bool {
+        detail?.canResume ?? initialWork.isFailureAttention
+    }
+
+    private var effectiveMessageID: String? {
+        let raw = (detail?.messageID ?? initialWork.messageID)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return raw.isEmpty ? nil : raw
     }
 
     private var isActive: Bool {
@@ -1485,15 +1641,6 @@ struct AgentTaskDetailView: View {
         guard let store, store.canContactServer, !stopping, !store.isControlInFlight(initialWork.id) else { return false }
         if let detail { return detail.cancellable && detail.isActive }
         return initialWork.cancellable == true && initialWork.isPending
-    }
-
-    private var isCrossDayBackfill: Bool {
-        guard let recTs = detail?.sourceRecordedAt ?? initialWork.sourceRecordedAt, recTs > 0 else { return false }
-        let dispatchTs = detail?.createdAt ?? initialWork.createdAt ?? Date().timeIntervalSince1970
-        return !Calendar.current.isDate(
-            Date(timeIntervalSince1970: recTs),
-            inSameDayAs: Date(timeIntervalSince1970: dispatchTs)
-        )
     }
 
     private var currentRunningActivity: ConversationWorkDetail.ActivityItem? {
@@ -1509,11 +1656,11 @@ struct AgentTaskDetailView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                overviewCard
+            VStack(alignment: .leading, spacing: 16) {
+                overviewSection
 
                 if let question = detail?.attentionQuestion, !question.isEmpty {
-                    detailSectionCard(title: "等待你的确认", icon: "exclamationmark.bubble.fill", tint: .orange) {
+                    detailSection(title: "等待确认") {
                         Text(question)
                             .font(.system(size: 13))
                             .foregroundStyle(MoMoPalette.ink)
@@ -1526,17 +1673,27 @@ struct AgentTaskDetailView: View {
                 }
 
                 if let reportMarkdown = resolvedDetailedReport, !reportMarkdown.isEmpty {
-                    detailSectionCard(title: "详细结果", icon: "checkmark.seal", tint: MoMoPalette.ink) {
+                    detailSection(title: "现场与结果") {
                         MarkdownReadingView(
                             markdown: reportMarkdown,
                             accessibilityID: "activeTasks.detail.report"
                         )
-                        if let ws = detail?.workspacePath, !ws.isEmpty {
-                            Text("工作目录：\(ws)")
-                                .font(.system(size: 11, design: .monospaced))
-                                .foregroundStyle(MoMoPalette.muted)
-                                .textSelection(.enabled)
-                                .padding(.top, 4)
+                    }
+                }
+
+                if let files = detail?.worktreeFiles, !files.isEmpty {
+                    detailSection(title: "关联产物与工作区") {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(files, id: \.self) { file in
+                                    Text(file)
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .foregroundStyle(MoMoPalette.muted)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 3.5)
+                                        .background(MoMoPalette.hoverFill, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                }
+                            }
                         }
                     }
                 }
@@ -1555,18 +1712,17 @@ struct AgentTaskDetailView: View {
 
                 activitiesCard
             }
-            .padding(16)
+            .padding(.horizontal, 18)
+            .padding(.vertical, 16)
         }
         .scrollBounceBehavior(.basedOnSize)
         .phoneScrollHeader {
             VStack(spacing: 0) {
                 detailHeaderBar
-                #if os(macOS)
-                Rectangle().fill(MoMoPalette.borderSubtle).frame(height: 0.5)
-                #endif
+                Rectangle().fill(MoMoPalette.line).frame(height: 0.5)
             }
         }
-        .phonePageSurface(background: isPopover ? MoMoPalette.pane : MoMoPalette.canvas)
+        .phonePageSurface(background: isPopover ? MoMoPalette.pane : MoMoPalette.paper)
         .clientAttachmentPreviewPresenter($previewAttachment) { item in
             guard let store else { return item }
             return try await store.resolveAttachment(item)
@@ -1608,9 +1764,9 @@ struct AgentTaskDetailView: View {
                 Button(action: onBack) {
                     HStack(spacing: 4) {
                         Image(systemName: "chevron.left")
-                            .font(.system(size: 13, weight: .semibold))
+                            .font(.system(size: 12.5, weight: .semibold))
                         Text("返回")
-                            .font(.system(size: 14, weight: .medium))
+                            .font(.system(size: 13.5, weight: .medium))
                     }
                     .foregroundStyle(MoMoPalette.ink)
                     .padding(.vertical, 4)
@@ -1619,166 +1775,176 @@ struct AgentTaskDetailView: View {
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("activeTasks.detail.back")
             } else {
-                Text("子任务详情")
-                    .font(.system(size: 14, weight: .semibold))
+                Text("任务详情")
+                    .font(.system(size: 13.5, weight: .semibold))
                     .foregroundStyle(MoMoPalette.ink)
             }
 
             Spacer()
 
-            Text(effectiveStatusLabel)
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(isActive ? MoMoPalette.ink : MoMoPalette.muted)
-                .padding(.horizontal, 9)
-                .padding(.vertical, 4)
-                .background(MoMoPalette.ink.opacity(isActive ? 0.11 : 0.06), in: Capsule())
-
-            if canStop, let store {
-                Button {
-                    stopping = true
-                    Task {
-                        await store.cancelBackgroundWorkByID(
-                            initialWork.id,
-                            generation: initialWork.executionGeneration ?? 1
-                        )
-                        await fetchDetail()
-                        stopping = false
-                    }
-                } label: {
-                    Text("停止")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(MoMoPalette.failure)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(MoMoPalette.failure.opacity(0.12), in: Capsule())
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("activeTasks.detail.stop")
-            }
-
             if !isPopover {
                 Button(action: onDismissSheet) {
                     Image(systemName: "xmark")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(MoMoPalette.muted)
-                        .frame(width: 30, height: 30)
-                        .background(MoMoPalette.ink.opacity(0.06), in: Circle())
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(MoMoPalette.tertiaryInk)
+                        .frame(width: 28, height: 28)
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("关闭")
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
     }
 
-    private var overviewCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
+    private var overviewSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
             Text(effectiveTitle)
-                .font(.system(size: 16, weight: .semibold))
+                .font(.system(size: 15, weight: .semibold))
                 .foregroundStyle(MoMoPalette.ink)
                 .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
 
-            VStack(alignment: .leading, spacing: 6) {
-                metaRow(
-                    label: "任务来源",
-                    value: detail?.originLabel ?? initialWork.originLabel ?? String(localized: "后台子任务")
-                )
-
-                if let rules = detail?.matchedRules, !rules.isEmpty {
-                    metaRow(label: "命中规则", value: rules.joined(separator: AppLanguage.current.listSeparator))
+            HStack(spacing: 6) {
+                Text(effectiveStatusLabel)
+                    .foregroundStyle(canResume ? MoMoPalette.failure : (effectiveStatus == "blocked" ? MoMoPalette.amberText : MoMoPalette.muted))
+                if let ts = detail?.updatedAt ?? detail?.createdAt ?? initialWork.updatedAt ?? initialWork.createdAt, ts > 0 {
+                    Text("·")
+                    Text(AgentTaskDateFormatter.shortTimestamp(Date(timeIntervalSince1970: ts)))
                 }
-
-                if let recTs = detail?.sourceRecordedAt ?? initialWork.sourceRecordedAt, recTs > 0 {
-                    let recStr = AgentTaskDateFormatter.full(Date(timeIntervalSince1970: recTs))
-                    let srcTitle = (detail?.sourceTitle ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                    HStack(alignment: .top, spacing: 8) {
-                        Text("录音时间")
-                            .font(.system(size: 12))
-                            .foregroundStyle(MoMoPalette.muted)
-                            .frame(width: 56, alignment: .leading)
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack(spacing: 6) {
-                                Text(recStr)
-                                    .font(.system(size: 12, weight: isCrossDayBackfill ? .semibold : .regular))
-                                    .foregroundStyle(isCrossDayBackfill ? Color.orange : MoMoPalette.ink)
-                                if isCrossDayBackfill {
-                                    Text("跨日历史录音")
-                                        .font(.system(size: 10, weight: .semibold))
-                                        .foregroundStyle(Color.orange)
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 2)
-                                        .background(Color.orange.opacity(0.14), in: Capsule())
-                                }
-                            }
-                            if !srcTitle.isEmpty {
-                                Text(srcTitle)
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(MoMoPalette.muted)
-                            }
-                        }
-                    }
+                if let detail, detail.stepCount > 0 {
+                    Text("·")
+                    Text("\(detail.stepCount) 步")
                 }
-
-                if let createdTs = detail?.createdAt ?? initialWork.createdAt, createdTs > 0 {
-                    metaRow(
-                        label: "派发时间",
-                        value: AgentTaskDateFormatter.full(Date(timeIntervalSince1970: createdTs))
-                    )
-                }
-
-                if let detail, detail.turnCount > 0 || detail.stepCount > 0 {
-                    metaRow(label: "执行进度", value: String(localized: "第 \(max(1, detail.turnCount)) 轮 · 已执行 \(detail.stepCount) 步"))
+                if let origin = detail?.originLabel ?? initialWork.originLabel, !origin.isEmpty {
+                    Text("·")
+                    Text(origin)
                 }
             }
+            .font(.system(size: 12).monospacedDigit())
+            .foregroundStyle(MoMoPalette.muted)
+
+            detailActionBar
         }
-        .padding(14)
-        .momoElevatedCard(cornerRadius: 12, shadowStrength: 0.6)
     }
 
-    private func metaRow(label: LocalizedStringKey, value: String) -> some View {
-        HStack(alignment: .top, spacing: 8) {
-            Text(label)
-                .font(.system(size: 12))
-                .foregroundStyle(MoMoPalette.muted)
-                .frame(width: 56, alignment: .leading)
-            Text(value)
-                .font(.system(size: 12))
-                .foregroundStyle(MoMoPalette.ink)
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
+    @ViewBuilder
+    private var detailActionBar: some View {
+        let msgID = effectiveMessageID
+        if canResume || effectiveStatus == "blocked" || canStop || (msgID != nil && onJumpToMessage != nil) {
+            HStack(spacing: 10) {
+                if canResume, let store {
+                    Button {
+                        retrying = true
+                        Task {
+                            defer { retrying = false }
+                            if await store.retryBackgroundWork(initialWork, fresh: false) {
+                                if let onBack { onBack() } else { onDismissSheet() }
+                            }
+                        }
+                    } label: {
+                        Text(retrying ? "续跑中…" : "接着上次进度跑")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(MoMoPalette.canvas)
+                            .padding(.horizontal, 13)
+                            .frame(height: 28)
+                            .background(MoMoPalette.ink, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(retrying || !store.canContactServer)
+                    .accessibilityIdentifier("activeTasks.detail.resume")
+
+                    Button {
+                        retrying = true
+                        Task {
+                            defer { retrying = false }
+                            if await store.retryBackgroundWork(initialWork, fresh: true) {
+                                if let onBack { onBack() } else { onDismissSheet() }
+                            }
+                        }
+                    } label: {
+                        Text("从头重跑")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(MoMoPalette.muted)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(retrying || !store.canContactServer)
+                    .accessibilityIdentifier("activeTasks.detail.retryFresh")
+                } else if effectiveStatus == "blocked", let msgID, let onJumpToMessage {
+                    Button {
+                        onJumpToMessage(msgID)
+                    } label: {
+                        Text("去原消息拍板")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(MoMoPalette.canvas)
+                            .padding(.horizontal, 13)
+                            .frame(height: 28)
+                            .background(MoMoPalette.ink, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("activeTasks.detail.jump")
+                }
+
+                if effectiveStatus != "blocked", let msgID, let onJumpToMessage {
+                    Button {
+                        onJumpToMessage(msgID)
+                    } label: {
+                        Text(canResume ? "回原消息" : "定位原对话")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(MoMoPalette.muted)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("activeTasks.detail.jump")
+                }
+
+                if canStop, let store {
+                    Button {
+                        stopping = true
+                        Task {
+                            await store.cancelBackgroundWorkByID(
+                                initialWork.id,
+                                generation: initialWork.executionGeneration ?? 1
+                            )
+                            await fetchDetail()
+                            stopping = false
+                        }
+                    } label: {
+                        Text("停止")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(MoMoPalette.failure)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("activeTasks.detail.stop")
+                }
+            }
+            .padding(.top, 4)
         }
     }
 
     private var liveStepBanner: some View {
-        HStack(alignment: .top, spacing: 10) {
-            ProgressView()
-                .controlSize(.small)
-                .padding(.top, 2)
-            VStack(alignment: .leading, spacing: 4) {
-                Text("当前正在执行")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(MoMoPalette.muted)
-                Text(currentRunningActivity?.title ?? String(localized: "正在分析上下文并规划下一步动作…"))
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(MoMoPalette.ink)
-                if let cmd = currentRunningActivity?.detail, !cmd.isEmpty {
-                    Text(cmd)
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(MoMoPalette.muted)
-                        .lineLimit(2)
+        detailSection(title: "当前步骤") {
+            HStack(alignment: .top, spacing: 10) {
+                CalmRunningDot()
+                    .padding(.top, 5)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(currentRunningActivity?.title ?? String(localized: "推进中…"))
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(MoMoPalette.ink)
+                    if let cmd = currentRunningActivity?.detail, !cmd.isEmpty {
+                        Text(cmd)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(MoMoPalette.muted)
+                            .lineLimit(2)
+                    }
                 }
+                Spacer(minLength: 0)
             }
-            Spacer(minLength: 0)
         }
-        .padding(13)
-        .momoElevatedCard(cornerRadius: 12, isFocused: true, shadowStrength: 0.7)
     }
 
     private var dispatchMandateCard: some View {
-        detailSectionCard(title: "子任务派发说明", icon: "arrow.triangle.branch", tint: MoMoPalette.ink) {
+        detailSection(title: "派发目标") {
             if let scope = detail?.scope, !scope.isEmpty {
                 Text(scope)
                     .font(.system(size: 13))
@@ -1787,26 +1953,20 @@ struct AgentTaskDetailView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             if let preview = detail?.triggerPreview, !preview.isEmpty {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("触发上下文片段")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(MoMoPalette.muted)
-                    Text(preview)
-                        .font(.system(size: 12))
-                        .foregroundStyle(MoMoPalette.muted)
-                        .lineLimit(6)
-                        .textSelection(.enabled)
-                        .padding(10)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(MoMoPalette.ink.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
-                }
-                .padding(.top, detail?.scope == nil ? 0 : 6)
+                Text(preview)
+                    .font(.system(size: 12))
+                    .foregroundStyle(MoMoPalette.muted)
+                    .lineLimit(5)
+                    .textSelection(.enabled)
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(MoMoPalette.hoverFill, in: RoundedRectangle(cornerRadius: 8))
             }
         }
     }
 
     private func deliverablesCard(_ attachments: [AgentAttachment]) -> some View {
-        detailSectionCard(title: "交付附件（\(attachments.count)）", icon: "doc.richtext", tint: MoMoPalette.ink) {
+        detailSection(title: "交付附件（\(attachments.count)）") {
             VStack(alignment: .leading, spacing: 8) {
                 ForEach(attachments) { item in
                     Button {
@@ -1817,8 +1977,8 @@ struct AgentTaskDetailView: View {
                                 .font(.system(size: 11, weight: .semibold, design: .monospaced))
                                 .foregroundStyle(MoMoPalette.ink)
                                 .padding(.horizontal, 8)
-                                .padding(.vertical, 6)
-                                .background(MoMoPalette.ink.opacity(0.07), in: RoundedRectangle(cornerRadius: 8))
+                                .padding(.vertical, 5)
+                                .background(MoMoPalette.hoverFill, in: RoundedRectangle(cornerRadius: 7))
 
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(item.name)
@@ -1826,23 +1986,18 @@ struct AgentTaskDetailView: View {
                                     .foregroundStyle(MoMoPalette.ink)
                                     .lineLimit(1)
                                     .truncationMode(.middle)
-                                Text("\(item.displaySize) · 点击查看")
+                                Text(item.displaySize)
                                     .font(.system(size: 11))
                                     .foregroundStyle(MoMoPalette.muted)
                             }
                             Spacer(minLength: 4)
                             Image(systemName: "chevron.right")
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(MoMoPalette.muted.opacity(0.75))
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(MoMoPalette.tertiaryInk)
                         }
                         .padding(10)
-                        .background(MoMoPalette.ink.opacity(0.035), in: RoundedRectangle(cornerRadius: 11))
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 11)
-                                .strokeBorder(MoMoPalette.line, lineWidth: 0.8)
-                                .allowsHitTesting(false)
-                        }
-                        .contentShape(RoundedRectangle(cornerRadius: 11))
+                        .background(MoMoPalette.hoverFill, in: RoundedRectangle(cornerRadius: 10))
+                        .contentShape(RoundedRectangle(cornerRadius: 10))
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("预览附件：\(item.name)")
@@ -1853,7 +2008,7 @@ struct AgentTaskDetailView: View {
     }
 
     private func todosCard(_ todos: [ConversationWorkDetail.TodoItem]) -> some View {
-        detailSectionCard(title: "子任务检查项", icon: "checklist", tint: MoMoPalette.ink) {
+        detailSection(title: "检查项") {
             VStack(alignment: .leading, spacing: 7) {
                 ForEach(todos) { todo in
                     HStack(alignment: .top, spacing: 8) {
@@ -1863,14 +2018,13 @@ struct AgentTaskDetailView: View {
                                 Image(systemName: "checkmark.circle.fill")
                                     .foregroundStyle(MoMoPalette.success)
                             case "in_progress":
-                                Image(systemName: "clock.arrow.circlepath")
-                                    .foregroundStyle(Color.orange)
+                                CalmRunningDot().padding(.top, 3)
                             default:
                                 Image(systemName: "circle")
                                     .foregroundStyle(MoMoPalette.muted)
                             }
                         }
-                        .font(.system(size: 13))
+                        .font(.system(size: 12.5))
                         .padding(.top, 1)
 
                         Text(todo.content)
@@ -1887,55 +2041,41 @@ struct AgentTaskDetailView: View {
         let activities = detail?.activities ?? []
         let totalSteps = max(detail?.stepCount ?? 0, activities.count)
         let expanded = isActive || isActivitiesExpanded
-        return detailSectionCard(
-            title: activities.isEmpty ? "执行动态" : "执行动态（\(activities.count)）",
-            icon: "waveform.path.ecg",
-            tint: MoMoPalette.ink
-        ) {
+        return detailSection(title: activities.isEmpty ? "关键脉络" : "关键脉络（\(activities.count)）") {
             if loading && detail == nil {
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text("正在加载 Worker 执行记录…")
-                        .font(.system(size: 12))
-                        .foregroundStyle(MoMoPalette.muted)
-                }
-                .padding(.vertical, 6)
-            } else if activities.isEmpty {
-                Text(loadError != nil ? "暂时无法读取详细步骤，请稍后重试。" : "暂无工具调用记录（任务可能在调度阶段直接完成或正在初始化）。")
+                Text("加载中…")
                     .font(.system(size: 12))
                     .foregroundStyle(MoMoPalette.muted)
-                    .padding(.vertical, 4)
+            } else if activities.isEmpty {
+                Text(loadError != nil ? "暂时无法读取步骤" : "暂无步骤记录")
+                    .font(.system(size: 12))
+                    .foregroundStyle(MoMoPalette.muted)
             } else {
                 if !isActive {
                     Button {
-                        withAnimation(.easeInOut(duration: 0.18)) {
+                        withAnimation(.easeInOut(duration: 0.16)) {
                             isActivitiesExpanded.toggle()
                         }
                     } label: {
                         HStack(spacing: 8) {
-                            Text(expanded ? "已执行 \(totalSteps) 步 · 收起过程" : "已执行 \(totalSteps) 步 · 点击展开过程")
-                                .font(.system(size: 12.5, weight: .medium))
-                                .foregroundStyle(MoMoPalette.ink)
+                            Text(expanded ? "收起 \(totalSteps) 步" : "展开 \(totalSteps) 步")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(MoMoPalette.muted)
                             Spacer(minLength: 4)
                             Image(systemName: expanded ? "chevron.up" : "chevron.down")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(MoMoPalette.muted)
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(MoMoPalette.tertiaryInk)
                         }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 8)
-                        .background(MoMoPalette.ink.opacity(0.045), in: RoundedRectangle(cornerRadius: 9))
-                        .contentShape(RoundedRectangle(cornerRadius: 9))
+                        .padding(.vertical, 2)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("activeTasks.detail.activitiesToggle")
                 }
                 if expanded {
-                    VStack(alignment: .leading, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 9) {
                         ForEach(Array(activities.enumerated().reversed()), id: \.element.id) { index, act in
                             activityRow(index: index + 1, item: act)
-                            if index > 0 {
-                                Divider().overlay(MoMoPalette.line.opacity(0.6))
-                            }
                         }
                     }
                     .padding(.top, isActive ? 0 : 4)
@@ -1945,29 +2085,21 @@ struct AgentTaskDetailView: View {
     }
 
     private func activityRow(index: Int, item: ConversationWorkDetail.ActivityItem) -> some View {
-        HStack(alignment: .top, spacing: 10) {
-            Image(systemName: activityIcon(for: item.kind))
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(item.kind == "subagent" ? Color.blue : MoMoPalette.muted)
-                .frame(width: 22, height: 22)
-                .background(MoMoPalette.ink.opacity(0.05), in: Circle())
-
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 6) {
-                    Text("#\(index)")
-                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(MoMoPalette.muted)
-                    Text(item.title)
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(MoMoPalette.ink)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    activityStatusBadge(item)
-                }
+        HStack(alignment: .firstTextBaseline, spacing: 9) {
+            Text(String(format: "%02d", index))
+                .font(.system(size: 10.5, design: .monospaced))
+                .foregroundStyle(MoMoPalette.tertiaryInk)
+                .frame(width: 20, alignment: .leading)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(item.title)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(MoMoPalette.ink)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 if let detailText = item.detail, !detailText.isEmpty {
                     Text(detailText)
                         .font(.system(size: 11, design: item.kind == "tool" ? .monospaced : .default))
                         .foregroundStyle(MoMoPalette.muted)
-                        .lineLimit(4)
+                        .lineLimit(3)
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -1975,57 +2107,18 @@ struct AgentTaskDetailView: View {
         }
     }
 
-    @ViewBuilder
-    private func activityStatusBadge(_ item: ConversationWorkDetail.ActivityItem) -> some View {
-        HStack(spacing: 4) {
-            if item.status == "running" {
-                ProgressView().controlSize(.mini)
-            } else if item.status == "failed" {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .font(.system(size: 10))
-                    .foregroundStyle(MoMoPalette.failure)
-            } else {
-                Image(systemName: "checkmark")
-                    .font(.system(size: 9, weight: .bold))
-                    .foregroundStyle(MoMoPalette.muted)
-            }
-            if let ts = item.timestamp, ts > 0 {
-                Text(AgentTaskDateFormatter.timeOnly(Date(timeIntervalSince1970: ts)))
-                    .font(.system(size: 10, design: .monospaced))
-                    .foregroundStyle(MoMoPalette.muted)
-            }
-        }
-    }
-
-    private func activityIcon(for kind: String) -> String {
-        switch kind {
-        case "subagent": return "person.2.wave.2"
-        case "report": return "flag.checkered"
-        case "thought": return "text.bubble"
-        default: return "terminal"
-        }
-    }
-
-    private func detailSectionCard<Content: View>(
+    private func detailSection<Content: View>(
         title: LocalizedStringKey,
-        icon: String,
-        tint: Color,
         @ViewBuilder content: () -> Content
     ) -> some View {
-        VStack(alignment: .leading, spacing: 9) {
-            HStack(spacing: 6) {
-                Image(systemName: icon)
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(tint)
-                Text(title)
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(MoMoPalette.muted)
-                Spacer()
-            }
+        VStack(alignment: .leading, spacing: 8) {
+            Rectangle().fill(MoMoPalette.line).frame(height: 0.5)
+            Text(title)
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(MoMoPalette.tertiaryInk)
+                .padding(.top, 4)
             content()
         }
-        .padding(14)
-        .momoElevatedCard(cornerRadius: 12, shadowStrength: 0.55)
     }
 }
 
@@ -2040,9 +2133,9 @@ private struct ScheduledTaskItemRow: View {
     private var statusTag: (text: String, tint: Color)? {
         switch task.runStatus {
         case .running:
-            return (String(localized: "正在执行"), MoMoPalette.ink)
+            return (String(localized: "进行中"), MoMoPalette.ink)
         case .failed:
-            return (String(localized: "上次失败"), MoMoPalette.failure)
+            return (String(localized: "上次中断"), MoMoPalette.failure)
         default:
             if !task.enabled {
                 return (String(localized: "已暂停"), MoMoPalette.muted)
@@ -2052,45 +2145,39 @@ private struct ScheduledTaskItemRow: View {
     }
 
     var body: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 12) {
             Button(action: onSelect) {
-                VStack(alignment: .leading, spacing: 5) {
+                VStack(alignment: .leading, spacing: 2.5) {
                     HStack(spacing: 6) {
                         Text(task.title)
-                            .font(.system(size: 14, weight: .medium))
+                            .font(.system(size: 13.5, weight: .medium))
                             .foregroundStyle(task.enabled ? MoMoPalette.ink : MoMoPalette.muted)
                             .lineLimit(1)
                         if task.isRunning {
-                            ProgressView().controlSize(.mini)
+                            CalmRunningDot()
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
 
                     HStack(spacing: 5) {
                         Text(task.scheduleLabel)
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(task.enabled ? MoMoPalette.muted : MoMoPalette.muted.opacity(0.75))
+                            .font(.system(size: 12))
+                            .foregroundStyle(MoMoPalette.muted)
                         if let tag = statusTag {
                             Text("·")
                                 .font(.system(size: 12))
-                                .foregroundStyle(MoMoPalette.muted.opacity(0.6))
+                                .foregroundStyle(MoMoPalette.tertiaryInk)
                             Text(tag.text)
-                                .font(.system(size: 11.5, weight: .medium))
+                                .font(.system(size: 11.5))
                                 .foregroundStyle(tag.tint)
                                 .lineLimit(1)
                         }
                     }
-
-                    Text(task.prompt)
-                        .font(.system(size: 12))
-                        .foregroundStyle(MoMoPalette.muted.opacity(task.enabled ? 0.85 : 0.6))
-                        .lineLimit(1)
-                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("\(task.title)，\(task.scheduleLabel)，\(task.enabled ? "已启用" : "已暂停")，点击查看详情")
+            .accessibilityLabel("\(task.title)，\(task.scheduleLabel)，\(task.enabled ? "已启用" : "已暂停")")
 
             Toggle("", isOn: Binding(
                 get: { task.enabled },
@@ -2109,21 +2196,14 @@ private struct ScheduledTaskItemRow: View {
             .disabled(busy || !canContactServer)
             .accessibilityLabel(task.enabled ? "暂停定时任务：\(task.title)" : "启用定时任务：\(task.title)")
             .accessibilityIdentifier("activeTasks.scheduled.toggle.\(task.id)")
-
-            Button(action: onSelect) {
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(MoMoPalette.muted.opacity(0.75))
-                    .frame(width: 16, height: 28)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityHidden(true)
         }
-        .padding(14)
-        .momoElevatedCard(cornerRadius: 12, isFocused: hovered, shadowStrength: hovered ? 0.95 : 0.55)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 11)
+        .background(hovered ? MoMoPalette.hoverFill : Color.clear)
         #if os(macOS)
-        .onHover { hovered = $0 }
+        .onHover { isHovering in
+            withAnimation(.easeOut(duration: 0.12)) { hovered = isHovering }
+        }
         #endif
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("activeTasks.scheduled.item.\(task.id)")
