@@ -763,6 +763,40 @@ enum DesktopNotificationsChecks {
         try await Task.sleep(for: .milliseconds(40))
         precondition(migRaceController.unreadCount == 0 && migRaceBadges.isEmpty && migRaceDelivery.delivered.isEmpty)
 
+        // (7) Custom notification sound resolution: top-level Contents/Resources/momo_notify.caf resolves to named UNNotificationSound; missing or nested resource falls back to .default.
+        let soundPlistData = try PropertyListSerialization.data(
+            fromPropertyList: ["CFBundleIdentifier": "com.momoagent.tests.soundbundle", "CFBundlePackageType": "BNDL"],
+            format: .xml, options: 0
+        )
+        func makeSoundBundle(_ name: String, relativeSoundPath: String? = nil) throws -> Bundle {
+            let root = tempDir.appendingPathComponent("\(name).bundle", isDirectory: true)
+            let resources = root.appendingPathComponent("Contents/Resources", isDirectory: true)
+            try FileManager.default.createDirectory(at: resources, withIntermediateDirectories: true)
+            try soundPlistData.write(to: root.appendingPathComponent("Contents/Info.plist"))
+            if let rel = relativeSoundPath {
+                let dst = resources.appendingPathComponent(rel)
+                try FileManager.default.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try Data("caff".utf8).write(to: dst)
+            }
+            return Bundle(url: root)!
+        }
+        let soundName = SystemDesktopNotificationDelivery.notificationSoundFilename
+        let expectedNamedSound = UNNotificationSound(named: UNNotificationSoundName(rawValue: soundName))
+        let soundPayload = DesktopNotificationPayload(
+            identifier: "momo-sound-check", title: "MoMo 有新回复", body: "团子轻蹦测试",
+            threadIdentifier: "momo-chat-sound-test", target: target
+        )
+        let emptyBundle = try makeSoundBundle("EmptySoundTest")
+        let nestedBundle = try makeSoundBundle("NestedSoundTest", relativeSoundPath: "Nested/\(soundName)")
+        let populatedBundle = try makeSoundBundle("PopulatedSoundTest", relativeSoundPath: soundName)
+        let populatedContent = SystemDesktopNotificationDelivery.makeNotificationContent(for: soundPayload, bundle: populatedBundle)
+        precondition(populatedContent.title == soundPayload.title && populatedContent.body == soundPayload.body)
+        precondition(populatedContent.threadIdentifier == soundPayload.threadIdentifier)
+        precondition(populatedContent.sound == expectedNamedSound && expectedNamedSound != .default)
+        precondition(DesktopNotificationPolicy.parseTarget(from: populatedContent.userInfo) == target)
+        precondition(SystemDesktopNotificationDelivery.makeNotificationContent(for: soundPayload, bundle: emptyBundle).sound == .default)
+        precondition(SystemDesktopNotificationDelivery.resolveNotificationSound(in: nestedBundle) == .default)
+
         print("PASS: DesktopNotificationsChecks")
     }
 }

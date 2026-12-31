@@ -52,6 +52,8 @@ targets:
       - path: Packages/MoMoAgentKit/Sources/MoMoContracts/Resources/Localizable.xcstrings
         buildPhase: resources
       - Apps/iPhoneApp/Resources/Assets.xcassets
+      - path: Apps/iPhoneApp/Resources/momo_notify.caf
+        buildPhase: resources
       - path: Apps/iPhoneApp/Features/Assistant/Rendering/Web
         type: folder
         buildPhase: resources

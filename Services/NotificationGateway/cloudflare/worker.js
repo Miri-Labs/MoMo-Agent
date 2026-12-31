@@ -26,6 +26,7 @@ const COPY = Object.freeze({
   failed: "有一件事未完成",
   needs_input: "MoMo 需要你的确认",
 });
+const NOTIFICATION_SOUND = "momo_notify.caf";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const OPAQUE_RE = /^[A-Za-z0-9_-]{1,200}$/;
@@ -339,7 +340,7 @@ export async function sendApnsAlert({
   const aps = {
     "content-available": 1,
     alert: { title: "MoMo", body: alertBody },
-    sound: "default",
+    sound: NOTIFICATION_SOUND,
     "thread-id": payload.conversation_id,
   };
   if (Number.isInteger(badge) && badge >= 0 && badge <= 999) {

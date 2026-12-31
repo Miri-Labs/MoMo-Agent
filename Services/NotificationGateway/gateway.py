@@ -19,6 +19,7 @@ logging.getLogger('httpcore').setLevel(logging.WARNING)
 TOPIC = 'com.momoagent.ios.beta'
 TOPICS = frozenset((TOPIC, 'com.momoagent.ios', 'com.xiyee.momoagent.ios'))
 COPY = {'final':'MoMo 有新回复','failed':'有一件事未完成','needs_input':'MoMo 需要你的确认'}
+NOTIFICATION_SOUND = 'momo_notify.caf'
 
 
 def opaque(value):
@@ -60,7 +61,7 @@ class APNs:
     async def send(self, device, payload, preview=None, badge=None):
         base = 'https://api.sandbox.push.apple.com' if self.environment=='development' else 'https://api.push.apple.com'
         alert_body = preview if isinstance(preview, str) and preview else COPY[payload['kind']]
-        aps = {'content-available':1,'alert':{'title':'MoMo','body':alert_body},'sound':'default','thread-id':payload['conversation_id']}
+        aps = {'content-available':1,'alert':{'title':'MoMo','body':alert_body},'sound':NOTIFICATION_SOUND,'thread-id':payload['conversation_id']}
         if type(badge) is int and 0 <= badge <= 999:
             aps['badge'] = badge
         body = {'aps':aps,'momo':payload}
