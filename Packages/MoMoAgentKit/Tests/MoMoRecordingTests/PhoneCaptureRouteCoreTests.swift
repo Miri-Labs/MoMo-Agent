@@ -215,4 +215,145 @@ struct PhoneCaptureRouteCoreTests {
             #expect(abortAttempts == 1)
         }
     }
+
+    // MARK: - PhoneAudioSessionLifecycle & System-Alert Interruption Preference
+
+    @Test func phoneAudioSessionLifecycleAppliesOrderToleranceFallbackAndRollback() throws {
+        struct AlertPrefError: Error {}
+        struct UnsupportedHQError: Error {}
+        struct OccupiedMicError: Error {}
+
+        #expect(EarphoneRouteMode.phoneBuiltIn.prefersNoInterruptionsFromSystemAlerts)
+        #expect(!EarphoneRouteMode.standby.prefersNoInterruptionsFromSystemAlerts)
+        #expect(EarphoneRouteMode.phoneBuiltIn.expectedInput(highQualityEnabled: true) == .phoneBuiltInOrBluetoothHQ)
+        #expect(EarphoneRouteMode.phoneBuiltIn.expectedInput(highQualityEnabled: false) == .phoneBuiltIn)
+        #expect(EarphoneRouteMode.standby.expectedInput(highQualityEnabled: true) == .none)
+
+        var trace: [String] = []
+        func runActivate(
+            mode: EarphoneRouteMode = .phoneBuiltIn,
+            supportsHQ: Bool = true,
+            isAborted: () -> Bool = { false },
+            onCategory: (Bool) throws -> Void = { _ in },
+            onNoAlerts: (Bool) throws -> Void = { _ in },
+            onActive: () throws -> Void = {}
+        ) throws -> (expected: EarphoneInputGate.ExpectedInput, highQualityEnabled: Bool) {
+            trace.removeAll()
+            return try PhoneAudioSessionLifecycle.activate(
+                mode: mode,
+                supportsHighQualityAPI: supportsHQ,
+                isAborted: isAborted,
+                isOccupied: { $0 is OccupiedMicError },
+                setCategory: { enableHQ in
+                    trace.append("cat(hq:\(enableHQ))")
+                    try onCategory(enableHQ)
+                },
+                setPrefersNoInterruptions: { prefers in
+                    trace.append("noAlerts(\(prefers))")
+                    try onNoAlerts(prefers)
+                },
+                setActive: {
+                    trace.append("active(true)")
+                    try onActive()
+                }
+            )
+        }
+
+        // 1. iOS 26 active capture: category(HQ) -> prefersNoAlerts(true) -> setActive(true).
+        let hq = try runActivate()
+        #expect(hq.expected == .phoneBuiltInOrBluetoothHQ && hq.highQualityEnabled)
+        #expect(trace == ["cat(hq:true)", "noAlerts(true)", "active(true)"])
+
+        // 2. Pre-iOS 26 / plain A2DP still enables prefersNoAlerts(true).
+        let plain = try runActivate(supportsHQ: false)
+        #expect(plain.expected == .phoneBuiltIn && !plain.highQualityEnabled)
+        #expect(trace == ["cat(hq:false)", "noAlerts(true)", "active(true)"])
+
+        // 3. setPrefersNoInterruptions failure is best-effort: never blocks capture or downgrades HQ.
+        let tolerant = try runActivate(onNoAlerts: { _ in throw AlertPrefError() })
+        #expect(tolerant.expected == .phoneBuiltInOrBluetoothHQ && tolerant.highQualityEnabled)
+        #expect(trace == ["cat(hq:true)", "noAlerts(true)", "active(true)"])
+
+        // 4. HQ category failure falls back to A2DP + built-in mic while keeping prefersNoAlerts(true).
+        let fallback = try runActivate(onCategory: { if $0 { throw UnsupportedHQError() } })
+        #expect(fallback.expected == .phoneBuiltIn && !fallback.highQualityEnabled)
+        #expect(trace == ["cat(hq:true)", "cat(hq:false)", "noAlerts(true)", "active(true)"])
+
+        // 5. Occupied mic error skips HQ downgrade and rolls back prefersNoAlerts(false).
+        #expect(throws: OccupiedMicError.self) {
+            _ = try runActivate(onActive: { throw OccupiedMicError() })
+        }
+        #expect(trace == ["cat(hq:true)", "noAlerts(true)", "active(true)", "noAlerts(false)"])
+
+        // 6. Abort during setCategory skips setPrefersNoInterruptions entirely (no redundant flip-flop).
+        var abortedInCategory = false
+        #expect(throws: CancellationError.self) {
+            _ = try runActivate(
+                isAborted: { abortedInCategory },
+                onCategory: { _ in abortedInCategory = true }
+            )
+        }
+        #expect(trace == ["cat(hq:true)"])
+
+        // 7. Abort after setPrefersNoInterruptions(true) rolls back to false before throwing CancellationError.
+        var abortedAfterPref = false
+        #expect(throws: CancellationError.self) {
+            _ = try runActivate(
+                isAborted: { abortedAfterPref },
+                onNoAlerts: { if $0 { abortedAfterPref = true } }
+            )
+        }
+        #expect(trace == ["cat(hq:true)", "noAlerts(true)", "noAlerts(false)"])
+
+        // 8. Fallback failure after HQ setActive(true) error still rolls back prefersNoAlerts(false) once.
+        #expect(throws: UnsupportedHQError.self) {
+            _ = try runActivate(onActive: { throw UnsupportedHQError() })
+        }
+        #expect(trace == [
+            "cat(hq:true)", "noAlerts(true)", "active(true)",
+            "cat(hq:false)", "noAlerts(true)", "active(true)",
+            "noAlerts(false)"
+        ])
+
+        // 9. Standby keep-alive resets prefersNoAlerts(false) and never enables HQ.
+        let standby = try runActivate(mode: .standby)
+        #expect(standby.expected == .none && !standby.highQualityEnabled)
+        #expect(trace == ["cat(hq:false)", "noAlerts(false)", "active(true)"])
+    }
+
+    @Test func phoneAudioSessionLifecycleDeactivateResetsAlertPreferenceBeforeDeactivating() throws {
+        struct PrefError: Error {}
+        struct InputError: Error {}
+
+        var trace: [String] = []
+        try PhoneAudioSessionLifecycle.deactivate(
+            setPrefersNoInterruptions: { trace.append("noAlerts(\($0))") },
+            clearPreferredInput: { trace.append("clearInput") },
+            setInactive: { trace.append("active(false)") }
+        )
+        #expect(trace == ["noAlerts(false)", "clearInput", "active(false)"])
+
+        // Even if resetting alert preference and clearing input throw, setInactive still runs.
+        trace.removeAll()
+        try PhoneAudioSessionLifecycle.deactivate(
+            setPrefersNoInterruptions: {
+                trace.append("noAlerts(\($0)):throw")
+                throw PrefError()
+            },
+            clearPreferredInput: {
+                trace.append("clearInput:throw")
+                throw InputError()
+            },
+            setInactive: { trace.append("active(false)") }
+        )
+        #expect(trace == ["noAlerts(false):throw", "clearInput:throw", "active(false)"])
+
+        // Reconfiguration path omits clearPreferredInput while still resetting alert preference.
+        trace.removeAll()
+        try PhoneAudioSessionLifecycle.deactivate(
+            setPrefersNoInterruptions: { trace.append("noAlerts(\($0))") },
+            setInactive: { trace.append("active(false)") }
+        )
+        #expect(trace == ["noAlerts(false)", "active(false)"])
+    }
 }

@@ -102,6 +102,7 @@ final class EarphoneLocalDeliveryTests: XCTestCase {
         XCTAssertTrue(phoneDefault.contains(.defaultToSpeaker))
         XCTAssertTrue(phoneDefault.contains(.allowBluetoothA2DP))
         XCTAssertFalse(phoneDefault.contains(.allowBluetoothHFP))
+        XCTAssertTrue(EarphoneRouteMode.phoneBuiltIn.prefersNoInterruptionsFromSystemAlerts)
         if #available(iOS 26.0, *) {
             XCTAssertTrue(phoneDefault.contains(.bluetoothHighQualityRecording))
             XCTAssertEqual(EarphoneAudioRoute.expectedInput(for: .phoneBuiltIn), .phoneBuiltInOrBluetoothHQ)
@@ -121,10 +122,11 @@ final class EarphoneLocalDeliveryTests: XCTestCase {
             XCTAssertFalse(phoneHQDowngraded.contains(.bluetoothHighQualityRecording))
         }
 
-        // Standby keeps A2DP only and never enables HFP or HQ.
+        // Standby keeps A2DP only and never enables HFP, HQ, or system-alert suppression.
         let standby = EarphoneAudioRoute.categoryOptions(for: .standby)
         XCTAssertTrue(standby.contains(.allowBluetoothA2DP))
         XCTAssertFalse(standby.contains(.allowBluetoothHFP))
+        XCTAssertFalse(EarphoneRouteMode.standby.prefersNoInterruptionsFromSystemAlerts)
         XCTAssertEqual(EarphoneAudioRoute.expectedInput(for: .standby), .none)
         if #available(iOS 26.0, *) {
             XCTAssertFalse(standby.contains(.bluetoothHighQualityRecording))
