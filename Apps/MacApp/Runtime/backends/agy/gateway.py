@@ -2044,6 +2044,8 @@ class AgyGateway(SuperAgentGateway):
                             )
                         if not aborted_by_barge_in and last_out_id:
                             if last_msg := self.store.db.execute("SELECT * FROM messages WHERE source_key=?", (f"superagent:{last_out_id}",)).fetchone():
+                                if last_msg["notification_kind"] == "progress":
+                                    last_msg = self.store.promote_message_notification_kind(last_msg["id"], "result", expected_from="progress") or last_msg
                                 self.push.emit(f"terminal:superagent:{last_out_id}", "final", run_id=run_id, message=self.store._format_message(last_msg), historical=False)
                         self._finish_run_stream(run_id, "completed")
                         self.publish_live_state()

@@ -62,6 +62,9 @@ final class ChatReplyTests: XCTestCase {
         > {"kind":"decision","title":"只含选择卡","reply":"推进"}
         > ```
         """
+        XCTAssertTrue(ChatReplyReference.containsMomoChoicesBlock(noisyMarkdown))
+        XCTAssertTrue(ChatReplyReference.containsMomoChoicesBlock(escapedChoicesOnly))
+        XCTAssertFalse(ChatReplyReference.containsMomoChoicesBlock("普通文本里提到 momo-choices 但不是代码块"))
         XCTAssertFalse(ChatReplyReference.hasReplyableExcerpt(escapedChoicesOnly))
         XCTAssertEqual(ChatReplyReference.compactExcerpt(escapedChoicesOnly), "")
 

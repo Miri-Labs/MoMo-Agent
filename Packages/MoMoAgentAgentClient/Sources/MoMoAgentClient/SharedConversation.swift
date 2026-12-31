@@ -96,24 +96,34 @@ public struct ChatReplyReference: Codable, Sendable, Equatable {
         return out.lowercased()
     }
 
+    private static func momoChoicesFence(_ line: String) -> (Character, Int)? {
+        let tr = stripContainerPrefixes(line).trimmingCharacters(in: .whitespaces)
+        guard tr.hasPrefix("```") || tr.hasPrefix("~~~"), let fc = tr.first else { return nil }
+        let fl = tr.prefix { $0 == fc }.count
+        let lang = decodeFenceLanguage(tr.dropFirst(fl))
+        return (lang == "momo-choices" || lang == "language-momo-choices") ? (fc, fl) : nil
+    }
+
+    public static func containsMomoChoicesBlock(_ raw: String) -> Bool {
+        guard raw.contains("momo") && raw.contains("choices") else { return false }
+        return raw.replacingOccurrences(of: "\r\n", with: "\n")
+            .split(separator: "\n", omittingEmptySubsequences: false)
+            .contains { momoChoicesFence(String($0)) != nil }
+    }
+
     public static func compactExcerpt(_ raw: String, maxCharacters: Int = 200) -> String {
         var text = raw.replacingOccurrences(of: "\r\n", with: "\n")
         if text.contains("momo") && text.contains("choices") {
             let lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
             var kept: [String] = [], i = 0
             while i < lines.count {
-                let tr = stripContainerPrefixes(lines[i]).trimmingCharacters(in: .whitespaces)
-                if tr.hasPrefix("```") || tr.hasPrefix("~~~") {
-                    let fc = tr.first!, fl = tr.prefix { $0 == fc }.count
-                    let lang = decodeFenceLanguage(tr.dropFirst(fl))
-                    if lang == "momo-choices" || lang == "language-momo-choices" {
-                        i += 1
-                        while i < lines.count {
-                            let end = stripContainerPrefixes(lines[i]).trimmingCharacters(in: .whitespaces); i += 1
-                            if end.count >= fl, end.allSatisfy({ $0 == fc }) { break }
-                        }
-                        continue
+                if let (fc, fl) = momoChoicesFence(lines[i]) {
+                    i += 1
+                    while i < lines.count {
+                        let end = stripContainerPrefixes(lines[i]).trimmingCharacters(in: .whitespaces); i += 1
+                        if end.count >= fl, end.allSatisfy({ $0 == fc }) { break }
                     }
+                    continue
                 }
                 kept.append(lines[i]); i += 1
             }
@@ -178,11 +188,33 @@ public struct ChatWorkReference: Codable, Sendable, Equatable {
 
 public struct ConversationMessage: Codable, Sendable, Equatable, Identifiable {
     public let id: String, seq: Int, role: String, content: String, createdAt: Double, operationID: UUID?, runID: String?
-    var sourceKey: String? = nil
+    public var sourceKey: String? = nil
+    public var notificationKind: String? = nil
     public var sourceSession: String? = nil, deliveryState: String? = nil, attachments: [AgentAttachment]? = nil, replyTo: ChatReplyReference? = nil, workRef: ChatWorkReference? = nil
     enum CodingKeys: String, CodingKey {
         case id, seq, role, content, createdAt = "created_at", operationID = "operation_id", runID = "run_id"
-        case sourceSession = "source_session", sourceKey = "source_key", deliveryState = "delivery_state", attachments, replyTo = "reply_to", workRef = "work_ref"
+        case sourceSession = "source_session", sourceKey = "source_key", notificationKind = "notification_kind", deliveryState = "delivery_state", attachments, replyTo = "reply_to", workRef = "work_ref"
+    }
+    public init(
+        id: String,
+        seq: Int,
+        role: String,
+        content: String,
+        createdAt: Double,
+        operationID: UUID?,
+        runID: String?,
+        sourceKey: String? = nil,
+        notificationKind: String? = nil,
+        sourceSession: String? = nil,
+        deliveryState: String? = nil,
+        attachments: [AgentAttachment]? = nil,
+        replyTo: ChatReplyReference? = nil,
+        workRef: ChatWorkReference? = nil
+    ) {
+        self.id = id; self.seq = seq; self.role = role; self.content = content; self.createdAt = createdAt
+        self.operationID = operationID; self.runID = runID; self.sourceKey = sourceKey
+        self.notificationKind = notificationKind; self.sourceSession = sourceSession
+        self.deliveryState = deliveryState; self.attachments = attachments; self.replyTo = replyTo; self.workRef = workRef
     }
 }
 

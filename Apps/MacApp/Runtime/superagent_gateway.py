@@ -2715,7 +2715,7 @@ class SuperAgentGateway:
             try:
                 if row["status"] == "failed" and not row["cancel_requested"] and not self._has_non_ack_reply(run_id, exclude_questions=True):
                     key = f"chat-failure:{run_id}"
-                    msg_id = self.store.append_assistant(key, row["text"], row["updated_at"], run_id=run_id)
+                    msg_id = self.store.append_assistant(key, row["text"], row["updated_at"], run_id=run_id, notification_kind="failure")
                     message = self.store.db.execute("SELECT * FROM messages WHERE id=?", (msg_id,)).fetchone()
                     self.push.emit(f"terminal:{key}", "final", run_id=run_id, message=self.store._format_message(message))
                     self._emit_run_stream(run_id, self._committed_chat_event(message))
@@ -2970,7 +2970,7 @@ class SuperAgentGateway:
                 if not question:
                     return
                 now = time.time()
-                self.store.append_assistant(question["key"], question["message"], now)
+                self.store.append_assistant(question["key"], question["message"], now, notification_kind="confirmation")
                 context.db.execute("UPDATE speaker_proposals SET delivered=? WHERE id=? AND delivered IS NULL",
                                    (now, question["id"]))
 
@@ -3084,7 +3084,7 @@ class SuperAgentGateway:
                 return {"day": day, "message_id": None, "briefing_markdown": markdown, "chat_content": None, "silent": silent}
             key = f"dream-briefing:{day}:r{int(now_ts * 1000)}" if force else "dream-briefing:" + day
             chat_body = memory_review.format_briefing_chat_message(markdown)
-            message_id = self.store.append_assistant(key, chat_body, now_ts)
+            message_id = self.store.append_assistant(key, chat_body, now_ts, notification_kind="briefing")
             self._emit_briefing_push(key, message_id)
             return {"day": day, "message_id": message_id, "briefing_markdown": markdown, "chat_content": chat_body}
         return None
@@ -3198,7 +3198,7 @@ class SuperAgentGateway:
         if deliver:
             source_key = f"{base_source_key}:r{int(now_ts * 1000)}" if force else base_source_key
             attachment = weekly_wrapped.build_chat_attachment(resolved_edition, facts["window"], final_html, source_key=source_key, asset_directory=self.attachment_assets)
-            message_id = self.store.append_assistant(source_key, intro_text, now_ts, attachments=[attachment])
+            message_id = self.store.append_assistant(source_key, intro_text, now_ts, attachments=[attachment], notification_kind="weekly_wrapped")
             self._emit_briefing_push(source_key, message_id)
 
         html_path, _ = weekly_wrapped.archive_edition(
@@ -6785,7 +6785,7 @@ class SuperAgentGateway:
         with self.store.db:
             self.store.db.execute("UPDATE inputs SET state='admitted' WHERE operation_id=? AND state='pending'", (operation,))
         if speaker_decision is not None:
-            self.store.append_assistant("speaker-decision:" + operation, speaker_decision["message"], time.time(), run_id=run_id)
+            self.store.append_assistant("speaker-decision:" + operation, speaker_decision["message"], time.time(), run_id=run_id, notification_kind="acknowledgement")
         saved_run = self.bridge.db.execute("SELECT * FROM chat_runs WHERE run_id=?", (run_id,)).fetchone()
         receipt = {**self._project_chat_run(saved_run), "message_id": "user-" + operation, "intent": intent, "disposition": "steering" if target else "queued"}
         self.store.events.changed("run:" + run_id, "run.updated", {"run": receipt})
@@ -7549,7 +7549,22 @@ class SuperAgentGateway:
 
         raw_work_ref = body.get("work_ref")
         work_ref = dict(raw_work_ref) if (not is_ack and not is_question and not intermediate and isinstance(raw_work_ref, dict) and raw_work_ref.get("id")) else None
-        msg_id = self.store.append_assistant(f"superagent:{out_id}", text, now, run_id=run_id, attachments=deliverables, confirmation=confirmation, work_ref=work_ref)
+        clean_channel = channel_id.removeprefix("momo:")
+        if is_ack:
+            notif_kind = "acknowledgement"
+        elif intermediate and bool(body.get("suppress_push")):
+            notif_kind = "progress"
+        elif is_question:
+            notif_kind = "confirmation"
+        elif terminal_status == "failed":
+            notif_kind = "failure"
+        elif clean_channel.startswith("scheduled:"):
+            notif_kind = "scheduled"
+        elif linked_run is None or str(run_id).startswith("run_proactive_") or clean_channel.startswith("proactive:"):
+            notif_kind = "proactive"
+        else:
+            notif_kind = "result"
+        msg_id = self.store.append_assistant(f"superagent:{out_id}", text, now, run_id=run_id, attachments=deliverables, confirmation=confirmation, work_ref=work_ref, notification_kind=notif_kind)
         msg_row = self.store.db.execute("SELECT * FROM messages WHERE id=?", (msg_id,)).fetchone()
         if is_question:
             with self.bridge.db:
@@ -7583,7 +7598,6 @@ class SuperAgentGateway:
         self._emit_run_stream(run_id, self._committed_chat_event(msg_row))
         if not is_ack and not is_question and not intermediate:
             self._finish_run_stream(run_id, terminal_status)
-            clean_channel = channel_id.removeprefix("momo:")
             if clean_channel.startswith("scheduled:") and len(parts := clean_channel.split(":")) >= 2 and parts[1]:
                 with suppress(Exception):
                     self.scheduled_tasks.record_outcome(parts[1], status=terminal_status, summary=str(body.get("outcome_summary") or text)[:200], now_ts=now)

@@ -33,6 +33,19 @@ struct DesktopLifePulseConfig: Equatable {
         default: return String(localized: "\(minutes) 分钟")
         }
     }
+
+    static func load(from file: URL) -> DesktopLifePulseConfig {
+        var resolved = DesktopLifePulseConfig.default
+        if let raw = try? Data(contentsOf: file),
+           let parsed = (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any] {
+            if let mins = parsed["interval_minutes"] as? Int { resolved.intervalMinutes = min(360, max(15, mins)) }
+            if let limit = parsed["recording_token_limit"] as? Int, limit >= 0 { resolved.recordingTokenLimit = limit }
+            if let qe = parsed["quiet_enabled"] as? Bool { resolved.quietEnabled = qe }
+            if let qs = parsed["quiet_start"] as? String, qs.count == 5 { resolved.quietStart = qs }
+            if let qend = parsed["quiet_end"] as? String, qend.count == 5 { resolved.quietEnd = qend }
+        }
+        return resolved
+    }
 }
 
 struct AccessStatus: Decodable, Equatable, Sendable {
@@ -81,7 +94,15 @@ struct DesktopProactiveSnapshot: Sendable, Equatable {
 final class DesktopModel {
     enum SetupStep: String { case welcome, prepare, model, permissions, connectors, pair, ready, completed }
     var setupStep = SetupStep.welcome
-    var selection = "chat"
+    var selection = "chat" {
+        didSet {
+            if selection == "chat" {
+                reconcileChatViewingState()
+            } else {
+                notifications.clearFocus()
+            }
+        }
+    }
     var managingConnection = false
     var managingModel = false
     var pendingModelRelogin = false
@@ -128,6 +149,9 @@ final class DesktopModel {
     var desktopFailure: String?
     let speechHost = MacSpeechHost()
     let updater = DesktopUpdater()
+    let notifications = DesktopNotifications()
+    @ObservationIgnored private weak var mainWindow: NSWindow?
+    @ObservationIgnored private var mainWindowObservers: [NSObjectProtocol] = []
     @ObservationIgnored var onBeforeQuitForUpdate: (() -> Void)?
     var endpoint = ""
     private(set) var activeModel: DesktopSavedModelSelection?
@@ -177,6 +201,7 @@ final class DesktopModel {
             if taskStore != nil, taskStore !== oldValue {
                 learnedPreferencesRefreshToken &+= 1
             }
+            notifications.attach(store: taskStore)
             taskStore?.onRunSettled = { [weak self] in
                 Task { @MainActor [weak self] in
                     guard let self else { return }
@@ -200,6 +225,19 @@ final class DesktopModel {
                         await self.interestReading.refreshLatestTodos(minimumInterval: 0)
                     }
                 }
+            }
+            taskStore?.onUserMessageSent = { [weak self] in
+                self?.notifications.clearFocus()
+            }
+            taskStore?.onAssistantMessageCreated = { [weak self] message in
+                self?.notifications.handleIncomingAssistantMessage(message)
+            }
+            taskStore?.onLiveRunUpdated = { [weak self] previous, current in
+                self?.notifications.handleLiveRunUpdated(previous: previous, current: current)
+            }
+            taskStore?.onUnreadStateChanged = { [weak self] _, _ in
+                guard let self else { return }
+                self.notifications.reconcileReadSequence(self.taskStore?.lastSeenMessageSequence)
             }
             taskStore?.onResourceInvalidated = { [weak self] domain in
                 Task { @MainActor [weak self] in
@@ -272,6 +310,7 @@ final class DesktopModel {
     @ObservationIgnored private var lastStatusRefreshAt = Date.distantPast
     @ObservationIgnored private var wakeObserver: NSObjectProtocol?
     @ObservationIgnored private var activeObserver: NSObjectProtocol?
+    @ObservationIgnored private var unhideObserver: NSObjectProtocol?
     @ObservationIgnored private var backgroundActivity: NSObjectProtocol?
     @ObservationIgnored private var accessProcess: Process?
     @ObservationIgnored private var agentProcess: Process?
@@ -330,6 +369,72 @@ final class DesktopModel {
         loadDayBoundaryConfiguration()
         loadLifePulseConfiguration()
         loadCachedDayContexts()
+        notifications.configure(isPreview: isLivePreviewClient)
+        notifications.quietHoursProvider = { [weak self] in
+            let cfg = self.map { DesktopLifePulseConfig.load(from: $0.lifePulseConfigURL) } ?? .default
+            return DesktopNotificationQuietHours(enabled: cfg.quietEnabled, start: cfg.quietStart, end: cfg.quietEnd)
+        }
+        notifications.isChatActivelyViewed = { [weak self] in
+            guard let self,
+                  self.setupStep == .completed,
+                  self.selection == "chat",
+                  NSApplication.shared.isActive,
+                  !NSApplication.shared.isHidden,
+                  let window = self.mainWindow,
+                  window.isVisible,
+                  !window.isMiniaturized,
+                  window.occlusionState.contains(.visible),
+                  window.isKeyWindow || window.isMainWindow else {
+                return false
+            }
+            return true
+        }
+    }
+
+    func attachMainWindow(_ window: NSWindow) {
+        guard mainWindow !== window else { return }
+        detachMainWindow()
+        mainWindow = window
+        let activeNames: [Notification.Name] = [
+            NSWindow.didBecomeKeyNotification,
+            NSWindow.didBecomeMainNotification,
+            NSWindow.didDeminiaturizeNotification,
+            NSWindow.didChangeOcclusionStateNotification,
+        ]
+        for name in activeNames {
+            mainWindowObservers.append(NotificationCenter.default.addObserver(forName: name, object: window, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in self?.reconcileChatViewingState() }
+            })
+        }
+        mainWindowObservers.append(NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { [weak self, weak window] _ in
+            Task { @MainActor [weak self, weak window] in
+                guard let self, let window, self.mainWindow === window else { return }
+                self.detachMainWindow()
+                self.notifications.clearVisibleMessages()
+            }
+        })
+        reconcileChatViewingState()
+    }
+
+    private func detachMainWindow() {
+        for token in mainWindowObservers { NotificationCenter.default.removeObserver(token) }
+        mainWindowObservers.removeAll()
+        mainWindow = nil
+    }
+
+    private func reconcileChatViewingState() {
+        notifications.reconcileViewingState()
+        guard notifications.isChatActivelyViewed(),
+              let store = taskStore,
+              let position = readingPosition,
+              position.sessionID == store.connection.assistantID else { return }
+        markVisibleMessagesReadIfNeeded(visible: Set(position.visibleMessageIDs ?? []), store: store)
+    }
+
+    private func markVisibleMessagesReadIfNeeded(visible: Set<String>, store: RemoteTaskStore) {
+        if let seq = store.messages.last(where: { $0.sourceSession == nil && visible.contains($0.id) })?.seq {
+            Task { await store.markVisibleMessagesRead(through: seq) }
+        }
     }
 
     private var dayContextsCacheURL: URL {
@@ -482,6 +587,7 @@ final class DesktopModel {
         updater.start(isPreview: isLivePreviewClient) { [weak self] in
             self?.taskStore?.hasActiveTask == true
         }
+        notifications.start(setupCompleted: setupStep == .completed)
         if wakeObserver == nil {
             wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
                 forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
@@ -509,9 +615,21 @@ final class DesktopModel {
             ) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     guard let self, !self.shuttingDown, !self.isMigrating, !self.pausedForMigration else { return }
+                    self.reconcileChatViewingState()
+                    await self.notifications.refreshAuthorizationStatus()
                     if Date().timeIntervalSince(self.lastStatusRefreshAt) >= 1.5 {
                         await self.refresh()
                     }
+                }
+            }
+        }
+        if unhideObserver == nil {
+            unhideObserver = NotificationCenter.default.addObserver(
+                forName: NSApplication.didUnhideNotification, object: nil, queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, !self.shuttingDown, !self.isMigrating, !self.pausedForMigration else { return }
+                    self.reconcileChatViewingState()
                 }
             }
         }
@@ -583,6 +701,7 @@ final class DesktopModel {
         desktopHost = nil
         servedEmbeddedNode = nil
         embeddedHealth = EmbeddedAccessHealth()
+        notifications.resetForMigration(clearState: clearLoadedState)
         if clearLoadedState {
             lifeIllustrations.resetForMigration()
             await interestReading.resetForMigration()
@@ -2141,6 +2260,9 @@ final class DesktopModel {
     func advanceSetup(_ step: SetupStep) {
         setupStep = step; failure = nil
         UserDefaults.standard.set(step.rawValue, forKey: "setup." + dataDirectory.path)
+        if step == .completed {
+            notifications.start(setupCompleted: true)
+        }
     }
     func continueWelcome() {
         if !isPrepared {
@@ -2189,9 +2311,9 @@ final class DesktopModel {
         readingPosition = position
         guard let store = taskStore, position.sessionID == store.connection.assistantID else { return }
         let visible = Set(position.visibleMessageIDs ?? [])
-        if let seq = store.messages.last(where: { $0.sourceSession == nil && visible.contains($0.id) })?.seq {
-            Task { await store.markVisibleMessagesRead(through: seq) }
-        }
+        notifications.markReadingPosition(visibleIDs: visible, anchorID: position.anchorID)
+        guard notifications.isChatActivelyViewed() else { return }
+        markVisibleMessagesReadIfNeeded(visible: visible, store: store)
     }
 
     func prepareDesktop() {
@@ -2211,6 +2333,8 @@ final class DesktopModel {
 
     func shutdown() {
         if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver); self.wakeObserver = nil }
+        detachMainWindow()
+        notifications.shutdown()
         shuttingDown = true
         updater.stop()
         relayCoordinator.markShuttingDown()
@@ -2218,6 +2342,7 @@ final class DesktopModel {
         for task in relayReportTasks.values { task.cancel() }
         relayReportTasks.removeAll()
         if let activeObserver { NotificationCenter.default.removeObserver(activeObserver); self.activeObserver = nil }
+        if let unhideObserver { NotificationCenter.default.removeObserver(unhideObserver); self.unhideObserver = nil }
         if let backgroundActivity { ProcessInfo.processInfo.endActivity(backgroundActivity); self.backgroundActivity = nil }
         let tailnetRef = tailnet
         let relayRef = relayCoordinator
@@ -2302,29 +2427,12 @@ final class DesktopModel {
         return base.appendingPathComponent("memories/PROACTIVE_PREFERENCES.md")
     }
 
+    private var lifePulseConfigURL: URL {
+        (liveSourceDirectory ?? dataDirectory).appendingPathComponent("runtime/life-pulse.json")
+    }
+
     func loadLifePulseConfiguration() {
-        let base = liveSourceDirectory ?? dataDirectory
-        let file = base.appendingPathComponent("runtime/life-pulse.json")
-        var resolved = DesktopLifePulseConfig.default
-        if let raw = try? Data(contentsOf: file),
-           let parsed = (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any] {
-            if let mins = parsed["interval_minutes"] as? Int {
-                resolved.intervalMinutes = min(360, max(15, mins))
-            }
-            if let limit = parsed["recording_token_limit"] as? Int, limit >= 0 {
-                resolved.recordingTokenLimit = limit
-            }
-            if let qe = parsed["quiet_enabled"] as? Bool {
-                resolved.quietEnabled = qe
-            }
-            if let qs = parsed["quiet_start"] as? String, DesktopLifePulseConfig.halfHourOptions.contains(qs) || qs.count == 5 {
-                resolved.quietStart = qs
-            }
-            if let qend = parsed["quiet_end"] as? String, DesktopLifePulseConfig.halfHourOptions.contains(qend) || qend.count == 5 {
-                resolved.quietEnd = qend
-            }
-        }
-        lifePulseConfig = resolved
+        lifePulseConfig = DesktopLifePulseConfig.load(from: lifePulseConfigURL)
     }
 
     func updateLifePulseConfiguration(_ next: DesktopLifePulseConfig) {

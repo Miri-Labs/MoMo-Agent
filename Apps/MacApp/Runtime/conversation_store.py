@@ -746,6 +746,7 @@ class ProductStore:
                 ('messages', 'source_session', 'TEXT'), ('messages', 'attachments_json', 'TEXT'),
                 ('messages', 'confirmation_json', 'TEXT'), ('messages', 'reply_to_json', 'TEXT'),
                 ('messages', 'work_ref_json', 'TEXT'),
+                ('messages', 'notification_kind', 'TEXT'),
                 ('inputs', 'work_id', 'TEXT'), ('inputs', 'intent', "TEXT NOT NULL DEFAULT 'legacy'"),
                 ('inputs', 'delivery_state', "TEXT NOT NULL DEFAULT 'pending'"),
                 ('inputs', 'attachments_json', 'TEXT'), ('inputs', 'reply_to_json', 'TEXT'),
@@ -987,6 +988,8 @@ class ProductStore:
     @staticmethod
     def _format_message(row):
         item = dict(row)
+        if item.get('notification_kind') is None:
+            item.pop('notification_kind', None)
         for src, dst, dict_only in (
             ('attachments_json', 'attachments', False),
             ('confirmation_json', 'confirmation', False),
@@ -1308,21 +1311,65 @@ class ProductStore:
             return {'ok': True, 'idempotent': False, 'changed': True, 'already_decided': False, 'choice_state': self._format_choice_state(row),
                     **({'_recovery_reply': {'reply_op': p_op, 'reply_text': p_txt}} if persist_send else {})}
 
-    def append_assistant(self, key, content, created, run_id=None, attachments=None, confirmation=None, work_ref=None):
+    def _sync_message_event_payload(self, identifier):
+        msg = self.db.execute('SELECT * FROM messages WHERE id=?', (identifier,)).fetchone()
+        if msg is None:
+            return None
+        formatted = self._format_message(msg)
+        row = self.db.execute(
+            "SELECT cursor, payload FROM conversation_events WHERE kind='message.created' AND json_extract(payload,'$.message.id')=? ORDER BY cursor DESC LIMIT 1",
+            (identifier,),
+        ).fetchone()
+        if row is not None:
+            try:
+                payload = json.loads(row['payload'])
+            except ValueError:
+                payload = None
+            if isinstance(payload, dict) and isinstance(payload.get('message'), dict):
+                payload['message'] = formatted
+                self.db.execute('UPDATE conversation_events SET payload=? WHERE cursor=?', (_compact_json(payload), row['cursor']))
+        return msg
+
+    def promote_message_notification_kind(self, identifier, notification_kind, *, expected_from=None):
+        norm_kind = str(notification_kind).strip() or None if notification_kind else None
+        if not identifier or not norm_kind:
+            return None
+        with self.db:
+            if expected_from is not None:
+                cur = self.db.execute(
+                    'UPDATE messages SET notification_kind=? WHERE id=? AND notification_kind=?',
+                    (norm_kind, identifier, expected_from),
+                )
+            else:
+                cur = self.db.execute('UPDATE messages SET notification_kind=? WHERE id=?', (norm_kind, identifier))
+            if cur.rowcount > 0:
+                return self._sync_message_event_payload(identifier)
+            return self.db.execute('SELECT * FROM messages WHERE id=?', (identifier,)).fetchone()
+
+    def append_assistant(self, key, content, created, run_id=None, attachments=None, confirmation=None, work_ref=None, notification_kind=None):
         prepared = self._prepare_message_attachments(attachments)
         atts_json = json.dumps(prepared, ensure_ascii=False) if prepared else None
         work_ref_json = _compact_json(work_ref) if isinstance(work_ref, dict) and work_ref else None
+        norm_kind = str(notification_kind).strip() or None if notification_kind else None
         with self.db:
-            if (found := self.db.execute('SELECT id, attachments_json, work_ref_json FROM messages WHERE source_key=?', (key,)).fetchone()):
+            if (found := self.db.execute('SELECT id, attachments_json, work_ref_json, notification_kind FROM messages WHERE source_key=?', (key,)).fetchone()):
+                updated = False
                 if atts_json and not found['attachments_json']:
                     self.db.execute('UPDATE messages SET attachments_json=? WHERE id=?', (atts_json, found['id']))
+                    updated = True
                 if work_ref_json and not found['work_ref_json']:
                     self.db.execute('UPDATE messages SET work_ref_json=? WHERE id=?', (work_ref_json, found['id']))
+                    updated = True
+                if norm_kind and not found['notification_kind']:
+                    self.db.execute('UPDATE messages SET notification_kind=? WHERE id=?', (norm_kind, found['id']))
+                    updated = True
+                if updated:
+                    self._sync_message_event_payload(found['id'])
                 return found['id']
             ident = 'assistant-' + hashlib.sha256(key.encode()).hexdigest()[:32]
             self.db.execute(
-                'INSERT INTO messages(id,role,content,created_at,run_id,source_key,attachments_json,confirmation_json,work_ref_json) VALUES(?,?,?,?,?,?,?,?,?)',
-                (ident, 'assistant', content, created, run_id, key, atts_json, json.dumps(confirmation, ensure_ascii=False) if confirmation else None, work_ref_json),
+                'INSERT INTO messages(id,role,content,created_at,run_id,source_key,attachments_json,confirmation_json,work_ref_json,notification_kind) VALUES(?,?,?,?,?,?,?,?,?,?)',
+                (ident, 'assistant', content, created, run_id, key, atts_json, json.dumps(confirmation, ensure_ascii=False) if confirmation else None, work_ref_json, norm_kind),
             )
             self.message_event(ident)
         return ident

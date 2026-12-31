@@ -23,6 +23,42 @@ public struct AgentNotificationTarget: Codable, Sendable, Equatable {
         case kind, instanceID = "instance_id", assistantID = "assistant_id", conversationID = "conversation_id"
         case deliveryID = "delivery_id", messageID = "message_id", runID = "run_id", controlID = "control_id", executionGeneration = "execution_generation"
     }
+    public init(
+        kind: String,
+        instanceID: UUID,
+        assistantID: UUID,
+        conversationID: String,
+        deliveryID: UUID,
+        messageID: String?,
+        runID: String,
+        controlID: String? = nil,
+        executionGeneration: Int? = nil
+    ) {
+        self.kind = kind
+        self.instanceID = instanceID
+        self.assistantID = assistantID
+        self.conversationID = conversationID
+        self.deliveryID = deliveryID
+        self.messageID = messageID
+        self.runID = runID
+        self.controlID = controlID
+        self.executionGeneration = executionGeneration
+    }
+    public func userInfoPayload() -> [String: Any] {
+        var payload: [String: Any] = [
+            "v": 1,
+            "kind": kind,
+            "instance_id": instanceID.uuidString.lowercased(),
+            "assistant_id": assistantID.uuidString.lowercased(),
+            "conversation_id": conversationID,
+            "delivery_id": deliveryID.uuidString.lowercased(),
+            "run_id": runID,
+        ]
+        if let messageID { payload["message_id"] = messageID }
+        if let controlID { payload["control_id"] = controlID }
+        if let executionGeneration { payload["execution_generation"] = executionGeneration }
+        return payload
+    }
     public static func parse(_ value: [AnyHashable: Any]) -> Self? {
         let keys = Set(value.keys.compactMap { $0 as? String })
         let allowed: Set<String> = ["v","kind","instance_id","assistant_id","conversation_id","delivery_id","message_id","run_id","control_id","execution_generation"]

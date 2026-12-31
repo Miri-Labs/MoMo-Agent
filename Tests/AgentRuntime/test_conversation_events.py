@@ -269,5 +269,42 @@ class ConversationEventsTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(forced_close)
         self.assertFalse(self.store.events.listeners)
 
+    def test_append_assistant_emits_and_persists_optional_notification_kind(self):
+        self.store.append_assistant('superagent:ack-1', '好嘞，我去查一下～', 100.0, run_id='run_1', notification_kind='acknowledgement')
+        self.store.append_assistant('superagent:res-1', '已经查清啦。', 101.0, run_id='run_1', notification_kind='result')
+        self.store.append_assistant('superagent:legacy-1', '普通消息', 102.0, run_id='run_1')
+        rows = self.store.db.execute("SELECT payload FROM conversation_events WHERE kind='message.created' ORDER BY cursor").fetchall()
+        msgs = [json.loads(r['payload'])['message'] for r in rows[-3:]]
+        self.assertEqual(msgs[0].get('notification_kind'), 'acknowledgement')
+        self.assertEqual(msgs[1].get('notification_kind'), 'result')
+        self.assertNotIn('notification_kind', msgs[2])
+        # Snapshot / history recovery via store.page() must preserve notification_kind so acknowledgements/progress never bypass suppression.
+        page_msgs = self.store.page(after=0, limit=10)['data'][-3:]
+        self.assertEqual(page_msgs[0].get('notification_kind'), 'acknowledgement')
+        self.assertEqual(page_msgs[1].get('notification_kind'), 'result')
+        self.assertNotIn('notification_kind', page_msgs[2])
+
+    def test_promote_message_notification_kind_reconciles_events_and_respects_cas(self):
+        mid = self.store.append_assistant('superagent:agy-router-r1-seg-0', '最后一段', 200.0, run_id='run_seg', notification_kind='progress')
+        # Mismatched expected_from must leave both messages and conversation_events untouched.
+        unchanged = self.store.promote_message_notification_kind(mid, 'result', expected_from='acknowledgement')
+        self.assertEqual(unchanged['notification_kind'], 'progress')
+        replayed_before = [ev['message'] for ev in self.store.events.after(0) if ev['kind'] == 'message.created' and ev['message']['id'] == mid]
+        self.assertEqual(replayed_before[-1]['notification_kind'], 'progress')
+
+        # Matching expected_from must atomically promote BOTH messages and conversation_events for SSE replay parity.
+        promoted = self.store.promote_message_notification_kind(mid, 'result', expected_from='progress')
+        self.assertEqual(promoted['notification_kind'], 'result')
+        replayed_after = [ev['message'] for ev in self.store.events.after(0) if ev['kind'] == 'message.created' and ev['message']['id'] == mid]
+        self.assertEqual(replayed_after[-1]['notification_kind'], 'result')
+        page_msg = next(m for m in self.store.page(after=0, limit=10)['data'] if m['id'] == mid)
+        self.assertEqual(page_msg['notification_kind'], 'result')
+
+        # Idempotent append_assistant retry backfills missing notification_kind and reconciles conversation_events.
+        legacy_id = self.store.append_assistant('superagent:legacy-backfill', '旧消息', 201.0, run_id='run_old')
+        self.store.append_assistant('superagent:legacy-backfill', '旧消息', 201.0, run_id='run_old', notification_kind='proactive')
+        replayed_backfill = [ev['message'] for ev in self.store.events.after(0) if ev['kind'] == 'message.created' and ev['message']['id'] == legacy_id]
+        self.assertEqual(replayed_backfill[-1]['notification_kind'], 'proactive')
+
 
 if __name__=='__main__':unittest.main()

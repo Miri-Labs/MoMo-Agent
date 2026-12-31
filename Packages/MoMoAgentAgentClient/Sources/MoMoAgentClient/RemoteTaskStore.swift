@@ -120,6 +120,8 @@ public final class RemoteTaskStore {
     @ObservationIgnored public var onUserMessageSent: (() -> Void)?
     @ObservationIgnored public var onAssistantReplyStart: (() -> Void)?
     @ObservationIgnored public var onAssistantMessage: (() -> Void)?
+    @ObservationIgnored public var onAssistantMessageCreated: ((ConversationMessage) -> Void)?
+    @ObservationIgnored public var onLiveRunUpdated: ((_ previous: AgentRun?, _ current: AgentRun) -> Void)?
     @ObservationIgnored public var onUnreadStateChanged: ((_ unreadCount: Int, _ initialSynced: Bool) -> Void)?
     @ObservationIgnored public var onConnectionRestored: (() -> Void)?
     @ObservationIgnored public var onOutboxUploadActivityChanged: (@MainActor (Bool) -> Void)?
@@ -1757,11 +1759,12 @@ public final class RemoteTaskStore {
                           s.createdAt == m.createdAt, s.runID == nil, m.runID == nil, s.operationID == nil, m.operationID == nil else { throw StoreError.invalidResponse }
                     if fromHistory { messages[i] = m }; continue
                 }
-                if s.runID != m.runID || s.operationID != m.operationID || (m.deliveryState != nil && s.deliveryState != m.deliveryState) || (m.attachments != nil && s.attachments != m.attachments) || (m.workRef != nil && s.workRef != m.workRef) {
+                if s.runID != m.runID || s.operationID != m.operationID || (m.deliveryState != nil && s.deliveryState != m.deliveryState) || (m.attachments != nil && s.attachments != m.attachments) || (m.workRef != nil && s.workRef != m.workRef) || (m.notificationKind != nil && s.notificationKind != m.notificationKind) {
                     var u = m
                     u.deliveryState = m.deliveryState ?? s.deliveryState
                     u.attachments = m.attachments ?? s.attachments
                     u.workRef = m.workRef ?? s.workRef
+                    u.notificationKind = m.notificationKind ?? s.notificationKind
                     messages[i] = u
                 }
             } else { guard !seqs.contains(m.seq) else { throw StoreError.invalidResponse } }
@@ -1812,6 +1815,8 @@ public final class RemoteTaskStore {
 
     private func applyConversationSnapshot(_ value: ConversationSnapshot, persistImmediately: Bool = false, preservingReplay: Bool = false) throws {
         guard value.conversationID == conversation?.conversationID, value.cursor >= 0 else { throw StoreError.invalidResponse }
+        let wasInitiallySynced = initialMessagesSynced
+        let oldMaxSeq = messages.map(\.seq).max() ?? 0
         let old = (messages, sharedRuns, tasks, backgroundWork, sharedRunReplies, recoveredSupplements, eventCursor, messageCursor, olderMessagesBefore, st.snapshotRunsBefore, messageFeedback, choiceStates, feedbackServerTs, st.historyBadgeBaselineSeq, st.needsHistoryBadgeBaseline)
         var needsFeedbackDelta = false
         do {
@@ -1873,6 +1878,31 @@ public final class RemoteTaskStore {
             throw error
         }
         finishConfirmedPost(); if !preservingReplay { initialMessagesSynced = true }; commitUnreadState(); clearPendingNotificationIfSatisfied(); liveConnectionConfirmed()
+        if wasInitiallySynced, let onAssistantMessageCreated {
+            let oldByID = Dictionary(old.0.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
+            for m in messages where m.role == "assistant" && m.sourceSession == nil {
+                if let prev = oldByID[m.id] {
+                    if prev.notificationKind == "progress", m.notificationKind != "progress" {
+                        onAssistantMessageCreated(m)
+                    }
+                } else if m.seq > oldMaxSeq {
+                    onAssistantMessageCreated(m)
+                }
+            }
+        }
+        if wasInitiallySynced, !preservingReplay, let onLiveRunUpdated {
+            var oldRunsByID = Dictionary(old.2.compactMap(\.run).map { ($0.runID, $0) }, uniquingKeysWith: { _, last in last })
+            for r in old.1 { oldRunsByID[r.runID] = r }
+            for r in value.runs {
+                let prev = oldRunsByID[r.runID]
+                let prevControlIDs = prev?.executionGeneration == r.executionGeneration ? Set(prev?.pendingControls?.map(\.promptID) ?? []) : []
+                let hasNewControl = r.pendingControls?.contains { !prevControlIDs.contains($0.promptID) } == true
+                let becameFailed = r.status == "failed" && prev != nil && prev?.status != "failed"
+                if hasNewControl || becameFailed {
+                    onLiveRunUpdated(prev, r)
+                }
+            }
+        }
         if needsFeedbackDelta { scheduleIncrementalFeedbackRefresh() }
         st.snapshotRunHistory?.cancel(); st.snapshotRunHistory = nil
         if subscription?.isConnected == true { loadSnapshotRunHistory() }
@@ -1970,9 +2000,19 @@ public final class RemoteTaskStore {
                 outboxCursorBlockedGeneration = max(outboxCursorBlockedGeneration, st.persistGeneration &+ 1); scheduleCheckpointSave()
             }
             if value.kind == "run.updated" { finishConfirmedPost() }
-            if value.kind == "run.updated", let r = value.run, r.isTerminal, old.1.first(where: { $0.runID == r.runID })?.isTerminal != true { onRunSettled?() }
+            if value.kind == "run.updated", let r = value.run {
+                let prevRun = old.1.first(where: { $0.runID == r.runID }) ?? old.2.first(where: { $0.run?.runID == r.runID })?.run
+                if r.isTerminal, prevRun?.isTerminal != true { onRunSettled?() }
+                if initialMessagesSynced { onLiveRunUpdated?(prevRun, r) }
+            }
             if sharedReplyStarted, initialMessagesSynced { onAssistantReplyStart?() }
-            if value.kind == "message.created", value.message?.role == "assistant", initialMessagesSynced { onAssistantMessage?() }
+            if value.kind == "message.created", let m = value.message, m.role == "assistant", initialMessagesSynced {
+                onAssistantMessage?()
+                let prev = old.0.first(where: { $0.id == m.id })
+                if m.sourceSession == nil, prev == nil || (prev?.notificationKind == "progress" && m.notificationKind != "progress") {
+                    onAssistantMessageCreated?(m)
+                }
+            }
         } catch {
             (messages, sharedRuns, tasks, backgroundWork, sharedRunReplies, eventCursor, messageCursor) = old; throw error
         }
