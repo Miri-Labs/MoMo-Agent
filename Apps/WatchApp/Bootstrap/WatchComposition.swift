@@ -77,6 +77,9 @@ enum WatchComposition {
             statusReplyProvider: { viewing in
                 guard let runtime = await events.runtime else { throw WatchCompositionError.runtimeUnavailable }
                 return try await runtime.requestedStatusSnapshot(viewing: viewing)
+            },
+            controlReplyProvider: { message in
+                await events.runtime?.inlineControlReply(for: message)
             }
         )
         let runtime = WatchRuntime(store: store,

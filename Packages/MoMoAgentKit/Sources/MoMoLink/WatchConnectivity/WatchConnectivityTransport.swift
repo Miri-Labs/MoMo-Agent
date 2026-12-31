@@ -548,6 +548,100 @@ private struct FileQueueDiagnostic: Encodable {
         } catch { event(.failed(TransportFailure(error))) }
     }
 
+    public enum UrgentControlDeliveryOutcome: Equatable, Sendable {
+        case delivered
+        case queuedForBackground
+        case rejected
+        case peerUnavailable
+    }
+
+    /// Sends a time-sensitive control (such as remote capture stop) interactively when the peer
+    /// is reachable, awaiting its reply up to `timeout`. Falls back to background `transferUserInfo`
+    /// only when requested and the peer did not explicitly reject the message (e.g. older build).
+    public func sendUrgentControl(
+        _ message: ControlMessage,
+        fallbackToBackground: Bool,
+        timeout: Duration = .seconds(2.5)
+    ) async throws -> UrgentControlDeliveryOutcome {
+        guard session.activationState == .activated, canSendToPeer else {
+            return .peerUnavailable
+        }
+        try recoverAttemptsIfNeeded()
+        if attemptJournalNeedsSave {
+            try saveAttempts(fileAttempts, immediate: true)
+        }
+        var metadata = try LinkWireFormat.controlMetadata(message)
+        let generation = controlGeneration
+        metadata["control_generation"] = generation.uuidString
+        if canSendInteractive, session.isReachable {
+            let gate = LinkReplyGate<ControlTransferReply>()
+            do {
+                let result = try await withTaskCancellationHandler {
+                    try await withCheckedThrowingContinuation { continuation in
+                        guard gate.install(continuation) else { return }
+                        gate.startDeadline(after: timeout, failure: ControlTransferReplyFailure.localDeadline)
+                        self.session.sendMessage(metadata, replyHandler: { @Sendable [weak self, session = self.session] reply in
+                            let preserved = self?.ingestInteractiveControlReply(reply) ?? (reply["control_preserved"] as? Bool == true)
+                            let observation = Self.controlObservation(session)
+                            if !gate.finish(.success(ControlTransferReply(preserved: preserved, observation: observation))), preserved {
+                                Task { @MainActor in
+                                    guard let self else { return }
+                                    self.recordControlDiagnostic(message, generation: generation, route: .interactive,
+                                        outcome: .lateInboxPreserved, observation: observation)
+                                    guard self.controlGeneration == generation else { return }
+                                    try? self.confirmControlDelivery(message)
+                                }
+                            }
+                        }, errorHandler: { @Sendable [session = self.session] error in
+                            let failure = TransportFailure(error), observation = Self.controlObservation(session)
+                            _ = gate.finish(.failure(ControlTransferReplyFailure.sdk(failure, observation)))
+                        })
+                    }
+                } onCancel: {
+                    _ = gate.finish(.failure(CancellationError()))
+                }
+                recordControlDiagnostic(
+                    message,
+                    generation: generation,
+                    route: .interactive,
+                    outcome: result.preserved ? .inboxPreserved : .inboxRejected,
+                    observation: result.observation
+                )
+                guard controlGeneration == generation else { return .peerUnavailable }
+                return result.preserved ? .delivered : .rejected
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                let failure: TransportFailure, observation: ControlTransferDiagnostic.Observation
+                let outcome: ControlTransferDiagnostic.Outcome
+                switch error {
+                case ControlTransferReplyFailure.sdk(let value, let captured):
+                    failure = value; observation = captured; outcome = .sdkError
+                case ControlTransferReplyFailure.localDeadline:
+                    failure = TransportFailure(NSError(domain: WCErrorDomain, code: WCError.Code.messageReplyTimedOut.rawValue))
+                    observation = Self.controlObservation(self.session); outcome = .localDeadline
+                default:
+                    failure = TransportFailure(error); observation = Self.controlObservation(self.session); outcome = .localError
+                }
+                recordControlDiagnostic(
+                    message,
+                    generation: generation,
+                    route: .interactive,
+                    outcome: outcome,
+                    observation: observation,
+                    failure: failure
+                )
+            }
+        }
+        guard controlGeneration == generation, fallbackToBackground, canSendBackground else {
+            return .peerUnavailable
+        }
+        let routes = try transferControlRoutes(message, refreshQueue: false, allowInteractive: false)
+        return (routes.background == .submitted || routes.background == .alreadySubmitted)
+            ? .queuedForBackground
+            : .peerUnavailable
+    }
+
     public func cancelTransfers(sessionID: UUID) throws {
         cancelAudioBlockTransfer()
         resumableAudioBlockChunkID = nil

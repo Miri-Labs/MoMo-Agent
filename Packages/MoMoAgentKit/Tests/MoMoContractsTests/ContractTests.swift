@@ -109,3 +109,33 @@ private struct TimestampProbe: Codable, Sendable { let date: Date }
     try large.write(to: tempURL)
     #expect(try ContentHash.sha256(fileAt: tempURL) == ContentHash.sha256(large))
 }
+
+@Test func stopCaptureControlMessageRoundTripsAndPreservesScopeFields() throws {
+    let deviceID = UUID()
+    let libraryID = UUID()
+    let sessionID = UUID()
+    let now = Date(timeIntervalSince1970: 1_800_000_000.25)
+    let scoped = StopCapture(
+        receiverDeviceID: deviceID,
+        libraryInstanceID: libraryID,
+        targetSessionID: sessionID,
+        requestedAt: now,
+        takeoverDevice: "phone"
+    )
+    let message = ControlMessage.stopCapture(scoped)
+    #expect(message.messageID == scoped.messageID)
+    #expect(message.targetedReceiverIdentity == nil)
+    let encoded = try WireJSON.encode(message)
+    let decoded = try WireJSON.decode(ControlMessage.self, from: encoded)
+    #expect(decoded == message)
+
+    let unscoped = StopCapture(
+        receiverDeviceID: deviceID,
+        libraryInstanceID: libraryID,
+        targetSessionID: nil,
+        requestedAt: now,
+        takeoverDevice: "earphone"
+    )
+    let decodedUnscoped = try WireJSON.decode(ControlMessage.self, from: WireJSON.encode(ControlMessage.stopCapture(unscoped)))
+    #expect(decodedUnscoped == .stopCapture(unscoped))
+}

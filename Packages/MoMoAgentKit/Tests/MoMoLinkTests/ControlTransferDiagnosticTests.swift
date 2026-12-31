@@ -103,3 +103,18 @@ import MoMoContracts
         #expect(!gate.finish(.failure(ControlTransferReplyFailure.sdk(failure, observation))))
     } catch { Issue.record("The deadline lost its typed origin: \(error)") }
 }
+
+@Test func stopCaptureWireMetadataAndDiagnosticKindRoundTrip() throws {
+    let cmd = StopCapture(
+        receiverDeviceID: UUID(),
+        libraryInstanceID: UUID(),
+        targetSessionID: UUID(),
+        requestedAt: Date(timeIntervalSince1970: 1_800_000_123),
+        takeoverDevice: "phone"
+    )
+    let message = ControlMessage.stopCapture(cmd)
+    #expect(ControlTransferDiagnostic.kind(message) == "stopCapture")
+    let metadata = try LinkWireFormat.controlMetadata(message)
+    let decoded = try LinkWireFormat.controlMessage(metadata)
+    #expect(decoded == message)
+}

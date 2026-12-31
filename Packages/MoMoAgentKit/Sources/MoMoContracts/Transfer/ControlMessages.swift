@@ -204,6 +204,32 @@ public struct DeleteSession: Codable, Equatable, Sendable {
     }
 }
 
+public struct StopCapture: Codable, Equatable, Sendable {
+    public let messageID: UUID
+    public let receiverDeviceID: UUID
+    public let libraryInstanceID: UUID
+    public let targetSessionID: UUID?
+    public let requestedAt: Date
+    /// Raw value of the device taking over capture (e.g. "phone" or "earphone").
+    public let takeoverDevice: String
+
+    public init(
+        messageID: UUID = UUID(),
+        receiverDeviceID: UUID,
+        libraryInstanceID: UUID,
+        targetSessionID: UUID? = nil,
+        requestedAt: Date = Date(),
+        takeoverDevice: String
+    ) {
+        self.messageID = messageID
+        self.receiverDeviceID = receiverDeviceID
+        self.libraryInstanceID = libraryInstanceID
+        self.targetSessionID = targetSessionID
+        self.requestedAt = requestedAt
+        self.takeoverDevice = takeoverDevice
+    }
+}
+
 public enum ControlMessage: Codable, Equatable, Sendable {
     case receiverIdentity(ReceiverIdentity)
     case epochEnded(CaptureEpochEnded)
@@ -217,6 +243,7 @@ public enum ControlMessage: Codable, Equatable, Sendable {
     case deleteApplied(DeleteApplied)
     case reconcileRequest(ReconcileRequest)
     case reconcileResponse(ReconcileResponse)
+    case stopCapture(StopCapture)
 
     public var messageID: UUID {
         switch self {
@@ -232,6 +259,7 @@ public enum ControlMessage: Codable, Equatable, Sendable {
         case .deleteApplied(let value): value.messageID
         case .reconcileRequest(let value): value.messageID
         case .reconcileResponse(let value): value.messageID
+        case .stopCapture(let value): value.messageID
         }
     }
 

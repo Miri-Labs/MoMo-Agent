@@ -218,11 +218,16 @@ final class PhoneRuntime {
         if let earphone {
             playbackEarphoneLeaseBridge.bind(playback: playback, earphone: earphone)
         }
-        // Earphone audio is archived in-process and then follows the same Mac upload path as Watch audio.
+        // Phone-side capture (iPhone built-in mic or Bluetooth earphone) is archived in-process
+        // and follows the same Mac upload path as Watch audio.
         earphone?.onDelivered = { [weak self] chunkIDs in
             guard let self else { return }
             for chunkID in chunkIDs { self.audioReceived(chunkID) }
             await self.archiveChanged()
+        }
+        earphone?.onRequestWatchStop = { [weak receiver] takeoverDevice in
+            guard let receiver else { return WatchStopRequestResult(outcome: .notNeeded, targetSessionID: nil) }
+            return await receiver.requestWatchStopCapture(takeoverDevice: takeoverDevice)
         }
         receiver.onStatusFailure = { [weak self] message in self?.setStatusFailure(message) }
         receiver.onStatusChanged = { [weak self] in
@@ -233,6 +238,7 @@ final class PhoneRuntime {
             guard let self else { return }
             self.library.updateCurrentWatchStatus(observation)
             self.remoteAgent.updateWatchStatus(observation)
+            self.earphone?.handleWatchStatusObservation(observation)
         }
         remoteAgent.watchPeerStateLabel = { [weak receiver] in
             switch receiver?.peerState ?? .notPaired {

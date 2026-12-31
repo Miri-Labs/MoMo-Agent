@@ -341,6 +341,8 @@ struct SpeakerProfilesView: View {
                 NavigationStack {
                     VoiceprintOnboardingView(
                         remoteAgent: remoteAgent,
+                        acquireAudioSessionLease: acquireAudioSessionLease,
+                        releaseAudioSessionLease: releaseAudioSessionLease,
                         onFinish: {
                             showingOnboarding = false
                             Task {
@@ -950,6 +952,8 @@ private struct MacVoiceprintPersonDetailSheet: View {
                     VoiceprintOnboardingView(
                         remoteAgent: remoteAgent,
                         targetProfile: profile,
+                        acquireAudioSessionLease: acquireAudioSessionLease,
+                        releaseAudioSessionLease: releaseAudioSessionLease,
                         onFinish: {
                             showingRecorder = false
                             Task {

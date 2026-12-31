@@ -1417,6 +1417,91 @@ final class WatchCaptureReliabilityTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: chunkB.audioURL.path))
     }
 
+    func testRemoteStopCaptureStopsBoundSessionAndRejectsForeignOrStaleCommands() async throws {
+        let fixture = try await makeFixture()
+        let runtime = fixture.runtime
+        let phoneID = UUID()
+        let libraryID = UUID()
+        try await fixture.store.bindReceiver(deviceID: phoneID, libraryInstanceID: libraryID)
+        try await runtime.start()
+        try await waitForSamples(runtime, store: fixture.store)
+        let activeSession = try XCTUnwrap(runtime.sessionID)
+
+        // 1. Foreign receiver is rejected.
+        let foreign = StopCapture(
+            receiverDeviceID: UUID(),
+            libraryInstanceID: libraryID,
+            targetSessionID: activeSession,
+            requestedAt: Date(),
+            takeoverDevice: "phone"
+        )
+        let stoppedForeign = await runtime.handleRemoteStopCapture(foreign)
+        XCTAssertFalse(stoppedForeign)
+        XCTAssertEqual(runtime.captureState.intent, .recording)
+
+        // 2. Mismatched target session is rejected.
+        let wrongSession = StopCapture(
+            receiverDeviceID: phoneID,
+            libraryInstanceID: libraryID,
+            targetSessionID: UUID(),
+            requestedAt: Date(),
+            takeoverDevice: "phone"
+        )
+        let stoppedWrongSession = await runtime.handleRemoteStopCapture(wrongSession)
+        XCTAssertFalse(stoppedWrongSession)
+        XCTAssertEqual(runtime.captureState.intent, .recording)
+
+        // 3. Stale unscoped background stop (> 120s old) is rejected so delayed delivery never kills a new session.
+        let stale = StopCapture(
+            receiverDeviceID: phoneID,
+            libraryInstanceID: libraryID,
+            targetSessionID: nil,
+            requestedAt: Date().addingTimeInterval(-300),
+            takeoverDevice: "phone"
+        )
+        let stoppedStale = await runtime.handleRemoteStopCapture(stale)
+        XCTAssertFalse(stoppedStale)
+        XCTAssertEqual(runtime.captureState.intent, .recording)
+
+        // 4. Valid bound stop command stops active Watch capture cleanly and sets clear notice.
+        let valid = StopCapture(
+            receiverDeviceID: phoneID,
+            libraryInstanceID: libraryID,
+            targetSessionID: activeSession,
+            requestedAt: Date(),
+            takeoverDevice: "phone"
+        )
+        let stoppedValid = await runtime.handleRemoteStopCapture(valid)
+        XCTAssertTrue(stoppedValid)
+        XCTAssertEqual(runtime.captureState.intent, .stopped)
+        XCTAssertNil(runtime.epochID)
+        XCTAssertNotNil(runtime.remoteStopNotice)
+        let chunks = try await fixture.store.pendingChunks()
+        XCTAssertFalse(chunks.isEmpty, "Stopping remotely must preserve already captured audio")
+
+        // 5. Starting a fresh Watch session clears remoteStopNotice, and inlineControlReply stops
+        //    the session immediately and drains the preserved control from ControlInbox.
+        try await runtime.start()
+        try await waitForSamples(runtime, store: fixture.store)
+        XCTAssertNil(runtime.remoteStopNotice)
+        let secondSession = try XCTUnwrap(runtime.sessionID)
+        let inlineCommand = StopCapture(
+            receiverDeviceID: phoneID,
+            libraryInstanceID: libraryID,
+            targetSessionID: secondSession,
+            requestedAt: Date(),
+            takeoverDevice: "earphone"
+        )
+        let inbox = try ControlInbox(directory: fixture.rootURL.appendingPathComponent("ControlInbox", isDirectory: true))
+        try inbox.preserve(.stopCapture(inlineCommand))
+        XCTAssertTrue(try inbox.hasPending())
+        let reply = await runtime.inlineControlReply(for: .stopCapture(inlineCommand))
+        XCTAssertNil(reply)
+        XCTAssertEqual(runtime.captureState.intent, .stopped)
+        XCTAssertNotNil(runtime.remoteStopNotice)
+        XCTAssertFalse(try inbox.hasPending(), "inlineControlReply must remove handled stopCapture from ControlInbox")
+    }
+
     private func attach(_ name: String, fields: [String: Any]) {
         do {
             let attachment = XCTAttachment(data: try JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys]),

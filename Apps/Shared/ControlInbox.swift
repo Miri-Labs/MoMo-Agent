@@ -237,7 +237,7 @@ final class ControlInbox: Sendable {
 
     private static func priorityRank(for message: ControlMessage) -> Int {
         switch message {
-        case .deleteSession, .deleteApplied:
+        case .deleteSession, .deleteApplied, .stopCapture:
             return 0
         case .receiverIdentity:
             return 1

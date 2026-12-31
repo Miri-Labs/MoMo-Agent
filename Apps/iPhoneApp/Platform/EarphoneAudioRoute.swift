@@ -2,19 +2,25 @@ import AVFAudio
 import Foundation
 
 enum EarphoneRouteMode: Equatable, Sendable {
-    /// HFP: the earphone microphone is the input and its audio is saved.
-    case headset
-    /// A2DP: other apps keep hi-fi output; the built-in microphone only keeps the session alive.
+    /// iPhone built-in microphone with A2DP stereo output (zero Bluetooth degradation).
+    /// When `preferBluetoothHighQuality` is true on iOS 26+, adds `.bluetoothHighQualityRecording`
+    /// without `.allowBluetoothHFP` so H2 AirPods capture full-bandwidth audio while other headsets
+    /// stay on A2DP output and seamlessly fall back to the built-in mic.
+    case phoneBuiltIn(preferBluetoothHighQuality: Bool)
+    /// Bluetooth headset microphone capture (HFP, or full-bandwidth HQ on iOS 26+ when preferred and supported).
+    case headset(preferBluetoothHighQuality: Bool)
+    /// A2DP standby: other apps keep hi-fi output; the built-in microphone only keeps the session alive.
     case standby
 }
 
 enum EarphoneRouteError: LocalizedError, Equatable {
-    case permissionDenied, headsetUnavailable
+    case permissionDenied, headsetUnavailable, builtInMicrophoneUnavailable
 
     var errorDescription: String? {
         switch self {
-        case .permissionDenied: String(localized: "请允许 MoMo Agent 使用麦克风，才能用耳机录音。")
+        case .permissionDenied: String(localized: "请允许 MoMo Agent 使用麦克风，才能开始录音。")
         case .headsetUnavailable: String(localized: "没有可用的蓝牙耳机麦克风。")
+        case .builtInMicrophoneUnavailable: String(localized: "iPhone 麦克风暂不可用，请稍后重试。")
         }
     }
 }
@@ -23,38 +29,87 @@ enum EarphoneRouteEvent: Equatable, Sendable {
     case interruptionBegan, interruptionEnded(shouldResume: Bool), mediaServicesReset
 }
 
-/// The audio tap reads this fixed-size gate, never AVAudioSession. Route notifications close it
-/// synchronously, so built-in microphone samples can never reach an earphone segment.
+/// The audio tap reads this fixed-size gate, never AVAudioSession. Route notifications update it
+/// synchronously, so unexpected microphone samples can never reach a segment.
 final class EarphoneInputGate: @unchecked Sendable {
+    enum ExpectedInput: Equatable, Sendable {
+        case none
+        case headset
+        case phoneBuiltIn
+        case phoneBuiltInOrBluetoothHQ
+    }
+
+    struct InputPortSnapshot: Equatable, Sendable {
+        let portType: AVAudioSession.Port
+        let highQualityRecordingEnabled: Bool
+    }
+
     private let lock = NSLock()
-    private var headset = false
+    private var expected: ExpectedInput = .none
+    private var routeMatched = false
     private var interrupted = false
 
-    func allowsInput() -> Bool { lock.withLock { headset && !interrupted } }
+    func allowsInput() -> Bool { lock.withLock { expected != .none && routeMatched && !interrupted } }
     var interruptionActive: Bool { lock.withLock { interrupted } }
+    var expectedInput: ExpectedInput { lock.withLock { expected } }
 
-    fileprivate func setHeadsetSelected(_ selected: Bool) { lock.withLock { headset = selected } }
+    static func matches(_ ports: [InputPortSnapshot], expected: ExpectedInput) -> Bool {
+        guard !ports.isEmpty else { return false }
+        switch expected {
+        case .none:
+            return false
+        case .headset:
+            return ports.allSatisfy { $0.portType == .bluetoothHFP || $0.highQualityRecordingEnabled }
+        case .phoneBuiltIn:
+            return ports.allSatisfy { $0.portType == .builtInMic }
+        case .phoneBuiltInOrBluetoothHQ:
+            return ports.allSatisfy { $0.portType == .builtInMic || $0.highQualityRecordingEnabled }
+        }
+    }
+
+    fileprivate func setExpected(_ next: ExpectedInput, matched: Bool) {
+        lock.withLock {
+            expected = next
+            routeMatched = matched
+        }
+    }
+
+    fileprivate func updateRoute(with ports: [InputPortSnapshot]) {
+        lock.withLock {
+            routeMatched = Self.matches(ports, expected: expected)
+        }
+    }
+
     fileprivate func setInterrupted(_ value: Bool) { lock.withLock { interrupted = value } }
 }
 
-/// Owns the shared AVAudioSession while earphone capture runs. Every switch deactivates the session
-/// first: in the background iOS refuses a category change on an active session ('!int'), and an
-/// HFP-capable category keeps output on HFP even when the built-in microphone is preferred.
+/// Owns the shared AVAudioSession while phone or earphone capture runs. Every switch deactivates the
+/// session first: in the background iOS refuses a category change on an active session ('!int'), and
+/// an HFP-capable category keeps output on HFP even when the built-in microphone is preferred.
 @MainActor
 final class EarphoneAudioRoute {
     private static let operationQueue = DispatchQueue(label: "com.momoagent.ios.earphone-route")
     nonisolated private static let headsetLinkTimeout: TimeInterval = 2
+    nonisolated private static let hqNegotiationTimeout: TimeInterval = 1
+    nonisolated private static let builtInLinkTimeout: TimeInterval = 0.5
     let gate = EarphoneInputGate()
     var onEvent: (@MainActor (EarphoneRouteEvent) -> Void)?
     var onHint: (@MainActor () -> Void)?
+    var onRouteChanged: (@MainActor () -> Void)?
     private(set) var mode: EarphoneRouteMode?
     private var observers: [NSObjectProtocol] = []
+
+    static var supportsBluetoothHighQualityAPI: Bool {
+        if #available(iOS 26.0, *) { return true }
+        return false
+    }
 
     init() {
         let center = NotificationCenter.default
         let gate = gate
-        observers.append(center.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: nil) { _ in
-            gate.setHeadsetSelected(Self.isHeadsetInputSelected())
+        observers.append(center.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: nil) { [weak self] _ in
+            gate.updateRoute(with: Self.currentInputSnapshots())
+            Task { @MainActor [weak self] in self?.onRouteChanged?() }
         })
         observers.append(center.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: nil) { [weak self] notification in
             guard let raw = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
@@ -69,7 +124,7 @@ final class EarphoneAudioRoute {
             }
         })
         observers.append(center.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: nil) { [weak self] _ in
-            gate.setHeadsetSelected(false)
+            gate.setExpected(.none, matched: false)
             Task { @MainActor [weak self] in self?.handle(.mediaServicesReset) }
         })
         observers.append(center.addObserver(forName: AVAudioSession.silenceSecondaryAudioHintNotification, object: nil, queue: nil) { [weak self] _ in
@@ -89,12 +144,30 @@ final class EarphoneAudioRoute {
         return session.isOtherAudioPlaying || session.secondaryAudioShouldBeSilencedHint
     }
 
-    /// In standby only A2DP output is visible, so a connected headset is recognized by its output too.
+    /// In standby or phone mode only A2DP output may be visible, so a connected headset is recognized by output too.
     var connectedHeadsetName: String? {
         let session = AVAudioSession.sharedInstance()
         let bluetooth: Set<AVAudioSession.Port> = [.bluetoothHFP, .bluetoothA2DP, .bluetoothLE]
-        if let input = session.availableInputs?.first(where: { $0.portType == .bluetoothHFP }) { return input.portName }
+        if let input = session.availableInputs?.first(where: { $0.portType == .bluetoothHFP || Self.supportsBluetoothHighQualityPort($0) }) {
+            return input.portName
+        }
         return session.currentRoute.outputs.first { bluetooth.contains($0.portType) }?.portName
+    }
+
+    /// True when the active input port is running iOS 26 full-bandwidth Bluetooth recording.
+    var isBluetoothHighQualityActive: Bool {
+        AVAudioSession.sharedInstance().currentRoute.inputs.contains(where: Self.isBluetoothHighQualityPort)
+    }
+
+    /// True when any available input port advertises iOS 26 Bluetooth high-quality recording support.
+    var hasSupportedBluetoothHighQualityInput: Bool {
+        AVAudioSession.sharedInstance().availableInputs?.contains(where: Self.supportsBluetoothHighQualityPort) == true
+    }
+
+    /// Human-readable active Bluetooth HQ microphone name, or `nil` when using the iPhone built-in mic.
+    var activeBluetoothHighQualityInputName: String? {
+        AVAudioSession.sharedInstance().currentRoute.inputs
+            .first(where: Self.isBluetoothHighQualityPort)?.portName
     }
 
     /// A new user-visible attempt; a later interruption still closes the gate again.
@@ -104,49 +177,151 @@ final class EarphoneAudioRoute {
         guard await AVAudioApplication.requestRecordPermission() else { throw EarphoneRouteError.permissionDenied }
     }
 
+    nonisolated static func categoryOptions(for mode: EarphoneRouteMode, enableIOS26HighQuality: Bool = true) -> AVAudioSession.CategoryOptions {
+        var options: AVAudioSession.CategoryOptions = [.mixWithOthers, .defaultToSpeaker]
+        switch mode {
+        case .phoneBuiltIn(let preferHQ):
+            options.insert(.allowBluetoothA2DP)
+            if preferHQ, enableIOS26HighQuality {
+                if #available(iOS 26.0, *) {
+                    options.insert(.bluetoothHighQualityRecording)
+                }
+            }
+        case .headset(let preferHQ):
+            options.insert(.allowBluetoothHFP)
+            if preferHQ, enableIOS26HighQuality {
+                if #available(iOS 26.0, *) {
+                    options.insert(.bluetoothHighQualityRecording)
+                }
+            }
+        case .standby:
+            options.insert(.allowBluetoothA2DP)
+        }
+        return options
+    }
+
+    nonisolated static func expectedInput(for mode: EarphoneRouteMode) -> EarphoneInputGate.ExpectedInput {
+        switch mode {
+        case .phoneBuiltIn(let preferHQ):
+            if preferHQ, #available(iOS 26.0, *) { return .phoneBuiltInOrBluetoothHQ }
+            return .phoneBuiltIn
+        case .headset:
+            return .headset
+        case .standby:
+            return .none
+        }
+    }
+
+    nonisolated static func microphoneIsOccupied(_ error: any Error) -> Bool {
+        let native = error as NSError
+        guard native.domain == NSOSStatusErrorDomain,
+              let rawValue = AVAudioSession.ErrorCode.RawValue(exactly: native.code) else { return false }
+        switch AVAudioSession.ErrorCode(rawValue: rawValue) {
+        case .insufficientPriority,
+             .cannotInterruptOthers,
+             .siriIsRecording,
+             .isBusy,
+             .cannotStartRecording,
+             .resourceNotAvailable:
+            return true
+        default:
+            return false
+        }
+    }
+
     /// Blocking session calls run on a serial queue. A failed switch leaves `mode` nil so the caller
-    /// knows the session must be configured again.
-    func configure(_ next: EarphoneRouteMode) async throws {
-        let wasActive = mode != nil
+    /// knows the session must be configured again. When `retryIfOccupied` is true (e.g. immediately
+    /// after an interruption ends), retries up to 4 times at 250 ms intervals if another app briefly
+    /// still holds the microphone.
+    func configure(_ next: EarphoneRouteMode, retryIfOccupied: Bool = false) async throws {
+        let maxAttempts = retryIfOccupied ? 4 : 1
+        var wasActive = mode != nil
         mode = nil
+        for attempt in 0..<maxAttempts {
+            do {
+                try Task.checkCancellation()
+                try await configureOnce(next, wasActive: wasActive)
+                mode = next
+                return
+            } catch {
+                wasActive = false
+                if retryIfOccupied, Self.microphoneIsOccupied(error), attempt + 1 < maxAttempts, !gate.interruptionActive {
+                    try await Task.sleep(for: .milliseconds(250))
+                    continue
+                }
+                throw error
+            }
+        }
+    }
+
+    private func configureOnce(_ next: EarphoneRouteMode, wasActive: Bool) async throws {
         let gate = gate
+        let expected = Self.expectedInput(for: next)
+        let options = Self.categoryOptions(for: next)
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
             Self.operationQueue.async { @Sendable in
                 do {
+                    gate.setExpected(.none, matched: false)
                     let session = AVAudioSession.sharedInstance()
-                    var options: AVAudioSession.CategoryOptions = [.mixWithOthers, .defaultToSpeaker]
-                    options.insert(next == .headset ? .allowBluetoothHFP : .allowBluetoothA2DP)
                     if wasActive { try session.setActive(false, options: .notifyOthersOnDeactivation) }
                     try session.setCategory(.playAndRecord, mode: .default, options: options)
                     try session.setActive(true)
-                    let wanted: AVAudioSession.Port = next == .headset ? .bluetoothHFP : .builtInMic
-                    // The HFP input appears, and becomes the route, only after the earphone's voice link
-                    // is up, which can lag activation by several hundred milliseconds.
-                    let deadline = ProcessInfo.processInfo.systemUptime + Self.headsetLinkTimeout
-                    var preferred = session.availableInputs?.first { $0.portType == wanted }
-                    while next == .headset, preferred == nil, ProcessInfo.processInfo.systemUptime < deadline {
-                        Thread.sleep(forTimeInterval: 0.05)
-                        preferred = session.availableInputs?.first { $0.portType == wanted }
+                    switch next {
+                    case .headset(let preferHQ):
+                        let deadline = ProcessInfo.processInfo.systemUptime + Self.headsetLinkTimeout
+                        var preferred = Self.findHeadsetInput(in: session, preferHighQuality: preferHQ)
+                        if preferred == nil {
+                            _ = Self.waitUntil(deadline: deadline) {
+                                preferred = Self.findHeadsetInput(in: session, preferHighQuality: preferHQ)
+                                return preferred != nil
+                            }
+                        }
+                        guard let preferred else { throw EarphoneRouteError.headsetUnavailable }
+                        try session.setPreferredInput(preferred)
+                        let matched = Self.waitUntil(deadline: deadline) {
+                            EarphoneInputGate.matches(Self.currentInputSnapshots(), expected: expected)
+                        }
+                        gate.setExpected(expected, matched: matched)
+                        if !gate.allowsInput() { throw EarphoneRouteError.headsetUnavailable }
+                    case .phoneBuiltIn(let preferHQ):
+                        let builtIn = session.availableInputs?.first { $0.portType == .builtInMic }
+                        let hqPort = preferHQ ? session.availableInputs?.first(where: Self.supportsBluetoothHighQualityPort) : nil
+                        var matched = false
+                        if let hqPort {
+                            try session.setPreferredInput(hqPort)
+                            matched = Self.waitUntil(deadline: ProcessInfo.processInfo.systemUptime + Self.hqNegotiationTimeout) {
+                                let ports = Self.currentInputSnapshots()
+                                return !ports.isEmpty && ports.allSatisfy(\.highQualityRecordingEnabled)
+                            }
+                            if !matched {
+                                // HQ negotiation did not activate full-bandwidth BT mic; fall back cleanly to built-in mic.
+                                try session.setPreferredInput(builtIn)
+                                matched = Self.waitUntil(deadline: ProcessInfo.processInfo.systemUptime + Self.builtInLinkTimeout) {
+                                    EarphoneInputGate.matches(Self.currentInputSnapshots(), expected: expected)
+                                }
+                            }
+                        } else {
+                            try session.setPreferredInput(builtIn)
+                            matched = Self.waitUntil(deadline: ProcessInfo.processInfo.systemUptime + Self.builtInLinkTimeout) {
+                                EarphoneInputGate.matches(Self.currentInputSnapshots(), expected: expected)
+                            }
+                        }
+                        gate.setExpected(expected, matched: matched)
+                        if !gate.allowsInput() { throw EarphoneRouteError.builtInMicrophoneUnavailable }
+                    case .standby:
+                        let builtIn = session.availableInputs?.first { $0.portType == .builtInMic }
+                        try session.setPreferredInput(builtIn)
+                        gate.setExpected(.none, matched: false)
                     }
-                    if next == .headset, preferred == nil { throw EarphoneRouteError.headsetUnavailable }
-                    try session.setPreferredInput(preferred)
-                    var selected = Self.isHeadsetInputSelected()
-                    while next == .headset, !selected, ProcessInfo.processInfo.systemUptime < deadline {
-                        Thread.sleep(forTimeInterval: 0.05)
-                        selected = Self.isHeadsetInputSelected()
-                    }
-                    gate.setHeadsetSelected(selected)
-                    if next == .headset, !gate.allowsInput() { throw EarphoneRouteError.headsetUnavailable }
                     continuation.resume()
                 } catch { continuation.resume(throwing: error) }
             }
         }
-        mode = next
     }
 
     func deactivate() async throws {
         mode = nil
-        gate.setHeadsetSelected(false)
+        gate.setExpected(.none, matched: false)
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
             Self.operationQueue.async { @Sendable in
                 do {
@@ -163,12 +338,48 @@ final class EarphoneAudioRoute {
         let inputs = session.currentRoute.inputs.map(\.portType.rawValue).joined(separator: ",")
         let outputs = session.currentRoute.outputs.map(\.portType.rawValue).joined(separator: ",")
         let available = (session.availableInputs ?? []).map(\.portType.rawValue).joined(separator: ",")
-        return "in[\(inputs)] out[\(outputs)] available[\(available)]"
+        let hq = isBluetoothHighQualityActive ? " hq=1" : ""
+        return "in[\(inputs)] out[\(outputs)] available[\(available)]\(hq)"
     }
 
-    nonisolated private static func isHeadsetInputSelected() -> Bool {
-        let inputs = AVAudioSession.sharedInstance().currentRoute.inputs
-        return !inputs.isEmpty && inputs.allSatisfy { $0.portType == .bluetoothHFP }
+    nonisolated private static func waitUntil(deadline: TimeInterval, condition: () -> Bool) -> Bool {
+        if condition() { return true }
+        while ProcessInfo.processInfo.systemUptime < deadline {
+            Thread.sleep(forTimeInterval: 0.05)
+            if condition() { return true }
+        }
+        return condition()
+    }
+
+    nonisolated private static func findHeadsetInput(in session: AVAudioSession, preferHighQuality: Bool) -> AVAudioSessionPortDescription? {
+        let inputs = session.availableInputs ?? []
+        if preferHighQuality, let hq = inputs.first(where: Self.supportsBluetoothHighQualityPort) {
+            return hq
+        }
+        return inputs.first { $0.portType == .bluetoothHFP || Self.supportsBluetoothHighQualityPort($0) }
+    }
+
+    nonisolated private static func currentInputSnapshots() -> [EarphoneInputGate.InputPortSnapshot] {
+        AVAudioSession.sharedInstance().currentRoute.inputs.map { port in
+            EarphoneInputGate.InputPortSnapshot(
+                portType: port.portType,
+                highQualityRecordingEnabled: Self.isBluetoothHighQualityPort(port)
+            )
+        }
+    }
+
+    nonisolated static func isBluetoothHighQualityPort(_ port: AVAudioSessionPortDescription) -> Bool {
+        if #available(iOS 26.0, *) {
+            return port.bluetoothMicrophoneExtension?.highQualityRecording.isEnabled == true
+        }
+        return false
+    }
+
+    nonisolated static func supportsBluetoothHighQualityPort(_ port: AVAudioSessionPortDescription) -> Bool {
+        if #available(iOS 26.0, *) {
+            return port.bluetoothMicrophoneExtension?.highQualityRecording.isSupported == true
+        }
+        return false
     }
 
     func close() {

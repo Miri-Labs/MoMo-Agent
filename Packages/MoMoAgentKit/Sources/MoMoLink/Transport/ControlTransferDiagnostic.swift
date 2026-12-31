@@ -79,6 +79,7 @@ struct ControlTransferDiagnostic: Codable, Sendable {
         case .deleteApplied: "deleteApplied"
         case .reconcileRequest: "reconcileRequest"
         case .reconcileResponse: "reconcileResponse"
+        case .stopCapture: "stopCapture"
         }
     }
 }

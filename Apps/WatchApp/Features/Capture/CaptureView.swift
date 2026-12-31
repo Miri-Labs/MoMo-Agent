@@ -267,6 +267,9 @@ struct CaptureView: View {
                     VStack(spacing: layout.pillCaptionSpacing) {
                         if !runtime.captureReady && runtime.failure != nil {
                             MoMoCaptionText(text: microCaption, color: microCaptionColor, size: captionSize)
+                        } else if let notice = runtime.remoteStopNotice {
+                            MoMoCaptionText(text: notice, color: MoMoPeekColors.amberInk, size: captionSize)
+                                .accessibilityIdentifier("capture.remoteStopNotice")
                         }
                         startPillControl(layout: layout)
                     }

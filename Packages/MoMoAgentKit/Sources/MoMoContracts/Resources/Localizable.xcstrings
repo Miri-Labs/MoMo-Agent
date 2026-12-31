@@ -108799,6 +108799,1896 @@
           }
         }
       }
+    },
+    "%@（高音质麦）": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ (High-Quality Mic)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@（高音質マイク）"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ (고음질 마이크)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@（高音质麦）"
+          }
+        }
+      }
+    },
+    "Apple Watch": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple Watch"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple Watch"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple Watch"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple Watch"
+          }
+        }
+      }
+    },
+    "Apple Watch 录音已自动停止。": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple Watch recording stopped automatically."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple Watch の録音は自動的に停止しました。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple Watch 녹음이 자동으로 중지되었습니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple Watch 录音已自动停止。"
+          }
+        }
+      }
+    },
+    "Apple Watch 暂不在线，已发送停录指令，重连后将自动停止；如需避免重复转录，也可在手表手动停止。": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple Watch is offline. A stop command has been queued and will apply when reconnected. You can also stop it manually on your Watch to avoid duplicate transcripts."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple Watch はオフラインです。停止コマンドを送信済みで、再接続後に自動停止します。重複文字起こしを避けるため、Watch 上で手動停止することもできます。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple Watch가 오프라인 상태입니다. 중지 명령을 대기열에 넣었으며 다시 연결되면 자동으로 중지됩니다. 중복 전사를 피하려면 Watch에서 직접 중지할 수도 있습니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple Watch 暂不在线，已发送停录指令，重连后将自动停止；如需避免重复转录，也可在手表手动停止。"
+          }
+        }
+      }
+    },
+    "Apple Watch 正在录音但暂未确认远程停止，请在手表上手动停止以免重复转录。": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple Watch is recording and remote stop could not be confirmed. Please stop recording on your Watch to avoid duplicate transcripts."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple Watch が録音中ですがリモート停止を確認できませんでした。重複文字起こしを防ぐため、Watch 上で手動停止してください。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple Watch가 녹음 중이지만 원격 중지를 확인하지 못했습니다. 중복 전사를 방지하려면 Watch에서 직접 중지해 주세요."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple Watch 正在录音但暂未确认远程停止，请在手表上手动停止以免重复转录。"
+          }
+        }
+      }
+    },
+    "iPhone": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone"
+          }
+        }
+      }
+    },
+    "iPhone 已开始录音": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone recording started"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone の録音を開始しました"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone 녹음이 시작되었습니다"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone 已开始录音"
+          }
+        }
+      }
+    },
+    "iPhone 录音出错": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone Recording Error"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone 録音エラー"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone 녹음 오류"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone 录音出错"
+          }
+        }
+      }
+    },
+    "iPhone 录音已中断": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone Recording Interrupted"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone の録音が中断されました"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone 녹음이 중단됨"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone 录音已中断"
+          }
+        }
+      }
+    },
+    "iPhone 录音已停止": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone Recording Stopped"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone の録音を停止しました"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone 녹음 중지됨"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone 录音已停止"
+          }
+        }
+      }
+    },
+    "iPhone 录音已暂停": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone Recording Paused"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone の録音を一時停止しました"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone 녹음 일시 정지됨"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone 录音已暂停"
+          }
+        }
+      }
+    },
+    "iPhone 正在录音": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Recording on iPhone"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone で録音中"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone으로 녹음 중"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone 正在录音"
+          }
+        }
+      }
+    },
+    "iPhone 麦克风": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone Microphone"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone マイク"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone 마이크"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone 麦克风"
+          }
+        }
+      }
+    },
+    "iPhone 麦克风暂不可用": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone Microphone Unavailable"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone マイクを利用できません"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone 마이크를 사용할 수 없음"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone 麦克风暂不可用"
+          }
+        }
+      }
+    },
+    "iPhone 麦克风暂不可用，请稍后重试。": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The iPhone microphone is currently unavailable. Please try again later."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone のマイクは現在利用できません。しばらくしてからもう一度お試しください。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "현재 iPhone 마이크를 사용할 수 없습니다. 잠시 후 다시 시도해 주세요."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone 麦克风暂不可用，请稍后重试。"
+          }
+        }
+      }
+    },
+    "优先使用 AirPods 高音质麦": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Prefer AirPods High-Quality Mic"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AirPods 高音質マイクを優先"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AirPods 고음질 마이크 우선 사용"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "优先使用 AirPods 高音质麦"
+          }
+        }
+      }
+    },
+    "使用 Apple Watch 独立录音并自动同步至 iPhone 与 Mac。切换回手表时会自动停止 iPhone 或蓝牙耳机录音。": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Record independently on Apple Watch and sync automatically to iPhone and Mac. Switching back to Watch automatically stops iPhone or earphone capture."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple Watch で単独録音し、iPhone と Mac へ自動同期します。Watch に切り替えると、iPhone またはイヤホンの録音は自動的に停止します。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple Watch에서 독립적으로 녹음하고 iPhone과 Mac으로 자동 동기화합니다. Watch로 전환하면 iPhone 또는 이어폰 녹음이 자동으로 중지됩니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "使用 Apple Watch 独立录音并自动同步至 iPhone 与 Mac。切换回手表时会自动停止 iPhone 或蓝牙耳机录音。"
+          }
+        }
+      }
+    },
+    "使用 iPhone 麦克风录制，蓝牙耳机听歌保持高音质。": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Records with the iPhone mic while keeping Bluetooth playback in high quality."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone マイクで録音し、Bluetooth イヤホンの再生音質は高音質のまま維持します。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone 마이크로 녹음하며 Bluetooth 이어폰 음악 재생 음질을 그대로 유지합니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "使用 iPhone 麦克风录制，蓝牙耳机听歌保持高音质。"
+          }
+        }
+      }
+    },
+    "使用 iPhone 麦克风持续录音并自动同步至 Mac 转录。听歌、刷视频或导航时蓝牙耳机保持高音质不中断；通话或微信语音期间自动暂停并在结束后尝试恢复。": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Records continuously with the iPhone microphone and syncs to Mac for transcription. Bluetooth audio stays hi-fi while playing music, video, or navigation; calls and voice chats pause capture and automatically attempt to resume afterward."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone マイクで連続録音し、Mac へ自動同期して文字起こしします。音楽・動画・ナビ再生中も Bluetooth イヤホンは高音質のまま途切れず、通話や音声チャット中は自動一時停止し終了後に再開を試みます。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone 마이크로 연속 녹음해 Mac으로 자동 동기화 및 전사합니다. 음악, 동영상, 내비게이션 재생 중에도 Bluetooth 이어폰 고음질이 유지되며, 통화나 음성 채팅 중에는 자동으로 일시 중지 후 종료 시 재개를 시도합니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "使用 iPhone 麦克风持续录音并自动同步至 Mac 转录。听歌、刷视频或导航时蓝牙耳机保持高音质不中断；通话或微信语音期间自动暂停并在结束后尝试恢复。"
+          }
+        }
+      }
+    },
+    "使用 iPhone 麦克风持续录音；听歌或看视频时蓝牙耳机保持高音质。": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Records continuously with the iPhone mic while keeping Bluetooth playback in hi-fi stereo."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone マイクで連続録音します。音楽や動画再生中も Bluetooth イヤホンは高音質を維持します。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone 마이크로 연속 녹음합니다. 음악이나 동영상 재생 중에도 Bluetooth 이어폰 고음질을 유지합니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "使用 iPhone 麦克风持续录音；听歌或看视频时蓝牙耳机保持高音质。"
+          }
+        }
+      }
+    },
+    "停止录音时出错：%@": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Error stopping recording: %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "録音の停止中にエラーが発生しました：%@"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "녹음 중지 중 오류 발생: %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "停止录音时出错：%@"
+          }
+        }
+      }
+    },
+    "升级至 iOS 26 及以上系统后，可额外开启 AirPods 高音质麦克风录音；当前系统默认保持蓝牙高音质播放。": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Update to iOS 26 or later to enable AirPods high-quality microphone recording. Your current iOS version keeps Bluetooth playback in high quality by default."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iOS 26 以降にアップデートすると AirPods 高音質マイク録音を有効にできます。現在のシステムでは Bluetooth 高音質再生が既定で維持されます。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iOS 26 이상으로 업데이트하면 AirPods 고음질 마이크 녹음을 켤 수 있습니다. 현재 시스템에서는 기본적으로 Bluetooth 고음질 재생이 유지됩니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "升级至 iOS 26 及以上系统后，可额外开启 AirPods 高音质麦克风录音；当前系统默认保持蓝牙高音质播放。"
+          }
+        }
+      }
+    },
+    "同一时间只用一个设备录音。切换时会自动停止旧设备。": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Only one device records at a time. Switching automatically stops the previous device."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "同時に録音できるデバイスは 1 台のみです。切り替えると前のデバイスの録音は自動的に停止します。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "한 번에 하나의 기기만 녹음합니다. 전환 시 이전 기기의 녹음이 자동으로 중지됩니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "同一时间只用一个设备录音。切换时会自动停止旧设备。"
+          }
+        }
+      }
+    },
+    "已停止 iPhone 录音，请在手表开始录音。": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone recording stopped. Start recording on your Apple Watch."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone の録音を停止しました。Apple Watch で録音を開始してください。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone 녹음이 중지되었습니다. Apple Watch에서 녹음을 시작하세요."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已停止 iPhone 录音，请在手表开始录音。"
+          }
+        }
+      }
+    },
+    "已停止 iPhone 麦克风录音，改用蓝牙耳机录制。": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone microphone stopped. Switched to Bluetooth earphone capture."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone マイク録音を停止し、Bluetooth イヤホン録音に切り替えました。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone 마이크 녹음을 중지하고 Bluetooth 이어폰 녹음으로 전환했습니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已停止 iPhone 麦克风录音，改用蓝牙耳机录制。"
+          }
+        }
+      }
+    },
+    "已停止蓝牙耳机录音，改用 iPhone 麦克风录制。": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bluetooth earphone capture stopped. Switched to iPhone microphone."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bluetooth イヤホン録音を停止し、iPhone マイク録音に切り替えました。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bluetooth 이어폰 녹음을 중지하고 iPhone 마이크로 전환했습니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已停止蓝牙耳机录音，改用 iPhone 麦克风录制。"
+          }
+        }
+      }
+    },
+    "已停止蓝牙耳机录音，请在手表开始录音。": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bluetooth earphone capture stopped. Start recording on your Apple Watch."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bluetooth イヤホン録音を停止しました。Apple Watch で録音を開始してください。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bluetooth 이어폰 녹음이 중지되었습니다. Apple Watch에서 녹음을 시작하세요."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已停止蓝牙耳机录音，请在手表开始录音。"
+          }
+        }
+      }
+    },
+    "已关闭 AirPods 高音质录音": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AirPods High-Quality Recording Off"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AirPods 高音質録音をオフにしました"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AirPods 고음질 녹음 끔"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已关闭 AirPods 高音质录音"
+          }
+        }
+      }
+    },
+    "已切换到 Apple Watch 录音": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Switched to Apple Watch"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple Watch 録音に切り替えました"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple Watch 녹음으로 전환됨"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已切换到 Apple Watch 录音"
+          }
+        }
+      }
+    },
+    "已切换到 iPhone 录音": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Switched to iPhone"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone 録音に切り替えました"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone 녹음으로 전환됨"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已切换到 iPhone 录音"
+          }
+        }
+      }
+    },
+    "已切换到蓝牙耳机录音": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Switched to Bluetooth Earphone"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bluetooth イヤホン録音に切り替えました"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bluetooth 이어폰 녹음으로 전환됨"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已切换到蓝牙耳机录音"
+          }
+        }
+      }
+    },
+    "已切换录音设备": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Capture device switched"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "録音デバイスを切り替えました"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "녹음 기기 전환됨"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已切换录音设备"
+          }
+        }
+      }
+    },
+    "已切至 iPhone 录音": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Switched to iPhone"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone 録音に切替済"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone 녹음으로 전환됨"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已切至 iPhone 录音"
+          }
+        }
+      }
+    },
+    "已切至蓝牙耳机录音": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Switched to Earphone"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "イヤホン録音に切替済"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "이어폰 녹음으로 전환됨"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已切至蓝牙耳机录音"
+          }
+        }
+      }
+    },
+    "已开启 AirPods 高音质优先，不支持时自动回退 iPhone 麦克风。": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AirPods high-quality mic preferred; falls back to iPhone mic automatically when unsupported."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AirPods 高音質マイク優先がオンです。非対応時は自動的に iPhone マイクへフォールバックします。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AirPods 고음질 마이크 우선 사용이 켜져 있으며, 미지원 시 iPhone 마이크로 자동 전환됩니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已开启 AirPods 高音质优先，不支持时自动回退 iPhone 麦克风。"
+          }
+        }
+      }
+    },
+    "已开启 AirPods 高音质优先；不支持时自动使用 iPhone 麦克风，听歌保持高音质。": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AirPods high-quality mic is preferred; falls back to iPhone mic when unsupported while keeping hi-fi playback."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AirPods 高音質マイク優先がオンです。非対応時は自動的に iPhone マイクを使用し、再生音質を維持します。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AirPods 고음질 마이크 우선 사용이 켜져 있습니다. 미지원 시 iPhone 마이크를 사용하며 고음질 재생을 유지합니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已开启 AirPods 高音质优先；不支持时自动使用 iPhone 麦克风，听歌保持高音质。"
+          }
+        }
+      }
+    },
+    "已开启 AirPods 高音质优先；不支持时自动回退标准蓝牙麦，其他 App 播放时暂停保存。": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AirPods high-quality mic is preferred; falls back to standard Bluetooth mic when unsupported and pauses during other apps' playback."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AirPods 高音質マイク優先がオンです。非対応時は標準 Bluetooth マイクへフォールバックし、他アプリの再生中は保存を一時停止します。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AirPods 고음질 마이크 우선 사용이 켜져 있습니다. 미지원 시 표준 Bluetooth 마이크로 전환되며 다른 앱 재생 중에는 저장을 일시 중지합니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已开启 AirPods 高音质优先；不支持时自动回退标准蓝牙麦，其他 App 播放时暂停保存。"
+          }
+        }
+      }
+    },
+    "已开启 AirPods 高音质录音": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AirPods High-Quality Recording On"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AirPods 高音質録音をオンにしました"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AirPods 고음질 녹음 켬"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已开启 AirPods 高音质录音"
+          }
+        }
+      }
+    },
+    "已自动停止 Apple Watch 录音。": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple Watch recording was stopped automatically."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple Watch の録音を自動的に停止しました。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple Watch 녹음이 자동으로 중지되었습니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已自动停止 Apple Watch 录音。"
+          }
+        }
+      }
+    },
+    "当前使用标准蓝牙耳机麦克风模式。": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Using standard Bluetooth earphone microphone mode."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "標準の Bluetooth イヤホンマイクモードを使用中です。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "표준 Bluetooth 이어폰 마이크 모드를 사용 중입니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前使用标准蓝牙耳机麦克风模式。"
+          }
+        }
+      }
+    },
+    "当前固定使用 iPhone 麦克风，蓝牙耳机听歌保持高音质。": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Using the iPhone microphone while keeping Bluetooth playback in high quality."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone マイクを固定使用し、Bluetooth イヤホンの再生音質を維持します。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone 마이크를 고정 사용하며 Bluetooth 이어폰 고음질 재생을 유지합니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前固定使用 iPhone 麦克风，蓝牙耳机听歌保持高音质。"
+          }
+        }
+      }
+    },
+    "当前输入": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Active Input"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "現在の入力"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "현재 입력"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前输入"
+          }
+        }
+      }
+    },
+    "手表暂不在线，已发送停录指令，重连后自动停止。": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Watch is offline; stop command queued and will apply on reconnect."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Watch はオフラインです。停止コマンド送信済み、再接続後に自動停止します。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Watch가 오프라인입니다. 중지 명령을 보냈으며 다시 연결되면 자동 중지됩니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "手表暂不在线，已发送停录指令，重连后自动停止。"
+          }
+        }
+      }
+    },
+    "手表暂未确认远程停止，请在手表手动停止。": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remote stop not confirmed on Watch. Please stop recording on your Watch."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Watch 側のリモート停止を確認できませんでした。Watch 上で手動停止してください。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Watch에서 원격 중지가 확인되지 않았습니다. Watch에서 직접 중지해 주세요."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "手表暂未确认远程停止，请在手表手动停止。"
+          }
+        }
+      }
+    },
+    "手表正在录音但暂未确认远程停止，请在手表手动停止。": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Watch is recording and remote stop wasn't confirmed. Please stop it on your Watch."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Watch が録音中ですがリモート停止を確認できませんでした。Watch 上で手動停止してください。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Watch가 녹음 중이지만 원격 중지가 확인되지 않았습니다. Watch에서 직접 중지해 주세요."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "手表正在录音但暂未确认远程停止，请在手表手动停止。"
+          }
+        }
+      }
+    },
+    "本机录音尚未存入资料库：%@": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Local recording has not been archived yet: %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "端末の録音がライブラリに保存されていません：%@"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "기기 녹음이 아직 보관함에 저장되지 않았습니다: %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本机录音尚未存入资料库：%@"
+          }
+        }
+      }
+    },
+    "本机录音结束记录未保存：%@": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Failed to save local recording end record: %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "端末録音の終了記録を保存できませんでした：%@"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "기기 녹음 종료 기록을 저장하지 못했습니다: %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本机录音结束记录未保存：%@"
+          }
+        }
+      }
+    },
+    "本机录音记录恢复失败：%@": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Failed to recover local recording ledger: %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "端末録音記録の復元に失敗しました：%@"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "기기 녹음 기록 복구 실패: %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本机录音记录恢复失败：%@"
+          }
+        }
+      }
+    },
+    "本次已录": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Recorded"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "今回の録音時間"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "이번 녹음 시간"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本次已录"
+          }
+        }
+      }
+    },
+    "查看 iPhone 录音状态": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "View iPhone recording status"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone の録音状態を表示"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone 녹음 상태 보기"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "查看 iPhone 录音状态"
+          }
+        }
+      }
+    },
+    "检测到 Apple Watch 正在录音，同时开启会产生重复转录。": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple Watch appears to be recording. Recording on both devices will create duplicate transcripts."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple Watch が録音中です。両方同時に録音すると文字起こしが重複します。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple Watch가 녹음 중입니다. 두 기기에서 동시에 녹음하면 중복 전사가 생성됩니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "检测到 Apple Watch 正在录音，同时开启会产生重复转录。"
+          }
+        }
+      }
+    },
+    "检测到手表开始录音，已自动停止 iPhone 录音。": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple Watch started recording, so iPhone recording was stopped automatically."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Watch の録音開始を検出したため、iPhone の録音を自動的に停止しました。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Watch 녹음 시작이 감지되어 iPhone 녹음을 자동으로 중지했습니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "检测到手表开始录音，已自动停止 iPhone 录音。"
+          }
+        }
+      }
+    },
+    "检测到手表开始录音，已自动停止蓝牙耳机录音。": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple Watch started recording, so Bluetooth earphone capture was stopped automatically."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Watch の録音開始を検出したため、Bluetooth イヤホン録音を自動的に停止しました。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Watch 녹음 시작이 감지되어 Bluetooth 이어폰 녹음을 자동으로 중지했습니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "检测到手表开始录音，已自动停止蓝牙耳机录音。"
+          }
+        }
+      }
+    },
+    "正在开始 iPhone 录音": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Starting iPhone Recording"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone 録音を開始中"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone 녹음 시작 중"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在开始 iPhone 录音"
+          }
+        }
+      }
+    },
+    "稍后自动继续录音": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Recording will resume automatically shortly"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "まもなく自動的に録音を再開します"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "잠시 후 녹음이 자동으로 재개됩니다"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "稍后自动继续录音"
+          }
+        }
+      }
+    },
+    "蓝牙耳机已开始录音": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bluetooth earphone recording started"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bluetooth イヤホン録音を開始しました"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bluetooth 이어폰 녹음이 시작되었습니다"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "蓝牙耳机已开始录音"
+          }
+        }
+      }
+    },
+    "请允许 MoMo Agent 使用麦克风，才能开始录音。": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Allow MoMo Agent to access the microphone to start recording."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "録音を開始するには、MoMo Agent にマイクへのアクセスを許可してください。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "녹음을 시작하려면 MoMo Agent의 마이크 접근을 허용해 주세요."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请允许 MoMo Agent 使用麦克风，才能开始录音。"
+          }
+        }
+      }
+    },
+    "请在 Apple Watch 上开始录音。": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Start recording on your Apple Watch."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple Watch で録音を開始してください。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple Watch에서 녹음을 시작하세요."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请在 Apple Watch 上开始录音。"
+          }
+        }
+      }
+    },
+    "请稍后重试": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Please try again later"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "しばらくしてからもう一度お試しください"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "잠시 후 다시 시도해 주세요"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请稍后重试"
+          }
+        }
+      }
+    },
+    "连接支持的 AirPods 时优先用耳机麦，否则自动回退 iPhone 麦克风。": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Uses supported AirPods mic when connected; otherwise falls back to the iPhone mic automatically."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "対応する AirPods 接続時はイヤホンマイクを優先し、それ以外は自動的に iPhone マイクを使用します。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "지원되는 AirPods 연결 시 이어폰 마이크를 우선 사용하며, 그 외에는 iPhone 마이크로 자동 전환됩니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "连接支持的 AirPods 时优先用耳机麦，否则自动回退 iPhone 麦克风。"
+          }
+        }
+      }
+    },
+    "连接支持的 AirPods 时优先用高音质模式，不支持时自动回退标准蓝牙麦。": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Uses full-bandwidth mode on supported AirPods; falls back to standard Bluetooth mic otherwise."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "対応する AirPods では高音質モードを優先し、非対応時は標準 Bluetooth マイクへフォールバックします。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "지원되는 AirPods에서는 고음질 모드를 우선 사용하며, 미지원 시 표준 Bluetooth 마이크로 전환됩니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "连接支持的 AirPods 时优先用高音质模式，不支持时自动回退标准蓝牙麦。"
+          }
+        }
+      }
+    },
+    "连接蓝牙耳机后自动开始录制。": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Recording starts automatically once your Bluetooth earphone connects."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bluetooth イヤホンを接続すると自動的に録音を開始します。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bluetooth 이어폰이 연결되면 자동으로 녹음을 시작합니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "连接蓝牙耳机后自动开始录制。"
+          }
+        }
+      }
+    },
+    "需要 iOS 26 及支持的 AirPods（如 AirPods Pro 2/3、AirPods 4），开启后收音与耳机立体声播放可同时保持高音质；其他耳机或旧机型将自动平滑回退，不会降质。": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Requires iOS 26 and supported AirPods (e.g. AirPods Pro 2/3, AirPods 4). Keeps both capture and stereo playback in high quality; other headsets or older devices fall back smoothly without degrading audio."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iOS 26 および対応 AirPods（AirPods Pro 2/3、AirPods 4 など）が必要です。オンにすると録音とステレオ再生の両方を高音質に保ち、非対応のイヤホンや旧機種では音質を落とさずスムーズにフォールバックします。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iOS 26 및 지원되는 AirPods(예: AirPods Pro 2/3, AirPods 4)가 필요합니다. 켜면 녹음과 스테레오 재생을 모두 고음질로 유지하며, 다른 이어폰이나 구형 기기에서는 음질 저하 없이 자동으로 전환됩니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "需要 iOS 26 及支持的 AirPods（如 AirPods Pro 2/3、AirPods 4），开启后收音与耳机立体声播放可同时保持高音质；其他耳机或旧机型将自动平滑回退，不会降质。"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

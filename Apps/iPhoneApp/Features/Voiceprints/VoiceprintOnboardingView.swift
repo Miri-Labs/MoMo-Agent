@@ -6,9 +6,12 @@ import MoMoAgentClient
 struct VoiceprintOnboardingView: View {
     let remoteAgent: PhoneRemoteAgent
     var targetProfile: VoiceprintProfile? = nil
+    var acquireAudioSessionLease: (() async -> UUID?)? = nil
+    var releaseAudioSessionLease: ((UUID) -> Void)? = nil
     let onFinish: () -> Void
     var onSkip: (() -> Void)? = nil
 
+    @Environment(EarphoneCaptureRuntime.self) private var earphone: EarphoneCaptureRuntime?
     @State private var recording = false
     @State private var elapsed: Double = 0
     @State private var level: Float = 0
@@ -18,6 +21,10 @@ struct VoiceprintOnboardingView: View {
     @State private var recorder: AVAudioRecorder?
     @State private var recordingURL: URL?
     @State private var meterTask: Task<Void, Never>?
+    @State private var startTask: Task<Void, Never>?
+    @State private var starting = false
+    @State private var isDismissed = false
+    @State private var audioLeaseID: UUID?
 
     private var isForOtherPerson: Bool {
         if let targetProfile, !targetProfile.isOwner { return true }
@@ -78,7 +85,8 @@ struct VoiceprintOnboardingView: View {
                         if recording {
                             Task { await stopAndEnroll() }
                         } else {
-                            Task { await startRecording() }
+                            startTask?.cancel()
+                            startTask = Task { await startRecording() }
                         }
                     } label: {
                         ZStack {
@@ -101,7 +109,7 @@ struct VoiceprintOnboardingView: View {
                         .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
-                    .disabled(uploading || (recording && elapsed < 2.2))
+                    .disabled(uploading || starting || (recording && elapsed < 2.2))
                     .accessibilityLabel(recording ? "停止录音" : "开始录音")
                     .accessibilityIdentifier(recording ? "voiceprint.onboarding.stop" : "voiceprint.onboarding.record")
 
@@ -151,16 +159,57 @@ struct VoiceprintOnboardingView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .phonePageSurface()
+        .onAppear { isDismissed = false }
         .onDisappear { stopRecorderCleanup() }
     }
 
+    private func acquireLeaseIfNeeded() async -> Bool {
+        if audioLeaseID != nil { return !isDismissed && !Task.isCancelled }
+        let acquired: UUID?
+        if let acquireAudioSessionLease {
+            acquired = await acquireAudioSessionLease()
+        } else if let earphone {
+            acquired = await earphone.acquireAudioSessionLease()
+        } else {
+            acquired = nil
+        }
+        if isDismissed || Task.isCancelled {
+            if let acquired { releaseLease(acquired) }
+            return false
+        }
+        audioLeaseID = acquired
+        return true
+    }
+
+    private func releaseLease(_ leaseID: UUID) {
+        if let releaseAudioSessionLease {
+            releaseAudioSessionLease(leaseID)
+        } else {
+            earphone?.releaseAudioSessionLease(leaseID)
+        }
+    }
+
+    private func releaseLeaseIfNeeded() {
+        guard let leaseID = audioLeaseID else { return }
+        audioLeaseID = nil
+        releaseLease(leaseID)
+    }
+
     private func startRecording() async {
+        guard !starting, !recording, !isDismissed else { return }
+        starting = true
+        defer {
+            starting = false
+            startTask = nil
+        }
         error = nil
         let granted = await AVAudioApplication.requestRecordPermission()
+        guard !isDismissed, !Task.isCancelled else { return }
         guard granted else {
             error = String(localized: "请在系统设置中允许麦克风权限。")
             return
         }
+        guard await acquireLeaseIfNeeded() else { return }
         let session = AVAudioSession.sharedInstance()
         do {
             try session.setCategory(.playAndRecord, mode: .measurement, options: [.defaultToSpeaker, .allowBluetoothHFP])
@@ -176,6 +225,8 @@ struct VoiceprintOnboardingView: View {
             let rec = try AVAudioRecorder(url: url, settings: settings)
             rec.isMeteringEnabled = true
             guard rec.record() else {
+                try? session.setActive(false, options: .notifyOthersOnDeactivation)
+                releaseLeaseIfNeeded()
                 error = String(localized: "无法启动录音，请重试。")
                 return
             }
@@ -198,6 +249,8 @@ struct VoiceprintOnboardingView: View {
                 }
             }
         } catch {
+            try? session.setActive(false, options: .notifyOthersOnDeactivation)
+            releaseLeaseIfNeeded()
             self.error = error.localizedDescription
         }
     }
@@ -210,6 +263,7 @@ struct VoiceprintOnboardingView: View {
         recording = false
         level = 0
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        releaseLeaseIfNeeded()
 
         guard let url = recordingURL else { return }
         recordingURL = nil
@@ -251,12 +305,20 @@ struct VoiceprintOnboardingView: View {
     }
 
     private func stopRecorderCleanup() {
+        isDismissed = true
+        startTask?.cancel()
+        startTask = nil
+        let wasRecording = recorder != nil
         meterTask?.cancel()
         meterTask = nil
         recorder?.stop()
         recorder = nil
         recording = false
         level = 0
+        if wasRecording {
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
+        releaseLeaseIfNeeded()
         if let url = recordingURL {
             try? FileManager.default.removeItem(at: url)
             recordingURL = nil

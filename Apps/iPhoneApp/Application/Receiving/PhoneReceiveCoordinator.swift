@@ -339,6 +339,15 @@ final class PhoneReceiveCoordinator {
             }
         case .failed(let failure): reportTransportFailure(failure, context: String(localized: "设备传输失败"))
         case .controlTransportFinished(let message, let failure):
+            if case .stopCapture = message {
+                if failure != nil {
+                    try? transport?.stopRetryingControl(message)
+                } else {
+                    try? confirmControlDelivery(message)
+                    transport?.requestPeerStatus(viewing: false, passive: false)
+                }
+                return
+            }
             if message == .receiverIdentity(identity), failure != nil {
                 receiverIdentityDispatch.markReplayRequired()
             }
@@ -725,6 +734,78 @@ final class PhoneReceiveCoordinator {
         try controlFailures.didFinish(message, failure: nil)
         publishControlFailure()
         return true
+    }
+
+    /// Requests Apple Watch to stop recording when iPhone or Bluetooth earphone takes over.
+    /// Sends interactively when reachable for immediate feedback; queues a session-scoped
+    /// background control only if Watch was last known to be active and is currently unreachable.
+    func requestWatchStopCapture(takeoverDevice: CaptureDevice, now: Date = Date()) async -> WatchStopRequestResult {
+        let report: WatchCaptureStatus? = {
+            guard let observation = currentWatchStatus, case .watch(let value) = observation.snapshot.payload else { return nil }
+            return value
+        }()
+        let watchKnownActive: Bool = {
+            guard let observation = currentWatchStatus, let report else { return false }
+            let active = report.activity == .recording || report.activity == .preparing || report.activity == .interrupted || report.activity == .paused
+            guard active else { return false }
+            if observation.restored {
+                return now.timeIntervalSince(observation.snapshot.sampledAt) <= 12 * 3_600
+            }
+            return true
+        }()
+        let watchConfirmedIdle: Bool = {
+            guard let observation = currentWatchStatus, let report,
+                  !observation.restored, let observedAt = observation.observedAt else { return false }
+            let age = now.timeIntervalSince(observedAt)
+            return (-5...30).contains(age) && (report.activity == .idle || report.activity == .stopped)
+        }()
+        let targetSessionID = watchKnownActive ? report?.sessionID : nil
+        guard let transport, transport.canSendToPeer else {
+            return WatchStopRequestResult(
+                outcome: watchKnownActive ? .watchUnsupportedOrUnconfirmed : .notNeeded,
+                targetSessionID: targetSessionID
+            )
+        }
+        if watchConfirmedIdle {
+            return WatchStopRequestResult(outcome: .notNeeded, targetSessionID: nil)
+        }
+        if !watchKnownActive && !transport.isReachable {
+            return WatchStopRequestResult(outcome: .notNeeded, targetSessionID: nil)
+        }
+        let command = StopCapture(
+            receiverDeviceID: identity.receiverDeviceID,
+            libraryInstanceID: identity.libraryInstanceID,
+            targetSessionID: targetSessionID,
+            requestedAt: now,
+            takeoverDevice: takeoverDevice.rawValue
+        )
+        do {
+            let delivery = try await transport.sendUrgentControl(
+                .stopCapture(command),
+                fallbackToBackground: watchKnownActive
+            )
+            switch delivery {
+            case .delivered:
+                transport.requestPeerStatus(viewing: true, passive: false)
+                return WatchStopRequestResult(
+                    outcome: watchKnownActive ? .stoppedWatch : .notNeeded,
+                    targetSessionID: targetSessionID
+                )
+            case .queuedForBackground:
+                return WatchStopRequestResult(outcome: .queuedForOfflineWatch, targetSessionID: targetSessionID)
+            case .rejected, .peerUnavailable:
+                return WatchStopRequestResult(
+                    outcome: watchKnownActive ? .watchUnsupportedOrUnconfirmed : .notNeeded,
+                    targetSessionID: targetSessionID
+                )
+            }
+        } catch {
+            logger.error("Remote Watch stop request failed: \(String(describing: error), privacy: .public)")
+            return WatchStopRequestResult(
+                outcome: watchKnownActive ? .watchUnsupportedOrUnconfirmed : .notNeeded,
+                targetSessionID: targetSessionID
+            )
+        }
     }
 
     func dismissFailures() {
