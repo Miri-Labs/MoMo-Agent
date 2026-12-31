@@ -284,5 +284,27 @@ class ConversationEventsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(page_msgs[1].get('notification_kind'), 'result')
         self.assertNotIn('notification_kind', page_msgs[2])
 
+    def test_promote_message_notification_kind_reconciles_events_and_respects_cas(self):
+        mid = self.store.append_assistant('superagent:agy-router-r1-seg-0', '最后一段', 200.0, run_id='run_seg', notification_kind='progress')
+        # Mismatched expected_from must leave both messages and conversation_events untouched.
+        unchanged = self.store.promote_message_notification_kind(mid, 'result', expected_from='acknowledgement')
+        self.assertEqual(unchanged['notification_kind'], 'progress')
+        replayed_before = [ev['message'] for ev in self.store.events.after(0) if ev['kind'] == 'message.created' and ev['message']['id'] == mid]
+        self.assertEqual(replayed_before[-1]['notification_kind'], 'progress')
+
+        # Matching expected_from must atomically promote BOTH messages and conversation_events for SSE replay parity.
+        promoted = self.store.promote_message_notification_kind(mid, 'result', expected_from='progress')
+        self.assertEqual(promoted['notification_kind'], 'result')
+        replayed_after = [ev['message'] for ev in self.store.events.after(0) if ev['kind'] == 'message.created' and ev['message']['id'] == mid]
+        self.assertEqual(replayed_after[-1]['notification_kind'], 'result')
+        page_msg = next(m for m in self.store.page(after=0, limit=10)['data'] if m['id'] == mid)
+        self.assertEqual(page_msg['notification_kind'], 'result')
+
+        # Idempotent append_assistant retry backfills missing notification_kind and reconciles conversation_events.
+        legacy_id = self.store.append_assistant('superagent:legacy-backfill', '旧消息', 201.0, run_id='run_old')
+        self.store.append_assistant('superagent:legacy-backfill', '旧消息', 201.0, run_id='run_old', notification_kind='proactive')
+        replayed_backfill = [ev['message'] for ev in self.store.events.after(0) if ev['kind'] == 'message.created' and ev['message']['id'] == legacy_id]
+        self.assertEqual(replayed_backfill[-1]['notification_kind'], 'proactive')
+
 
 if __name__=='__main__':unittest.main()

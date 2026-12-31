@@ -62,8 +62,8 @@ enum DesktopNotificationPolicy {
             case "failure": return .failure
             case "confirmation": return .confirmation
             case "scheduled": return .scheduledTask
-            case "proactive": return containsMomoChoicesBlock(message.content) ? .confirmation : .proactive
-            case "result": return containsMomoChoicesBlock(message.content) ? .confirmation : .taskResult
+            case "proactive": return ChatReplyReference.containsMomoChoicesBlock(message.content) ? .confirmation : .proactive
+            case "result": return ChatReplyReference.containsMomoChoicesBlock(message.content) ? .confirmation : .taskResult
             default: break
             }
         }
@@ -75,7 +75,7 @@ enum DesktopNotificationPolicy {
             if key.hasPrefix("chat-failure:") { return .failure }
             if key.hasPrefix("superagent:attention-") || key.hasPrefix("speaker-proposal:") { return .confirmation }
         }
-        if containsMomoChoicesBlock(message.content) { return .confirmation }
+        if ChatReplyReference.containsMomoChoicesBlock(message.content) { return .confirmation }
         if message.runID?.hasPrefix("run_proactive_") == true { return .proactive }
         return .taskResult
     }
@@ -83,14 +83,14 @@ enum DesktopNotificationPolicy {
     static func evaluate(
         category: DesktopNotificationCategory,
         preferences: DesktopNotificationPreferences,
-        quietHours: DesktopNotificationQuietHours,
+        quietHours: @autoclosure () -> DesktopNotificationQuietHours,
         isChatActivelyViewed: Bool,
         now: Date,
         calendar: Calendar = .current
     ) -> DesktopNotificationDecision {
         guard preferences.enabled, category != .suppressed, !isChatActivelyViewed else { return .suppress }
         if (category == .briefing || category == .weeklyWrapped) && !preferences.briefingsEnabled { return .suppress }
-        return quietHours.contains(date: now, calendar: calendar) ? .badgeOnly : .bannerAndBadge
+        return quietHours().contains(date: now, calendar: calendar) ? .badgeOnly : .bannerAndBadge
     }
 
     static func previewBody(content: String, attachments: [AgentAttachment]?, category: DesktopNotificationCategory) -> String {
@@ -111,18 +111,6 @@ enum DesktopNotificationPolicy {
         case .failure: return String(localized: "打开 MoMo 查看详情")
         default: return String(localized: "打开 MoMo 查看新消息")
         }
-    }
-
-    static func containsMomoChoicesBlock(_ text: String) -> Bool {
-        guard text.contains("momo-choices") else { return false }
-        for line in text.split(whereSeparator: \.isNewline) {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            guard trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") else { continue }
-            let fence = trimmed.first!
-            let rest = trimmed.drop(while: { $0 == fence }).trimmingCharacters(in: .whitespaces).lowercased()
-            if rest == "momo-choices" || rest.hasPrefix("momo-choices ") || rest == "language-momo-choices" { return true }
-        }
-        return false
     }
 
     static func sanitizedID(raw: String?, fallback: String) -> String {
@@ -266,6 +254,7 @@ final class DesktopNotifications: NSObject {
     private(set) var requestingAuthorization = false
     private(set) var focusedTarget: AgentNotificationTarget?
     private(set) var scrollToLatestRevision = 0
+    private(set) var unreadCount = 0
 
     var preferences: DesktopNotificationPreferences {
         didSet {
@@ -276,7 +265,6 @@ final class DesktopNotifications: NSObject {
         }
     }
 
-    var unreadCount: Int { min(999, rt.unreadEntries.count) }
     var isDenied: Bool { authorizationStatus == .denied }
     var isNotDetermined: Bool { authorizationStatus == .notDetermined }
     private var isAuthorized: Bool { authorizationStatus == .authorized || authorizationStatus == .provisional }
@@ -419,13 +407,14 @@ final class DesktopNotifications: NSObject {
            let lastMsg = store.messages.last(where: { $0.runID == current.runID && $0.role == "assistant" && $0.sourceSession == nil }),
            lastMsg.notificationKind == "progress",
            !store.messages.contains(where: { $0.role == "user" && $0.sourceSession == nil && $0.seq > lastMsg.seq }) {
-            let category: DesktopNotificationCategory = DesktopNotificationPolicy.containsMomoChoicesBlock(lastMsg.content)
+            let category: DesktopNotificationCategory = ChatReplyReference.containsMomoChoicesBlock(lastMsg.content)
                 ? .confirmation
                 : (current.runID.hasPrefix("run_proactive_") ? .proactive : .taskResult)
             notifyAssistantMessage(lastMsg, category: category, store: store)
         }
 
-        if current.status == "failed", previous?.status != "failed" {
+        if current.status == "failed", previous?.status != "failed",
+           current.error?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false {
             let runID = current.runID, key = "fail:\(runID)"
             guard !rt.notifiedKeySet.contains(key), rt.pendingFailedRunTasks[runID] == nil else { return }
             let delay = failureCoalesceDelay
@@ -535,6 +524,7 @@ final class DesktopNotifications: NSObject {
     }
 
     private func notifyAssistantMessage(_ message: ConversationMessage, category: DesktopNotificationCategory, store: RemoteTaskStore) {
+        guard category != .suppressed else { return }
         let key = "msg:\(message.id)"
         if category == .failure, let runID = message.runID, !runID.isEmpty {
             let failKey = "fail:\(runID)"
@@ -586,7 +576,8 @@ final class DesktopNotifications: NSObject {
                   self.rt.unreadEntries[dedupKey] != nil,
                   self.taskStore?.connection.hasSameIdentity(as: connection) == true else { return }
             guard (try? await self.delivery.deliver(payload)) != nil else { return }
-            if var entry = self.rt.unreadEntries[dedupKey], !self.isChatActivelyViewed() {
+            if var entry = self.rt.unreadEntries[dedupKey], self.preferences.enabled, !self.isChatActivelyViewed(),
+               self.taskStore?.connection.hasSameIdentity(as: connection) == true {
                 entry.deliveredID = identifier
                 self.rt.unreadEntries[dedupKey] = entry
             } else {
@@ -596,14 +587,16 @@ final class DesktopNotifications: NSObject {
     }
 
     private func syncDockBadge() {
-        let count = unreadCount
+        let count = min(999, rt.unreadEntries.count)
+        if unreadCount != count { unreadCount = count }
         setDockBadge(count > 0 ? String(count) : nil)
     }
 
     private func clearUnreadAndDelivered() {
         let delivered = rt.unreadEntries.values.compactMap(\.deliveredID)
-        if !rt.unreadEntries.isEmpty {
+        if !rt.unreadEntries.isEmpty || unreadCount != 0 {
             rt.unreadEntries.removeAll()
+            unreadCount = 0
             setDockBadge(nil)
         }
         if !delivered.isEmpty { delivery.removeDelivered(identifiers: delivered) }

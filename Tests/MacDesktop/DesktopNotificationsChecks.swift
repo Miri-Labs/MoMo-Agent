@@ -1,4 +1,6 @@
 import Foundation
+import Observation
+import os
 import UserNotifications
 import MoMoAgentClient
 
@@ -107,6 +109,8 @@ enum DesktopNotificationsChecks {
         let choicesContent = "要推进这一项吗？\n```momo-choices\n{\"kind\":\"decision\",\"title\":\"确认\"}\n```"
         precondition(DesktopNotificationPolicy.classify(message: makeMessage(id: "conf4", content: choicesContent, notificationKind: "result")) == .confirmation)
         precondition(DesktopNotificationPolicy.classify(message: makeMessage(id: "conf5", content: choicesContent, notificationKind: "proactive")) == .confirmation)
+        let quotedChoices = "> ```momo\\-choices\n> {\"kind\":\"decision\",\"title\":\"引用确认\"}\n> ```"
+        precondition(DesktopNotificationPolicy.classify(message: makeMessage(id: "conf6", content: quotedChoices, notificationKind: "result")) == .confirmation)
         precondition(DesktopNotificationPolicy.classify(message: makeMessage(id: "fail1", notificationKind: "failure")) == .failure)
         precondition(DesktopNotificationPolicy.classify(message: makeMessage(id: "fail2", sourceKey: "chat-failure:run_1")) == .failure)
         precondition(DesktopNotificationPolicy.classify(message: makeMessage(id: "br1", runID: nil, sourceKey: "dream-briefing:2026-12-28")) == .briefing)
@@ -531,6 +535,30 @@ enum DesktopNotificationsChecks {
         retryController.reconcileViewingState()
         try await Task.sleep(for: .milliseconds(30))
         precondition(retryDelivery.removedIdentifierBatches.last == ["momo-msg-stale-retry"])
+
+        // 6u. Sibling attached run settled as failed with error == nil (whose primary run already delivered failure message) must NOT emit a duplicate banner.
+        viewingChat = false
+        let siblingFailedRun = try decodeRun(["run_id": "run_fail_sibling_nil_err", "session_id": "s1", "status": "failed"])
+        controller.handleLiveRunUpdated(previous: nil, current: siblingFailedRun)
+        try await Task.sleep(for: .milliseconds(90))
+        precondition(fakeDelivery.delivered.filter { $0.target.runID == "run_fail_sibling_nil_err" }.isEmpty)
+
+        // 6v. Quiet-hours provider is evaluated lazily: suppressed / active-chat / disabled messages must trigger zero disk reads.
+        var quietLookups = 0
+        controller.quietHoursProvider = { quietLookups += 1; return earlyMorning }
+        viewingChat = true
+        controller.handleIncomingAssistantMessage(makeMessage(id: "assistant-lazy-active", seq: 21, createdAt: currentNow.timeIntervalSince1970, notificationKind: "result"))
+        viewingChat = false
+        controller.handleIncomingAssistantMessage(makeMessage(id: "assistant-lazy-ack", seq: 22, createdAt: currentNow.timeIntervalSince1970, notificationKind: "acknowledgement"))
+        controller.handleIncomingAssistantMessage(makeMessage(id: "assistant-lazy-briefing", seq: 23, createdAt: currentNow.timeIntervalSince1970, notificationKind: "briefing"))
+        precondition(quietLookups == 0)
+        // Observable unreadCount triggers withObservationTracking when incremented and cleared.
+        let observedUnreadChange = OSAllocatedUnfairLock(initialState: false)
+        withObservationTracking { _ = controller.unreadCount } onChange: { observedUnreadChange.withLock { $0 = true } }
+        controller.handleIncomingAssistantMessage(makeMessage(id: "assistant-lazy-live", seq: 24, createdAt: currentNow.timeIntervalSince1970, notificationKind: "result"))
+        precondition(quietLookups == 1)
+        precondition(observedUnreadChange.withLock { $0 } && controller.unreadCount > 0)
+        controller.quietHoursProvider = { earlyMorning }
 
         print("PASS: DesktopNotificationsChecks")
     }

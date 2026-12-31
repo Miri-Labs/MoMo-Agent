@@ -631,13 +631,22 @@ class TestAgyGatewaySegmentedIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(final_run["wait_reason"])
 
         rows = self.gateway.store.db.execute(
-            "SELECT content FROM messages WHERE run_id=? AND role='assistant' ORDER BY seq",
+            "SELECT id, content, notification_kind FROM messages WHERE run_id=? AND role='assistant' ORDER BY seq",
             (run_id,),
         ).fetchall()
         self.assertEqual(len(rows), 3)
         self.assertTrue(rows[0]["content"].startswith("在的呀～"))
         self.assertIn("三点波动", rows[1]["content"])
         self.assertIn("手感还自然吗", rows[2]["content"])
+        self.assertEqual([r["notification_kind"] for r in rows], ["progress", "progress", "result"])
+
+        # Event-log replay parity: conversation_events must reflect the promoted notification_kind='result' on the final bubble.
+        event_kinds = [
+            ev["message"].get("notification_kind")
+            for ev in self.gateway.store.events.after(0)
+            if ev["kind"] == "message.created" and ev["message"].get("run_id") == run_id and ev["message"].get("role") == "assistant"
+        ]
+        self.assertEqual(event_kinds, ["progress", "progress", "result"])
 
         # Mobile push must fire ONLY once (final bubble), not 3 times!
         self.assertEqual(len(push_calls), 1, f"Expected 1 push, got {push_calls}")

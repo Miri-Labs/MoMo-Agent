@@ -4448,7 +4448,7 @@ def _find_mobile_summary_cache_sync_violations(
 
 
 _MESSAGES_PAYLOAD_UPDATE_RE = re.compile(
-    r"\bUPDATE\s+messages\s+SET\b[^;]*\b(attachments_json|content|confirmation_json)\b",
+    r"\bUPDATE\s+messages\s+SET\b[^;]*\b(attachments_json|content|confirmation_json|notification_kind)\b",
     re.IGNORECASE | re.DOTALL,
 )
 _MESSAGES_SINGLE_ROW_WHERE_RE = re.compile(

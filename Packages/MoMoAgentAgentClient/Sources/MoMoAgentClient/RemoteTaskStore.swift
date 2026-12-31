@@ -2008,7 +2008,8 @@ public final class RemoteTaskStore {
             if sharedReplyStarted, initialMessagesSynced { onAssistantReplyStart?() }
             if value.kind == "message.created", let m = value.message, m.role == "assistant", initialMessagesSynced {
                 onAssistantMessage?()
-                if m.sourceSession == nil, !old.0.contains(where: { $0.id == m.id }) {
+                let prev = old.0.first(where: { $0.id == m.id })
+                if m.sourceSession == nil, prev == nil || (prev?.notificationKind == "progress" && m.notificationKind != "progress") {
                     onAssistantMessageCreated?(m)
                 }
             }
