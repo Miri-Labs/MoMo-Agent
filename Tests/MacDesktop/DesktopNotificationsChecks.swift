@@ -15,13 +15,15 @@ private final class FakeNotificationDelivery: DesktopNotificationDelivery {
     var staleDeliveredIdentifiers: [String] = []
     var onBeforeDeliver: (@MainActor (DesktopNotificationPayload) -> Void)?
     var onBeforeDeliveredLookup: (@MainActor () -> Void)?
+    var onBeforeStatusCheck: (@MainActor () -> Void)?
 
     func installDelegate(_ delegate: UNUserNotificationCenterDelegate) {
         delegateInstalled = true
     }
 
     func authorizationStatus() async -> UNAuthorizationStatus {
-        status
+        onBeforeStatusCheck?()
+        return status
     }
 
     func requestAuthorization() async -> UNAuthorizationStatus {
@@ -635,6 +637,131 @@ enum DesktopNotificationsChecks {
         unauthController.handleIncomingAssistantMessage(makeMessage(id: "assistant-unauth-still", seq: 27, createdAt: currentNow.timeIntervalSince1970, notificationKind: "result"))
         try await Task.sleep(for: .milliseconds(40))
         precondition(unauthController.unreadCount == 0 && unauthBadges.isEmpty && unauthDelivery.delivered.isEmpty)
+
+        // 6x. Regression checks for single-source-of-truth authorization edge cases:
+        // (1) Legacy beta UserDefaults key `desktopNotifications.enabled.v1 = false` is ignored when OS is authorized.
+        let legacySuite = "com.momoagent.tests.desktop-notifications.legacy.\(UUID().uuidString)"
+        let legacyDefaults = UserDefaults(suiteName: legacySuite)!
+        defer { legacyDefaults.removePersistentDomain(forName: legacySuite) }
+        legacyDefaults.set(false, forKey: "desktopNotifications.enabled.v1")
+        let legacyDelivery = FakeNotificationDelivery()
+        legacyDelivery.status = .authorized
+        var legacyBadges: [String?] = []
+        let legacyController = DesktopNotifications(
+            delivery: legacyDelivery,
+            defaults: legacyDefaults,
+            now: { currentNow },
+            calendar: cal,
+            setDockBadge: { legacyBadges.append($0) },
+            openURL: { _ in true }
+        )
+        legacyController.configure(isPreview: false)
+        legacyController.isChatActivelyViewed = { false }
+        legacyController.quietHoursProvider = { earlyMorning }
+        legacyController.attach(store: store)
+        await legacyController.refreshAuthorizationStatus()
+        legacyController.handleIncomingAssistantMessage(makeMessage(id: "assistant-legacy-ignored", seq: 28, createdAt: currentNow.timeIntervalSince1970, notificationKind: "result"))
+        try await Task.sleep(for: .milliseconds(40))
+        precondition(legacyController.unreadCount == 1 && legacyBadges.last == "1")
+        precondition(legacyDelivery.delivered.filter { $0.target.messageID == "assistant-legacy-ignored" }.count == 1)
+
+        // (2) Quiet-hours message arriving while .notDetermined -> async .authorized behaves as .badgeOnly (zero banner).
+        let quietRaceDelivery = FakeNotificationDelivery()
+        quietRaceDelivery.status = .authorized
+        var quietRaceBadges: [String?] = []
+        let quietRaceController = DesktopNotifications(
+            delivery: quietRaceDelivery,
+            defaults: legacyDefaults,
+            now: { night },
+            calendar: cal,
+            setDockBadge: { quietRaceBadges.append($0) },
+            openURL: { _ in true }
+        )
+        quietRaceController.configure(isPreview: false)
+        quietRaceController.isChatActivelyViewed = { false }
+        quietRaceController.quietHoursProvider = { earlyMorning }
+        quietRaceController.attach(store: store)
+        quietRaceController.handleIncomingAssistantMessage(makeMessage(id: "assistant-quiet-race", seq: 29, createdAt: night.timeIntervalSince1970, notificationKind: "result"))
+        try await Task.sleep(for: .milliseconds(40))
+        precondition(quietRaceController.unreadCount == 1 && quietRaceBadges.last == "1" && quietRaceDelivery.delivered.isEmpty)
+
+        // (3) Quiet-hours message when OS permission was revoked in background clears Dock badge after async refresh.
+        quietRaceDelivery.status = .denied
+        quietRaceController.handleIncomingAssistantMessage(makeMessage(id: "assistant-quiet-revoked", seq: 30, createdAt: night.timeIntervalSince1970, notificationKind: "result"))
+        try await Task.sleep(for: .milliseconds(40))
+        precondition(quietRaceController.isDenied && quietRaceController.unreadCount == 0 && quietRaceBadges.last == Optional<String>.none)
+
+        // (4) Re-granting system permission in macOS Settings and returning to foreground (refreshAuthorizationStatus) restores alerts.
+        quietRaceDelivery.status = .authorized
+        await quietRaceController.refreshAuthorizationStatus()
+        precondition(!quietRaceController.isDenied)
+        quietRaceController.handleIncomingAssistantMessage(makeMessage(id: "assistant-recovered", seq: 31, createdAt: night.timeIntervalSince1970, notificationKind: "result"))
+        try await Task.sleep(for: .milliseconds(40))
+        precondition(quietRaceController.unreadCount == 1 && quietRaceBadges.last == "1")
+
+        // (5) While .notDetermined async status check is in flight, peeking at Chat (reconcileViewingState) and leaving again
+        // must cancel both message and control (messageSeq == nil) notifications so no phantom alert fires.
+        let peekDelivery = FakeNotificationDelivery()
+        peekDelivery.status = .authorized
+        var peekViewing = false
+        var peekBadges: [String?] = []
+        let peekController = DesktopNotifications(
+            delivery: peekDelivery,
+            defaults: legacyDefaults,
+            now: { currentNow },
+            calendar: cal,
+            setDockBadge: { peekBadges.append($0) },
+            openURL: { _ in true }
+        )
+        peekController.configure(isPreview: false)
+        peekController.isChatActivelyViewed = { peekViewing }
+        peekController.quietHoursProvider = { earlyMorning }
+        peekController.attach(store: store)
+        peekDelivery.onBeforeStatusCheck = {
+            peekViewing = true
+            peekController.reconcileViewingState()
+            peekViewing = false
+        }
+        let peekCtrlRun = try decodeRun([
+            "run_id": "run_ctrl_peek",
+            "session_id": "s1",
+            "status": "waiting_for_approval",
+            "execution_generation": 1,
+            "pending_controls": [[
+                "prompt_id": "p_peek",
+                "kind": "approval",
+                "prompt": "确认？",
+                "choices": ["allow", "deny"],
+            ]],
+        ])
+        peekController.handleLiveRunUpdated(previous: nil, current: peekCtrlRun)
+        try await Task.sleep(for: .milliseconds(40))
+        precondition(peekController.unreadCount == 0 && peekBadges.isEmpty && peekDelivery.delivered.isEmpty)
+
+        // (6) While .notDetermined async status check is in flight, resetForMigration + same-connection re-attach must not revive stale alert.
+        let migRaceDelivery = FakeNotificationDelivery()
+        migRaceDelivery.status = .authorized
+        var migRaceBadges: [String?] = []
+        let migRaceController = DesktopNotifications(
+            delivery: migRaceDelivery,
+            defaults: legacyDefaults,
+            now: { currentNow },
+            calendar: cal,
+            setDockBadge: { migRaceBadges.append($0) },
+            openURL: { _ in true }
+        )
+        migRaceController.configure(isPreview: false)
+        migRaceController.isChatActivelyViewed = { false }
+        migRaceController.quietHoursProvider = { earlyMorning }
+        migRaceController.attach(store: store)
+        migRaceDelivery.onBeforeStatusCheck = {
+            migRaceDelivery.onBeforeStatusCheck = nil
+            migRaceController.resetForMigration(clearState: true)
+            migRaceController.attach(store: store)
+        }
+        migRaceController.handleIncomingAssistantMessage(makeMessage(id: "assistant-mig-race", seq: 32, createdAt: currentNow.timeIntervalSince1970, notificationKind: "result"))
+        try await Task.sleep(for: .milliseconds(40))
+        precondition(migRaceController.unreadCount == 0 && migRaceBadges.isEmpty && migRaceDelivery.delivered.isEmpty)
 
         print("PASS: DesktopNotificationsChecks")
     }

@@ -3174,18 +3174,20 @@ struct DesktopSettings: View {
                 .controlSize(.small)
                 .accessibilityIdentifier("settings.desktopNotifications.briefings")
 
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("系统通知设置").font(.system(size: 14))
-                        Text("在 macOS「系统设置 → 通知」中管理横幅样式、提示音或关闭通知。")
-                            .font(.system(size: 12)).foregroundStyle(.secondary)
+                if !model.notifications.isDenied {
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("系统通知设置").font(.system(size: 14))
+                            Text("在 macOS「系统设置 → 通知」中管理横幅样式、提示音或关闭通知。")
+                                .font(.system(size: 12)).foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 16)
+                        Button("打开系统设置") {
+                            model.notifications.openSystemNotificationSettings()
+                        }
+                        .buttonStyle(.bordered)
+                        .accessibilityIdentifier("settings.desktopNotifications.systemSettings")
                     }
-                    Spacer(minLength: 16)
-                    Button("打开系统设置") {
-                        model.notifications.openSystemNotificationSettings()
-                    }
-                    .buttonStyle(.bordered)
-                    .accessibilityIdentifier("settings.desktopNotifications.systemSettings")
                 }
             }
             .accessibilityIdentifier("settings.desktopNotifications.disclosure")

@@ -75,6 +75,8 @@ enum DesktopNotificationPolicy {
         return .taskResult
     }
 
+    /// Allows `.notDetermined` through so `dispatchNotification` can verify live OS status asynchronously
+    /// (covers cold-launch cache lag and deferred acceptance from macOS Notification Center).
     static func evaluate(
         category: DesktopNotificationCategory,
         systemAuthorization: UNAuthorizationStatus,
@@ -232,6 +234,7 @@ final class DesktopNotifications: NSObject {
         var disabledForPreview = false
         var pendingWindowReveal = false
         var pendingScrollToLatest = false
+        var unreadClearGeneration: UInt64 = 0
 
         mutating func recordNotifiedKey(_ key: String) {
             guard notifiedKeySet.insert(key).inserted else { return }
@@ -335,23 +338,27 @@ final class DesktopNotifications: NSObject {
         guard clearState else { return }
         clearUnreadAndDelivered()
         let keepPreview = rt.disabledForPreview, keepDelegate = rt.delegateInstalled
+        let keepClearGeneration = rt.unreadClearGeneration
         rt = Runtime()
         rt.disabledForPreview = keepPreview; rt.delegateInstalled = keepDelegate
+        rt.unreadClearGeneration = keepClearGeneration
         focusedTarget = nil
     }
 
     func refreshAuthorizationStatus() async {
         guard !rt.disabledForPreview else { return }
+        let wasAuthorized = isAuthorized
         let status = await delivery.authorizationStatus()
         if authorizationStatus != status { authorizationStatus = status }
-        if status == .denied { clearUnreadAndDelivered() }
+        if status == .denied || (wasAuthorized && !isAuthorized) { clearUnreadAndDelivered() }
     }
 
     func requestAuthorization() async {
         guard !rt.disabledForPreview, !requestingAuthorization else { return }
         requestingAuthorization = true; defer { requestingAuthorization = false }
+        let wasAuthorized = isAuthorized
         authorizationStatus = await delivery.requestAuthorization()
-        if authorizationStatus == .denied { clearUnreadAndDelivered() }
+        if authorizationStatus == .denied || (wasAuthorized && !isAuthorized) { clearUnreadAndDelivered() }
     }
 
     func openSystemNotificationSettings() {
@@ -492,6 +499,7 @@ final class DesktopNotifications: NSObject {
 
     private func autoRequestAuthorizationIfNeeded() async {
         guard authorizationStatus == .notDetermined,
+              !requestingAuthorization,
               !defaults.bool(forKey: Self.autoPromptedDefaultsKey) else { return }
         defaults.set(true, forKey: Self.autoPromptedDefaultsKey)
         await requestAuthorization()
@@ -543,10 +551,10 @@ final class DesktopNotifications: NSObject {
         }
         rt.recordNotifiedKey(dedupKey)
         let alreadyAuthorized = isAuthorized
+        let clearGeneration = rt.unreadClearGeneration
         if alreadyAuthorized {
             rt.unreadEntries[dedupKey] = UnreadEntry(seq: messageSeq, deliveredID: nil)
             syncDockBadge()
-            guard decision == .bannerAndBadge else { return }
         }
 
         let payload = decision == .bannerAndBadge ? DesktopNotificationPayload(
@@ -558,6 +566,7 @@ final class DesktopNotifications: NSObject {
             guard let self, !self.rt.disabledForPreview else { return }
             await self.refreshAuthorizationStatus()
             guard self.isAuthorized, !self.isChatActivelyViewed(),
+                  self.rt.unreadClearGeneration == clearGeneration,
                   self.taskStore?.connection.hasSameIdentity(as: connection) == true else { return }
             if !alreadyAuthorized {
                 if let seq = messageSeq, let seen = self.taskStore?.lastSeenMessageSequence, seq <= seen { return }
@@ -569,6 +578,7 @@ final class DesktopNotifications: NSObject {
             guard let payload else { return }
             guard (try? await self.delivery.deliver(payload)) != nil else { return }
             if var entry = self.rt.unreadEntries[dedupKey], self.isAuthorized, !self.isChatActivelyViewed(),
+               self.rt.unreadClearGeneration == clearGeneration,
                self.taskStore?.connection.hasSameIdentity(as: connection) == true {
                 entry.deliveredID = identifier
                 self.rt.unreadEntries[dedupKey] = entry
@@ -585,6 +595,7 @@ final class DesktopNotifications: NSObject {
     }
 
     private func clearUnreadAndDelivered() {
+        rt.unreadClearGeneration &+= 1
         let delivered = rt.unreadEntries.values.compactMap(\.deliveredID)
         if !rt.unreadEntries.isEmpty || unreadCount != 0 {
             rt.unreadEntries.removeAll()
