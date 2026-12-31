@@ -98,7 +98,7 @@ jobs:
     name: Build, Notarize & Publish Mac Release
     needs: check-version
     if: github.event_name == 'workflow_dispatch' && needs.check-version.outputs.should_release_mac == 'true'
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 45
     outputs:
       dmg_mib: ${{ steps.publish.outputs.dmg_mib }}
@@ -129,15 +129,8 @@ jobs:
             fi
           done
 
-      - name: Select latest Xcode
-        run: |
-          sw_vers
-          ls -d /Applications/Xcode*.app || true
-          LATEST_XCODE="$(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V | tail -n 1 || true)"
-          if [ -n "$LATEST_XCODE" ]; then
-            sudo xcode-select -s "$LATEST_XCODE/Contents/Developer"
-          fi
-          xcodebuild -version
+      - name: Select latest stable Xcode
+        run: bash Scripts/select-stable-xcode.sh macosx 27
 
       - name: Set up uv
         uses: astral-sh/setup-uv@v5
@@ -158,7 +151,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: Vendor/TailscaleKit/Build/TailscaleKit.xcframework
-          key: tailscale-xcframework-macos26-${{ hashFiles('Vendor/TailscaleKit/go.mod', 'Vendor/TailscaleKit/go.sum', 'Scripts/build-tailscale-kit.sh', 'Vendor/TailscaleKit/**/*.go', 'Vendor/TailscaleKit/swift/**') }}
+          key: tailscale-xcframework-xcode27-${{ hashFiles('Vendor/TailscaleKit/go.mod', 'Vendor/TailscaleKit/go.sum', 'Scripts/build-tailscale-kit.sh', 'Vendor/TailscaleKit/**/*.go', 'Vendor/TailscaleKit/swift/**') }}
 
       - name: Set up Go for TailscaleKit
         if: steps.cache-tailscale.outputs.cache-hit != 'true'
@@ -179,7 +172,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: Vendor/SherpaOnnx/Binaries
-          key: sherpa-binaries-macos26-${{ hashFiles('Native/SpeechVendor/runtime-manifest.json', 'Native/SpeechVendor/build-coreml-runtime.py', 'Native/SpeechVendor/runtime-build-provenance.json', 'Native/SpeechVendor/prepare-runtime.py') }}
+          key: sherpa-binaries-xcode27-${{ hashFiles('Native/SpeechVendor/runtime-manifest.json', 'Native/SpeechVendor/build-coreml-runtime.py', 'Native/SpeechVendor/runtime-build-provenance.json', 'Native/SpeechVendor/prepare-runtime.py') }}
 
       - name: Prepare SherpaOnnx native frameworks
         if: steps.cache-sherpa.outputs.cache-hit != 'true'
@@ -390,7 +383,7 @@ jobs:
     concurrency:
       group: release-testflight
       cancel-in-progress: false
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 40
     steps:
       - name: Checkout repository
@@ -468,16 +461,9 @@ jobs:
               raise SystemExit(f"Build {build} already exists on App Store Connect.")
           PY
 
-      - name: Select latest Xcode
+      - name: Select latest stable Xcode
         if: steps.has_ios.outputs.ready == 'true'
-        run: |
-          sw_vers
-          ls -d /Applications/Xcode*.app || true
-          LATEST_XCODE="$(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V | tail -n 1 || true)"
-          if [ -n "$LATEST_XCODE" ]; then
-            sudo xcode-select -s "$LATEST_XCODE/Contents/Developer"
-          fi
-          xcodebuild -version
+        run: bash Scripts/select-stable-xcode.sh iphoneos 27
 
       - name: Cache TailscaleKit.xcframework
         id: cache-tailscale
@@ -485,7 +471,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: Vendor/TailscaleKit/Build/TailscaleKit.xcframework
-          key: tailscale-xcframework-macos26-${{ hashFiles('Vendor/TailscaleKit/go.mod', 'Vendor/TailscaleKit/go.sum', 'Scripts/build-tailscale-kit.sh', 'Vendor/TailscaleKit/**/*.go', 'Vendor/TailscaleKit/swift/**') }}
+          key: tailscale-xcframework-xcode27-${{ hashFiles('Vendor/TailscaleKit/go.mod', 'Vendor/TailscaleKit/go.sum', 'Scripts/build-tailscale-kit.sh', 'Vendor/TailscaleKit/**/*.go', 'Vendor/TailscaleKit/swift/**') }}
 
       - name: Set up Go for TailscaleKit
         if: steps.has_ios.outputs.ready == 'true' && steps.cache-tailscale.outputs.cache-hit != 'true'
@@ -507,7 +493,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: Vendor/SherpaOnnx/Binaries
-          key: sherpa-binaries-macos26-${{ hashFiles('Native/SpeechVendor/runtime-manifest.json', 'Native/SpeechVendor/build-coreml-runtime.py', 'Native/SpeechVendor/runtime-build-provenance.json', 'Native/SpeechVendor/prepare-runtime.py') }}
+          key: sherpa-binaries-xcode27-${{ hashFiles('Native/SpeechVendor/runtime-manifest.json', 'Native/SpeechVendor/build-coreml-runtime.py', 'Native/SpeechVendor/runtime-build-provenance.json', 'Native/SpeechVendor/prepare-runtime.py') }}
 
       - name: Prepare SherpaOnnx native frameworks
         if: steps.has_ios.outputs.ready == 'true' && steps.cache-sherpa.outputs.cache-hit != 'true'
