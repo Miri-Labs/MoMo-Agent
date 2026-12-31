@@ -57,21 +57,25 @@ public final class ReDimNetMelFrontend: @unchecked Sendable {
         self.dftSin = sinMat
     }
 
-    /// Selects the optimal static CoreML bucket (200=2s, 400=4s, 600=6s) for a clean audio clip.
-    public static func selectBucket(forSampleCount sampleCount: Int) -> Int {
-        let seconds = Double(sampleCount) / Double(sampleRate)
-        if seconds < 3.0 { return 200 }
-        if seconds < 5.0 { return 400 }
-        return 600
+    /// Exact number of 16 kHz samples that yields `bucketFrames` mel frames under
+    /// `conv1d(kernel=400, stride=160, pad=80)`: `(bucketFrames - 1) * 160 + 240`
+    /// (`32_080` / 2.005s for 200, `64_080` / 4.005s for 400, `96_080` / 6.005s for 600).
+    public static func targetSampleCount(forBucket bucketFrames: Int) -> Int {
+        (bucketFrames - 1) * frameStep + (frameLength - 2 * padSize)
     }
 
-    /// Prepares audio (center crop if longer than target bucket, repeat-tile if slightly shorter)
+    /// Selects the smallest static CoreML bucket (`supportedBuckets`: 200/400/600) that fits
+    /// `sampleCount` without center-cropping (`<= 32_080` -> 200, `<= 64_080` -> 400, `> 64_080` -> 600).
+    public static func selectBucket(forSampleCount sampleCount: Int) -> Int {
+        supportedBuckets.first { sampleCount <= targetSampleCount(forBucket: $0) }
+            ?? supportedBuckets.last
+            ?? 600
+    }
+
+    /// Prepares audio (center crop if longer than target bucket, repeat-tile if shorter)
     /// and extracts exact [72, bucketFrames] row-major Float32 mel features.
     public func extractForBucket(_ samples: [Float], bucketFrames: Int) -> [Float] {
-        // Exact number of samples that yields `bucketFrames` with conv1d(kernel=400, stride=160, pad=80):
-        // out_frames = (N + 160 - 400) / 160 + 1 = (N - 240) / 160 + 1
-        // => N = (bucketFrames - 1) * 160 + 240
-        let targetSamples = (bucketFrames - 1) * Self.frameStep + (Self.frameLength - 2 * Self.padSize)
+        let targetSamples = Self.targetSampleCount(forBucket: bucketFrames)
         var prepared = [Float](repeating: 0, count: targetSamples)
         if samples.count >= targetSamples {
             let start = (samples.count - targetSamples) / 2
