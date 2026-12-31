@@ -151,6 +151,12 @@ struct ArchiveStatusTests {
         guard case .phone(let afterDeletion) = deleted.payload else { Issue.record("Expected a phone summary"); return }
         #expect(afterDeletion.recordingCount == 0)
         #expect(afterDeletion.pendingReceiptCount == 0)
+
+        let lease = CaptureLease(holder: .phone, lamport: 7, writer: .phone)
+        let withLease = try await reopened.phoneStatus(sourceBuild: "next-build", captureLease: lease)
+        #expect(withLease.revision == deleted.revision + 1)
+        guard case .phone(let leasedPayload) = withLease.payload else { Issue.record("Expected a phone summary"); return }
+        #expect(leasedPayload.captureLease == lease)
     }
 }
 

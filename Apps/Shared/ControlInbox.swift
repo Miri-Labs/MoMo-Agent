@@ -239,7 +239,7 @@ final class ControlInbox: Sendable {
         switch message {
         case .receiverIdentity:
             return 0
-        case .deleteSession, .deleteApplied, .stopCapture:
+        case .deleteSession, .deleteApplied:
             return 1
         case .reconcileRequest, .reconcileResponse:
             return 2

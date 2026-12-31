@@ -12,25 +12,11 @@ enum EarphoneCaptureStatus: Equatable {
 
 struct CaptureDeviceSwitchNotice: Equatable, Identifiable, Sendable {
     enum Tone: Equatable, Sendable { case info, warning }
-    let id: UUID
+    var id = UUID()
     let symbol: String
     let title: String
-    let detail: String?
-    let tone: Tone
-
-    init(
-        id: UUID = UUID(),
-        symbol: String,
-        title: String,
-        detail: String? = nil,
-        tone: Tone = .info
-    ) {
-        self.id = id
-        self.symbol = symbol
-        self.title = title
-        self.detail = detail
-        self.tone = tone
-    }
+    var detail: String? = nil
+    var tone: Tone = .info
 }
 
 /// Continuous capture on iPhone. Automatically prefers iOS 26 full-bandwidth AirPods HQ mic when
@@ -80,9 +66,8 @@ final class EarphoneCaptureRuntime {
 
     @ObservationIgnored var onWillClaimAudioSession: (@MainActor () async -> Void)?
     @ObservationIgnored var onDelivered: (@MainActor ([UUID]) async -> Void)?
-    @ObservationIgnored var onRequestWatchStop: (@MainActor (_ takeoverDevice: CaptureDevice) async -> WatchStopRequestResult)?
-    @ObservationIgnored var onCancelPendingWatchStop: (@MainActor () -> Void)?
-    @ObservationIgnored var currentPreexistingWatchSessionID: (@MainActor () -> UUID?)?
+    @ObservationIgnored var onPublishCaptureLease: (@MainActor (_ lease: CaptureLease, _ awaitPeerReply: Bool) async -> StatusSnapshot?)?
+    @ObservationIgnored var currentWatchObservation: (@MainActor () -> WatchStatusObservation?)?
     @ObservationIgnored var beginBackgroundGrant: (() -> (@Sendable () -> Void)?)?
     @ObservationIgnored var onYieldShutdownForTesting: (@MainActor () async -> Void)?
 
@@ -93,16 +78,13 @@ final class EarphoneCaptureRuntime {
     @ObservationIgnored private let nowUptime: () -> TimeInterval
     @ObservationIgnored private let nowDate: () -> Date
     @ObservationIgnored private let sleep: @Sendable (Duration) async throws -> Void
+    @ObservationIgnored private let startupTimeout: Duration
     @ObservationIgnored private let schedulePoll: Bool
     @ObservationIgnored private let deviceID: UUID
     @ObservationIgnored private let sourceBuild: String
     @ObservationIgnored private let encoderDirectory: URL
     @ObservationIgnored private var prepared = false
     @ObservationIgnored private var sessionID: UUID?
-    @ObservationIgnored private var localSessionStartedAt: Date?
-    @ObservationIgnored private var preexistingWatchSessionID: UUID?
-    @ObservationIgnored private var stoppingWatchSessionID: UUID?
-    @ObservationIgnored private var lastStopRequestedAt: Date?
     @ObservationIgnored private var selectionGeneration: UInt64 = 0
     @ObservationIgnored private var activeTransitionGeneration: UInt64?
     @ObservationIgnored private var beginSequence: UInt64 = 0
@@ -146,6 +128,7 @@ final class EarphoneCaptureRuntime {
         nowUptime: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
         nowDate: @escaping () -> Date = Date.init,
         sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
+        startupTimeout: Duration = .seconds(3),
         schedulePoll: Bool = true
     ) {
         self.store = store
@@ -157,6 +140,7 @@ final class EarphoneCaptureRuntime {
         self.nowUptime = nowUptime
         self.nowDate = nowDate
         self.sleep = sleep
+        self.startupTimeout = startupTimeout
         self.schedulePoll = schedulePoll
         encoderDirectory = directory.appendingPathComponent("Encoding", isDirectory: true)
         log = EarphoneCaptureLog(directory: directory)
@@ -174,12 +158,13 @@ final class EarphoneCaptureRuntime {
     // MARK: Lifecycle
 
     /// iOS only lets an app start recording in the foreground, so automatic start happens here.
+    /// Cold-start auto-resume never increments `CaptureLease.lamport`, so a newer Watch claim always wins.
     func foreground() async {
         await prepare()
         refreshRouteMetadata()
         guard activeTransitionGeneration == nil, settings.device.capturesOnPhone, !settings.earphoneStoppedByUser else { return }
         if sessionID == nil {
-            await start()
+            await autoResumeCapture()
         } else {
             // An interruption is not guaranteed to deliver its end; returning to the app retries.
             if route.gate.interruptionActive {
@@ -197,111 +182,125 @@ final class EarphoneCaptureRuntime {
         selectionGeneration &+= 1
         let generation = selectionGeneration
         activeTransitionGeneration = generation
-        defer {
-            if activeTransitionGeneration == generation {
-                activeTransitionGeneration = nil
-            }
-        }
-        settings.setEarphoneStoppedByUser(false)
-        _ = await startLocalCapture(generation: generation, postWatchStopNotice: true)
-    }
-
-    /// Shared preflight + Watch-stop + `begin()` path for `start()`, `foreground()`, and `select(_:)`.
-    /// Always checks microphone permission before stopping Watch so a denied permission never kills
-    /// an active Watch session and leaves both devices stopped.
-    @discardableResult
-    private func startLocalCapture(
-        generation: UInt64,
-        postWatchStopNotice: Bool
-    ) async -> WatchStopRequestResult? {
-        await prepare()
-        guard canCommitBegin(expectedGeneration: generation) else { return nil }
-        status = .starting
-        do {
-            try await route.requestPermission()
-        } catch {
-            guard canCommitBegin(expectedGeneration: generation) else {
-                if sessionID == nil { status = .off }
-                return nil
-            }
-            status = .failed(Self.describe(error))
-            return nil
-        }
-        guard canCommitBegin(expectedGeneration: generation) else {
-            if sessionID == nil { status = .off }
-            return nil
-        }
-
-        let priorWatchSessionID = currentPreexistingWatchSessionID?()
-        var watchStop = WatchStopRequestResult(outcome: .notNeeded, targetSessionID: nil)
-        if let onRequestWatchStop {
-            lastStopRequestedAt = nowDate()
-            watchStop = await onRequestWatchStop(.phone)
-            guard canCommitBegin(expectedGeneration: generation) else {
-                if sessionID == nil { status = .off }
-                return nil
-            }
-            applyWatchStopResult(watchStop, postNoticeIfRelevant: postWatchStopNotice)
-        }
-        preexistingWatchSessionID = watchStop.targetSessionID ?? priorWatchSessionID
-        await begin(expectedGeneration: generation, permissionAlreadyVerified: true)
-        return watchStop
+        defer { if activeTransitionGeneration == generation { activeTransitionGeneration = nil } }
+        let priorWatch = currentWatchObservation?()
+        guard await makeBeforeBreakStartPhone(generation: generation) else { return }
+        guard selectionGeneration == generation else { return }
+        let lease = settings.commitPhoneCaptureClaim()
+        await finishPhoneClaim(lease: lease, generation: generation, priorWatch: priorWatch, isDeviceSwitch: false)
     }
 
     func stop() async {
         selectionGeneration &+= 1
         activeTransitionGeneration = nil
-        settings.setEarphoneStoppedByUser(true)
-        onCancelPendingWatchStop?()
-        stoppingWatchSessionID = nil
-        preexistingWatchSessionID = nil
-        if sessionID == nil {
-            activeBegin = nil
-            status = .off
-        }
+        let lease = settings.commitPhoneStopped()
+        watchActiveWarning = nil
+        if sessionID == nil { activeBegin = nil; status = .off }
         await end()
+        _ = await onPublishCaptureLease?(lease, false)
     }
 
     func select(_ device: CaptureDevice) async {
-        let previous = settings.device
-        guard previous != device else { return }
+        guard settings.device != device else { return }
         selectionGeneration &+= 1
         let generation = selectionGeneration
         activeTransitionGeneration = generation
-        defer {
-            if activeTransitionGeneration == generation {
-                activeTransitionGeneration = nil
-            }
-        }
+        defer { if activeTransitionGeneration == generation { activeTransitionGeneration = nil } }
         let wasLocalActive = isActive
-        settings.select(device)
-        if wasLocalActive {
-            await end()
-            guard selectionGeneration == generation else { return }
-        }
         if device.capturesOnPhone {
-            let watchStop = await startLocalCapture(generation: generation, postWatchStopNotice: false)
-            guard selectionGeneration == generation else { return }
-            if case .failed(let message) = status {
+            // Make-before-Break: confirm local iPhone capture is actually running BEFORE mutating
+            // settings.device or advancing CaptureLease so Watch is never killed on a failed start.
+            let priorWatch = currentWatchObservation?()
+            guard await makeBeforeBreakStartPhone(generation: generation) else {
+                guard selectionGeneration == generation else { return }
+                let detail = if case .failed(let message) = status {
+                    String(localized: "已保持 Apple Watch 录音。\(message)")
+                } else {
+                    String(localized: "已保持 Apple Watch 录音。")
+                }
                 postNotice(CaptureDeviceSwitchNotice(
-                    symbol: device.symbol,
-                    title: String(localized: "iPhone 录音启动失败"),
-                    detail: message,
-                    tone: .warning
+                    symbol: device.symbol, title: String(localized: "iPhone 录音启动失败"),
+                    detail: detail, tone: .warning
                 ))
-            } else if let watchStop {
-                postSwitchNotice(to: device, wasLocalActive: wasLocalActive, watchOutcome: watchStop.outcome)
+                return
+            }
+            guard selectionGeneration == generation else { return }
+            let lease = settings.commitPhoneCaptureClaim()
+            await finishPhoneClaim(lease: lease, generation: generation, priorWatch: priorWatch, isDeviceSwitch: true)
+        } else {
+            if wasLocalActive {
+                await end()
+                guard selectionGeneration == generation else { return }
+            }
+            let lease = settings.commitReleaseToWatch()
+            if !wasLocalActive { activeBegin = nil; status = .off }
+            watchActiveWarning = nil
+            if activeTransitionGeneration == generation { activeTransitionGeneration = nil }
+            _ = await onPublishCaptureLease?(lease, false)
+            guard selectionGeneration == generation else { return }
+            postNotice(CaptureDeviceSwitchNotice(
+                symbol: CaptureDevice.watch.symbol,
+                title: String(localized: "已切换到 Apple Watch 录音"),
+                detail: wasLocalActive
+                    ? String(localized: "已停止 iPhone 录音，请在手表开始录音。")
+                    : String(localized: "请在 Apple Watch 上开始录音。")
+            ))
+        }
+    }
+
+    private func finishPhoneClaim(
+        lease: CaptureLease,
+        generation: UInt64,
+        priorWatch: WatchStatusObservation?,
+        isDeviceSwitch: Bool
+    ) async {
+        if activeTransitionGeneration == generation { activeTransitionGeneration = nil }
+        if pendingHQUpgrade { schedulePostOperationEvaluate(trigger: "pendingHQUpgrade") }
+        let reply = await onPublishCaptureLease?(lease, true)
+        guard selectionGeneration == generation, settings.device.capturesOnPhone else { return }
+        if let reply {
+            // Reconcile interactive reply immediately (idempotent with async WatchConnectivity callback)
+            // so a concurrent Watch tie-break win yields Phone on the exact same turn.
+            handleWatchStatusObservation(WatchStatusObservation(snapshot: reply, observedAt: nowDate(), restored: false))
+            guard selectionGeneration == generation, settings.device.capturesOnPhone else { return }
+        }
+        let priorRecentlyActive = CaptureLease.isWatchRecentlyActive(
+            snapshot: priorWatch?.snapshot, restored: priorWatch?.restored ?? false,
+            observedAt: priorWatch?.observedAt, now: nowDate()
+        )
+        let replyReport: WatchCaptureStatus? = if case .watch(let value) = reply?.payload { value } else { nil }
+        let priorReport: WatchCaptureStatus? = if case .watch(let value) = priorWatch?.snapshot.payload { value } else { nil }
+        var detail: String?
+        var tone: CaptureDeviceSwitchNotice.Tone = .info
+        if let replyReport, replyReport.activity == .idle || replyReport.activity == .stopped {
+            watchActiveWarning = nil
+            if priorRecentlyActive { detail = String(localized: "已自动停止 Apple Watch 录音。") }
+        } else if priorRecentlyActive {
+            tone = .warning
+            if priorReport?.captureLease == nil, replyReport == nil {
+                watchActiveWarning = String(localized: "检测到旧版 Apple Watch 正在录音，请更新手表 App 或在手表手动停止。")
+                detail = String(localized: "检测到旧版手表正在录音，请更新手表 App 或在手表手动停止。")
+            } else {
+                watchActiveWarning = String(localized: "Apple Watch 暂不在线，重连后将自动停止手表录音；如需立即停止也可在手表手动操作。")
+                detail = String(localized: "手表暂不在线，重连后将自动停止。")
             }
         } else {
-            onCancelPendingWatchStop?()
-            if !wasLocalActive {
-                activeBegin = nil
-                status = .off
-            }
             watchActiveWarning = nil
-            stoppingWatchSessionID = nil
-            preexistingWatchSessionID = nil
-            postSwitchNotice(to: .watch, wasLocalActive: wasLocalActive, watchOutcome: .notNeeded)
+        }
+        if isDeviceSwitch {
+            postNotice(CaptureDeviceSwitchNotice(
+                symbol: CaptureDevice.phone.symbol,
+                title: String(localized: "已切换到 iPhone 录音"),
+                detail: detail ?? String(localized: "使用 iPhone 麦克风录制，蓝牙耳机听歌保持高音质。"),
+                tone: tone
+            ))
+        } else if let detail {
+            postNotice(CaptureDeviceSwitchNotice(
+                symbol: CaptureDevice.phone.symbol,
+                title: String(localized: "iPhone 已开始录音"),
+                detail: detail,
+                tone: tone
+            ))
         }
     }
 
@@ -311,127 +310,71 @@ final class EarphoneCaptureRuntime {
         switchNotice = nil
     }
 
-    /// Coordinates Watch ↔ Phone strong mutual exclusion when fresh Watch status arrives.
+    /// Reconciles incoming Watch snapshots (live or restored applicationContext) using the shared
+    /// clock-free `CaptureLease` CRDT.
     func handleWatchStatusObservation(_ observation: WatchStatusObservation?) {
-        let decision = WatchTakeoverPolicy.evaluate(
-            snapshot: observation?.snapshot,
-            restored: observation?.restored ?? false,
-            observedAt: observation?.observedAt,
-            localCapturesOnPhone: settings.device.capturesOnPhone,
-            isLocalActive: isActive,
-            inTransition: activeTransitionGeneration != nil,
-            localSessionStartedAt: localSessionStartedAt,
-            preexistingWatchSessionID: preexistingWatchSessionID,
-            stoppingWatchSessionID: stoppingWatchSessionID,
-            lastStopRequestedAt: lastStopRequestedAt
+        guard let observation, case .watch(let report) = observation.snapshot.payload else { return }
+        let localLease = settings.captureLease
+        let isLocalCapturing = isActive || activeTransitionGeneration != nil
+        let outcome = CaptureLease.reconcile(
+            local: localLease, remote: report.captureLease,
+            localRole: .phone, isLocalCapturing: isLocalCapturing
         )
-        switch decision {
-        case .ignore:
-            return
-        case .watchStopped:
-            let hadPendingStop = stoppingWatchSessionID != nil || watchActiveWarning != nil
+        if outcome.didChange {
+            settings.applyMergedLease(outcome.merged, switchToWatch: false)
+        }
+        // During an in-flight `select(.phone)` before commit, ignore the unchanged pre-existing Watch
+        // lease we are switching away from; only yield if a newer Watch claim arrived mid-transition.
+        if outcome.shouldYieldToPeer,
+           isLocalCapturing || settings.device.capturesOnPhone,
+           activeTransitionGeneration == nil || outcome.didChange {
+            let wasTieBreak = report.captureLease?.lamport == localLease.lamport && localLease.holder == .phone
+            let sessionToStop = sessionID
+            selectionGeneration &+= 1
+            activeTransitionGeneration = nil
+            settings.applyMergedLease(outcome.merged, switchToWatch: true)
             watchActiveWarning = nil
-            stoppingWatchSessionID = nil
-            preexistingWatchSessionID = nil
-            if hadPendingStop, settings.device.capturesOnPhone, switchNotice?.tone == .warning {
+            if isLocalCapturing {
+                let generation = selectionGeneration
+                if sessionToStop == nil { activeBegin = nil; status = .off }
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    await self.end(expectedSessionID: sessionToStop)
+                    guard self.selectionGeneration == generation else { return }
+                    self.postNotice(CaptureDeviceSwitchNotice(
+                        symbol: CaptureDevice.watch.symbol,
+                        title: String(localized: "已切换到 Apple Watch 录音"),
+                        detail: wasTieBreak
+                            ? String(localized: "检测到手表同时在录，已保留 Apple Watch 录音。")
+                            : String(localized: "检测到手表开始录音，已自动停止 iPhone 录音。")
+                    ))
+                }
+            }
+            return
+        }
+        if outcome.shouldSuppressAutoResume {
+            settings.select(.watch)
+            watchActiveWarning = nil
+            return
+        }
+        if outcome.shouldReassertLocalWin, settings.device.capturesOnPhone {
+            let winningLease = outcome.merged
+            Task { @MainActor [weak self] in _ = await self?.onPublishCaptureLease?(winningLease, false) }
+        }
+        guard !observation.restored, observation.observedAt != nil else { return }
+        if report.activity == .idle || report.activity == .stopped {
+            let hadWarning = watchActiveWarning != nil
+            watchActiveWarning = nil
+            if hadWarning, settings.device.capturesOnPhone, switchNotice?.tone == .warning {
                 postNotice(CaptureDeviceSwitchNotice(
                     symbol: settings.device.symbol,
                     title: String(localized: "已切换到 iPhone 录音"),
-                    detail: String(localized: "Apple Watch 录音已自动停止。"),
-                    tone: .info
+                    detail: String(localized: "Apple Watch 录音已自动停止。")
                 ))
             }
-        case .takeoverToWatch:
-            let sessionToStop = sessionID
-            selectionGeneration &+= 1
-            let generation = selectionGeneration
-            settings.select(.watch)
-            onCancelPendingWatchStop?()
-            watchActiveWarning = nil
-            stoppingWatchSessionID = nil
-            preexistingWatchSessionID = nil
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                await self.end(expectedSessionID: sessionToStop)
-                guard self.selectionGeneration == generation else { return }
-                self.postNotice(CaptureDeviceSwitchNotice(
-                    symbol: CaptureDevice.watch.symbol,
-                    title: String(localized: "已切换到 Apple Watch 录音"),
-                    detail: String(localized: "检测到手表开始录音，已自动停止 iPhone 录音。"),
-                    tone: .info
-                ))
-            }
-        case .warnConcurrent:
-            if watchActiveWarning == nil {
-                watchActiveWarning = String(localized: "检测到 Apple Watch 正在录音，同时开启会产生重复转录。")
-            }
+        } else if report.captureLease == nil, report.activity.isCaptureActive, settings.device.capturesOnPhone {
+            watchActiveWarning = String(localized: "检测到旧版 Apple Watch 正在录音，请更新手表 App 或在手表手动停止。")
         }
-    }
-
-    private func watchStopNoticeDetail(for outcome: WatchStopOutcome) -> (detail: String, tone: CaptureDeviceSwitchNotice.Tone)? {
-        switch outcome {
-        case .notNeeded:
-            return nil
-        case .stoppedWatch:
-            return (String(localized: "已自动停止 Apple Watch 录音。"), .info)
-        case .queuedForOfflineWatch:
-            return (String(localized: "手表暂不在线，已发送停录指令，重连后自动停止。"), .warning)
-        case .watchUnsupportedOrUnconfirmed:
-            return (String(localized: "手表正在录音但暂未确认远程停止，请在手表手动停止。"), .warning)
-        }
-    }
-
-    private func applyWatchStopResult(_ result: WatchStopRequestResult, postNoticeIfRelevant: Bool) {
-        switch result.outcome {
-        case .notNeeded:
-            watchActiveWarning = nil
-            stoppingWatchSessionID = nil
-        case .stoppedWatch:
-            watchActiveWarning = nil
-            stoppingWatchSessionID = result.targetSessionID
-        case .queuedForOfflineWatch:
-            stoppingWatchSessionID = result.targetSessionID
-            watchActiveWarning = String(localized: "Apple Watch 暂不在线，已发送停录指令，重连后将自动停止；如需避免重复转录，也可在手表手动停止。")
-        case .watchUnsupportedOrUnconfirmed:
-            stoppingWatchSessionID = result.targetSessionID
-            watchActiveWarning = String(localized: "Apple Watch 正在录音但暂未确认远程停止，请在手表上手动停止以免重复转录。")
-        }
-        if postNoticeIfRelevant, let summary = watchStopNoticeDetail(for: result.outcome) {
-            postNotice(CaptureDeviceSwitchNotice(
-                symbol: CaptureDevice.phone.symbol,
-                title: String(localized: "iPhone 已开始录音"),
-                detail: summary.detail,
-                tone: summary.tone
-            ))
-        }
-    }
-
-    private func postSwitchNotice(
-        to next: CaptureDevice,
-        wasLocalActive: Bool,
-        watchOutcome: WatchStopOutcome
-    ) {
-        let title: String
-        let detail: String
-        var tone: CaptureDeviceSwitchNotice.Tone = .info
-        switch next {
-        case .phone:
-            title = String(localized: "已切换到 iPhone 录音")
-            if let watchSummary = watchStopNoticeDetail(for: watchOutcome) {
-                detail = watchSummary.detail
-                tone = watchSummary.tone
-            } else {
-                detail = String(localized: "使用 iPhone 麦克风录制，蓝牙耳机听歌保持高音质。")
-            }
-        case .watch:
-            title = String(localized: "已切换到 Apple Watch 录音")
-            if wasLocalActive {
-                detail = String(localized: "已停止 iPhone 录音，请在手表开始录音。")
-            } else {
-                detail = String(localized: "请在 Apple Watch 上开始录音。")
-            }
-        }
-        postNotice(CaptureDeviceSwitchNotice(symbol: next.symbol, title: title, detail: detail, tone: tone))
     }
 
     private func postNotice(_ notice: CaptureDeviceSwitchNotice) {
@@ -478,7 +421,7 @@ final class EarphoneCaptureRuntime {
         if !hadSupportedHQInput {
             pendingHQUpgrade = false
         } else if sessionID != nil,
-                  settings.device.capturesOnPhone,
+                  settings.device.capturesOnPhone || activeTransitionGeneration != nil,
                   hqUpgradeTrigger,
                   !isBluetoothHighQualityActive, !hqFallbackActive {
             pendingHQUpgrade = true
@@ -503,76 +446,158 @@ final class EarphoneCaptureRuntime {
         requestDelivery()
     }
 
-    private func canCommitBegin(expectedGeneration: UInt64) -> Bool {
-        selectionGeneration == expectedGeneration
-            && sessionID == nil
-            && settings.device.capturesOnPhone
-            && !settings.earphoneStoppedByUser
-    }
-
-    private func begin(expectedGeneration: UInt64, permissionAlreadyVerified: Bool = false) async {
-        guard prepared, canCommitBegin(expectedGeneration: expectedGeneration),
-              activeBegin?.generation != expectedGeneration else { return }
+    private func openLocalSession(generation: UInt64, requirePhoneSetting: Bool) async -> UUID? {
+        await prepare()
+        let canCommit = { [self] in
+            selectionGeneration == generation && sessionID == nil
+                && (!requirePhoneSetting || (settings.device.capturesOnPhone && !settings.earphoneStoppedByUser))
+        }
+        guard prepared, canCommit(), activeBegin?.generation != generation else { return nil }
         beginSequence &+= 1
         let beginID = beginSequence
-        activeBegin = (id: beginID, generation: expectedGeneration)
-        defer {
-            if activeBegin?.id == beginID { activeBegin = nil }
-        }
-        let resetIfStillOwned = { [self] in
-            if activeBegin?.id == beginID, sessionID == nil { status = .off }
-        }
+        activeBegin = (id: beginID, generation: generation)
+        defer { if activeBegin?.id == beginID { activeBegin = nil } }
+        let resetIfOwned = { [self] in if activeBegin?.id == beginID, sessionID == nil { status = .off } }
         status = .starting
         await onWillClaimAudioSession?()
-        guard canCommitBegin(expectedGeneration: expectedGeneration) else { resetIfStillOwned(); return }
+        guard canCommit() else { resetIfOwned(); return nil }
         do {
-            if !permissionAlreadyVerified {
-                try await route.requestPermission()
-                guard canCommitBegin(expectedGeneration: expectedGeneration) else { resetIfStillOwned(); return }
-            }
+            try await route.requestPermission()
+            guard canCommit() else { resetIfOwned(); return nil }
             let id = UUID()
             try await store.saveIntent(.recording, sessionID: id)
-            guard canCommitBegin(expectedGeneration: expectedGeneration) else {
+            guard canCommit() else {
                 try? await store.saveIntent(.stopped, sessionID: id)
-                resetIfStillOwned()
-                return
+                resetIfOwned()
+                return nil
             }
             sessionID = id
-            localSessionStartedAt = nowDate()
+            route.resetInterruption()
+            sealedSeconds = 0; savedSeconds = 0; routeState = nil; retryAfter = 0; consecutiveFailures = 0
+            lastPoll = nil; recoveringFromInterruption = false; hqFallbackActive = false; pendingHQUpgrade = false
+            log.record("start", ["device": CaptureDevice.phone.rawValue, "route": refreshRouteMetadata().routeDescription])
+            return id
         } catch {
-            guard canCommitBegin(expectedGeneration: expectedGeneration) else { resetIfStillOwned(); return }
+            guard canCommit() else { resetIfOwned(); return nil }
             status = .failed(Self.describe(error))
-            return
+            return nil
         }
-        if activeTransitionGeneration == expectedGeneration {
-            activeTransitionGeneration = nil
+    }
+
+    private func activatePhoneRecording(
+        retryIfOccupied: Bool,
+        shouldContinue: @escaping @MainActor () -> Bool
+    ) async throws {
+        try await route.configure(.phoneBuiltIn, retryIfOccupied: retryIfOccupied, shouldContinue: shouldContinue)
+        try Task.checkCancellation()
+        guard shouldContinue() else { throw CancellationError() }
+        let snap = refreshRouteMetadata()
+        if isBluetoothHighQualityActive {
+            pendingHQUpgrade = false
+            hqFallbackActive = false
+        } else {
+            // If AirPods HQ hot-plugged while configure() was in flight, keep `pendingHQUpgrade`
+            // alive and do not lock `hqFallbackActive = true` before trying the newly arrived port.
+            hqFallbackActive = !pendingHQUpgrade && snap.hasSupportedBluetoothHighQualityInput
         }
-        // Clear any stale interruption observed while capture was off so first start never deadlocks.
-        route.resetInterruption()
-        sealedSeconds = 0; savedSeconds = 0; routeState = nil; retryAfter = 0; consecutiveFailures = 0
-        lastPoll = nil; recoveringFromInterruption = false
-        hqFallbackActive = false; pendingHQUpgrade = false
-        // Snapshot pre-configure headset state so configure-time route notifications for an already
-        // connected AirPods headset are not misclassified as a fresh hot-plug upgrade.
-        let initialSnapshot = refreshRouteMetadata()
-        log.record("start", ["device": settings.device.rawValue, "route": initialSnapshot.routeDescription])
-        poll?.invalidate()
-        if schedulePoll {
-            let timer = Timer(timeInterval: Self.pollInterval, repeats: true) { [weak self] _ in
-                MainActor.assumeIsolated { self?.evaluate() }
+        consecutiveFailures = 0
+        try await launchEpoch()
+        try Task.checkCancellation()
+        guard shouldContinue() else { throw CancellationError() }
+        routeState = .recording
+        status = .recording
+    }
+
+    private func teardownSession(id: UUID) async throws {
+        await finishEpoch(reason: .stopped)
+        stopEngine()
+        routeState = nil
+        sessionID = nil
+        isBluetoothHighQualityActive = false
+        activeBluetoothHighQualityInputName = nil
+        try await store.saveIntent(.stopped, sessionID: id)
+        // If another in-app owner (playback / voiceprint) holds an audio-session lease,
+        // do not rip AVAudioSession out from under it.
+        if !isAudioSessionYielded { try await route.deactivate() }
+    }
+
+    /// Make-before-Break local startup: verifies permission, configures `.phoneBuiltIn`, and launches
+    /// an active recording epoch before committing `settings.device` or advancing `CaptureLease`.
+    private func makeBeforeBreakStartPhone(generation: UInt64) async -> Bool {
+        guard let id = await openLocalSession(generation: generation, requirePhoneSetting: false) else { return false }
+        var startError: (any Error)?
+        var timedOut = false
+        await perform(waiting: { [self] in
+            let isStillValid: @MainActor () -> Bool = { [weak self] in
+                guard let self else { return false }
+                return self.selectionGeneration == generation && self.sessionID == id && !self.isAudioSessionYielded && !Task.isCancelled
             }
-            RunLoop.main.add(timer, forMode: .common)
-            poll = timer
+            guard isStillValid() else { startError = CancellationError(); return }
+            let startTask = Task { @MainActor [self] in
+                try await self.activatePhoneRecording(retryIfOccupied: false, shouldContinue: isStillValid)
+            }
+            let timeout = self.startupTimeout
+            let timeoutTask = Task { @MainActor in
+                try? await Task.sleep(for: timeout)
+                guard !Task.isCancelled else { return }
+                timedOut = true
+                startTask.cancel()
+            }
+            defer { timeoutTask.cancel() }
+            do {
+                try await startTask.value
+            } catch {
+                startError = error
+                try? await self.teardownSession(id: id)
+            }
+        })
+        if let startError {
+            guard selectionGeneration == generation else {
+                if sessionID == nil { status = .off }
+                return false
+            }
+            status = .failed(timedOut ? String(localized: "iPhone 麦克风启动超时，请稍后重试。") : Self.describe(startError))
+            return false
         }
+        guard selectionGeneration == generation, sessionID == id, routeState == .recording else {
+            await end(expectedSessionID: id)
+            return false
+        }
+        startPollTimerIfNeeded()
+        return true
+    }
+
+    /// Cold-start / foreground auto-resume when already on `.phone`. Never advances `CaptureLease.lamport`.
+    private func autoResumeCapture() async {
+        guard prepared, sessionID == nil, settings.device.capturesOnPhone,
+              !settings.earphoneStoppedByUser, activeTransitionGeneration == nil else { return }
+        selectionGeneration &+= 1
+        let generation = selectionGeneration
+        activeTransitionGeneration = generation
+        defer { if activeTransitionGeneration == generation { activeTransitionGeneration = nil } }
+        guard await openLocalSession(generation: generation, requirePhoneSetting: true) != nil else { return }
+        if activeTransitionGeneration == generation { activeTransitionGeneration = nil }
+        startPollTimerIfNeeded()
         evaluate(trigger: "start")
+        if settings.captureLease.holder == .phone {
+            let persistedLease = settings.captureLease
+            Task { @MainActor [weak self] in _ = await self?.onPublishCaptureLease?(persistedLease, false) }
+        }
+    }
+
+    private func startPollTimerIfNeeded() {
+        poll?.invalidate()
+        guard schedulePoll else { return }
+        let timer = Timer(timeInterval: Self.pollInterval, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.evaluate() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        poll = timer
     }
 
     #if DEBUG
-    func seedActiveSessionForTesting(sessionID: UUID = UUID(), startedAt: Date = Date()) {
+    func seedActiveSessionForTesting(sessionID: UUID = UUID()) {
         self.sessionID = sessionID
-        self.localSessionStartedAt = startedAt
-        self.lastStopRequestedAt = nil
-        self.preexistingWatchSessionID = nil
         self.status = .recording
     }
 
@@ -594,22 +619,9 @@ final class EarphoneCaptureRuntime {
         log.record("stop", ["device": settings.device.rawValue])
         await perform(waiting: { [self] in
             guard self.sessionID == sessionID else { return }
-            await finishEpoch(reason: .stopped)
-            stopEngine()
-            routeState = nil
-            self.sessionID = nil
-            self.localSessionStartedAt = nil
-            self.isBluetoothHighQualityActive = false
-            self.activeBluetoothHighQualityInputName = nil
             status = .off
-            do {
-                try await store.saveIntent(.stopped, sessionID: sessionID)
-                // If another in-app owner (playback / voiceprint) holds an audio-session lease,
-                // do not rip AVAudioSession out from under it.
-                if !isAudioSessionYielded {
-                    try await route.deactivate()
-                }
-            } catch { status = .failed(String(localized: "停止录音时出错：\(error.localizedDescription)")) }
+            do { try await teardownSession(id: sessionID) }
+            catch { status = .failed(String(localized: "停止录音时出错：\(error.localizedDescription)")) }
         })
         requestDelivery()
     }
@@ -731,23 +743,7 @@ final class EarphoneCaptureRuntime {
         }
         let standbyStatus: EarphoneCaptureStatus
         do {
-            try await route.configure(
-                .phoneBuiltIn,
-                retryIfOccupied: shouldRetryOccupied,
-                shouldContinue: shouldContinueConfigure
-            )
-            let snap = refreshRouteMetadata()
-            if isBluetoothHighQualityActive {
-                pendingHQUpgrade = false
-                hqFallbackActive = false
-            } else {
-                // If AirPods HQ hot-plugged while configure() was in flight, keep `pendingHQUpgrade`
-                // alive and do not lock `hqFallbackActive = true` before trying the newly arrived port.
-                hqFallbackActive = !pendingHQUpgrade && snap.hasSupportedBluetoothHighQualityInput
-            }
-            consecutiveFailures = 0
-            try await launchEpoch()
-            routeState = .recording; status = .recording
+            try await activatePhoneRecording(retryIfOccupied: shouldRetryOccupied, shouldContinue: shouldContinueConfigure)
             switched(to: "recording", since: began)
             if pendingHQUpgrade {
                 schedulePostOperationEvaluate(trigger: "pendingHQUpgrade")
@@ -1023,11 +1019,9 @@ final class EarphoneCaptureRuntime {
             do {
                 try await store.saveIntent(.recording, sessionID: next)
                 sessionID = next
-                localSessionStartedAt = nowDate()
                 sealedSeconds = 0; savedSeconds = 0
             } catch {
                 sessionID = nil
-                localSessionStartedAt = nil
                 poll?.invalidate(); poll = nil
                 status = .failed(Self.describe(error))
             }

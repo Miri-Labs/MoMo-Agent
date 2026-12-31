@@ -240,6 +240,36 @@ import MoMoContracts
         #expect(cache.boundStatus == rotated)
     }
 
+    @Test func captureLeasePersistsAcrossReopenPreservesColdStatusAndResetsOnReceiverRotation() async throws {
+        let fixture = try RecordingFixture()
+        defer { fixture.clean() }
+        let store = try fixture.store()
+        try await store.bindReceiver(deviceID: fixture.receiverID, libraryInstanceID: fixture.libraryID)
+
+        #expect(try await store.captureLease() == .initial)
+        let claimed = try await store.advanceCaptureLease(holder: .watch, by: .watch)
+        #expect(claimed == CaptureLease(holder: .watch, lamport: 1, writer: .watch))
+
+        // Cold status immediately carries the persisted lease without needing live capture state.
+        let cold = try await store.coldStatus(sourceDeviceID: UUID(), sourceBuild: "215")
+        guard case .watch(let coldReport) = cold.payload else { Issue.record("Expected watch coldStatus"); return }
+        #expect(coldReport.captureLease == claimed)
+
+        // Persisted across reopen and CRDT-merged monotonically.
+        let reopened = try fixture.store()
+        #expect(try await reopened.captureLease() == claimed)
+        let phoneHigher = CaptureLease(holder: .phone, lamport: 4, writer: .phone)
+        let merged = try await reopened.mergeCaptureLease(phoneHigher)
+        #expect(merged == phoneHigher)
+        #expect(try await reopened.captureLease() == phoneHigher)
+
+        // Receiver library rotation atomically resets captureLease to .initial.
+        let rotatedLibrary = UUID()
+        let outcome = try await reopened.reconcileObservedReceiver(deviceID: fixture.receiverID, libraryInstanceID: rotatedLibrary)
+        #expect(outcome == .rotated(previousLibraryID: fixture.libraryID))
+        #expect(try await reopened.captureLease() == .initial)
+    }
+
     private func phoneStatus(device: UUID, library: UUID, revision: Int64) throws -> StatusSnapshot {
         try StatusSnapshot(sourceDeviceID: device, sourceBuild: "tests", sourceStoreInstanceID: library,
             revision: revision, sampledAt: Date(timeIntervalSince1970: Double(revision)),

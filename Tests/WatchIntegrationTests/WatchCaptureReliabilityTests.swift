@@ -1417,166 +1417,140 @@ final class WatchCaptureReliabilityTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: chunkB.audioURL.path))
     }
 
-    func testRemoteStopCaptureStopsBoundSessionAndRejectsForeignOrStaleCommands() async throws {
+    func testDeclarativeCaptureLeaseReconciliationAndInteractivePhoneSync() async throws {
         let fixture = try await makeFixture()
         let runtime = fixture.runtime
         let phoneID = UUID()
         let libraryID = UUID()
         try await fixture.store.bindReceiver(deviceID: phoneID, libraryInstanceID: libraryID)
+
+        // 1. Starting Watch advances CaptureLease to (1, .watch, .watch) and persists to SQLite.
         try await runtime.start()
         try await waitForSamples(runtime, store: fixture.store)
-        let activeSession = try XCTUnwrap(runtime.sessionID)
+        let leaseAfterStart = try await fixture.store.captureLease()
+        XCTAssertEqual(leaseAfterStart, CaptureLease(holder: .watch, lamport: 1, writer: .watch))
 
-        // 1. Foreign receiver is rejected.
-        let foreign = StopCapture(
-            receiverDeviceID: UUID(),
-            libraryInstanceID: libraryID,
-            targetSessionID: activeSession,
-            requestedAt: Date(),
-            takeoverDevice: "phone"
-        )
-        let stoppedForeign = await runtime.handleRemoteStopCapture(foreign)
-        XCTAssertFalse(stoppedForeign)
+        // 2. Stale Phone lease (lamport 0) or release (holder: nil, lamport 2) never kills active Watch.
+        await runtime.reconcileRemotePhoneLease(CaptureLease(holder: .phone, lamport: 0, writer: .phone))
         XCTAssertEqual(runtime.captureState.intent, .recording)
-
-        // 2. Mismatched target session is rejected.
-        let wrongSession = StopCapture(
-            receiverDeviceID: phoneID,
-            libraryInstanceID: libraryID,
-            targetSessionID: UUID(),
-            requestedAt: Date(),
-            takeoverDevice: "phone"
-        )
-        let stoppedWrongSession = await runtime.handleRemoteStopCapture(wrongSession)
-        XCTAssertFalse(stoppedWrongSession)
+        await runtime.reconcileRemotePhoneLease(CaptureLease(holder: nil, lamport: 2, writer: .phone))
         XCTAssertEqual(runtime.captureState.intent, .recording)
+        let leaseAfterNil = try await fixture.store.captureLease()
+        XCTAssertEqual(leaseAfterNil, CaptureLease(holder: nil, lamport: 2, writer: .phone))
 
-        // 3. Stale unscoped background stop (> 120s old) is rejected so delayed delivery never kills a new session.
-        let stale = StopCapture(
-            receiverDeviceID: phoneID,
-            libraryInstanceID: libraryID,
-            targetSessionID: nil,
-            requestedAt: Date().addingTimeInterval(-300),
-            takeoverDevice: "phone"
+        // 3. Higher Phone claim (3, .phone, .phone) stops Watch cleanly, preserves audio, sets notice,
+        //    and persists (3, .phone, .phone) WITHOUT incrementing lamport.
+        let phoneClaim = CaptureLease(holder: .phone, lamport: 3, writer: .phone)
+        let phoneSnap = try StatusSnapshot(
+            sourceDeviceID: phoneID,
+            sourceBuild: "215",
+            sourceStoreInstanceID: libraryID,
+            revision: 1,
+            sampledAt: Date(),
+            payload: .phone(try PhoneArchiveStatus(
+                libraryInstanceID: libraryID,
+                recordingCount: 0,
+                pendingAnalysisCount: 0,
+                pendingReceiptCount: 0,
+                captureLease: phoneClaim
+            ))
         )
-        let stoppedStale = await runtime.handleRemoteStopCapture(stale)
-        XCTAssertFalse(stoppedStale)
-        XCTAssertEqual(runtime.captureState.intent, .recording)
-
-        // 4. Valid bound stop command stops active Watch capture cleanly and sets clear notice.
-        let valid = StopCapture(
-            receiverDeviceID: phoneID,
-            libraryInstanceID: libraryID,
-            targetSessionID: activeSession,
-            requestedAt: Date(),
-            takeoverDevice: "phone"
-        )
-        let stoppedValid = await runtime.handleRemoteStopCapture(valid)
-        XCTAssertTrue(stoppedValid)
+        let reply = await runtime.handleInteractivePhoneStatus(phoneSnap)
         XCTAssertEqual(runtime.captureState.intent, .stopped)
         XCTAssertNil(runtime.epochID)
         XCTAssertNotNil(runtime.remoteStopNotice)
+        let leaseAfterStop = try await fixture.store.captureLease()
+        XCTAssertEqual(leaseAfterStop, phoneClaim)
         let chunks = try await fixture.store.pendingChunks()
-        XCTAssertFalse(chunks.isEmpty, "Stopping remotely must preserve already captured audio")
+        XCTAssertFalse(chunks.isEmpty, "Stopping via CaptureLease must preserve already captured audio")
+        if let reply, case .watch(let watchPayload) = reply.payload {
+            XCTAssertEqual(watchPayload.activity, .stopped)
+            XCTAssertEqual(watchPayload.captureLease, phoneClaim)
+        } else {
+            XCTFail("handleInteractivePhoneStatus must return fresh Watch StatusSnapshot in same RTT")
+        }
 
-        // 5. Starting a fresh Watch session clears remoteStopNotice, and handleInteractiveRemoteStopCapture
-        //    stops the session immediately, returns explicit .stopped ACK, and drains ControlInbox.
+        // 4. Starting a fresh Watch session clears remoteStopNotice and advances lease to (4, .watch, .watch).
         try await runtime.start()
         try await waitForSamples(runtime, store: fixture.store)
         XCTAssertNil(runtime.remoteStopNotice)
-        let secondSession = try XCTUnwrap(runtime.sessionID)
-        let inlineCommand = StopCapture(
-            receiverDeviceID: phoneID,
-            libraryInstanceID: libraryID,
-            targetSessionID: secondSession,
-            requestedAt: Date(),
-            takeoverDevice: "earphone"
-        )
-        let inbox = try ControlInbox(directory: fixture.rootURL.appendingPathComponent("ControlInbox", isDirectory: true))
-        try inbox.preserve(.stopCapture(inlineCommand))
-        XCTAssertTrue(try inbox.hasPending())
-        let (ack, stoppedID) = await runtime.handleInteractiveRemoteStopCapture(inlineCommand)
-        XCTAssertEqual(ack, .stopped)
-        XCTAssertEqual(stoppedID, secondSession)
-        XCTAssertEqual(runtime.captureState.intent, .stopped)
-        XCTAssertNotNil(runtime.remoteStopNotice)
-        XCTAssertFalse(try inbox.hasPending(), "handleInteractiveRemoteStopCapture must remove handled stopCapture from ControlInbox")
+        let leaseAfterRestart = try await fixture.store.captureLease()
+        XCTAssertEqual(leaseAfterRestart, CaptureLease(holder: .watch, lamport: 4, writer: .watch))
 
-        // 6. Duplicate stopCapture arriving after Watch is already stopped returns false cleanly.
-        let duplicateStop = await runtime.handleRemoteStopCapture(inlineCommand)
-        XCTAssertFalse(duplicateStop)
+        // 5. Pausing releases lease to (5, nil, .watch); resuming advances to (6, .watch, .watch).
+        try await runtime.pause()
+        let leaseAfterPause = try await fixture.store.captureLease()
+        XCTAssertEqual(leaseAfterPause, CaptureLease(holder: nil, lamport: 5, writer: .watch))
+        try await runtime.resume()
+        try await waitForSamples(runtime, store: fixture.store)
+        let leaseAfterResume = try await fixture.store.captureLease()
+        XCTAssertEqual(leaseAfterResume, CaptureLease(holder: .watch, lamport: 6, writer: .watch))
+        try await runtime.stop()
+        let leaseAfterManualStop = try await fixture.store.captureLease()
+        XCTAssertEqual(leaseAfterManualStop, CaptureLease(holder: nil, lamport: 7, writer: .watch))
     }
 
-    func testRemoteStopCaptureEnforcesClockSkewWindowSessionFreshnessAndControlInboxPriority() async throws {
-        let fixture = try await makeFixture()
+    func testDeclarativeCaptureLeaseOfflineTieBreakAndInterruptionExpiry() async throws {
+        let backend = FakeLocationContinuityBackend()
+        let session = WatchContinuitySession(backend: backend)
+        let fixture = try await makeFixture(
+            continuitySession: session,
+            interruptionHoldTimeout: .milliseconds(200),
+            isBatteryLowForContinuity: { false }
+        )
         let runtime = fixture.runtime
         let phoneID = UUID()
         let libraryID = UUID()
         try await fixture.store.bindReceiver(deviceID: phoneID, libraryInstanceID: libraryID)
 
-        // 1. ControlInbox must sort .receiverIdentity (rank 0) ahead of .stopCapture (rank 1),
-        //    reconcileRequest (2), and receipt (3) so fresh receiver binding completes before stop validation.
-        let inbox = try ControlInbox(directory: fixture.rootURL.appendingPathComponent("PriorityInbox", isDirectory: true))
-        let receipt = ControlMessage.receipt(try Receipt(
-            receiverDeviceID: phoneID, libraryInstanceID: libraryID, chunkID: UUID(),
-            audioSHA256: String(repeating: "a", count: 64), manifestSHA256: String(repeating: "b", count: 64)
-        ))
-        let reconcile = ControlMessage.reconcileRequest(try ReconcileRequest(
-            sourceDeviceID: UUID(), receiverDeviceID: phoneID, libraryInstanceID: libraryID,
-            items: [try ReconcileChunkIdentity(
-                sessionID: UUID(), chunkID: UUID(),
-                audioSHA256: String(repeating: "a", count: 64), manifestSHA256: String(repeating: "b", count: 64)
-            )]
-        ))
-        let identity = ControlMessage.receiverIdentity(ReceiverIdentity(
-            messageID: UUID(), receiverDeviceID: phoneID, libraryInstanceID: libraryID
-        ))
-        let stopMsg = ControlMessage.stopCapture(StopCapture(
-            receiverDeviceID: phoneID, libraryInstanceID: libraryID,
-            targetSessionID: nil, requestedAt: Date(timeIntervalSince1970: 1_800_000_000), takeoverDevice: "phone"
-        ))
-        try inbox.preserve(receipt)
-        try inbox.preserve(reconcile)
-        try inbox.preserve(identity)
-        try inbox.preserve(stopMsg)
-        XCTAssertEqual(try inbox.pending(), [identity, stopMsg, reconcile, receipt])
-
-        // 2. Start a fresh Watch recording and test unscoped clock-skew & session-freshness anti-kill boundaries.
+        // 1. Offline concurrent equal-Lamport tie-break: Watch (1, .watch) vs Phone (1, .phone) -> Watch wins!
         try await runtime.start()
         try await waitForSamples(runtime, store: fixture.store)
-        let activeSession = try XCTUnwrap(runtime.sessionID)
-        let now = Date()
+        let initialWatchLease = try await fixture.store.captureLease()
+        XCTAssertEqual(initialWatchLease, CaptureLease(holder: .watch, lamport: 1, writer: .watch))
 
-        // Future timestamp beyond -30s clock-skew tolerance is rejected.
-        let tooFarInFuture = StopCapture(
-            receiverDeviceID: phoneID, libraryInstanceID: libraryID,
-            targetSessionID: nil, requestedAt: now.addingTimeInterval(35), takeoverDevice: "phone"
+        let tiePhoneSnap = try StatusSnapshot(
+            sourceDeviceID: phoneID,
+            sourceBuild: "215",
+            sourceStoreInstanceID: libraryID,
+            revision: 1,
+            sampledAt: Date().addingTimeInterval(600), // +10 min clock skew ignored
+            payload: .phone(try PhoneArchiveStatus(
+                libraryInstanceID: libraryID,
+                recordingCount: 0,
+                pendingAnalysisCount: 0,
+                pendingReceiptCount: 0,
+                captureLease: CaptureLease(holder: .phone, lamport: 1, writer: .phone)
+            ))
         )
-        let stoppedFuture = await runtime.handleRemoteStopCapture(tooFarInFuture, now: now)
-        XCTAssertFalse(stoppedFuture)
-        XCTAssertEqual(runtime.captureState.intent, .recording)
+        let tieReply = await runtime.handleInteractivePhoneStatus(tiePhoneSnap)
+        XCTAssertEqual(runtime.captureState.intent, .recording, "Equal-lamport concurrent tie-break must keep Watch recording")
         XCTAssertNil(runtime.remoteStopNotice)
+        if let tieReply, case .watch(let watchPayload) = tieReply.payload {
+            XCTAssertEqual(watchPayload.activity, .recording)
+            XCTAssertEqual(watchPayload.captureLease, CaptureLease(holder: .watch, lamport: 1, writer: .watch))
+        } else {
+            XCTFail("Expected Watch winning snapshot in tie-break reply")
+        }
 
-        // Delayed unscoped command issued >5s before the current manual Watch session started is rejected.
-        let olderThanCurrentSession = StopCapture(
-            receiverDeviceID: phoneID, libraryInstanceID: libraryID,
-            targetSessionID: nil, requestedAt: now.addingTimeInterval(-30), takeoverDevice: "phone"
-        )
-        let stoppedOlder = await runtime.handleRemoteStopCapture(olderThanCurrentSession, now: now)
-        XCTAssertFalse(stoppedOlder)
-        XCTAssertEqual(runtime.captureState.intent, .recording)
-        XCTAssertNil(runtime.remoteStopNotice)
+        // 2. Interruption hold expiry releases CaptureLease to nil and reports .paused instead of stuck .interrupted.
+        await runtime.setContinuityEnabled(true)
+        runtime.setPresentationActive(false)
+        backend.isApplicationActive = false
+        fixture.audioSession.microphoneGate.interruptionBegan()
+        await runtime.handleAudioEvent(.interruptionBegan)
+        try await Task.sleep(for: .milliseconds(350))
 
-        // 3. Session-scoped background command still stops its exact matching session even if >120s old
-        //    (e.g. offline Watch reconnecting minutes later).
-        let delayedScoped = StopCapture(
-            receiverDeviceID: phoneID, libraryInstanceID: libraryID,
-            targetSessionID: activeSession, requestedAt: now.addingTimeInterval(-600), takeoverDevice: "unknown_device"
-        )
-        let stoppedDelayedScoped = await runtime.handleRemoteStopCapture(delayedScoped, now: now)
-        XCTAssertTrue(stoppedDelayedScoped)
-        XCTAssertEqual(runtime.captureState.intent, .stopped)
-        XCTAssertNotNil(runtime.remoteStopNotice)
+        let leaseAfterExpiry = try await fixture.store.captureLease()
+        XCTAssertNil(leaseAfterExpiry.holder, "Interruption hold expiry must release CaptureLease holder to nil")
+        let expiredStatus = try await runtime.statusSnapshot(refreshObservation: true)
+        if case .watch(let report) = expiredStatus.payload {
+            XCTAssertEqual(report.activity, .paused, "Expired interruption hold must not keep reporting .interrupted")
+            XCTAssertEqual(report.captureLease, leaseAfterExpiry)
+        } else {
+            XCTFail("Expected Watch status payload")
+        }
+        try await runtime.stop()
     }
 
     private func attach(_ name: String, fields: [String: Any]) {

@@ -3461,13 +3461,25 @@ def nested_def_ok(conn, key, lock):
         route_src = (ROOT / "Apps/iPhoneApp/Platform/EarphoneAudioRoute.swift").read_text(encoding="utf-8")
         runtime_src = (ROOT / "Apps/iPhoneApp/Application/EarphoneCapture/EarphoneCaptureRuntime.swift").read_text(encoding="utf-8")
         inbox_src = (ROOT / "Apps/Shared/ControlInbox.swift").read_text(encoding="utf-8")
-        self.assertEqual(INV._find_direct_capture_safety_violations(route_src, runtime_src, inbox_src), [])
+        lease_src = (ROOT / "Packages/MoMoAgentKit/Sources/MoMoContracts/Transfer/CaptureLease.swift").read_text(encoding="utf-8")
+        rec_status_src = (ROOT / "Packages/MoMoAgentKit/Sources/MoMoRecording/Ledger/RecordingStatus.swift").read_text(encoding="utf-8")
+        phone_rt_src = (ROOT / "Apps/iPhoneApp/Bootstrap/PhoneRuntime.swift").read_text(encoding="utf-8")
+
+        def run(
+            route: str = route_src,
+            runtime: str = runtime_src,
+            inbox: str = inbox_src,
+            lease: str = lease_src,
+            rec_status: str = rec_status_src,
+            phone_rt: str = phone_rt_src,
+        ) -> list[str]:
+            return INV._find_direct_capture_safety_violations(route, runtime, inbox, lease, rec_status, phone_rt)
+
+        self.assertEqual(run(), [])
 
         # Mutation 1: dropping mediaServicesReset() sync gate call fails.
         m1 = route_src.replace("gate.mediaServicesReset()", "gate.setExpected(.none, matched: false)", 1)
-        self.assertTrue(
-            any("EarphoneInputGate" in v for v in INV._find_direct_capture_safety_violations(m1, runtime_src, inbox_src))
-        )
+        self.assertTrue(any("EarphoneInputGate" in v for v in run(route=m1)))
 
         # Mutation 2: moving CaptureSpool.recover after recoverInterruptedEpochs fails.
         m2 = runtime_src.replace(
@@ -3475,19 +3487,31 @@ def nested_def_ok(conn, key, lock):
             "_ = try await store.recoverInterruptedEpochs()\n            _ = try await CaptureSpool.recover(directory: encoderDirectory, store: store)",
             1,
         )
-        self.assertTrue(
-            any("CaptureSpool.recover" in v for v in INV._find_direct_capture_safety_violations(route_src, m2, inbox_src))
-        )
+        self.assertTrue(any("CaptureSpool.recover" in v for v in run(runtime=m2)))
 
-        # Mutation 3: ranking .stopCapture ahead of .receiverIdentity fails.
-        m3 = inbox_src.replace(
-            "case .receiverIdentity:\n            return 0\n        case .deleteSession, .deleteApplied, .stopCapture:\n            return 1",
-            "case .deleteSession, .deleteApplied, .stopCapture:\n            return 0\n        case .receiverIdentity:\n            return 1",
+        # Mutation 3: reintroducing legacy .stopCapture into ControlInbox fails.
+        m3 = inbox_src.replace("case .deleteSession, .deleteApplied:", "case .deleteSession, .deleteApplied, .stopCapture:", 1)
+        self.assertTrue(any("ControlInbox.swift" in v for v in run(inbox=m3)))
+
+        # Mutation 4: flipping CaptureLease watch tie-break fails.
+        m4 = lease_src.replace("return writer == .watch", "return writer == .phone", 1)
+        self.assertTrue(any("CaptureLease.swift" in v for v in run(lease=m4)))
+
+        # Mutation 5: dropping captureLease from RecordingStore.coldStatus fails.
+        m5 = rec_status_src.replace("captureLease: try captureLease()", "audioBatchVersion: 1", 1)
+        self.assertTrue(any("coldStatus" in v for v in run(rec_status=m5)))
+
+        # Mutation 6: committing phone claim before makeBeforeBreakStartPhone in select(_:) fails.
+        m6 = runtime_src.replace(
+            "let priorWatch = currentWatchObservation?()\n            guard await makeBeforeBreakStartPhone(generation: generation) else {",
+            "let _ = settings.commitPhoneCaptureClaim()\n            let priorWatch = currentWatchObservation?()\n            guard await makeBeforeBreakStartPhone(generation: generation) else {",
             1,
         )
-        self.assertTrue(
-            any("ControlInbox.priorityRank" in v for v in INV._find_direct_capture_safety_violations(route_src, runtime_src, m3))
-        )
+        self.assertTrue(any("makeBeforeBreakStartPhone" in v for v in run(runtime=m6)))
+
+        # Mutation 7: skipping waitForInitialWatchContext before earphone?.foreground() fails.
+        m7 = phone_rt_src.replace("await receiver.waitForInitialWatchContext(timeout: .milliseconds(500))", "", 1)
+        self.assertTrue(any("waitForInitialWatchContext" in v for v in run(phone_rt=m7)))
 
     def test_custom_notification_sound_guard_is_falsifiable(self) -> None:
         caf_path = ROOT / "Apps/iPhoneApp/Resources/momo_notify.caf"

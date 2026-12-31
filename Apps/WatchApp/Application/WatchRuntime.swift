@@ -228,7 +228,8 @@ final class WatchRuntime {
     @ObservationIgnored private var statusPublicationRequested = false
     @ObservationIgnored private var statusPublicationTask: Task<Void, Never>?
     @ObservationIgnored private var queuedStatusForce = false
-    @ObservationIgnored private var lastUserCaptureActivatedAt: Date?
+    @ObservationIgnored private var captureLease: CaptureLease = .initial
+    @ObservationIgnored private var userStartingCapture = false
     @ObservationIgnored private var remoteStopNoticeSetAt: Date?
     @ObservationIgnored private var lastPublishedStatusSnapshot: StatusSnapshot?
     @ObservationIgnored private var lastPassiveRecordingStatusAt: TimeInterval = -.infinity
@@ -371,6 +372,7 @@ final class WatchRuntime {
             pendingBytes = queue.pendingBytes
             sealedSeconds = queue.sealedDuration
             boundReceiver = try await store.boundReceiver()
+            captureLease = try await store.captureLease()
             if let receiver = boundReceiver {
                 phoneStatuses.bind(deviceID: receiver.deviceID, libraryInstanceID: receiver.libraryInstanceID)
             }
@@ -933,9 +935,13 @@ final class WatchRuntime {
         captureRecovery.cancel()
         deferredInterruptionResume = nil
         await continuitySession.stop()
+        if captureLease.holder == .watch {
+            try? await advanceLocalCaptureLease(holder: nil)
+        }
         failure = lowBattery
             ? String(localized: "手表电量较低，已暂停后台续录等待。打开 MoMo Agent 可继续录音。")
             : String(localized: "录音中断已超过 1 小时，已停止后台等待。打开 MoMo Agent 可继续录音。")
+        statusDirty = true
         requestStatusPublication(force: true)
         publishWidgetStatus()
     }
@@ -950,10 +956,8 @@ final class WatchRuntime {
 
     func start() async throws {
         guard captureReady, startup == nil, worker == nil, !finalizing, !startupFailureCleanup else { throw WatchRuntimeError.busy }
-        remoteStopNotice = nil
-        remoteStopNoticeSetAt = nil
         if sessionID != nil, captureState.intent != .stopped { try await resume(); return }
-        sessionID = UUID(); lastUserCaptureActivatedAt = Date(); completedSeconds = 0; sealedSeconds = 0
+        sessionID = UUID(); completedSeconds = 0; sealedSeconds = 0
         captureMeter.reset()
         try await launchActiveCapture(resuming: false)
     }
@@ -961,13 +965,14 @@ final class WatchRuntime {
     func resume() async throws {
         guard captureReady, startup == nil, worker == nil, !finalizing, !startupFailureCleanup else { throw WatchRuntimeError.busy }
         guard sessionID != nil, captureState.intent != .stopped else { throw WatchRuntimeError.noActiveSession }
-        remoteStopNotice = nil
-        remoteStopNoticeSetAt = nil
-        lastUserCaptureActivatedAt = Date()
         try await launchActiveCapture(resuming: true)
     }
 
     private func launchActiveCapture(resuming: Bool) async throws {
+        remoteStopNotice = nil
+        remoteStopNoticeSetAt = nil
+        userStartingCapture = true
+        defer { userStartingCapture = false }
         captureRecovery.cancel(resetBudget: true)
         interruptionHoldExpired = false
         cancelInterruptionHoldTimeout()
@@ -981,6 +986,9 @@ final class WatchRuntime {
                 await continuitySession.stop()
             }
             throw error
+        }
+        if captureState.intent == .recording {
+            try? await advanceLocalCaptureLease(holder: .watch)
         }
         // Start location continuity AFTER launchEpoch succeeds so microphone and location
         // permission alerts never collide on first launch, and failed starts never prompt.
@@ -1031,14 +1039,22 @@ final class WatchRuntime {
                 do { try await store.saveIntent(.paused, sessionID: sessionID) } catch { if firstError == nil { firstError = error } }
             }
             do { try await finishEpochBody(reason: .paused) } catch { if firstError == nil { firstError = error } }
+            if captureState.generation == generation, captureState.intent == .paused {
+                try? await advanceLocalCaptureLease(holder: nil)
+            }
             if let firstError { throw firstError }
         }
     }
 
     func stop() async throws {
+        try await stopCapture(advanceLease: true)
+    }
+
+    private func stopCapture(advanceLease: Bool) async throws {
         guard let sessionID else { throw WatchRuntimeError.noActiveSession }
         let event = makeDiagnostic(.stopped, trigger: .user)
         captureState.stop()
+        let generation = captureState.generation
         resetCaptureControls()
         var firstError: (any Error)?
         do { try await saveDiagnostic(event) } catch { firstError = error }
@@ -1048,68 +1064,76 @@ final class WatchRuntime {
             else { try await finishEpoch(reason: .stopped) }
         } catch { if firstError == nil { firstError = error } }
         await continuitySession.stop()
+        if advanceLease, captureState.generation == generation, captureLease.holder != .phone {
+            try? await advanceLocalCaptureLease(holder: nil)
+        }
         if let firstError { throw firstError }
     }
 
-    /// Processes an interactive Phone-to-Watch `stopCapture` control before `replyHandler` completes
-    /// and returns an explicit execution acknowledgement instead of bare transport custody.
-    func handleInteractiveRemoteStopCapture(
-        _ command: StopCapture,
-        now: Date = Date()
-    ) async -> (StopCaptureAcknowledgement, UUID?) {
-        let outcome = await executeRemoteStopCapture(command, now: now)
-        try? controls.remove(.stopCapture(command))
-        return outcome
+    private func advanceLocalCaptureLease(holder: DeviceRole?) async throws {
+        let next = try await store.advanceCaptureLease(holder: holder, by: .watch)
+        captureLease = next
+        statusDirty = true
+        requestStatusPublication(force: true)
     }
 
-    /// Stops active Watch capture when the paired iPhone takes over recording (iPhone or Bluetooth earphone).
-    /// Guards against foreign receivers, stale delayed background commands, and recently started/resumed
-    /// Watch sessions so a later manual Watch session is never stopped unexpectedly.
-    @discardableResult
-    func handleRemoteStopCapture(_ command: StopCapture, now: Date = Date()) async -> Bool {
-        let (ack, _) = await executeRemoteStopCapture(command, now: now)
-        return ack == .stopped
-    }
-
-    private func executeRemoteStopCapture(
-        _ command: StopCapture,
-        now: Date
-    ) async -> (StopCaptureAcknowledgement, UUID?) {
-        if boundReceiver == nil {
-            boundReceiver = try? await store.boundReceiver()
-        }
-        let decision = WatchRemoteStopPolicy.evaluate(
-            command: command,
-            boundReceiverDeviceID: boundReceiver?.deviceID,
-            boundLibraryInstanceID: boundReceiver?.libraryInstanceID,
-            activeSessionID: sessionID,
-            isSessionActive: captureState.intent != .stopped,
-            lastUserActivatedAt: lastUserCaptureActivatedAt,
-            now: now
-        )
-        switch decision {
-        case .reject:
-            return (.rejected, nil)
-        case .alreadyIdle:
-            return (.alreadyIdle, nil)
-        case .stop(let activeSessionID):
-            do {
-                try await stop()
-            } catch {
-                logger.error("Remote stop capture finished with error: \(error.localizedDescription, privacy: .public)")
+    /// Processes an interactive Phone `StatusSnapshot` sync before `replyHandler` completes,
+    /// reconciling `CaptureLease` (stopping Watch capture immediately if Phone won) and returning
+    /// Watch's fresh `StatusSnapshot` in the same RTT.
+    func handleInteractivePhoneStatus(_ snapshot: StatusSnapshot) async -> StatusSnapshot? {
+        guard case .phone(let incomingPhone) = snapshot.payload else { return nil }
+        do {
+            try snapshot.validate()
+            if boundReceiver == nil, let stored = try await store.boundReceiver() {
+                boundReceiver = stored
+                phoneStatuses.bind(deviceID: stored.deviceID, libraryInstanceID: stored.libraryInstanceID)
             }
-            let didStop = (sessionID == activeSessionID && captureState.intent == .stopped)
-            if didStop {
-                remoteStopNotice = switch command.takeoverDevice {
-                case "phone", "earphone": String(localized: "已切至 iPhone 录音")
-                default: String(localized: "已切换录音设备")
-                }
-                remoteStopNoticeSetAt = now
+            if boundReceiver?.deviceID != snapshot.sourceDeviceID
+                || boundReceiver?.libraryInstanceID != incomingPhone.libraryInstanceID {
+                let candidate = ReceiverIdentity(
+                    messageID: incomingPhone.libraryInstanceID,
+                    receiverDeviceID: snapshot.sourceDeviceID,
+                    libraryInstanceID: incomingPhone.libraryInstanceID
+                )
+                guard try await applyObservedReceiver(candidate) != .ignoredRetiredLibrary else { return nil }
+            }
+            _ = try applyAcceptedPhoneStatus(snapshot, origin: .applicationContextCallback)
+            await reconcileRemotePhoneLease(incomingPhone.captureLease)
+            return try await statusSnapshot(refreshObservation: true)
+        } catch {
+            return nil
+        }
+    }
+
+    /// Symmetrically reconciles an accepted Phone `CaptureLease` against Watch's persisted lease.
+    func reconcileRemotePhoneLease(_ remoteLease: CaptureLease?) async {
+        guard let remoteLease else { return }
+        let isLocalCapturing = sessionID != nil && captureState.intent != .stopped
+        let outcome = (try? await store.reconcileCaptureLease(
+            remote: remoteLease, localRole: .watch, isLocalCapturing: isLocalCapturing
+        )) ?? CaptureLease.reconcile(
+            local: captureLease, remote: remoteLease, localRole: .watch, isLocalCapturing: isLocalCapturing
+        )
+        captureLease = CaptureLease.merge(captureLease, outcome.merged)
+        // Re-check live capture state after actor hop, and ignore unchanged pre-existing Phone
+        // heartbeats while the user is actively starting/resuming capture on Watch.
+        let stillCapturing = sessionID != nil && captureState.intent != .stopped
+        if outcome.shouldYieldToPeer, stillCapturing, !(userStartingCapture && !outcome.didChange) {
+            do {
+                try await stopCapture(advanceLease: false)
+            } catch {
+                logger.error("Lease-driven Watch stop finished with error: \(error.localizedDescription, privacy: .public)")
+            }
+            if captureState.intent == .stopped {
+                remoteStopNotice = String(localized: "已切至 iPhone 录音")
+                remoteStopNoticeSetAt = Date()
             }
             statusDirty = true
             requestStatusPublication(force: true)
             publishWidgetStatus()
-            return didStop ? (.stopped, activeSessionID) : (.rejected, nil)
+        } else if outcome.shouldReassertLocalWin {
+            statusDirty = true
+            requestStatusPublication(force: true)
         }
     }
 
@@ -1137,6 +1161,7 @@ final class WatchRuntime {
             transport.cancelAudioBlockTransfer()
             try transport.resetPeerControlState()
             controlReceivers.removeAll()
+            captureLease = .initial
             phoneStatus = nil
             acceptPhoneStatus(deviceID: candidate.receiverDeviceID, libraryInstanceID: candidate.libraryInstanceID)
             statusDirty = true
@@ -1257,6 +1282,7 @@ final class WatchRuntime {
                 }
                 let hadAudioBlockSupport = phoneStatusSupportsAudioBlocks
                 let endpointUpdated = try applyAcceptedPhoneStatus(snapshot, origin: origin)
+                await reconcileRemotePhoneLease(incomingPhone.captureLease)
                 let route = selectedAudioSyncRoute()
                 let hasPendingStart = (route == .localSync && localBulkSyncTask == nil)
                     || (route == .audioBlock && !transport.hasActiveAudioBlockTransfer)
@@ -1931,6 +1957,7 @@ final class WatchRuntime {
                         )
                         if try await applyObservedReceiver(candidate) != .ignoredRetiredLibrary {
                             try applyAcceptedPhoneStatus(snapshot, origin: .applicationContextCallback)
+                            await reconcileRemotePhoneLease(incomingPhone.captureLease)
                         }
                     } catch {
                         nextSyncFailure = String(localized: "无法核对手机状态：\(error.localizedDescription)")
@@ -1969,8 +1996,6 @@ final class WatchRuntime {
                             }
                             do { try await applyDeletion(deletion) }
                             catch RecordingError.receiverMismatch { try controls.remove(control); continue }
-                        case .stopCapture(let command):
-                            _ = await handleRemoteStopCapture(command)
                         case .reconcileResponse(let response):
                             guard hasBoundReceiver else { continue }
                             do {
@@ -2964,6 +2989,7 @@ final class WatchRuntime {
                prevStatus.sessionID == sessionID,
                prevStatus.epochID == epochID,
                prevStatus.activity == observedCaptureActivity,
+               prevStatus.captureLease == captureLease,
                (waitingForAudioBatch || (prevStatus.pendingChunkCount == pendingChunkCount && prevStatus.pendingBytes == pendingBytes)),
                prevStatus.batteryState == Self.currentWatchBatteryStateString(),
                loopUptime - lastPassiveRecordingStatusAt < 300 {
@@ -3030,7 +3056,7 @@ final class WatchRuntime {
             lastSampleFrame: sampled ? observedFrames : nil, timebaseHz: sampled ? 16_000 : nil,
             lastSampleAge: sampled ? sampleUptime.map { max(0, sampledAtUptime - $0) } : nil,
             audioBatchVersion: 1,
-            supportsRemoteStop: true,
+            captureLease: captureLease,
             batteryLevel: batteryLevel, batteryState: batteryState,
             lowPowerMode: lowPowerMode, thermalState: thermalState,
             freeStorageBytes: freeStorageBytes,
@@ -3074,7 +3100,7 @@ final class WatchRuntime {
             case .idle: .idle
             case .starting: .preparing
             case .recording: .recording
-            case .interrupted: .interrupted
+            case .interrupted: interruptionHoldExpired ? .paused : .interrupted
             case .stopped: captureState.intent == .paused ? .paused : .stopped
             case .failed: .failed
         }
@@ -3161,7 +3187,7 @@ final class WatchRuntime {
     private static func controlPriority(_ message: ControlMessage) -> Int {
         switch message {
         case .receiverIdentity: 0
-        case .deleteSession, .stopCapture: 1
+        case .deleteSession: 1
         default: 2
         }
     }

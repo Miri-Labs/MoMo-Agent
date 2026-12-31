@@ -225,15 +225,15 @@ final class PhoneRuntime {
             for chunkID in chunkIDs { self.audioReceived(chunkID) }
             await self.archiveChanged()
         }
-        earphone?.onRequestWatchStop = { [weak receiver] takeoverDevice in
-            guard let receiver else { return WatchStopRequestResult(outcome: .notNeeded, targetSessionID: nil) }
-            return await receiver.requestWatchStopCapture(takeoverDevice: takeoverDevice)
+        earphone?.onPublishCaptureLease = { [weak receiver] lease, awaitPeerReply in
+            guard let receiver else { return nil }
+            return await receiver.publishCaptureLease(lease, awaitPeerReply: awaitPeerReply)
         }
-        earphone?.onCancelPendingWatchStop = { [weak receiver] in
-            receiver?.cancelPendingWatchStop()
+        earphone?.currentWatchObservation = { [weak receiver] in
+            receiver?.currentWatchStatus
         }
-        earphone?.currentPreexistingWatchSessionID = { [weak receiver] in
-            receiver?.currentWatchSessionID
+        receiver.currentCaptureLease = { [weak earphone] in
+            earphone?.settings.captureLease ?? .initial
         }
         receiver.onStatusFailure = { [weak self] message in self?.setStatusFailure(message) }
         receiver.onStatusChanged = { [weak self] in
@@ -430,6 +430,12 @@ final class PhoneRuntime {
         }
         guard ready, isForeground else { return }
         scheduleDeferredUpdateCheck()
+        // Wait briefly for WCSession activation + restored Watch applicationContext before auto-starting
+        // iPhone capture on cold launch so a newer Watch lease preempts the mic cleanly.
+        if earphone?.settings.device.capturesOnPhone == true, earphone?.isActive == false {
+            await receiver.waitForInitialWatchContext(timeout: .milliseconds(500))
+        }
+        guard ready, isForeground else { return }
         // iOS only lets capture start in the foreground.
         await earphone?.foreground()
         receiver.ensureLocalSyncListening()

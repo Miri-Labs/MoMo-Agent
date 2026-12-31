@@ -158,6 +158,10 @@ public actor RecordingStore {
         }
         try db.execute("CREATE INDEX IF NOT EXISTS idx_chunks_session_epoch_frame ON chunks(session_id, epoch_id, frame_end)")
         try db.execute("CREATE INDEX IF NOT EXISTS idx_chunks_state_bytes ON chunks(state, byte_count)")
+        let statusColumns = Set(try db.rows("PRAGMA table_info(recording_status)") { RecordingDatabase.text($0, 1) })
+        if !statusColumns.contains("capture_lease") {
+            try db.execute("ALTER TABLE recording_status ADD COLUMN capture_lease BLOB")
+        }
         try db.execute("CREATE INDEX IF NOT EXISTS idx_chunks_state_priority ON chunks(state, speech_priority)")
         let hasLegacyReconciliationState = (try db.rows("""
             SELECT EXISTS(SELECT 1 FROM reconciliation_receipt_holds)
@@ -333,6 +337,7 @@ public actor RecordingStore {
             try database.execute("DELETE FROM control_deliveries")
             try database.execute("DELETE FROM control_positions")
             try database.execute("UPDATE chunks SET state='ready' WHERE state='acknowledged'")
+            try database.execute("UPDATE recording_status SET capture_lease=NULL WHERE id=1")
             try database.execute("INSERT INTO receiver(id, device_id, library_id) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET device_id=excluded.device_id, library_id=excluded.library_id", [.text(deviceID.uuidString), .text(libraryInstanceID.uuidString)])
         }
         return .rotated(previousLibraryID: bound.libraryInstanceID)

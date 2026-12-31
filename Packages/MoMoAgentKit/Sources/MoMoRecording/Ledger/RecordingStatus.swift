@@ -10,13 +10,56 @@ public struct RecordingQueueSummary: Sendable {
 }
 
 extension RecordingStore {
+    public func captureLease() throws -> CaptureLease {
+        guard let data = try database.rows("SELECT capture_lease FROM recording_status WHERE id=1",
+            read: { RecordingDatabase.data($0, 0) }).first, !data.isEmpty else {
+            return .initial
+        }
+        return try WireJSON.decode(CaptureLease.self, from: data)
+    }
+
+    private func saveCaptureLease(_ lease: CaptureLease) throws {
+        try database.execute("UPDATE recording_status SET capture_lease=? WHERE id=1", [.blob(try WireJSON.encode(lease))])
+    }
+
+    @discardableResult
+    public func reconcileCaptureLease(
+        remote: CaptureLease,
+        localRole: DeviceRole,
+        isLocalCapturing: Bool
+    ) throws -> CaptureLeaseReconciliation {
+        try database.transaction {
+            let outcome = CaptureLease.reconcile(
+                local: try captureLease(), remote: remote,
+                localRole: localRole, isLocalCapturing: isLocalCapturing
+            )
+            if outcome.didChange { try saveCaptureLease(outcome.merged) }
+            return outcome
+        }
+    }
+
+    @discardableResult
+    public func mergeCaptureLease(_ remote: CaptureLease) throws -> CaptureLease {
+        try reconcileCaptureLease(remote: remote, localRole: .watch, isLocalCapturing: false).merged
+    }
+
+    @discardableResult
+    public func advanceCaptureLease(holder: DeviceRole?, by writer: DeviceRole) throws -> CaptureLease {
+        try database.transaction {
+            let next = try captureLease().next(holder: holder, by: writer)
+            try saveCaptureLease(next)
+            return next
+        }
+    }
+
     /// Cold launches have no live sampler. Read queue metadata without opening historical audio
     /// or JSON-decoding ready chunk envelopes inside WatchConnectivity's 2-second CPU grant.
     public func coldStatus(sourceDeviceID: UUID, sourceBuild: String) throws -> StatusSnapshot {
         let queue = try pendingByteSummary()
         let payload = try WatchCaptureStatus(receiverLibraryInstanceID: boundReceiver()?.libraryInstanceID,
             sessionID: nil, epochID: nil, activity: .idle, capturedDuration: 0, sealedDuration: 0,
-            pendingChunkCount: queue.pendingChunkCount, pendingBytes: queue.pendingBytes, audioBatchVersion: 1)
+            pendingChunkCount: queue.pendingChunkCount, pendingBytes: queue.pendingBytes,
+            audioBatchVersion: 1, captureLease: try captureLease())
         return try saveStatus(sourceDeviceID: sourceDeviceID, sourceBuild: sourceBuild, payload: payload,
             refreshObservation: true)
     }
