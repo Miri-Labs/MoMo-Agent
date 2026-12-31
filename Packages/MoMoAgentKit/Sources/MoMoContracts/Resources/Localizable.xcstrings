@@ -2808,37 +2808,6 @@
         }
       }
     },
-    "{0} 步": {
-      "comment": "Chat renderer UI. Keep {0}, {1} and other numbered arguments unchanged.",
-      "extractionState": "manual",
-      "generatesSymbol": false,
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{0} steps"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{0} ステップ"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{0}단계"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{0} 步"
-          }
-        }
-      }
-    },
     "子任务详情": {
       "comment": "Chat renderer UI. Keep {0}, {1} and other numbered arguments unchanged.",
       "extractionState": "manual",
@@ -98068,36 +98037,6 @@
       },
       "generatesSymbol": false
     },
-    "第 %lld 轮 · 已执行 %lld 步": {
-      "extractionState": "manual",
-      "localizations": {
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "第 %lld 轮 · 已执行 %lld 步"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Round %lld · %lld steps completed"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ラウンド %lld · %lld ステップ実行済み"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%lld라운드 · %lld단계 실행됨"
-          }
-        }
-      },
-      "generatesSymbol": false
-    },
     "等 MoMo 沉淀更多主线与人物笔记后，这里会自动浮现你的近期关注脉络。": {
       "extractionState": "manual",
       "localizations": {
@@ -111490,35 +111429,6 @@
         }
       }
     },
-    "已执行 %lld 步（已停止）": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Ran %lld steps (stopped)"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%lld ステップ実行済み（停止）"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%lld단계 실행됨(중지됨)"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "已执行 %lld 步（已停止）"
-          }
-        }
-      }
-    },
     "思考了 %lld 次": {
       "extractionState": "manual",
       "localizations": {
@@ -111544,64 +111454,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "思考了 %lld 次"
-          }
-        }
-      }
-    },
-    "执行了 %lld 个步骤": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Ran %lld steps"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%lld ステップを実行"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%lld단계 실행함"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "执行了 %lld 个步骤"
-          }
-        }
-      }
-    },
-    "执行了 0 个步骤": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "No steps run"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ステップなし"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "실행된 단계 없음"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "执行了 0 个步骤"
           }
         }
       }
@@ -111805,6 +111657,122 @@
           "stringUnit": {
             "state": "translated",
             "value": "运行了 %lld 条命令"
+          }
+        }
+      }
+    },
+    "已处理": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Processed"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "処理済み"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "처리 완료"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已处理"
+          }
+        }
+      }
+    },
+    "%@（已停止）": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ (stopped)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@（停止）"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@(중지됨)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@（已停止）"
+          }
+        }
+      }
+    },
+    "更早 · %lld 项已完成": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Earlier · %lld completed"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "以前 · %lld 件完了"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "이전 · %lld건 완료"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "更早 · %lld 项已完成"
+          }
+        }
+      }
+    },
+    "核查跳过 · %lld": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Checked & skipped · %lld"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "確認スキップ · %lld"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "확인 후 건너뜀 · %lld"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "核查跳过 · %lld"
           }
         }
       }

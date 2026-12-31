@@ -1415,4 +1415,156 @@ test('handleViewportResize synchronously preserves scrolled-up anchor and pinned
     assert.equal(scrollCalls.length, 0);
   }
 });
+
+test('work-ref-chip renders only title and chevron without step counts across iOS/Mac and Android chat.js', () => {
+  const pairs = [
+    [
+      path.join(web, 'chat.js'),
+      path.join(web, 'chat.css'),
+    ],
+    [
+      path.join(__dirname, '../../Apps/AndroidApp/app/src/main/assets/chat/chat.js'),
+      path.join(__dirname, '../../Apps/AndroidApp/app/src/main/assets/chat/chat.css'),
+    ],
+  ];
+  for (const [jsPath, cssPath] of pairs) {
+    const src = fs.readFileSync(jsPath, 'utf8');
+    const css = fs.readFileSync(cssPath, 'utf8');
+    assert.ok(!css.includes('.work-ref-meta'), `${cssPath}: dead .work-ref-meta rule must be removed`);
+    assert.ok(!src.includes('work-ref-meta'), `${jsPath}: work-ref-chip must not create .work-ref-meta`);
+
+    const makeEl = (tag, cls = '', text = '') => {
+      const attrs = {};
+      const classes = new Set(cls ? cls.split(/\s+/).filter(Boolean) : []);
+      const el = {
+        tagName: tag.toUpperCase(),
+        className: cls,
+        dataset: {},
+        children: [],
+        parent: null,
+        hidden: false,
+        disabled: false,
+        type: '',
+        textContent: text,
+        classList: {
+          add: c => classes.add(c),
+          toggle: (c, f) => (f ? classes.add(c) : classes.delete(c)),
+          contains: c => classes.has(c),
+        },
+        setAttribute: (k, v) => { attrs[k] = String(v); },
+        getAttribute: k => attrs[k],
+        append(...nodes) {
+          for (const n of nodes) {
+            n.parent = this;
+            this.children.push(n);
+          }
+        },
+        insertBefore(node, ref) {
+          node.parent = this;
+          const idx = ref ? this.children.indexOf(ref) : -1;
+          if (idx >= 0) this.children.splice(idx, 0, node);
+          else this.children.push(node);
+        },
+        replaceChildren(...nodes) {
+          this.children.length = 0;
+          this.append(...nodes);
+        },
+        remove() {
+          if (!this.parent) return;
+          const idx = this.parent.children.indexOf(this);
+          if (idx >= 0) this.parent.children.splice(idx, 1);
+          this.parent = null;
+        },
+        querySelector(sel) {
+          const stack = [...this.children];
+          while (stack.length) {
+            const cur = stack.shift();
+            if (sel === '[data-action=copy]' && cur.dataset.action === 'copy') return cur;
+            if (sel === '[data-action=regenerate]' && cur.dataset.action === 'regenerate') return cur;
+            if (sel === '.end-status' && cur.classList.contains('end-status')) return cur;
+            stack.push(...cur.children);
+          }
+          return null;
+        },
+      };
+      return el;
+    };
+
+    const harness = vm.createContext({
+      latest: { canRegenerate: false, busy: false },
+      openReactionPopover: null,
+      SVG_COPY: '',
+      t: key => key,
+      isAndroidPlatform: () => false,
+      element: (tag, cls, text) => makeEl(tag, cls || '', text ?? ''),
+      replyButton: (_label, action) => {
+        const b = makeEl('button');
+        b.dataset.action = action;
+        return b;
+      },
+      makeProse: () => ({ node: makeEl('div', 'assistant-bubble-row') }),
+      processView: () => ({ node: makeEl('div', 'process') }),
+      patchMarkdown: () => {},
+      updateProcess: () => false,
+      syncTapbackChip: () => {},
+      syncSideTrigger: () => {},
+      syncOpenPopoverSelection: () => {},
+      syncChoiceCardsForTurn: () => {},
+      closeReactionPopover: () => {},
+      closeCardMenus: () => {},
+      resolvedReactionForMessageID: () => null,
+      buildAssistantAttachmentCard: () => makeEl('div', 'assistant-card'),
+      MoMoChatLocalization: { locale: 'zh-Hans' },
+    });
+    const patchAssistantTurn = vm.runInContext(
+      `${extractFunction(src, 'patchAssistantTurn')}\npatchAssistantTurn`,
+      harness,
+      { filename: jsPath }
+    );
+
+    const view = { node: makeEl('article', 'turn assistant'), pieces: new Map() };
+    const turn = {
+      id: 't1',
+      messageID: 'm1',
+      state: 'complete',
+      text: '已核对完成。',
+      parts: [],
+      attachments: [],
+      workRef: {
+        id: 'superagent:tk-140',
+        title: '读取小红书汉南洞逛吃攻略',
+        step_count: 140,
+        stepCount: 140,
+        status: 'completed',
+      },
+    };
+    patchAssistantTurn(view, turn, false, true, true);
+    assert.ok(view.workRefRow, `${jsPath}: workRefRow should be created for completed turn`);
+    assert.equal(view.workRefRow.children.length, 1);
+    const chip = view.workRefRow.children[0];
+    assert.equal(chip.className, 'work-ref-chip');
+    assert.equal(chip.dataset.action, 'openWorkDetail');
+    assert.equal(chip.dataset.workId, 'superagent:tk-140');
+    assert.equal(chip.children.length, 2, `${jsPath}: chip must contain only title and chevron`);
+    assert.equal(chip.children[0].className, 'work-ref-title');
+    assert.equal(chip.children[0].textContent, '读取小红书汉南洞逛吃攻略');
+    assert.equal(chip.children[1].className, 'work-ref-chevron');
+    assert.equal(chip.children[1].textContent, '›');
+    assert.equal(chip.children[1].getAttribute('aria-hidden'), 'true');
+    assert.equal(chip.getAttribute('aria-label'), '读取小红书汉南洞逛吃攻略 · 查看详情');
+    const combinedText = chip.children.map(c => c.textContent).join(' ') + ' ' + chip.getAttribute('aria-label');
+    assert.ok(!combinedText.includes('140') && !combinedText.includes('步'), `${jsPath}: must not render step count (${combinedText})`);
+
+    // Blank title falls back to localized default without step count.
+    patchAssistantTurn(view, { ...turn, workRef: { id: 'superagent:tk-140', title: '   ', step_count: 42 } }, false, true, true);
+    const fallbackChip = view.workRefRow.children[0];
+    assert.equal(fallbackChip.children.length, 2);
+    assert.equal(fallbackChip.children[0].textContent, '子任务详情');
+    assert.equal(fallbackChip.getAttribute('aria-label'), '子任务详情 · 查看详情');
+
+    // Streaming turn removes work-ref row.
+    patchAssistantTurn(view, { ...turn, state: 'streaming' }, true, false, true);
+    assert.equal(view.workRefRow, null, `${jsPath}: streaming turn must not display workRefRow`);
+  }
+});
 console.log(`${passed} renderer core tests passed`);

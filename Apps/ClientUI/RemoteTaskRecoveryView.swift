@@ -1874,7 +1874,11 @@ private struct OrcaToolRunRow: View {
                 OrcaElapsedClock(startedAt: run.activeStep?.startedAt ?? run.startedAt)
             }
         } else if isStopped || run.hasInterruptedStep {
-            Text("已执行 \(run.completedCount) 步（已停止）")
+            let doneSteps = run.steps.filter { $0.state == .done }
+            let stoppedLabel = doneSteps.isEmpty
+                ? String(localized: "已停止")
+                : String(localized: "\(OrcaTimelineBuilder.aggregatedSentence(for: doneSteps))（已停止）")
+            Text(stoppedLabel)
                 .font(.system(size: 13.5))
                 .foregroundStyle(hovered ? MoMoPalette.ink : MoMoPalette.ink.opacity(0.52))
                 .multilineTextAlignment(.leading)

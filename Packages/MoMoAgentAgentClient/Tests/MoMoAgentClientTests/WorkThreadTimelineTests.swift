@@ -119,7 +119,7 @@ struct WorkThreadTimelineTests {
         #expect(snap.liveRun?.isLive == true)
         #expect(snap.liveRun?.steps.count == 2)
         #expect(snap.liveRun?.activeStep?.id == "c4")
-        #expect(snap.liveRun?.completedCount == 1)
+        #expect(snap.liveRun?.steps.filter { $0.state == .done }.count == 1)
     }
 
     @Test("Marks in-flight steps as interrupted when work is stopped")
@@ -161,6 +161,9 @@ struct WorkThreadTimelineTests {
         ]
         let sentence = OrcaTimelineBuilder.aggregatedSentence(for: steps)
         #expect(sentence == "读取了 2 处、搜索了 1 次")
+        let emptySentence = OrcaTimelineBuilder.aggregatedSentence(for: [])
+        #expect(emptySentence == "已处理")
+        #expect(!emptySentence.contains("步"))
     }
 
     @Test("Strips container-prefixed and backslash-escaped momo-choices fences via shared parser")

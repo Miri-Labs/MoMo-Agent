@@ -819,19 +819,19 @@ class AgyGateway(SuperAgentGateway):
         duration_s: int,
     ) -> tuple[list[str], str]:
         preserved = self._list_worktree_files(worktree_dir, limit=6)
-        steps = 0
         last_act = ""
         if trace is not None:
-            _, steps, _, _, acts = trace.snapshot(is_active=False)
+            _, _, _, _, acts = trace.snapshot(is_active=False)
             for act in reversed(acts):
                 t = str(act.get("title") or "").strip()
                 if t:
                     last_act = t[:60]
                     break
         parts: list[str] = []
-        if steps > 0:
-            dur_txt = f"（约 {max(1, round(duration_s / 60))} 分钟）" if duration_s >= 60 else (f"（{duration_s} 秒）" if duration_s > 0 else "")
-            parts.append(f"已跑 {steps} 步{dur_txt}")
+        if duration_s >= 60:
+            parts.append(f"已运行约 {max(1, round(duration_s / 60))} 分钟")
+        elif duration_s > 0:
+            parts.append(f"已运行 {duration_s} 秒")
         if last_act:
             parts.append(f"最后停在「{last_act}」")
         if preserved:
@@ -2697,7 +2697,6 @@ class AgyGateway(SuperAgentGateway):
         origin_desc = origin_names.get(str(item.get("origin_kind") or "chat"), "后台任务")
         title = str(item.get("title") or "后台任务").strip()
         status = str(item.get("status") or "completed").strip()
-        steps = int(item.get("step_count") or 0)
         duration_s = int(item.get("duration_s") or 0)
         summary = str(item.get("summary") or "").strip()[:1200]
         deliverable_names = [str(n).strip() for n in (item.get("deliverable_names") or []) if str(n).strip()]
@@ -2706,7 +2705,7 @@ class AgyGateway(SuperAgentGateway):
         lines = [
             f"[后台子线程结案交接 · {origin_desc}]",
             f"任务标题：{title}",
-            f"执行状态：{status}（{steps} 步，耗时 {duration_s} 秒）",
+            f"执行状态：{status}（耗时 {duration_s} 秒）",
             "",
             "【Worker 结构化结案摘要】",
             summary or f"已完成：{title}",

@@ -1342,10 +1342,9 @@
     }
     const workRef = turn.workRef && turn.workRef.id ? turn.workRef : null;
     if (workRef && turn.state !== 'streaming') {
-      const wrSteps = Number(workRef.step_count ?? workRef.stepCount ?? 0) || 0;
       const wrTitle = String(workRef.title || '').trim() || t('子任务详情');
       const wrLocale = globalThis.MoMoChatLocalization?.locale || '';
-      const workRefSig = JSON.stringify([workRef.id, wrTitle, wrSteps, workRef.status || '', wrLocale]);
+      const workRefSig = JSON.stringify([workRef.id, wrTitle, workRef.status || '', wrLocale]);
       if (view.workRefSignature !== workRefSig) {
         view.workRefSignature = workRefSig;
         if (!view.workRefRow) {
@@ -1357,16 +1356,11 @@
         chip.type = 'button';
         chip.dataset.action = 'openWorkDetail';
         chip.dataset.workId = String(workRef.id);
-        chip.setAttribute('aria-label', wrSteps > 0 ? `${wrTitle} · ${t('{0} 步', wrSteps)} · ${t('查看详情')}` : `${wrTitle} · ${t('查看详情')}`);
+        chip.setAttribute('aria-label', `${wrTitle} · ${t('查看详情')}`);
         const titleEl = element('span', 'work-ref-title', wrTitle);
         const chev = element('span', 'work-ref-chevron', '›');
         chev.setAttribute('aria-hidden', 'true');
-        if (wrSteps > 0) {
-          const metaEl = element('span', 'work-ref-meta', `· ${t('{0} 步', wrSteps)}`);
-          chip.append(titleEl, metaEl, chev);
-        } else {
-          chip.append(titleEl, chev);
-        }
+        chip.append(titleEl, chev);
         view.workRefRow.replaceChildren(chip);
       }
     } else if (view.workRefRow) {

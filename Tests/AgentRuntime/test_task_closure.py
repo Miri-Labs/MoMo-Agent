@@ -368,6 +368,21 @@ class TaskClosureTests(unittest.TestCase):
                 self.assertIn("lombardgrid.json", files)
                 self.assertIn("lombardgrid", progress_note)
                 self.assertIn("63 分钟", progress_note)
+                self.assertNotIn("步", progress_note)
+
+                handoff_prompt = gw._build_handoff_prompt(
+                    {
+                        "origin_kind": "chat",
+                        "title": "声纹模型实跑榜单",
+                        "status": "completed",
+                        "step_count": 140,
+                        "duration_s": 63,
+                        "summary": "已完成评测。",
+                    }
+                )
+                self.assertIn("耗时 63 秒", handoff_prompt)
+                self.assertNotIn("140 步", handoff_prompt)
+                self.assertNotIn("140", handoff_prompt)
 
                 resume_card = gw._build_resume_choices_card(
                     ticket_id=orig_tid,

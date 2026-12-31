@@ -74,10 +74,6 @@ public struct OrcaToolRun: Sendable, Equatable, Identifiable {
     public var hasInterruptedStep: Bool {
         steps.contains(where: { $0.state == .interrupted || $0.state == .failed })
     }
-
-    public var completedCount: Int {
-        steps.filter { $0.state == .done }.count
-    }
 }
 
 public struct OrcaThreadTurn: Sendable, Equatable, Identifiable {
@@ -220,7 +216,7 @@ public enum OrcaTimelineBuilder {
 
     /// Build Orca-style natural Chinese summary sentence for a settled group of tool steps.
     public static func aggregatedSentence(for steps: [OrcaToolStep]) -> String {
-        guard !steps.isEmpty else { return String(localized: "执行了 0 个步骤") }
+        guard !steps.isEmpty else { return String(localized: "已处理") }
         var order: [OrcaToolIcon] = []
         var counts: [OrcaToolIcon: Int] = [:]
         for step in steps {
@@ -238,9 +234,6 @@ public enum OrcaTimelineBuilder {
             case .bot: return String(localized: "调用了 \(n) 次协作")
             case .brain: return String(localized: "思考了 \(n) 次")
             }
-        }
-        if clauses.isEmpty {
-            return String(localized: "执行了 \(steps.count) 个步骤")
         }
         return clauses.joined(separator: "、")
     }

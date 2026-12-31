@@ -277,20 +277,10 @@ struct ChatRendererView: View {
                                             if let ref = message.workRef, ref.isValid, let onOpenWorkDetail {
                                                 let trimmedTitle = ref.title.trimmingCharacters(in: .whitespacesAndNewlines)
                                                 let displayTitle = trimmedTitle.isEmpty ? String(localized: "子任务详情", bundle: AppLanguage.resourceBundle) : trimmedTitle
-                                                let stepsText = ref.stepCount > 0
-                                                    ? String(localized: "{0} 步", bundle: AppLanguage.resourceBundle).replacingOccurrences(of: "{0}", with: "\(ref.stepCount)")
-                                                    : nil
                                                 let detailLabel = String(localized: "查看详情", bundle: AppLanguage.resourceBundle)
                                                 Button { onOpenWorkDetail(ref.id) } label: {
                                                     HStack(spacing: 5) {
                                                         Text(displayTitle).lineLimit(1).truncationMode(.tail)
-                                                        if let stepsText {
-                                                            Text("·").opacity(0.48)
-                                                            Text(stepsText)
-                                                                .monospacedDigit()
-                                                                .opacity(0.78)
-                                                                .fixedSize(horizontal: true, vertical: false)
-                                                        }
                                                         Image(systemName: "chevron.right").font(.system(size: 9.5, weight: .semibold)).opacity(0.6)
                                                     }
                                                     .font(.system(size: 12.5 * typeScale))
@@ -298,7 +288,7 @@ struct ChatRendererView: View {
                                                     .padding(.leading, 4).padding(.vertical, 4)
                                                 }
                                                 .buttonStyle(.plain)
-                                                .accessibilityLabel(stepsText.map { "\(displayTitle)，\($0)，\(detailLabel)" } ?? "\(displayTitle)，\(detailLabel)")
+                                                .accessibilityLabel("\(displayTitle)，\(detailLabel)")
                                             }
                                         }
                                     }
