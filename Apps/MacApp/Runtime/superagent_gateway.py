@@ -47,7 +47,7 @@ from momo_agent import profile_directory
 from memory_review import InvalidReviewReceipt, STALLED_REVIEW, outcome as verify_review_receipt
 from apple_pim import ApplePIM
 from context_store import Conflict as ContextConflict, ContextStore, logical_local_date, read_day_start_hour
-from conversation_store import ConversationConflictError, ProductStore, collect_deliverable_attachments, strip_delivery_directives
+from conversation_store import ConversationConflictError, ProductStore, collect_deliverable_attachments, sniff_attachment_media_type, strip_delivery_directives
 from confirmation import active_attention, confirmation_message, ticket_strength
 from provider_notice import (
     canonical_provider,
@@ -6347,7 +6347,7 @@ class SuperAgentGateway:
                         os.unlink(tmp_name)
                     raise
                 return self._wire_json({"asset_sha256": digest, "byte_count": total, "media_type": media_type})
-            if method == "GET" and suffix.startswith("/attachments/"):
+            if method in ("GET", "HEAD") and suffix.startswith("/attachments/"):
                 if request.query:
                     raise ValueError("Invalid attachment query")
                 digest = suffix[len("/attachments/") :]
@@ -6359,7 +6359,13 @@ class SuperAgentGateway:
                 resolved = candidate.resolve()
                 if resolved.parent != self.attachment_assets.resolve() or not resolved.is_file() or resolved.stat().st_size > MAX_ATTACHMENT_ASSET_BYTES:
                     raise web.HTTPNotFound()
-                return web.FileResponse(resolved, headers={"Content-Type": "application/octet-stream", "X-Content-Type-Options": "nosniff", "Cache-Control": "private, max-age=31536000, immutable"})
+                media_type = sniff_attachment_media_type(resolved)
+                return web.FileResponse(resolved, headers={
+                    "Content-Type": media_type,
+                    "Accept-Ranges": "bytes",
+                    "X-Content-Type-Options": "nosniff",
+                    "Cache-Control": "private, max-age=31536000, immutable",
+                })
             if method == "GET" and suffix in ("/messages", "/events"):
                 if set(request.query) - {"after", "before", "limit"} or ("after" in request.query and "before" in request.query):
                     raise ValueError("Invalid cursor")
@@ -6756,8 +6762,12 @@ class SuperAgentGateway:
                     prompt_text += f"\n\n[附件文件: {item['name']}]\n{item['text']}"
                 elif item.get("asset_sha256") or (item.get("kind") == "image" and item.get("data")):
                     saved_path = self._stage_user_attachment_file(item)
-                    tag = "用户附带图片" if item.get("kind") == "image" else "附件文件"
-                    prompt_text += f"\n\n[{tag}: {item['name']} (本地路径: {saved_path})]"
+                    mime = str(item.get("media_type") or "").lower()
+                    is_video = mime.startswith("video/") or Path(str(item.get("name") or "")).suffix.lower() in {".mp4", ".mov", ".m4v", ".webm"}
+                    tag = "用户附带图片" if item.get("kind") == "image" else ("用户附带视频" if is_video else "附件文件")
+                    dur = item.get("duration_seconds")
+                    dur_note = f"，时长 {dur:g}s" if (is_video and isinstance(dur, (int, float)) and dur > 0) else ""
+                    prompt_text += f"\n\n[{tag}: {item['name']}{dur_note} (本地路径: {saved_path})]"
 
             msg_id, now = f"user-{operation}", time.time()
             trigger_id, thread_id = f"momo:{msg_id}", f"chat:{row['work_id']}"

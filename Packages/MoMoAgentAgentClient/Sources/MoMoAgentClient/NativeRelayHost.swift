@@ -45,7 +45,7 @@ public actor NativeRelayHost {
         "x-momo-upload-sha256", "x-momo-upload-offset", "x-momo-upload-total",
     ]
     static let allowedResponseHeaders: Set<String> = [
-        "content-type", "retry-after", "cache-control", "accept-ranges", "content-range", "x-momo-chunk-recorded-at",
+        "content-type", "content-length", "retry-after", "cache-control", "accept-ranges", "content-range", "x-momo-chunk-recorded-at",
     ]
 
     static func maxRequestBodyBytes(method: String, path: String) -> Int {

@@ -593,7 +593,21 @@ final class NativeBubbleCell: UICollectionViewCell {
         btn.layer.borderWidth = 0.5; btn.layer.borderColor = NativeChatColors.line.resolvedColor(with: traitCollection).cgColor; btn.clipsToBounds = true
         NSLayoutConstraint.activate([btn.widthAnchor.constraint(equalToConstant: 112), btn.heightAnchor.constraint(equalToConstant: 112)])
         if let id = item.attachmentID { btn.addAction(UIAction { [weak self] _ in self?.coordinator?.performAttachmentAction(id: id, action: .preview) }, for: .touchUpInside) }
-        if item.kind == "image", let url = item.previewDataURL, let img = DataURLImageCache.image(for: url) {
+        if item.cardKind == "video" {
+            btn.backgroundColor = UIColor(red: 16/255, green: 17/255, blue: 22/255, alpha: 1)
+            btn.accessibilityLabel = "\(VL("播放视频")) \(item.title)"
+            if let url = item.previewDataURL, let img = DataURLImageCache.image(for: url) {
+                let iv = UIImageView(image: img); iv.contentMode = .scaleAspectFill; iv.isUserInteractionEnabled = false; btn.addPinned(iv)
+            }
+            ClientVideoThumbnailOverlay.install(
+                on: btn,
+                duration: item.duration,
+                orbSize: 34,
+                iconPointSize: 13,
+                durationFontSize: 10.5,
+                durationInsets: UIEdgeInsets(top: 0, left: 0, bottom: 6, right: 7)
+            )
+        } else if item.kind == "image", let url = item.previewDataURL, let img = DataURLImageCache.image(for: url) {
             let iv = UIImageView(image: img); iv.contentMode = .scaleAspectFill; iv.isUserInteractionEnabled = false; btn.addPinned(iv)
         } else {
             let name = UILabel(); name.text = item.name; name.numberOfLines = 3; name.font = .systemFont(ofSize: 12.5); name.textColor = NativeChatColors.ink
@@ -810,23 +824,40 @@ private struct NativeAttachmentCardRowView: View {
     private var videoCard: some View {
         let h = min(300, max(160, (296 / clampedRatio(1.6)).rounded()))
         return Button { if let id = item.attachmentID { onAction(id, .preview) } } label: {
-            ZStack {
+            Group {
                 if let url = item.previewDataURL, let img = DataURLImageCache.image(for: url) {
                     Image(uiImage: img).resizable().scaledToFill()
                 } else {
                     LinearGradient(colors: [Color(red: 36/255, green: 46/255, blue: 78/255), Color(red: 14/255, green: 16/255, blue: 23/255)], startPoint: .topLeading, endPoint: .bottomTrailing)
                 }
+            }
+            .frame(width: 296, height: h)
+            .clipped()
+            .background(Color(red: 16/255, green: 17/255, blue: 22/255))
+            .overlay {
                 LinearGradient(colors: [.clear, .black.opacity(0.44)], startPoint: .center, endPoint: .bottom)
+            }
+            .overlay {
                 Image(systemName: "play.fill").font(.system(size: 18, weight: .semibold)).foregroundStyle(.white).offset(x: 1.5)
                     .frame(width: 50, height: 50).background(.ultraThinMaterial, in: Circle())
                     .overlay(Circle().stroke(.white.opacity(0.34), lineWidth: 0.75))
+            }
+            .overlay(alignment: .bottomTrailing) {
                 if let dur = item.duration, !dur.isEmpty {
                     Text(dur).font(.system(size: 13 * scale, weight: .semibold).monospacedDigit()).foregroundStyle(.white)
                         .shadow(color: .black.opacity(0.65), radius: 3, y: 1)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing).padding(.trailing, 11).padding(.bottom, 9)
+                        .padding(.trailing, 11).padding(.bottom, 9)
                 }
-            }.frame(width: 296, height: h).background(Color(red: 16/255, green: 17/255, blue: 22/255))
-        }.buttonStyle(.plain).accessibilityIdentifier("assistant.card.video").accessibilityLabel("\(VL("播放视频")) \(item.title)")
+            }
+        }
+        .buttonStyle(.plain)
+        .contextMenu {
+            if let id = item.attachmentID {
+                Button { onAction(id, .preview) } label: { Label(VL("播放视频"), systemImage: "play.fill") }
+                Button { onAction(id, .export) } label: { Label(VL("分享 / 导出"), systemImage: "square.and.arrow.up") }
+            }
+        }
+        .accessibilityIdentifier("assistant.card.video").accessibilityLabel("\(VL("播放视频")) \(item.title)")
     }
 
     private var htmlLiveCard: some View {

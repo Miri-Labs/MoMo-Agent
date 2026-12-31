@@ -93,8 +93,17 @@ public final class AgentHTTPStream: NSObject, URLSessionDataDelegate, @unchecked
         guard let response = response as? HTTPURLResponse else {
             head?.resume(throwing: AgentClientError.invalidResponse); completionHandler(.cancel); return
         }
-        head?.resume(returning: AgentByteStream(status: response.statusCode, contentType: response.mimeType,
-            retryAfter: response.value(forHTTPHeaderField: "Retry-After"), chunks: output.stream, cancel: { self.cancel() }))
+        let contentLength = response.value(forHTTPHeaderField: "Content-Length").flatMap { Int64($0.trimmingCharacters(in: .whitespaces)) }
+        head?.resume(returning: AgentByteStream(
+            status: response.statusCode,
+            contentType: response.mimeType,
+            retryAfter: response.value(forHTTPHeaderField: "Retry-After"),
+            contentLength: contentLength,
+            contentRange: response.value(forHTTPHeaderField: "Content-Range"),
+            acceptRanges: response.value(forHTTPHeaderField: "Accept-Ranges"),
+            chunks: output.stream,
+            cancel: { self.cancel() }
+        ))
         completionHandler(.allow)
     }
     public func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {

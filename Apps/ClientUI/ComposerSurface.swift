@@ -3578,7 +3578,7 @@ final class NativeChatComposerBarView: UIView,
               let presenter = resolvePresentingViewController() else { return }
         _ = flushComposerDraft(blur: true)
         var configuration = PHPickerConfiguration()
-        configuration.filter = .images
+        configuration.filter = .any(of: [.images, .videos])
         configuration.selectionLimit = max(1, AgentAttachment.maxAttachmentCount - attachmentsCount)
         // Deliver native HEIC/JPEG representation directly instead of blocking the Photos
         // extension process on synchronous HEIC -> JPEG transcoding before returning.
@@ -3680,7 +3680,7 @@ final class NativeChatComposerBarView: UIView,
                 let indexed = try await withThrowingTaskGroup(of: (Int, AgentAttachment).self) { group in
                     for (index, item) in boxed.enumerated() {
                         group.addTask(priority: .userInitiated) {
-                            let attachment = try await Self.loadImageAttachment(from: item.provider)
+                            let attachment = try await Self.loadPhotoLibraryAttachment(from: item.provider)
                             return (index, attachment)
                         }
                     }
@@ -3694,6 +3694,44 @@ final class NativeChatComposerBarView: UIView,
                 try await self.store?.addAttachmentsAsync(indexed)
             } catch {
                 self.reportError(error.localizedDescription)
+            }
+        }
+    }
+
+    private nonisolated static func loadPhotoLibraryAttachment(from provider: NSItemProvider) async throws -> AgentAttachment {
+        // Keep Live Photos on the image path when an `.image` representation is also present.
+        let hasImage = provider.registeredTypeIdentifiers.contains { UTType($0)?.conforms(to: .image) == true }
+        if !hasImage, let movieTypeID = provider.registeredTypeIdentifiers.first(where: { UTType($0)?.conforms(to: .movie) == true }) {
+            return try await loadVideoViaFileRepresentation(from: provider, typeID: movieTypeID)
+        }
+        return try await loadImageAttachment(from: provider)
+    }
+
+    private nonisolated static func loadVideoViaFileRepresentation(
+        from provider: NSItemProvider,
+        typeID: String
+    ) async throws -> AgentAttachment {
+        try await withCheckedThrowingContinuation { continuation in
+            _ = provider.loadFileRepresentation(forTypeIdentifier: typeID) { url, error in
+                guard let url else {
+                    continuation.resume(throwing: error ?? ClientAttachmentImportError.unreadable)
+                    return
+                }
+                do {
+                    let utType = UTType(typeID)
+                    let ext = url.pathExtension.lowercased().isEmpty
+                        ? (utType?.preferredFilenameExtension ?? "mp4")
+                        : url.pathExtension.lowercased()
+                    let safeName = ClientAttachmentImporter.sanitizedAttachmentName(
+                        provider.suggestedName ?? url.lastPathComponent,
+                        fallbackStem: "video",
+                        fallbackExtension: ext
+                    )
+                    let attachment = try ClientAttachmentImporter.video(at: url, name: safeName, ext: ext, type: utType)
+                    continuation.resume(returning: attachment)
+                } catch {
+                    continuation.resume(throwing: error)
+                }
             }
         }
     }
@@ -3831,7 +3869,31 @@ final class NativeChatComposerBarView: UIView,
                 self?.previewAttachment(item)
             }, for: .touchUpInside)
 
-            if let bytes = item.preview ?? item.data, let uiImage = UIImage(data: bytes) {
+            if item.isVideoDocument {
+                previewButton.backgroundColor = UIColor(red: 16/255, green: 17/255, blue: 22/255, alpha: 1)
+                if let bytes = item.preview, let uiImage = UIImage(data: bytes) {
+                    let imageView = UIImageView(image: uiImage)
+                    imageView.translatesAutoresizingMaskIntoConstraints = false
+                    imageView.contentMode = .scaleAspectFill
+                    imageView.isUserInteractionEnabled = false
+                    imageView.isAccessibilityElement = false
+                    previewButton.addSubview(imageView)
+                    NSLayoutConstraint.activate([
+                        imageView.topAnchor.constraint(equalTo: previewButton.topAnchor),
+                        imageView.bottomAnchor.constraint(equalTo: previewButton.bottomAnchor),
+                        imageView.leadingAnchor.constraint(equalTo: previewButton.leadingAnchor),
+                        imageView.trailingAnchor.constraint(equalTo: previewButton.trailingAnchor),
+                    ])
+                }
+                ClientVideoThumbnailOverlay.install(
+                    on: previewButton,
+                    duration: item.displayDuration,
+                    orbSize: 30,
+                    iconPointSize: 11,
+                    durationFontSize: 9.5,
+                    durationInsets: UIEdgeInsets(top: 0, left: 0, bottom: 5, right: 6)
+                )
+            } else if let bytes = item.preview ?? item.data, let uiImage = UIImage(data: bytes) {
                 let imageView = UIImageView(image: uiImage)
                 imageView.translatesAutoresizingMaskIntoConstraints = false
                 imageView.contentMode = .scaleAspectFit

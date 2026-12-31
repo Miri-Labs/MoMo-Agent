@@ -271,6 +271,32 @@ public struct AgentClient: Sendable {
         return try await request(path: ["momo", "v1", "conversation", "attachments", sha256], timeout: timeout, maxResponseBytes: Self.maxAttachmentDownloadBytes, bypassDataChannel: true)
     }
 
+    public func streamConversationAttachment(
+        sha256: String,
+        range: ClosedRange<Int64>? = nil,
+        timeout: TimeInterval = 180
+    ) async throws -> AgentByteStream {
+        guard sha256.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil else { throw AgentClientError.invalidInput }
+        if let range, range.lowerBound < 0 { throw AgentClientError.invalidInput }
+        let route = endpoint.route
+        var req = try makeRequest(baseURL: route.baseURL, path: ["momo", "v1", "conversation", "attachments", sha256], method: "GET")
+        req.timeoutInterval = timeout
+        if let range {
+            req.setValue("bytes=\(range.lowerBound)-\(range.upperBound)", forHTTPHeaderField: "Range")
+        }
+        let stream = try await openByteStream(req, transport: route.transport)
+        guard stream.status == 200 || stream.status == 206 else {
+            var errData = Data()
+            for try await chunk in stream.chunks {
+                errData.append(chunk.prefix(max(0, 65_536 - errData.count)))
+                if errData.count >= 65_536 { break }
+            }
+            stream.cancel()
+            throw Self.httpError(status: stream.status, data: errData, retryAfter: stream.retryAfter)
+        }
+        return stream
+    }
+
     func request(path: [String], method: String = "GET", body: Data? = nil, operationID: UUID? = nil,
                  query: [URLQueryItem] = [], timeout: TimeInterval? = nil, extraHeaders: [String: String] = [:],
                  maxResponseBytes: Int = 8 * 1024 * 1024, bypassDataChannel: Bool = false) async throws -> Data {

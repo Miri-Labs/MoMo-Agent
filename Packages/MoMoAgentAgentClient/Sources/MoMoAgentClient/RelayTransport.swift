@@ -349,8 +349,16 @@ private actor RelaySessionPool {
                     let cancel: @Sendable () -> Void = { [weak self] in Task { await self?.failRequest(id: id, gen: gen, error: CancellationError()) } }
                     item.continuation.onTermination = { _ in cancel() }
                     let w = item.header; item.header = nil
-                    w?.resume(returning: AgentByteStream(status: st, contentType: hdrs["content-type"]?.components(separatedBy: ";").first,
-                                                         retryAfter: hdrs["retry-after"], chunks: item.stream, cancel: cancel))
+                    w?.resume(returning: AgentByteStream(
+                        status: st,
+                        contentType: hdrs["content-type"]?.components(separatedBy: ";").first,
+                        retryAfter: hdrs["retry-after"],
+                        contentLength: hdrs["content-length"].flatMap { Int64($0.trimmingCharacters(in: .whitespaces)) },
+                        contentRange: hdrs["content-range"],
+                        acceptRanges: hdrs["accept-ranges"],
+                        chunks: item.stream,
+                        cancel: cancel
+                    ))
                 case "hchunk":
                     guard item.receivedHead, let b = f.b, let chunk = Data(base64Encoded: b), chunk.count <= 32768 else { throw RelayError.protocolFailure }
                     armIdle(item, id: id, gen: gen)

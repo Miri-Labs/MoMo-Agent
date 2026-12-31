@@ -411,9 +411,7 @@ private struct RemoteConversationView: View {
             await memories
             await reading
         }
-        .clientAttachmentPreviewPresenter($previewAttachment, initialAction: previewAttachmentAction) { item in
-            try await store.resolveAttachment(item)
-        }
+        .clientAttachmentPreviewPresenter($previewAttachment, initialAction: previewAttachmentAction, store: store)
         .sheet(item: $previewingMemoryNote) { note in
             MemoryNotePreviewSheet(
                 memory: note,

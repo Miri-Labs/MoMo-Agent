@@ -266,6 +266,50 @@ final class AgentClientTests: XCTestCase, @unchecked Sendable {
         } catch AgentClientError.invalidInput { }
     }
 
+    func testStreamConversationAttachmentSupportsRangeHeadersAndRejectsInvalidInputs() async throws {
+        let digest = String(repeating: "c", count: 64)
+        let slice = Data([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70])
+        let rangeTransport = ByteStub(
+            status: 206,
+            chunks: [slice.prefix(4), slice.suffix(4)],
+            contentType: "video/mp4",
+            contentLength: Int64(slice.count),
+            contentRange: "bytes 0-7/1024",
+            acceptRanges: "bytes",
+            requiresExclusiveRouting: true
+        )
+        let stream = try await client(transport: rangeTransport).streamConversationAttachment(sha256: digest, range: 0...7)
+        XCTAssertEqual(stream.status, 206)
+        XCTAssertEqual(stream.contentType, "video/mp4")
+        XCTAssertEqual(stream.contentLength, 8)
+        XCTAssertEqual(stream.contentRange, "bytes 0-7/1024")
+        XCTAssertEqual(stream.acceptRanges, "bytes")
+        var collected = Data()
+        for try await chunk in stream.chunks { collected.append(chunk) }
+        XCTAssertEqual(collected, slice)
+        let recorded = await rangeTransport.request
+        XCTAssertEqual(recorded?.url?.path, "/momo/v1/conversation/attachments/\(digest)")
+        XCTAssertEqual(recorded?.value(forHTTPHeaderField: "Range"), "bytes=0-7")
+
+        let notFoundTransport = ByteStub(status: 404, chunks: [Data("{}".utf8)], contentType: "application/json", requiresExclusiveRouting: true)
+        do {
+            _ = try await client(transport: notFoundTransport).streamConversationAttachment(sha256: digest, range: 0...1)
+            XCTFail("Expected HTTP 404 error")
+        } catch AgentClientError.http(let status, _, _, _) {
+            XCTAssertEqual(status, 404)
+        }
+
+        do {
+            _ = try await client(transport: rangeTransport).streamConversationAttachment(sha256: "bad-digest", range: 0...1)
+            XCTFail("Expected invalid digest error")
+        } catch AgentClientError.invalidInput { }
+
+        do {
+            _ = try await client(transport: rangeTransport).streamConversationAttachment(sha256: digest, range: -1...5)
+            XCTFail("Expected negative range rejection")
+        } catch AgentClientError.invalidInput { }
+    }
+
     func testConversationAttachmentBinaryUploadEndpoint() async throws {
         let payload = Data(repeating: 0x5A, count: 6 * 1024 * 1024)
         let digest = String(repeating: "b", count: 64)
@@ -587,6 +631,9 @@ private actor ByteStub: AgentTransport {
     let status: Int
     let chunks: [Data]
     let contentType: String
+    let contentLength: Int64?
+    let contentRange: String?
+    let acceptRanges: String?
     let fails: Bool
     let requiresExclusiveRouting: Bool
     var request: URLRequest?
@@ -595,12 +642,18 @@ private actor ByteStub: AgentTransport {
         status: Int,
         chunks: [Data],
         contentType: String = "application/json",
+        contentLength: Int64? = nil,
+        contentRange: String? = nil,
+        acceptRanges: String? = nil,
         fails: Bool = false,
         requiresExclusiveRouting: Bool = false
     ) {
         self.status = status
         self.chunks = chunks
         self.contentType = contentType
+        self.contentLength = contentLength
+        self.contentRange = contentRange
+        self.acceptRanges = acceptRanges
         self.fails = fails
         self.requiresExclusiveRouting = requiresExclusiveRouting
     }
@@ -608,10 +661,17 @@ private actor ByteStub: AgentTransport {
     func open(_ request: URLRequest) async throws -> AgentByteStream? {
         self.request = request
         if http { return nil }
-        return AgentByteStream(status: status, contentType: contentType, chunks: AsyncThrowingStream { continuation in
-            for chunk in chunks { continuation.yield(chunk) }
-            continuation.finish(throwing: fails ? URLError(.networkConnectionLost) : nil)
-        })
+        return AgentByteStream(
+            status: status,
+            contentType: contentType,
+            contentLength: contentLength,
+            contentRange: contentRange,
+            acceptRanges: acceptRanges,
+            chunks: AsyncThrowingStream { continuation in
+                for chunk in chunks { continuation.yield(chunk) }
+                continuation.finish(throwing: fails ? URLError(.networkConnectionLost) : nil)
+            }
+        )
     }
 }
 
