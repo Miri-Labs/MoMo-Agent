@@ -30,10 +30,6 @@ public enum SpeechModelCache {
         "sherpa-coreml-v4-\(SpeechModelManifest.ortVersion)-\(revision)"
     }
 
-    public static func speaker(_ model: SpeakerSegmentationModel) -> String {
-        "speaker-coreml-v4-\(SpeechModelManifest.ortVersion)-\(model.sha256)-\(SpeakerRuntime.revision)"
-    }
-
     // Apple's private compiler cache can also depend on the absolute installation
     // path. Detach the previous installation's cache before any model is opened.
     public static func retireSystemCache(in caches: URL, bundleID: String, installation: URL) throws {
@@ -65,8 +61,8 @@ public enum SpeechModelCache {
     }
 }
 
-// Packaging adds only ONNX metadata. Archive fingerprints and enrolled voice vectors
-// continue to use the upstream revision, independent of the serialized file digest.
+// Packaging adds only ONNX metadata. Archive fingerprints continue to use the
+// upstream revision, independent of the serialized file digest.
 enum BundledModelDigest {
     private static let keyed: [String: String] = {
         guard let url = Bundle.module.url(forResource: "coreml-cache-models", withExtension: "json"),

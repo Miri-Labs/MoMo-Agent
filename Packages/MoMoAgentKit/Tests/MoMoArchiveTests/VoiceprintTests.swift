@@ -486,7 +486,7 @@ struct VoiceprintTests {
         let fixture = try Fixture(); defer { fixture.remove() }
         let store = try fixture.store()
         let legacyRev = VoiceprintPolicy.legacyWeSpeakerRevision
-        let eresRev = ContentHash.sha256(Data("eres2netv2-192d".utf8))
+        let rev192 = ContentHash.sha256(Data("voiceprint-192d".utf8))
         func vec192(_ x: Float, _ y: Float, _ z: Float = 0) -> [Float] {
             var v = Array(repeating: Float(0), count: 192)
             v[0] = x; v[1] = y; v[2] = z
@@ -521,12 +521,12 @@ struct VoiceprintTests {
         let afterReset = try await store.readTranscript(sessionID: fixture.sessionID)
         #expect(afterReset.spans.isEmpty)
 
-        // Drain seed candidates into 192-dim ERes2NetV2 seeds (Window 0 is impure multi-speaker -> returns nil!).
+        // Drain seed candidates into 192-dim seeds (Window 0 is impure multi-speaker -> returns nil!).
         var seededCount = 0
-        while let candidate = try await store.claimNextVoiceprintSeedCandidate(modelRevision: eresRev) {
+        while let candidate = try await store.claimNextVoiceprintSeedCandidate(modelRevision: rev192) {
             let seed: (embedding: [Float], cleanSeconds: Double)?
             if candidate.frames.start == 0 {
-                // Impure multi-speaker span rejected by MoMoExtractCleanVoiceprint!
+                // Impure multi-speaker span rejected during clean voiceprint extraction!
                 seed = nil
             } else if candidate.personID == ownerID {
                 seed = (vec192(1, 0, 0), 3.2)
@@ -538,13 +538,13 @@ struct VoiceprintTests {
             } else {
                 seed = (vec192(0, 0, 1), 3.3)
             }
-            try await store.completeVoiceprintSeedCandidate(candidate, modelRevision: eresRev, extracted: seed)
+            try await store.completeVoiceprintSeedCandidate(candidate, modelRevision: rev192, extracted: seed)
             if seed != nil { seededCount += 1 }
         }
         #expect(seededCount == 5)
 
         // Prototypes are immediately available BEFORE Window 0 is re-transcribed, and contaminated seed is sanitized!
-        let seededPrototypes = try await store.enrolledSpeakerPrototypes().filter { $0.modelRevision == eresRev }
+        let seededPrototypes = try await store.enrolledSpeakerPrototypes().filter { $0.modelRevision == rev192 }
         #expect(seededPrototypes.contains { $0.personID == haoyuID && $0.embedding.count == 192 })
         #expect(seededPrototypes.contains { $0.personID == mingjueID && $0.embedding.count == 192 })
         for p in seededPrototypes where p.personID == mingjueID {
@@ -557,9 +557,9 @@ struct VoiceprintTests {
             configurationFingerprint: fingerprint, sessionID: fixture.sessionID, expectedGeneration: afterReset.generation))
         _ = try await store.commitWindowTranscript(ticket: t0, text: "前半我后半浩宇", rawResult: Data(), speakerParts: [
             .init(text: "前半我", frames: try FrameRange(start: 0, count: 32_000),
-                  evidence: .init(start: 0, end: 2, localSpeaker: 1, embedding: vec192(1, 0.05, 0), cleanSeconds: 1.9, modelRevision: eresRev)),
+                  evidence: .init(start: 0, end: 2, localSpeaker: 1, embedding: vec192(1, 0.05, 0), cleanSeconds: 1.9, modelRevision: rev192)),
             .init(text: "后半浩宇", frames: try FrameRange(start: 32_000, count: 32_000),
-                  evidence: .init(start: 2, end: 4, localSpeaker: 2, embedding: vec192(0.04, 0.999, 0), cleanSeconds: 1.9, modelRevision: eresRev))
+                  evidence: .init(start: 2, end: 4, localSpeaker: 2, embedding: vec192(0.04, 0.999, 0), cleanSeconds: 1.9, modelRevision: rev192))
         ])
 
         // Re-transcribe Window 1 (single-turn unsplit confirmation of haoyu): restores confirmed=true & retires seed without double-counting!
@@ -567,7 +567,7 @@ struct VoiceprintTests {
             configurationFingerprint: fingerprint, sessionID: fixture.sessionID, expectedGeneration: afterReset.generation))
         _ = try await store.commitWindowTranscript(ticket: t1, text: "浩宇单句", rawResult: Data(), speakerParts: [
             .init(text: "浩宇单句", frames: t1.window.coreFrames,
-                  evidence: .init(start: 0, end: 4, localSpeaker: 2, embedding: vec192(0.02, 0.999, 0), cleanSeconds: 3.4, modelRevision: eresRev))
+                  evidence: .init(start: 0, end: 4, localSpeaker: 2, embedding: vec192(0.02, 0.999, 0), cleanSeconds: 3.4, modelRevision: rev192))
         ])
 
         // Re-transcribe Windows 2..5 (formerly bulk-confirmed as mingjue, where Window 5 is actually haoyu!):
@@ -578,7 +578,7 @@ struct VoiceprintTests {
             let localSpk = (idx == 5) ? 2 : 3
             _ = try await store.commitWindowTranscript(ticket: tk, text: "测试\(idx)", rawResult: Data(), speakerParts: [
                 .init(text: "测试\(idx)", frames: tk.window.coreFrames,
-                      evidence: .init(start: 0, end: 4, localSpeaker: localSpk, embedding: emb, cleanSeconds: 3.3, modelRevision: eresRev))
+                      evidence: .init(start: 0, end: 4, localSpeaker: localSpk, embedding: emb, cleanSeconds: 3.3, modelRevision: rev192))
             ])
         }
 
@@ -604,22 +604,22 @@ struct VoiceprintTests {
         let current = try Fixture(), history = try Fixture()
         defer { current.remove(); history.remove() }
         let store = try current.store()
-        let eresRev = ContentHash.sha256(Data("momo-speakers-2/pyannote-seg3+3dspeaker-eres2netv2/v1".utf8))
+        let rev192 = ContentHash.sha256(Data("momo-speakers-192d/v1".utf8))
         func unit192(_ a: Float, _ b: Float, _ c: Float) -> [Float] {
             let norm = sqrt(a * a + b * b + c * c)
             return [a / norm, b / norm, c / norm] + Array(repeating: 0, count: 189)
         }
 
-        // Historical recording: two turns of Alice (realistic ERes2NetV2 cosine ~0.46 to confirmed clip, plus a short 0.50s sibling)
+        // Historical recording: two turns of Alice (realistic 192-d cosine ~0.46 to confirmed clip, plus a short 0.50s sibling)
         // and one turn of Bob (impostor cosine ~0.10).
-        _ = try await append(unit192(0.47, 0.8827, 0), fixture: history, store: store, index: 0, model: eresRev, seconds: 1.6)
-        _ = try await append(unit192(0.38, 0.9250, 0), fixture: history, store: store, index: 1, model: eresRev, seconds: 0.50)
-        _ = try await append(unit192(0.10, 0, 0.9950), fixture: history, store: store, index: 2, model: eresRev, seconds: 2.0)
+        _ = try await append(unit192(0.47, 0.8827, 0), fixture: history, store: store, index: 0, model: rev192, seconds: 1.6)
+        _ = try await append(unit192(0.38, 0.9250, 0), fixture: history, store: store, index: 1, model: rev192, seconds: 0.50)
+        _ = try await append(unit192(0.10, 0, 0.9950), fixture: history, store: store, index: 2, model: rev192, seconds: 2.0)
 
         // Current recording: user taps ONLY ONE short (0.50s) turn of Alice, while a second turn of Alice in the same recording
         // has conversational acoustic drift (cosine ~0.45).
-        _ = try await append(unit192(1.0, 0, 0), fixture: current, store: store, index: 0, model: eresRev, seconds: 0.50)
-        let currentBefore = try await append(unit192(0.45, 0.8930, 0), fixture: current, store: store, index: 1, model: eresRev, seconds: 1.4)
+        _ = try await append(unit192(1.0, 0, 0), fixture: current, store: store, index: 0, model: rev192, seconds: 0.50)
+        let currentBefore = try await append(unit192(0.45, 0.8930, 0), fixture: current, store: store, index: 1, model: rev192, seconds: 1.4)
         #expect(currentBefore.spans.count == 2)
 
         try await store.correctSpeaker(currentBefore.source(for: currentBefore.spans[0]), feedback: .person("小陈"))
