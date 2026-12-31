@@ -303,6 +303,7 @@ private struct PhoneNotificationSettings: View {
                     get: { notifications.isOn },
                     set: { enabled in Task { if enabled { await notifications.enable() } else { await notifications.disable() } } }
                 ))
+                .toggleStyle(.momoInkSwitch)
                 .disabled(notifications.busy || notifications.needsSystemSettings)
                 .accessibilityIdentifier("settings.notifications.enabled")
                 if notifications.needsSystemSettings {

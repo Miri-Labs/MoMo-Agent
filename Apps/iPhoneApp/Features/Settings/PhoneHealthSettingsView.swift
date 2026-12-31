@@ -12,7 +12,8 @@ struct PhoneHealthSettingsView: View {
                         Toggle("同步给 MoMo", isOn: Binding(get: { health.enabled }, set: { enabled in
                         Task { if enabled { await health.enable() } else { await health.disable() } }
                     }))
-                    .labelsHidden().tint(MoMoPalette.ink)
+                    .labelsHidden()
+                    .toggleStyle(.momoInkSwitch)
                     .disabled(health.isSyncing || (!health.available && !health.enabled) || health.deletionPending)
                     .accessibilityIdentifier("health.enabled")
                     }.padding(.horizontal, 18).frame(minHeight: 58)

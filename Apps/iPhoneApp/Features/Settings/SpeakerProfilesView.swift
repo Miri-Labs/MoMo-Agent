@@ -1145,6 +1145,7 @@ private struct MacClaimGuestSheet: View {
                         .onSubmit { Task { await claimAsNew() } }
                     if !hasOwner {
                         Toggle("这是我本人", isOn: $isOwner)
+                            .toggleStyle(.momoInkSwitch)
                     }
                 }
 
