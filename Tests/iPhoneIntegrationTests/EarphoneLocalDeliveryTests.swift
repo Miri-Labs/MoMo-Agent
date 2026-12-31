@@ -163,20 +163,8 @@ final class EarphoneLocalDeliveryTests: XCTestCase {
 
     @MainActor
     func testDeviceSwitchMutualExclusionNoticeAndOfflineWatchRecovery() async throws {
-        let store = try RecordingStore(rootURL: root.appendingPathComponent("RuntimeLedger"))
-        let archive = try ArchiveStore(rootURL: root.appendingPathComponent("RuntimeArchive"), receiverDeviceID: deviceID)
-        let suiteName = "com.momoagent.tests.runtime-switch.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
-        defer { defaults.removePersistentDomain(forName: suiteName) }
-        let settings = CaptureDeviceSettings(defaults: defaults)
-        let runtime = EarphoneCaptureRuntime(
-            store: store,
-            archive: archive,
-            deviceID: deviceID,
-            sourceBuild: "test",
-            directory: root.appendingPathComponent("RuntimeDir"),
-            settings: settings
-        )
+        let (runtime, libraryID, cleanup) = try makeRuntime(tag: "runtime-switch")
+        defer { cleanup() }
 
         let watchSession = UUID()
         var requestedTakeoverDevices: [CaptureDevice] = []
@@ -197,22 +185,9 @@ final class EarphoneLocalDeliveryTests: XCTestCase {
         XCTAssertEqual(phonePresentation.device, .phone)
 
         // Restored historical .stopped snapshot must NOT clear active warning or pending stop state.
-        let stoppedSnapshot = try StatusSnapshot(
-            sourceDeviceID: UUID(),
-            sourceBuild: "200",
-            sourceStoreInstanceID: UUID(),
-            revision: 2,
-            sampledAt: Date(),
-            payload: .watch(try WatchCaptureStatus(
-                receiverLibraryInstanceID: archive.libraryInstanceID,
-                sessionID: watchSession,
-                epochID: nil,
-                activity: .stopped,
-                capturedDuration: 10,
-                sealedDuration: 10,
-                pendingChunkCount: 0,
-                pendingBytes: 0
-            ))
+        let stoppedSnapshot = try makeWatchSnapshot(
+            libraryID: libraryID, sessionID: watchSession, revision: 2,
+            activity: .stopped, capturedDuration: 10, sealedDuration: 10
         )
         runtime.handleWatchStatusObservation(WatchStatusObservation(snapshot: stoppedSnapshot, observedAt: nil, restored: true))
         XCTAssertNotNil(runtime.watchActiveWarning, "Restored historical .stopped status must not clear active warning")
@@ -234,7 +209,6 @@ final class EarphoneLocalDeliveryTests: XCTestCase {
         let pendingPhoneSwitch = Task { @MainActor in
             await runtime.select(.phone)
         }
-        await Task.yield()
         while releaseWatchStop == nil {
             await Task.yield()
         }
@@ -251,6 +225,436 @@ final class EarphoneLocalDeliveryTests: XCTestCase {
         XCTAssertNotNil(runtime.switchNotice)
         runtime.dismissSwitchNotice()
         XCTAssertNil(runtime.switchNotice)
+    }
+
+    @MainActor
+    func testOccupiedMicrophoneRetrySucceedsOnFourthAttemptAndAbortsOnInterruptionOrCancel() async throws {
+        let occupied = NSError(
+            domain: NSOSStatusErrorDomain,
+            code: Int(AVAudioSession.ErrorCode.cannotInterruptOthers.rawValue)
+        )
+
+        // 1. Succeeds on the 4th attempt after 3 transient occupied-mic errors.
+        var attempts = 0
+        try await EarphoneAudioRoute.runOccupiedRetry(
+            maxAttempts: 4,
+            retryDelay: .milliseconds(5),
+            shouldContinue: { true },
+            operation: {
+                attempts += 1
+                if attempts < 4 { throw occupied }
+            }
+        )
+        XCTAssertEqual(attempts, 4)
+
+        // 2. Exhausts all 4 attempts and propagates the occupied error.
+        var exhaustedAttempts = 0
+        do {
+            try await EarphoneAudioRoute.runOccupiedRetry(
+                maxAttempts: 4,
+                retryDelay: .milliseconds(5),
+                shouldContinue: { true },
+                operation: {
+                    exhaustedAttempts += 1
+                    throw occupied
+                }
+            )
+            XCTFail("Expected occupied error after exhausting retries")
+        } catch let err as NSError {
+            XCTAssertEqual(exhaustedAttempts, 4)
+            XCTAssertTrue(EarphoneAudioRoute.microphoneIsOccupied(err))
+        }
+
+        // 3. Non-occupied errors fail immediately on attempt 1 without retrying.
+        var nonOccupiedAttempts = 0
+        do {
+            try await EarphoneAudioRoute.runOccupiedRetry(
+                maxAttempts: 4,
+                retryDelay: .milliseconds(5),
+                shouldContinue: { true },
+                operation: {
+                    nonOccupiedAttempts += 1
+                    throw EarphoneRouteError.headsetUnavailable
+                }
+            )
+            XCTFail("Expected immediate failure on non-occupied error")
+        } catch let err as EarphoneRouteError {
+            XCTAssertEqual(err, .headsetUnavailable)
+            XCTAssertEqual(nonOccupiedAttempts, 1)
+        }
+
+        // 4. Aborts during retry sleep when shouldContinue flips false (deterministic sync, no sleep race).
+        var allowRetry = true
+        var abortedAttempts = 0
+        let abortTask = Task { @MainActor in
+            try await EarphoneAudioRoute.runOccupiedRetry(
+                maxAttempts: 4,
+                retryDelay: .milliseconds(50),
+                shouldContinue: { allowRetry },
+                operation: {
+                    abortedAttempts += 1
+                    throw occupied
+                }
+            )
+        }
+        while abortedAttempts == 0 { await Task.yield() }
+        allowRetry = false
+        do {
+            try await abortTask.value
+            XCTFail("Expected CancellationError when shouldContinue becomes false during retry sleep")
+        } catch is CancellationError {
+            XCTAssertEqual(abortedAttempts, 1)
+        }
+
+        // 5. Aborts immediately if shouldContinue flips false while operation is in flight (both on error and on success).
+        for shouldThrow in [true, false] {
+            var allow = true
+            var calls = 0
+            do {
+                try await EarphoneAudioRoute.runOccupiedRetry(
+                    maxAttempts: 4,
+                    retryDelay: .milliseconds(5),
+                    shouldContinue: { allow },
+                    operation: {
+                        calls += 1
+                        allow = false
+                        if shouldThrow { throw occupied }
+                    }
+                )
+                XCTFail("Expected CancellationError when shouldContinue becomes false during operation")
+            } catch is CancellationError {
+                XCTAssertEqual(calls, 1)
+            }
+        }
+
+        // 6. Aborts immediately on Task cancellation during retry sleep.
+        var cancelledAttempts = 0
+        let cancelTask = Task { @MainActor in
+            try await EarphoneAudioRoute.runOccupiedRetry(
+                maxAttempts: 4,
+                retryDelay: .milliseconds(500),
+                shouldContinue: { true },
+                operation: {
+                    cancelledAttempts += 1
+                    throw occupied
+                }
+            )
+        }
+        while cancelledAttempts == 0 { await Task.yield() }
+        cancelTask.cancel()
+        do {
+            try await cancelTask.value
+            XCTFail("Expected CancellationError on Task.cancel()")
+        } catch is CancellationError {
+            XCTAssertEqual(cancelledAttempts, 1)
+        }
+    }
+
+    func testIOS26BluetoothHighQualityNegotiationFallbackAndInputGateTransitions() throws {
+        func negotiate(
+            preferHQ: Bool,
+            hasHQ: Bool,
+            hq: () throws -> Bool = { true },
+            builtIn: () throws -> Bool = { true }
+        ) throws -> (matched: Bool, hqTried: Bool, builtInTried: Bool) {
+            var hqTried = false, builtInTried = false
+            let matched = try EarphoneAudioRoute.negotiatePhoneBuiltInInput(
+                preferHighQuality: preferHQ,
+                hasHQPort: hasHQ,
+                selectHQ: { hqTried = true; return try hq() },
+                selectBuiltIn: { builtInTried = true; return try builtIn() }
+            )
+            return (matched, hqTried, builtInTried)
+        }
+
+        struct TransientBluetoothError: Error {}
+
+        // 1. HQ disabled or no supported port goes straight to built-in mic without touching HQ.
+        let off = try negotiate(preferHQ: false, hasHQ: true)
+        XCTAssertEqual([off.matched, off.hqTried, off.builtInTried], [true, false, true])
+
+        let noPort = try negotiate(preferHQ: true, hasHQ: false)
+        XCTAssertEqual([noPort.matched, noPort.hqTried, noPort.builtInTried], [true, false, true])
+
+        // 2. HQ enabled with supported H2 port succeeding stays on AirPods HQ.
+        let hqSuccess = try negotiate(preferHQ: true, hasHQ: true)
+        XCTAssertEqual([hqSuccess.matched, hqSuccess.hqTried, hqSuccess.builtInTried], [true, true, false])
+
+        // 3. HQ timeout or transient error smoothly falls back to built-in mic.
+        let hqTimeout = try negotiate(preferHQ: true, hasHQ: true, hq: { false })
+        XCTAssertEqual([hqTimeout.matched, hqTimeout.hqTried, hqTimeout.builtInTried], [true, true, true])
+
+        let hqError = try negotiate(preferHQ: true, hasHQ: true, hq: { throw TransientBluetoothError() })
+        XCTAssertEqual([hqError.matched, hqError.hqTried, hqError.builtInTried], [true, true, true])
+
+        // 4. Both HQ and built-in unavailable returns false so caller surfaces builtInMicrophoneUnavailable.
+        let bothFailed = try negotiate(preferHQ: true, hasHQ: true, hq: { false }, builtIn: { false })
+        XCTAssertEqual([bothFailed.matched, bothFailed.hqTried, bothFailed.builtInTried], [false, true, true])
+
+        // 5. Live EarphoneInputGate transitions across built-in, H2 HQ, degraded HFP rejection, and interruption.
+        let gate = EarphoneInputGate()
+        let builtIn = [EarphoneInputGate.InputPortSnapshot(portType: .builtInMic, highQualityRecordingEnabled: false)]
+        let btHQ = [EarphoneInputGate.InputPortSnapshot(portType: .bluetoothHFP, highQualityRecordingEnabled: true)]
+        let degradedHFP = [EarphoneInputGate.InputPortSnapshot(portType: .bluetoothHFP, highQualityRecordingEnabled: false)]
+
+        gate.setExpected(.phoneBuiltInOrBluetoothHQ, matched: true)
+        XCTAssertTrue(gate.allowsInput())
+        gate.updateRoute(with: btHQ)
+        XCTAssertTrue(gate.allowsInput())
+        gate.updateRoute(with: degradedHFP)
+        XCTAssertFalse(gate.allowsInput(), "Route drop to degraded HFP must close phone HQ gate synchronously")
+        gate.updateRoute(with: builtIn)
+        XCTAssertTrue(gate.allowsInput(), "Fallback to built-in mic must reopen phone HQ gate")
+        gate.setInterrupted(true)
+        XCTAssertFalse(gate.allowsInput())
+        XCTAssertTrue(gate.interruptionActive)
+        gate.setInterrupted(false)
+        XCTAssertTrue(gate.allowsInput())
+        gate.updateRoute(with: [])
+        XCTAssertFalse(gate.allowsInput())
+    }
+
+    @MainActor
+    func testRapidDeviceSwitchAndStopDuringBeginPreventZombieSessionAndStaleNotices() async throws {
+        let (runtime, _, cleanup) = try makeRuntime(tag: "rapid-switch")
+        defer { cleanup() }
+
+        var claimGates: [CheckedContinuation<Void, Never>] = []
+        runtime.onWillClaimAudioSession = {
+            await withCheckedContinuation { continuation in
+                claimGates.append(continuation)
+            }
+        }
+        var watchStopCalls: [CaptureDevice] = []
+        runtime.onRequestWatchStop = { device in
+            watchStopCalls.append(device)
+            return WatchStopRequestResult(outcome: .notNeeded, targetSessionID: nil)
+        }
+
+        // 1. select(.phone) suspends inside begin() at onWillClaimAudioSession; select(.watch) supersedes it.
+        let switchToPhone = Task { @MainActor in await runtime.select(.phone) }
+        while claimGates.isEmpty { await Task.yield() }
+        await runtime.select(.watch)
+        XCTAssertEqual(runtime.status, .off, "Switching to Watch must immediately clear .starting status")
+        claimGates.removeFirst().resume()
+        await switchToPhone.value
+
+        XCTAssertEqual(runtime.settings.device, .watch)
+        XCTAssertFalse(runtime.isActive, "Superseded begin() must never commit a zombie session")
+        XCTAssertEqual(runtime.status, .off)
+        XCTAssertEqual(runtime.switchNotice?.symbol, CaptureDevice.watch.symbol)
+
+        // 2. Re-selecting the already selected device is a clean no-op.
+        let priorNoticeID = runtime.switchNotice?.id
+        let priorStopCalls = watchStopCalls.count
+        await runtime.select(.watch)
+        XCTAssertEqual(runtime.switchNotice?.id, priorNoticeID)
+        XCTAssertEqual(watchStopCalls.count, priorStopCalls)
+
+        // 3. stop() arriving while select(.phone) is mid-begin() immediately resets status to .off and prevents commit.
+        let secondPhoneSwitch = Task { @MainActor in await runtime.select(.phone) }
+        while claimGates.isEmpty { await Task.yield() }
+        await runtime.stop()
+        XCTAssertEqual(runtime.status, .off)
+        claimGates.removeFirst().resume()
+        await secondPhoneSwitch.value
+
+        XCTAssertEqual(runtime.settings.device, .phone)
+        XCTAssertTrue(runtime.settings.earphoneStoppedByUser)
+        XCTAssertFalse(runtime.isActive, "stop() during begin() must prevent committing a session")
+        XCTAssertEqual(runtime.status, .off)
+
+        // 4. Stale superseded begin() resuming while a newer device's begin() is .starting must NOT clobber status to .off.
+        await runtime.select(.watch)
+        let stalePhone = Task { @MainActor in await runtime.select(.phone) }
+        while claimGates.count < 1 { await Task.yield() }
+        let newerEarphone = Task { @MainActor in await runtime.select(.earphone) }
+        while claimGates.count < 2 { await Task.yield() }
+        XCTAssertEqual(runtime.status, .starting)
+
+        let staleGate = claimGates.removeFirst()
+        staleGate.resume()
+        await stalePhone.value
+        XCTAssertEqual(runtime.settings.device, .earphone)
+        XCTAssertEqual(runtime.status, .starting, "Superseded begin() must never reset a newer begin()'s status to .off")
+
+        await runtime.stop()
+        claimGates.removeFirst().resume()
+        await newerEarphone.value
+        XCTAssertEqual(runtime.status, .off)
+    }
+
+    @MainActor
+    func testMultipleOverlappingAudioLeasesForVoiceprintAndPlaybackYieldUntilLastRelease() async throws {
+        let (runtime, _, cleanup) = try makeRuntime(tag: "multi-lease")
+        defer { cleanup() }
+
+        var shutdownEntered = false
+        var releaseShutdown: CheckedContinuation<Void, Never>?
+        runtime.onYieldShutdownForTesting = {
+            shutdownEntered = true
+            await withCheckedContinuation { continuation in
+                releaseShutdown = continuation
+            }
+        }
+
+        let voiceprintLease = UUID()
+        let playbackLease = UUID()
+
+        // First caller (e.g. VoiceprintOnboardingView) triggers yield shutdown; second caller (Playback) joins it.
+        let firstAcquire = Task { @MainActor in await runtime.acquireAudioSessionLease(id: voiceprintLease) }
+        while !shutdownEntered { await Task.yield() }
+        let secondAcquire = Task { @MainActor in await runtime.acquireAudioSessionLease(id: playbackLease) }
+        await Task.yield()
+
+        XCTAssertTrue(runtime.isAudioSessionYielded)
+        XCTAssertEqual(runtime.activeAudioSessionLeaseCount, 2)
+
+        // Idempotent re-acquire of the same lease ID must not double-count.
+        let duplicateAcquire = Task { @MainActor in await runtime.acquireAudioSessionLease(id: voiceprintLease) }
+        await Task.yield()
+        XCTAssertEqual(runtime.activeAudioSessionLeaseCount, 2)
+
+        releaseShutdown?.resume()
+        _ = await firstAcquire.value
+        _ = await secondAcquire.value
+        _ = await duplicateAcquire.value
+
+        // Dismissing VoiceprintOnboardingView releases only its lease; Playback keeps capture yielded.
+        runtime.releaseAudioSessionLease(voiceprintLease)
+        XCTAssertTrue(runtime.isAudioSessionYielded)
+        XCTAssertEqual(runtime.activeAudioSessionLeaseCount, 1)
+
+        // Duplicate release of already released lease is a safe no-op.
+        runtime.releaseAudioSessionLease(voiceprintLease)
+        XCTAssertEqual(runtime.activeAudioSessionLeaseCount, 1)
+
+        // Releasing the final lease clears yield completely.
+        runtime.releaseAudioSessionLease(playbackLease)
+        XCTAssertFalse(runtime.isAudioSessionYielded)
+        XCTAssertEqual(runtime.activeAudioSessionLeaseCount, 0)
+    }
+
+    @MainActor
+    func testWatchMutualExclusionAutoTakeoverOldSessionWarningAndDualNoticeConsistency() async throws {
+        let (runtime, libraryID, cleanup) = try makeRuntime(tag: "watch-mutex")
+        defer { cleanup() }
+
+        let oldWatchSession = UUID()
+        let freshWatchSession = UUID()
+
+        // 1. Unsupported/unconfirmed Watch stop on switch shows warning tone and watchActiveWarning.
+        runtime.onRequestWatchStop = { _ in
+            WatchStopRequestResult(outcome: .watchUnsupportedOrUnconfirmed, targetSessionID: oldWatchSession)
+        }
+        await runtime.select(.phone)
+        XCTAssertEqual(runtime.switchNotice?.tone, .warning)
+        XCTAssertNotNil(runtime.watchActiveWarning)
+
+        // 2. Paused Watch status neither kills iPhone capture nor falsely clears pending warning.
+        let pausedWatch = try makeWatchSnapshot(
+            libraryID: libraryID, sessionID: oldWatchSession, revision: 3,
+            activity: .paused, capturedDuration: 120, sealedDuration: 120
+        )
+        runtime.handleWatchStatusObservation(WatchStatusObservation(snapshot: pausedWatch, observedAt: Date(), restored: false))
+        XCTAssertEqual(runtime.settings.device, .phone)
+        XCTAssertNotNil(runtime.watchActiveWarning)
+
+        // 3. Seed an active iPhone session started 30s ago; a pre-existing Watch session (capturedDuration 300s)
+        //    reconnecting late must warn rather than kill iPhone capture.
+        let now = Date()
+        runtime.seedActiveSessionForTesting(startedAt: now.addingTimeInterval(-30))
+        let olderWatchRecording = try makeWatchSnapshot(
+            libraryID: libraryID, sessionID: UUID(), epochID: UUID(), revision: 4,
+            sampledAt: now.addingTimeInterval(-1), activity: .recording,
+            capturedDuration: 300, sealedDuration: 240, pendingChunkCount: 1, pendingBytes: 1024
+        )
+        runtime.handleWatchStatusObservation(WatchStatusObservation(snapshot: olderWatchRecording, observedAt: now, restored: false))
+        XCTAssertEqual(runtime.settings.device, .phone, "Older Watch recording must not hijack active iPhone capture")
+        XCTAssertTrue(runtime.isActive)
+        XCTAssertNotNil(runtime.watchActiveWarning)
+
+        // 4. A fresh Watch session started after iPhone capture (capturedDuration 4s vs 30s local uptime)
+        //    auto-stops iPhone capture, switches active device back to Apple Watch, and posts an info notice.
+        let freshWatchRecording = try makeWatchSnapshot(
+            libraryID: libraryID, sessionID: freshWatchSession, epochID: UUID(), revision: 5,
+            sampledAt: now.addingTimeInterval(-1), activity: .recording,
+            capturedDuration: 4, sealedDuration: 0
+        )
+        runtime.handleWatchStatusObservation(WatchStatusObservation(snapshot: freshWatchRecording, observedAt: now, restored: false))
+        XCTAssertEqual(runtime.settings.device, .watch)
+        XCTAssertNil(runtime.watchActiveWarning)
+
+        // Wait for the spawned end(expectedSessionID:) Task to finish and post the Watch takeover notice.
+        let deadline = ContinuousClock.now + .seconds(2)
+        while runtime.isActive || runtime.switchNotice?.symbol != CaptureDevice.watch.symbol {
+            guard ContinuousClock.now < deadline else {
+                XCTFail("Expected active iPhone session to stop and post Apple Watch takeover notice")
+                return
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertFalse(runtime.isActive)
+        XCTAssertEqual(runtime.switchNotice?.tone, .info)
+        XCTAssertEqual(runtime.switchNotice?.symbol, CaptureDevice.watch.symbol)
+
+        // 5. Toggling HQ preference to the same value is a no-op; toggling off/on replaces notice cleanly.
+        runtime.setPreferBluetoothHighQualityRecording(true)
+        let hqOnNotice = runtime.switchNotice
+        XCTAssertNotNil(hqOnNotice)
+        runtime.setPreferBluetoothHighQualityRecording(true)
+        XCTAssertEqual(runtime.switchNotice?.id, hqOnNotice?.id)
+        runtime.setPreferBluetoothHighQualityRecording(false)
+        XCTAssertNotEqual(runtime.switchNotice?.id, hqOnNotice?.id)
+    }
+
+    @MainActor
+    private func makeRuntime(tag: String) throws -> (EarphoneCaptureRuntime, UUID, () -> Void) {
+        let store = try RecordingStore(rootURL: root.appendingPathComponent("Ledger-\(tag)"))
+        let archive = try ArchiveStore(rootURL: root.appendingPathComponent("Archive-\(tag)"), receiverDeviceID: deviceID)
+        let suiteName = "com.momoagent.tests.\(tag).\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        let settings = CaptureDeviceSettings(defaults: defaults)
+        let runtime = EarphoneCaptureRuntime(
+            store: store,
+            archive: archive,
+            deviceID: deviceID,
+            sourceBuild: "test",
+            directory: root.appendingPathComponent("Dir-\(tag)"),
+            settings: settings
+        )
+        return (runtime, archive.libraryInstanceID, { defaults.removePersistentDomain(forName: suiteName) })
+    }
+
+    private func makeWatchSnapshot(
+        libraryID: UUID,
+        sessionID: UUID,
+        epochID: UUID? = nil,
+        revision: Int64,
+        sampledAt: Date = Date(),
+        activity: WatchCaptureActivity,
+        capturedDuration: TimeInterval,
+        sealedDuration: TimeInterval,
+        pendingChunkCount: Int = 0,
+        pendingBytes: Int64 = 0
+    ) throws -> StatusSnapshot {
+        try StatusSnapshot(
+            sourceDeviceID: UUID(),
+            sourceBuild: "200",
+            sourceStoreInstanceID: UUID(),
+            revision: revision,
+            sampledAt: sampledAt,
+            payload: .watch(try WatchCaptureStatus(
+                receiverLibraryInstanceID: libraryID,
+                sessionID: sessionID,
+                epochID: epochID,
+                activity: activity,
+                capturedDuration: capturedDuration,
+                sealedDuration: sealedDuration,
+                pendingChunkCount: pendingChunkCount,
+                pendingBytes: pendingBytes
+            ))
+        )
     }
 
     private func makeDelivery() async throws -> (RecordingStore, ArchiveStore, EarphoneLocalDelivery) {

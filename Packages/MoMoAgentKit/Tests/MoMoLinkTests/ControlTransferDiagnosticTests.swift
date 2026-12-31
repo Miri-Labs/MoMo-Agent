@@ -118,3 +118,27 @@ import MoMoContracts
     let decoded = try LinkWireFormat.controlMessage(metadata)
     #expect(decoded == message)
 }
+
+@Test func stopCaptureSubmissionStateSupportsReserveConfirmAndStopRetrying() throws {
+    var state = LinkControlSubmissionState()
+    let msg1 = ControlMessage.stopCapture(StopCapture(
+        receiverDeviceID: UUID(), libraryInstanceID: UUID(), targetSessionID: UUID(),
+        requestedAt: Date(timeIntervalSince1970: 1_800_000_200), takeoverDevice: "phone"
+    ))
+    #expect(try state.reserve(msg1, now: 10) == .submitted)
+    #expect(try state.reserve(msg1, now: 11) == .alreadySubmitted)
+    try state.confirmDelivery(msg1)
+    #expect(try state.deliveryIsConfirmed(msg1))
+    #expect(try state.reserve(msg1, now: 12) == .alreadySubmitted)
+
+    // Failed offline stop must be retired cleanly via stopRetrying so it never stalls later controls.
+    let msg2 = ControlMessage.stopCapture(StopCapture(
+        receiverDeviceID: UUID(), libraryInstanceID: UUID(), targetSessionID: UUID(),
+        requestedAt: Date(timeIntervalSince1970: 1_800_000_210), takeoverDevice: "earphone"
+    ))
+    #expect(try state.reserve(msg2, now: 20) == .submitted)
+    _ = try state.didFinish(msg2, failed: true, channelFailure: false, now: 21)
+    #expect(state.hasRetryableControls)
+    try state.stopRetrying(msg2)
+    #expect(!state.hasRetryableControls)
+}

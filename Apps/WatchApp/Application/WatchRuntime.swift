@@ -1079,10 +1079,12 @@ final class WatchRuntime {
         } catch {
             logger.error("Remote stop capture finished with error: \(error.localizedDescription, privacy: .public)")
         }
-        remoteStopNotice = switch command.takeoverDevice {
-        case "phone": String(localized: "已切至 iPhone 录音")
-        case "earphone": String(localized: "已切至蓝牙耳机录音")
-        default: String(localized: "已切换录音设备")
+        if sessionID == activeSessionID && captureState.intent == .stopped {
+            remoteStopNotice = switch command.takeoverDevice {
+            case "phone": String(localized: "已切至 iPhone 录音")
+            case "earphone": String(localized: "已切至蓝牙耳机录音")
+            default: String(localized: "已切换录音设备")
+            }
         }
         statusDirty = true
         requestStatusPublication(force: true)

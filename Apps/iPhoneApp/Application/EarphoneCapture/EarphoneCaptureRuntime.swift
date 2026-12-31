@@ -114,6 +114,8 @@ final class EarphoneCaptureRuntime {
     @ObservationIgnored private var stoppingWatchSessionID: UUID?
     @ObservationIgnored private var selectionGeneration: UInt64 = 0
     @ObservationIgnored private var activeTransitionGeneration: UInt64?
+    @ObservationIgnored private var beginSequence: UInt64 = 0
+    @ObservationIgnored private var activeBegin: (id: UInt64, generation: UInt64)?
     @ObservationIgnored private var hadSupportedHQInput = false
     @ObservationIgnored private var target: Target?
     @ObservationIgnored private var engine: AudioCaptureEngine?
@@ -164,7 +166,7 @@ final class EarphoneCaptureRuntime {
         await prepare()
         refreshRouteMetadata()
         guard activeTransitionGeneration == nil, settings.device.capturesOnPhone, !settings.earphoneStoppedByUser else { return }
-        if sessionID == nil { await begin() }
+        if sessionID == nil { await begin(expectedGeneration: selectionGeneration) }
         else {
             // An interruption is not guaranteed to deliver its end; returning to the app retries.
             if route.gate.interruptionActive {
@@ -192,12 +194,17 @@ final class EarphoneCaptureRuntime {
         }
         await prepare()
         guard selectionGeneration == generation, settings.device.capturesOnPhone, !settings.earphoneStoppedByUser else { return }
-        await begin()
+        await begin(expectedGeneration: generation)
     }
 
     func stop() async {
         selectionGeneration &+= 1
+        activeTransitionGeneration = nil
         settings.setEarphoneStoppedByUser(true)
+        if sessionID == nil {
+            activeBegin = nil
+            status = .off
+        }
         await end()
     }
 
@@ -225,13 +232,14 @@ final class EarphoneCaptureRuntime {
                 guard selectionGeneration == generation else { return }
                 applyWatchStopResult(watchStop, targetDevice: device, postNoticeIfRelevant: false)
             }
-            if activeTransitionGeneration == generation {
-                activeTransitionGeneration = nil
-            }
             await start(suppressWatchStop: true, expectedGeneration: generation)
             guard selectionGeneration == generation else { return }
             postSwitchNotice(from: previous, to: device, wasLocalActive: wasLocalActive, watchOutcome: watchStop.outcome)
         } else {
+            if !wasLocalActive {
+                activeBegin = nil
+                status = .off
+            }
             watchActiveWarning = nil
             stoppingWatchSessionID = nil
             postSwitchNotice(from: previous, to: .watch, wasLocalActive: wasLocalActive, watchOutcome: .notNeeded)
@@ -489,28 +497,65 @@ final class EarphoneCaptureRuntime {
         requestDelivery()
     }
 
-    private func begin() async {
-        guard prepared, sessionID == nil, settings.device.capturesOnPhone else { return }
+    private func canCommitBegin(expectedGeneration: UInt64) -> Bool {
+        selectionGeneration == expectedGeneration
+            && sessionID == nil
+            && settings.device.capturesOnPhone
+            && !settings.earphoneStoppedByUser
+    }
+
+    private func begin(expectedGeneration: UInt64) async {
+        guard prepared, canCommitBegin(expectedGeneration: expectedGeneration),
+              activeBegin?.generation != expectedGeneration else { return }
+        beginSequence &+= 1
+        let beginID = beginSequence
+        activeBegin = (id: beginID, generation: expectedGeneration)
+        defer {
+            if activeBegin?.id == beginID { activeBegin = nil }
+        }
+        let resetIfStillOwned = { [self] in
+            if activeBegin?.id == beginID, sessionID == nil { status = .off }
+        }
         status = .starting
         await onWillClaimAudioSession?()
+        guard canCommitBegin(expectedGeneration: expectedGeneration) else { resetIfStillOwned(); return }
         do {
             try await route.requestPermission()
+            guard canCommitBegin(expectedGeneration: expectedGeneration) else { resetIfStillOwned(); return }
             let id = UUID()
             try await store.saveIntent(.recording, sessionID: id)
+            guard canCommitBegin(expectedGeneration: expectedGeneration) else {
+                try? await store.saveIntent(.stopped, sessionID: id)
+                resetIfStillOwned()
+                return
+            }
             sessionID = id
             localSessionStartedAt = Date()
         } catch {
+            guard canCommitBegin(expectedGeneration: expectedGeneration) else { resetIfStillOwned(); return }
             status = .failed(Self.describe(error))
             return
+        }
+        if activeTransitionGeneration == expectedGeneration {
+            activeTransitionGeneration = nil
         }
         sealedSeconds = 0; savedSeconds = 0; target = nil; retryAfter = 0; consecutiveFailures = 0
         lastPoll = nil; otherAudioSeen = false; recoveringFromInterruption = false; hqFallbackActive = false
         log.record("start", ["device": settings.device.rawValue, "hq": "\(settings.preferBluetoothHighQualityRecording)", "route": route.routeDescription])
+        poll?.invalidate()
         poll = Timer.scheduledTimer(withTimeInterval: Self.pollInterval, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.evaluate() }
         }
         evaluate(trigger: "start")
     }
+
+    #if DEBUG
+    func seedActiveSessionForTesting(sessionID: UUID = UUID(), startedAt: Date = Date()) {
+        self.sessionID = sessionID
+        self.localSessionStartedAt = startedAt
+        self.status = .recording
+    }
+    #endif
 
     private func end(expectedSessionID: UUID? = nil) async {
         guard let sessionID, expectedSessionID == nil || sessionID == expectedSessionID else { return }
@@ -667,11 +712,22 @@ final class EarphoneCaptureRuntime {
         stopEngine()
         target = nil
         let standbyStatus: EarphoneCaptureStatus
+        let shouldContinueConfigure: @MainActor () -> Bool = { [weak self] in
+            guard let self else { return false }
+            return self.sessionID != nil
+                && self.settings.device.capturesOnPhone
+                && !self.settings.earphoneStoppedByUser
+                && !self.yielded
+        }
         switch desired {
         case .phoneBuiltIn(let preferHQ):
             await ending?.value
             do {
-                try await route.configure(.phoneBuiltIn(preferBluetoothHighQuality: preferHQ), retryIfOccupied: shouldRetryOccupied)
+                try await route.configure(
+                    .phoneBuiltIn(preferBluetoothHighQuality: preferHQ),
+                    retryIfOccupied: shouldRetryOccupied,
+                    shouldContinue: shouldContinueConfigure
+                )
                 try await launchEpoch()
                 refreshRouteMetadata()
                 hqFallbackActive = preferHQ && route.hasSupportedBluetoothHighQualityInput && !isBluetoothHighQualityActive
@@ -681,6 +737,10 @@ final class EarphoneCaptureRuntime {
             } catch {
                 stopEngine()
                 refreshRouteMetadata()
+                if error is CancellationError || route.gate.interruptionActive {
+                    if route.gate.interruptionActive { status = .interrupted }
+                    return
+                }
                 scheduleRetry(after: error, to: desired)
                 if EarphoneAudioRoute.microphoneIsOccupied(error) {
                     status = .interrupted
@@ -694,7 +754,11 @@ final class EarphoneCaptureRuntime {
         case .headset(let preferHQ):
             await ending?.value
             do {
-                try await route.configure(.headset(preferBluetoothHighQuality: preferHQ), retryIfOccupied: shouldRetryOccupied)
+                try await route.configure(
+                    .headset(preferBluetoothHighQuality: preferHQ),
+                    retryIfOccupied: shouldRetryOccupied,
+                    shouldContinue: shouldContinueConfigure
+                )
                 try await launchEpoch()
                 refreshRouteMetadata()
                 hqFallbackActive = preferHQ && !isBluetoothHighQualityActive
@@ -705,6 +769,10 @@ final class EarphoneCaptureRuntime {
             } catch {
                 stopEngine()
                 refreshRouteMetadata()
+                if error is CancellationError || route.gate.interruptionActive {
+                    if route.gate.interruptionActive { status = .interrupted }
+                    return
+                }
                 scheduleRetry(after: error, to: desired)
                 standbyStatus = error as? EarphoneRouteError == .headsetUnavailable
                     ? .headsetUnavailable : failureStatus(error, pending: .starting)
@@ -712,7 +780,7 @@ final class EarphoneCaptureRuntime {
         }
         // Standby, or a failed headset switch: keep an unsaved input alive so the app is not suspended.
         do {
-            try await route.configure(.standby)
+            try await route.configure(.standby, shouldContinue: shouldContinueConfigure)
             try startKeepAlive()
             refreshRouteMetadata()
             target = .standby(standbyStatus)
@@ -723,6 +791,10 @@ final class EarphoneCaptureRuntime {
         } catch {
             await ending?.value
             stopEngine()
+            if error is CancellationError || route.gate.interruptionActive {
+                if route.gate.interruptionActive { status = .interrupted }
+                return
+            }
             scheduleRetry(after: error, to: .standby(standbyStatus))
             status = failureStatus(error, pending: standbyStatus)
         }

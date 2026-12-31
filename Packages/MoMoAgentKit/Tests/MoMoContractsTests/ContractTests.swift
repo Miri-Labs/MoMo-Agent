@@ -126,8 +126,18 @@ private struct TimestampProbe: Codable, Sendable { let date: Date }
     #expect(message.messageID == scoped.messageID)
     #expect(message.targetedReceiverIdentity == nil)
     let encoded = try WireJSON.encode(message)
+    #expect(encoded.count < 1_024)
     let decoded = try WireJSON.decode(ControlMessage.self, from: encoded)
     #expect(decoded == message)
+
+    let duplicate = StopCapture(
+        receiverDeviceID: deviceID,
+        libraryInstanceID: libraryID,
+        targetSessionID: sessionID,
+        requestedAt: now,
+        takeoverDevice: "phone"
+    )
+    #expect(duplicate.messageID != scoped.messageID)
 
     let unscoped = StopCapture(
         receiverDeviceID: deviceID,

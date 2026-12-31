@@ -67,20 +67,20 @@ final class EarphoneInputGate: @unchecked Sendable {
         }
     }
 
-    fileprivate func setExpected(_ next: ExpectedInput, matched: Bool) {
+    func setExpected(_ next: ExpectedInput, matched: Bool) {
         lock.withLock {
             expected = next
             routeMatched = matched
         }
     }
 
-    fileprivate func updateRoute(with ports: [InputPortSnapshot]) {
+    func updateRoute(with ports: [InputPortSnapshot]) {
         lock.withLock {
             routeMatched = Self.matches(ports, expected: expected)
         }
     }
 
-    fileprivate func setInterrupted(_ value: Bool) { lock.withLock { interrupted = value } }
+    func setInterrupted(_ value: Bool) { lock.withLock { interrupted = value } }
 }
 
 /// Owns the shared AVAudioSession while phone or earphone capture runs. Every switch deactivates the
@@ -229,29 +229,74 @@ final class EarphoneAudioRoute {
         }
     }
 
-    /// Blocking session calls run on a serial queue. A failed switch leaves `mode` nil so the caller
-    /// knows the session must be configured again. When `retryIfOccupied` is true (e.g. immediately
-    /// after an interruption ends), retries up to 4 times at 250 ms intervals if another app briefly
-    /// still holds the microphone.
-    func configure(_ next: EarphoneRouteMode, retryIfOccupied: Bool = false) async throws {
-        let maxAttempts = retryIfOccupied ? 4 : 1
-        var wasActive = mode != nil
-        mode = nil
-        for attempt in 0..<maxAttempts {
+    static func runOccupiedRetry(
+        maxAttempts: Int = 4,
+        retryDelay: Duration = .milliseconds(250),
+        shouldContinue: @MainActor () -> Bool,
+        operation: @MainActor () async throws -> Void
+    ) async throws {
+        let limit = max(1, maxAttempts)
+        for attempt in 0..<limit {
+            try Task.checkCancellation()
+            guard shouldContinue() else { throw CancellationError() }
             do {
+                try await operation()
                 try Task.checkCancellation()
-                try await configureOnce(next, wasActive: wasActive)
-                mode = next
+                guard shouldContinue() else { throw CancellationError() }
                 return
             } catch {
-                wasActive = false
-                if retryIfOccupied, Self.microphoneIsOccupied(error), attempt + 1 < maxAttempts, !gate.interruptionActive {
-                    try await Task.sleep(for: .milliseconds(250))
+                try Task.checkCancellation()
+                guard shouldContinue() else { throw CancellationError() }
+                if attempt + 1 < limit, microphoneIsOccupied(error) {
+                    try await Task.sleep(for: retryDelay)
+                    try Task.checkCancellation()
+                    guard shouldContinue() else { throw CancellationError() }
                     continue
                 }
                 throw error
             }
         }
+    }
+
+    nonisolated static func negotiatePhoneBuiltInInput(
+        preferHighQuality: Bool,
+        hasHQPort: Bool,
+        selectHQ: () throws -> Bool,
+        selectBuiltIn: () throws -> Bool
+    ) throws -> Bool {
+        if preferHighQuality && hasHQPort {
+            let hqMatched = (try? selectHQ()) ?? false
+            if hqMatched { return true }
+        }
+        return try selectBuiltIn()
+    }
+
+    /// Blocking session calls run on a serial queue. A failed switch leaves `mode` nil so the caller
+    /// knows the session must be configured again. When `retryIfOccupied` is true (e.g. immediately
+    /// after an interruption ends), retries up to 4 times at 250 ms intervals if another app briefly
+    /// still holds the microphone.
+    func configure(
+        _ next: EarphoneRouteMode,
+        retryIfOccupied: Bool = false,
+        shouldContinue: (@MainActor () -> Bool)? = nil
+    ) async throws {
+        var wasActive = mode != nil
+        mode = nil
+        try await Self.runOccupiedRetry(
+            maxAttempts: retryIfOccupied ? 4 : 1,
+            shouldContinue: { [gate] in
+                !gate.interruptionActive && (shouldContinue?() ?? true)
+            },
+            operation: { [self] in
+                do {
+                    try await configureOnce(next, wasActive: wasActive)
+                } catch {
+                    wasActive = false
+                    throw error
+                }
+            }
+        )
+        mode = next
     }
 
     private func configureOnce(_ next: EarphoneRouteMode, wasActive: Bool) async throws {
@@ -286,26 +331,24 @@ final class EarphoneAudioRoute {
                     case .phoneBuiltIn(let preferHQ):
                         let builtIn = session.availableInputs?.first { $0.portType == .builtInMic }
                         let hqPort = preferHQ ? session.availableInputs?.first(where: Self.supportsBluetoothHighQualityPort) : nil
-                        var matched = false
-                        if let hqPort {
-                            try session.setPreferredInput(hqPort)
-                            matched = Self.waitUntil(deadline: ProcessInfo.processInfo.systemUptime + Self.hqNegotiationTimeout) {
-                                let ports = Self.currentInputSnapshots()
-                                return !ports.isEmpty && ports.allSatisfy(\.highQualityRecordingEnabled)
-                            }
-                            if !matched {
-                                // HQ negotiation did not activate full-bandwidth BT mic; fall back cleanly to built-in mic.
+                        let matched = try Self.negotiatePhoneBuiltInInput(
+                            preferHighQuality: preferHQ,
+                            hasHQPort: hqPort != nil,
+                            selectHQ: {
+                                guard let hqPort else { return false }
+                                try session.setPreferredInput(hqPort)
+                                return Self.waitUntil(deadline: ProcessInfo.processInfo.systemUptime + Self.hqNegotiationTimeout) {
+                                    let ports = Self.currentInputSnapshots()
+                                    return !ports.isEmpty && ports.allSatisfy(\.highQualityRecordingEnabled)
+                                }
+                            },
+                            selectBuiltIn: {
                                 try session.setPreferredInput(builtIn)
-                                matched = Self.waitUntil(deadline: ProcessInfo.processInfo.systemUptime + Self.builtInLinkTimeout) {
+                                return Self.waitUntil(deadline: ProcessInfo.processInfo.systemUptime + Self.builtInLinkTimeout) {
                                     EarphoneInputGate.matches(Self.currentInputSnapshots(), expected: expected)
                                 }
                             }
-                        } else {
-                            try session.setPreferredInput(builtIn)
-                            matched = Self.waitUntil(deadline: ProcessInfo.processInfo.systemUptime + Self.builtInLinkTimeout) {
-                                EarphoneInputGate.matches(Self.currentInputSnapshots(), expected: expected)
-                            }
-                        }
+                        )
                         gate.setExpected(expected, matched: matched)
                         if !gate.allowsInput() { throw EarphoneRouteError.builtInMicrophoneUnavailable }
                     case .standby:
