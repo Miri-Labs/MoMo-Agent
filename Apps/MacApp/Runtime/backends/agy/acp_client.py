@@ -47,6 +47,7 @@ DEFAULT_COLD_START_RETRIES = 2
 DEFAULT_COLD_START_BACKOFFS: tuple[float, ...] = (0.5, 1.5)
 DEFAULT_LIVENESS_POLL_INTERVAL = 5.0
 DEFAULT_MAX_SILENT_MULTIPLIER = 6.0
+DEFAULT_POST_COMPLETE_MAX_MULTIPLIER = 3.0
 _LOG_PROGRESS_READ_CHUNK_BYTES = 262_144
 _LOG_PROGRESS_PARTIAL_MAX_CHARS = 4096
 # Execution-only markers written by `agy acp` during real parent/subagent turns.
@@ -431,7 +432,7 @@ def is_transient_acp_error(exc: Exception) -> bool:
     caller slot-acquisition timeouts fail immediately.
     """
     if isinstance(exc, AcpTimeoutError):
-        return exc.reason not in ("cancelled", "acquire_timeout")
+        return exc.reason not in ("cancelled", "acquire_timeout", "completion_grace")
     if isinstance(exc, (FileNotFoundError, IsADirectoryError, NotADirectoryError, PermissionError)):
         return False
     msg = str(exc or "").lower()
@@ -896,9 +897,16 @@ class AgyAcpClient:
         stop: threading.Event | None = None,
         cancel_session_id: str | None = None,
         owner_proc: subprocess.Popen[str] | None = None,
+        completion_submitted_at: Callable[[], float | None] | None = None,
+        completion_grace_timeout: float | None = None,
     ) -> dict[str, Any]:
         proc = owner_proc or self._proc
         idle_limit = float(idle_timeout) if idle_timeout is not None else None
+        grace_limit = (
+            max(0.0, float(completion_grace_timeout))
+            if completion_submitted_at is not None and completion_grace_timeout is not None
+            else None
+        )
         log_tracker = (
             _AcpLogProgressTracker(self._active_log_file)
             if idle_limit is not None and self._active_log_file is not None
@@ -989,10 +997,39 @@ class AgyAcpClient:
                 _raise_timeout(f"ACP {method} timed out after {float(timeout):.1f}s", reason="total_timeout")
 
             wait_bounds: list[float] = [hard_remaining] if hard_remaining is not None else []
-            if idle_limit is not None:
-                assert silent_cap is not None and probe_interval is not None
+            submitted_at = (
+                completion_submitted_at()
+                if grace_limit is not None and completion_submitted_at is not None
+                else None
+            )
+            last_stdout_ts = start_mono
+            if idle_limit is not None or submitted_at is not None:
                 with self._state_lock:
                     last_stdout_ts = self._session_activity_ts.get(activity_session_id or "", start_mono)
+
+            grace_deadline: float | None = None
+            if submitted_at is not None and grace_limit is not None:
+                grace_deadline = min(
+                    max(last_stdout_ts, submitted_at) + grace_limit,
+                    submitted_at + grace_limit * DEFAULT_POST_COMPLETE_MAX_MULTIPLIER,
+                )
+                grace_remaining = grace_deadline - now
+                if grace_remaining <= 0:
+                    _log.info(
+                        "ACP %s completion_grace elapsed after %.1fs (since_submit=%.1fs, stdout_silent=%.1fs); cancelling lingering work",
+                        method,
+                        grace_limit,
+                        max(0.0, now - submitted_at),
+                        max(0.0, now - last_stdout_ts),
+                    )
+                    _raise_timeout(
+                        f"ACP {method} did not finish within {grace_limit:.1f}s after task completion",
+                        reason="completion_grace",
+                    )
+                wait_bounds.append(grace_remaining)
+
+            if idle_limit is not None:
+                assert silent_cap is not None and probe_interval is not None
                 if last_stdout_ts > last_probe_ts:
                     prev_child_snapshot = None
                 silent_remaining = (last_stdout_ts + silent_cap) - now
@@ -1009,7 +1046,10 @@ class AgyAcpClient:
                     )
                 idle_deadline = max(last_stdout_ts, last_probe_activity_ts) + idle_limit
                 next_probe_at = max(last_stdout_ts, last_probe_ts) + probe_interval
-                if now >= next_probe_at or (now >= idle_deadline and last_probe_ts < idle_deadline):
+                should_probe = grace_deadline is None or idle_deadline < grace_deadline
+                if should_probe and (
+                    now >= next_probe_at or (now >= idle_deadline and last_probe_ts < idle_deadline)
+                ):
                     _probe_external_liveness()
                     continue
                 idle_remaining = idle_deadline - now
@@ -1025,10 +1065,16 @@ class AgyAcpClient:
                         f"ACP {method} stalled with no activity for {idle_limit:.1f}s",
                         reason="idle_timeout",
                     )
-                wait_bounds.extend((idle_remaining, silent_remaining, next_probe_at - now))
+                wait_bounds.extend((idle_remaining, silent_remaining))
+                if should_probe:
+                    wait_bounds.append(next_probe_at - now)
 
             min_rem = min(wait_bounds) if wait_bounds else None
-            wait_step = (min(min_rem, 0.2) if min_rem is not None else 0.2) if stop is not None else min_rem
+            poll_cap = 0.2 if stop is not None else None
+            if grace_limit is not None:
+                grace_poll = max(0.02, min(0.2, grace_limit / 4.0))
+                poll_cap = min(poll_cap, grace_poll) if poll_cap is not None else grace_poll
+            wait_step = (min(min_rem, poll_cap) if min_rem is not None else poll_cap) if poll_cap is not None else min_rem
             if ev.wait(timeout=wait_step):
                 break
 
@@ -1210,6 +1256,8 @@ class AgyAcpClient:
         max_silent_timeout: float | None = None,
         stop: threading.Event | None = None,
         on_update: Callable[[dict[str, Any]], None] | None = None,
+        completion_submitted_at: Callable[[], float | None] | None = None,
+        completion_grace_timeout: float | None = None,
     ) -> AcpTurnResult:
         """Execute one `session/prompt` turn.
 
@@ -1248,6 +1296,9 @@ class AgyAcpClient:
             self._session_policies[session_id] = active_policy
             self._session_update_hooks[session_id] = _handle_update
             self._session_activity_ts[session_id] = time.monotonic()
+        track_activity = idle_timeout is not None or (
+            completion_submitted_at is not None and completion_grace_timeout is not None
+        )
         try:
             result = self._rpc(
                 "session/prompt",
@@ -1255,9 +1306,11 @@ class AgyAcpClient:
                 timeout=timeout,
                 idle_timeout=idle_timeout,
                 max_silent_timeout=max_silent_timeout,
-                activity_session_id=session_id if idle_timeout is not None else None,
+                activity_session_id=session_id if track_activity else None,
                 stop=stop,
                 cancel_session_id=session_id,
+                completion_submitted_at=completion_submitted_at,
+                completion_grace_timeout=completion_grace_timeout,
             )
         finally:
             with self._state_lock:

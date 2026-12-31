@@ -261,6 +261,34 @@ def handle_prompt(rid, params):
         emit({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
         return
 
+    if "DETACHED_HUNG:" in text:
+        import subprocess as _sp
+        parts = text.split("DETACHED_HUNG:", 1)[1].strip().split()[0].split("|")
+        pid_file = parts[0]
+        ignore_cancel = len(parts) > 1 and parts[1] == "ignore_cancel"
+        child = _sp.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+        with open(pid_file, "w", encoding="utf-8") as fh:
+            fh.write(str(child.pid))
+        emit({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": f"CLOSING_SENTENCE|DETACHED_PID={child.pid}"},
+                },
+            },
+        })
+        for _ in range(600):
+            if not ignore_cancel and sid in cancelled:
+                cancelled.discard(sid)
+                emit({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "cancelled"}})
+                return
+            time.sleep(0.05)
+        emit({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+        return
+
     if "SILENT_CHILD_HUNG" in text:
         import subprocess as _sp
         child = _sp.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
@@ -1367,6 +1395,121 @@ class AgyAcpClientTests(unittest.TestCase):
         self.assertEqual(seen_active_log, [user_extra_log])
         self.assertEqual(extra_client._build_command().count("--cli_log_file"), 1)
         self.assertTrue(user_extra_log.exists())
+
+    def test_completion_grace_cancels_hung_turn_ignores_external_liveness_and_reaps_detached_child(self) -> None:
+        from backends.agy.acp_client import is_transient_acp_error
+
+        acp_log = self.root / "grace-acp.log"
+        client = AgyAcpClient(
+            cwd=self.worktree,
+            cmd_override=[sys.executable, "-u", str(self.server_script)],
+            cli_log_file=acp_log,
+        )
+        detached_pid = 0
+        try:
+            client.start()
+            sid = client.new_session(cwd=self.worktree)
+
+            # 1. Hung detached child (simulating TCC-blocked command) after completion submission:
+            #    triggers completion_grace promptly instead of waiting 30s idle_timeout; close() reaps child.
+            pid_file = self.root / "grace-detached.pid"
+            submitted_box: list[float | None] = [None]
+
+            def _mark_on_closing(su: dict) -> None:
+                if su.get("sessionUpdate") == "agent_message_chunk" and submitted_box[0] is None:
+                    submitted_box[0] = time.monotonic()
+
+            t0 = time.monotonic()
+            with self.assertRaises(AcpTimeoutError) as grace_ctx:
+                client.prompt(
+                    sid,
+                    f"DETACHED_HUNG:{pid_file}|ignore_cancel",
+                    policy=DenyAllPolicy(),
+                    timeout=None,
+                    idle_timeout=30.0,
+                    on_update=_mark_on_closing,
+                    completion_submitted_at=lambda: submitted_box[0],
+                    completion_grace_timeout=0.22,
+                )
+            elapsed = time.monotonic() - t0
+            self.assertEqual(grace_ctx.exception.reason, "completion_grace")
+            self.assertFalse(is_transient_acp_error(grace_ctx.exception))
+            self.assertLess(elapsed, 3.0)
+            detached_pid = int(pid_file.read_text(encoding="utf-8").strip())
+            os.kill(detached_pid, 0)  # still alive until close() reaps process tree
+
+            # 2. Active ACP log entries (like post-submit :streamGenerateContent) do NOT extend completion_grace.
+            sid_log = client.new_session(cwd=self.worktree)
+            submitted_now = time.monotonic()
+            t1 = time.monotonic()
+            with self.assertRaises(AcpTimeoutError) as log_grace_ctx:
+                client.prompt(
+                    sid_log,
+                    f"SILENT_LOG_WORK:{acp_log}|20|50|active",
+                    policy=DenyAllPolicy(),
+                    timeout=None,
+                    idle_timeout=30.0,
+                    completion_submitted_at=lambda: submitted_now,
+                    completion_grace_timeout=0.20,
+                )
+            self.assertEqual(log_grace_ctx.exception.reason, "completion_grace")
+            self.assertLess(time.monotonic() - t1, 2.0)
+
+            # 3. Normal turn finishing before grace expires completes cleanly without premature cancel.
+            sid_ok = client.new_session(cwd=self.worktree)
+            submitted_ok: list[float | None] = [None]
+            threading.Timer(0.05, lambda: submitted_ok.__setitem__(0, time.monotonic())).start()
+            ok_turn = client.prompt(
+                sid_ok,
+                "STREAM_SLOW:3:40",
+                policy=DenyAllPolicy(),
+                timeout=None,
+                idle_timeout=30.0,
+                completion_submitted_at=lambda: submitted_ok[0],
+                completion_grace_timeout=0.50,
+            )
+            self.assertEqual(ok_turn.stop_reason, "end_turn")
+            self.assertEqual(ok_turn.text, "STREAM_DONE=3")
+
+            # 4. Continuous noisy stdout frames after submission are still bounded by 3x grace cap.
+            sid_noisy = client.new_session(cwd=self.worktree)
+            submitted_noisy = time.monotonic()
+            t_noisy = time.monotonic()
+            with self.assertRaises(AcpTimeoutError) as noisy_ctx:
+                client.prompt(
+                    sid_noisy,
+                    "STREAM_SLOW:40:40",
+                    policy=DenyAllPolicy(),
+                    timeout=None,
+                    idle_timeout=30.0,
+                    completion_submitted_at=lambda: submitted_noisy,
+                    completion_grace_timeout=0.18,
+                )
+            self.assertEqual(noisy_ctx.exception.reason, "completion_grace")
+            self.assertLess(time.monotonic() - t_noisy, 2.0)
+
+            # 5. User stop event takes precedence over completion_grace and resolves as cancelled.
+            sid_stop = client.new_session(cwd=self.worktree)
+            stop_ev = threading.Event()
+            threading.Timer(0.08, stop_ev.set).start()
+            submitted_stop = time.monotonic()
+            stop_turn = client.prompt(
+                sid_stop,
+                "HANG_FOREVER",
+                policy=DenyAllPolicy(),
+                timeout=None,
+                idle_timeout=30.0,
+                stop=stop_ev,
+                completion_submitted_at=lambda: submitted_stop,
+                completion_grace_timeout=2.0,
+            )
+            self.assertEqual(stop_turn.stop_reason, "cancelled")
+        finally:
+            client.close()
+
+        # Detached child must be cleanly reaped by client.close().
+        with self.assertRaises(ProcessLookupError):
+            os.kill(detached_pid, 0)
 
 
 if __name__ == "__main__":

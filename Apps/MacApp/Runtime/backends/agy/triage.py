@@ -28,6 +28,7 @@ import uuid
 
 from backends.registry import read_configured_model
 from .acp_client import (
+    AcpError,
     AcpTimeoutError,
     AcpTurnResult,
     AgyAcpClient,
@@ -45,6 +46,7 @@ DEFAULT_TRIAGE_TIMEOUT = 150.0
 # while ACP activity is still flowing; abort only if the server goes completely silent.
 DEFAULT_WORKER_TIMEOUT: float | None = None
 DEFAULT_WORKER_IDLE_TIMEOUT = 600.0
+DEFAULT_WORKER_COMPLETION_GRACE_TIMEOUT = 25.0
 WORKER_COLD_START_RETRIES = 2
 WORKER_COLD_START_BACKOFFS: tuple[float, ...] = (3.0, 8.0)
 
@@ -309,10 +311,16 @@ class WorkerCompletionChannel:
         self.allow_silent_drop = bool(allow_silent_drop)
         self._lock = threading.Lock()
         self._packet: WorkerCompletionPacket | None = None
+        self._submitted_at: float | None = None
 
     def reset(self) -> None:
         with self._lock:
             self._packet = None
+            self._submitted_at = None
+
+    def get_submitted_at(self) -> float | None:
+        with self._lock:
+            return self._submitted_at
 
     def submit(
         self,
@@ -338,35 +346,31 @@ class WorkerCompletionChannel:
         clean_report = (full_report or "").strip()
         clean_deliverables = _validate_deliverables(deliverables)
         clean_choices = _validate_choices_object(choices)
-        if norm_status in ("deposited", "dropped"):
-            if not self.allow_silent_drop:
-                raise ValueError(
-                    "Explicit user chat tasks cannot be silently dropped or deposited; "
-                    "pass status='completed' or 'blocked' with a non-empty summary."
-                )
-            pkt = WorkerCompletionPacket(
-                status=norm_status,
-                summary=clean_summary,
-                full_report=clean_report or clean_summary,
+        is_silent = norm_status in ("deposited", "dropped")
+        if is_silent and not self.allow_silent_drop:
+            raise ValueError(
+                "Explicit user chat tasks cannot be silently dropped or deposited; "
+                "pass status='completed' or 'blocked' with a non-empty summary."
             )
-            with self._lock:
-                self._packet = pkt
-            return {
-                "ok": True,
-                "status": norm_status,
-                "instruction": "Silent outcome recorded. End your turn briefly without waking the Main Agent.",
-            }
-        if not clean_summary:
+        if not is_silent and not clean_summary:
             raise ValueError("summary is required when status is 'completed' or 'blocked'.")
         pkt = WorkerCompletionPacket(
             status=norm_status,
             summary=clean_summary,
             full_report=clean_report or clean_summary,
-            deliverables=clean_deliverables,
-            choices=clean_choices,
+            deliverables=() if is_silent else clean_deliverables,
+            choices=None if is_silent else clean_choices,
         )
         with self._lock:
             self._packet = pkt
+            if self._submitted_at is None:
+                self._submitted_at = time.monotonic()
+        if is_silent:
+            return {
+                "ok": True,
+                "status": norm_status,
+                "instruction": "Silent outcome recorded. End your turn briefly without waking the Main Agent.",
+            }
         return {
             "ok": True,
             "status": norm_status,
@@ -383,6 +387,7 @@ class WorkerCompletionChannel:
     def consume(self) -> WorkerCompletionPacket | None:
         with self._lock:
             pkt, self._packet = self._packet, None
+            self._submitted_at = None
             return pkt
 
 
@@ -792,6 +797,7 @@ class AgyWorkerRunner:
         model: str = "",
         timeout: float | None = DEFAULT_WORKER_TIMEOUT,
         idle_timeout: float | None = DEFAULT_WORKER_IDLE_TIMEOUT,
+        completion_grace_timeout: float | None = DEFAULT_WORKER_COMPLETION_GRACE_TIMEOUT,
         cold_start_retries: int = WORKER_COLD_START_RETRIES,
         cold_start_backoffs: Sequence[float] = WORKER_COLD_START_BACKOFFS,
         segmented_reply: bool = False,
@@ -806,6 +812,9 @@ class AgyWorkerRunner:
         self._explicit_model = model
         self._timeout: float | None = float(timeout) if timeout is not None else None
         self._idle_timeout: float | None = float(idle_timeout) if idle_timeout is not None else None
+        self._completion_grace_timeout: float | None = (
+            max(0.0, float(completion_grace_timeout)) if completion_grace_timeout is not None else None
+        )
         self._cold_start_retries = max(0, int(cold_start_retries))
         self._cold_start_backoffs = tuple(float(b) for b in cold_start_backoffs) or WORKER_COLD_START_BACKOFFS
         self._segmented_reply = bool(segmented_reply)
@@ -981,8 +990,9 @@ class AgyWorkerRunner:
             + f"\n请直接动手推进核实，{deliver_clause}。"
         )
         desired_model = self._resolve_model()
-        try:
-            client, sid = open_acp_session_with_retry(
+
+        def _open_session(label_suffix: str = "") -> tuple[AgyAcpClient, str]:
+            return open_acp_session_with_retry(
                 _make_client,
                 cwd=worktree_root,
                 system_prompt_append=sys_prompt,
@@ -991,8 +1001,11 @@ class AgyWorkerRunner:
                 retries=self._cold_start_retries,
                 backoffs=self._cold_start_backoffs,
                 stop=stop,
-                label=f"AGY worker {tid}",
+                label=f"AGY worker {tid}{label_suffix}",
             )
+
+        try:
+            client, sid = _open_session()
         except AcpTimeoutError as exc:
             if exc.reason == "cancelled" or (stop is not None and stop.is_set()):
                 return WorkerResult(
@@ -1015,21 +1028,56 @@ class AgyWorkerRunner:
                 if trace.record_acp_update(su, cli_path=cli_str) and on_trace is not None:
                     on_trace(trace)
 
-            latest_packet: WorkerCompletionPacket | None = None
-            try:
+            def _prompt_turn(
+                prompt_text: str,
+                *,
+                turn_timeout: float | None,
+            ) -> tuple[AcpTurnResult, WorkerCompletionPacket | None, bool]:
                 if reply_channel is not None:
                     reply_channel.reset()
-                turn: AcpTurnResult = client.prompt(
-                    sid,
-                    prompt,
-                    policy=policy,
-                    timeout=self._timeout,
-                    idle_timeout=self._idle_timeout,
-                    stop=stop,
-                    on_update=_on_update,
-                )
-                if reply_channel is not None:
-                    latest_packet = reply_channel.consume()
+                prompt_kwargs: dict[str, Any] = {
+                    "policy": policy,
+                    "timeout": turn_timeout,
+                    "idle_timeout": self._idle_timeout,
+                    "stop": stop,
+                    "on_update": _on_update,
+                }
+                if reply_channel is not None and self._completion_grace_timeout is not None:
+                    prompt_kwargs["completion_submitted_at"] = reply_channel.get_submitted_at
+                    prompt_kwargs["completion_grace_timeout"] = self._completion_grace_timeout
+                try:
+                    turn_res = client.prompt(sid, prompt_text, **prompt_kwargs)
+                except (AcpError, TimeoutError) as exc:
+                    is_cancelled = (
+                        (isinstance(exc, AcpTimeoutError) and exc.reason == "cancelled")
+                        or (stop is not None and stop.is_set())
+                    )
+                    if is_cancelled:
+                        raise
+                    recovered = reply_channel.consume() if reply_channel is not None else None
+                    if recovered is None:
+                        raise
+                    if isinstance(exc, AcpTimeoutError) and exc.reason == "completion_grace":
+                        log.info(
+                            "agy.worker_completion_grace_settled ticket_id=%s status=%s",
+                            tid,
+                            recovered.status,
+                        )
+                    else:
+                        log.warning(
+                            "agy.worker_recovered_completion_after_error ticket_id=%s status=%s err=%s",
+                            tid,
+                            recovered.status,
+                            exc,
+                        )
+                    return AcpTurnResult(text="", stop_reason="end_turn"), recovered, True
+                pkt = reply_channel.consume() if reply_channel is not None else None
+                return turn_res, pkt, False
+
+            latest_packet: WorkerCompletionPacket | None = None
+            settled_by_recovery = False
+            try:
+                turn, latest_packet, settled_by_recovery = _prompt_turn(prompt, turn_timeout=self._timeout)
                 followup_turns = 0
                 while (
                     (followup_queue is not None or seal_followup is not None)
@@ -1037,6 +1085,8 @@ class AgyWorkerRunner:
                     and turn.stop_reason != "cancelled"
                     and (stop is None or not stop.is_set())
                 ):
+                    if settled_by_recovery and not is_explicit_chat:
+                        break
                     remaining: float | None = None
                     if deadline is not None:
                         remaining = deadline - time.monotonic()
@@ -1057,6 +1107,19 @@ class AgyWorkerRunner:
                         chunks = [c.strip() for c in (seal_followup() or []) if c and c.strip()]
                     if not chunks:
                         break
+                    prior_recovered_summary = ""
+                    if settled_by_recovery:
+                        prior_recovered_summary = (latest_packet.summary if latest_packet is not None else "").strip()
+                        with contextlib.suppress(Exception):
+                            client.close()
+                        try:
+                            client, sid = _open_session(" followup")
+                        except AcpTimeoutError as exc:
+                            if exc.reason == "cancelled" or (stop is not None and stop.is_set()):
+                                turn = AcpTurnResult(text="", stop_reason="cancelled")
+                                break
+                            raise
+                        settled_by_recovery = False
                     followup_turns += 1
                     trace.bump_turn()
                     if on_trace is not None:
@@ -1079,9 +1142,14 @@ class AgyWorkerRunner:
                         log.warning("agy.worker_followup_ego_skipped ticket_id=%s err=%s", tid, ego_exc)
                     ego_suffix = f"\n\n{followup_ego}" if followup_ego else ""
                     followup_submit = "完成后再次调用 `momo_complete_task` 提交更新后的结案包" if has_complete_tool else "输出更新后的完整结论"
+                    recovered_prefix = (
+                        f"[上一轮已提交的阶段结案摘要（原会话收尾超时已切换至新会话，工作区文件完整保留）]\n{prior_recovered_summary}\n\n"
+                        if prior_recovered_summary
+                        else ""
+                    )
                     if is_explicit_chat:
                         followup_prompt = (
-                            f"[主人刚刚补充/纠偏的新消息]\n{merged_chunks}{ego_suffix}\n\n"
+                            f"{recovered_prefix}[主人刚刚补充/纠偏的新消息]\n{merged_chunks}{ego_suffix}\n\n"
                             f"请结合刚才已核实的进展与主人的最新补充/修正继续完善处理，{followup_submit}。"
                         )
                     else:
@@ -1095,33 +1163,27 @@ class AgyWorkerRunner:
                             f"请结合刚才已核实的结论与这段新上下文继续补充或纠偏，{followup_submit}；"
                             f"若新片段显示事项已当场解决或无需打扰主人且未做可见状态变更，{silent_hint}。"
                         )
-                    if reply_channel is not None:
-                        reply_channel.reset()
-                    followup_turn = client.prompt(
-                        sid,
+                    followup_turn, followup_pkt, followup_recovered = _prompt_turn(
                         followup_prompt,
-                        policy=policy,
-                        timeout=remaining,
-                        idle_timeout=self._idle_timeout,
-                        stop=stop,
-                        on_update=_on_update,
+                        turn_timeout=remaining,
                     )
                     if followup_turn.stop_reason == "cancelled" or (stop is not None and stop.is_set()):
                         turn = followup_turn
                         break
-                    followup_pkt = reply_channel.consume() if reply_channel is not None else None
                     if followup_pkt is not None:
                         latest_packet = followup_pkt
                         turn = followup_turn
                     elif followup_turn.text.strip():
                         latest_packet = None
                         turn = followup_turn
+                    settled_by_recovery = followup_recovered
             finally:
                 if on_closing is not None:
                     with contextlib.suppress(Exception):
                         on_closing()
-                with contextlib.suppress(Exception):
-                    client.close_session(sid, timeout=3.0)
+                if not settled_by_recovery:
+                    with contextlib.suppress(Exception):
+                        client.close_session(sid, timeout=3.0)
 
             if turn.stop_reason == "cancelled" or (stop is not None and stop.is_set()):
                 return WorkerResult(
@@ -1212,6 +1274,7 @@ class AgyWorkerRunner:
 __all__ = [
     "DEFAULT_PROACTIVE_MODEL",
     "DEFAULT_TRIAGE_TIMEOUT",
+    "DEFAULT_WORKER_COMPLETION_GRACE_TIMEOUT",
     "DEFAULT_WORKER_IDLE_TIMEOUT",
     "DEFAULT_WORKER_TIMEOUT",
     "WORKER_COLD_START_BACKOFFS",

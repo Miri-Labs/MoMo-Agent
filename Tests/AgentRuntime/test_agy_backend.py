@@ -5684,6 +5684,315 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(rp.summary.startswith(f"[{silent_kind}]"), msg=rp.summary)
             self.assertIn(summary_text, rp.summary)
 
+    def test_worker_completion_grace_reaps_hung_child_and_timeout_recovery_boundaries(self) -> None:
+        import queue
+        from backends.agy.acp_client import (
+            AcpProcessExitedError,
+            AcpRpcError,
+            AcpTimeoutError,
+            AcpTurnResult,
+            AgyAcpClient,
+        )
+        from backends.agy.triage import DEFAULT_WORKER_COMPLETION_GRACE_TIMEOUT, WorkerCompletionChannel
+
+        self.assertGreaterEqual(DEFAULT_WORKER_COMPLETION_GRACE_TIMEOUT, 15.0)
+        self.assertLessEqual(DEFAULT_WORKER_COMPLETION_GRACE_TIMEOUT, 35.0)
+        dummy_mcp = [{"name": "momo", "type": "http", "url": "http://127.0.0.1:9/mcp", "headers": []}]
+        valid_choice = {
+            "kind": "decision",
+            "topic": "push_pr",
+            "title": "推送分支并提 PR？",
+            "reply": "推送分支并提 PR",
+            "options": [{"id": "proceed", "label": "推进", "reply": "推送分支并提 PR"}],
+        }
+
+        # 1. Real stdio subprocess: lingering detached child after momo_complete_task settles via grace and gets reaped.
+        server_script = self.data / "fake_grace_acp_server.py"
+        pid_file = self.data / "worker_detached_child.pid"
+        server_script.write_text(
+            "import json, subprocess, sys, time\n"
+            "def send(obj): sys.stdout.write(json.dumps(obj) + '\\n'); sys.stdout.flush()\n"
+            "for raw in sys.stdin:\n"
+            "    if not raw.strip(): continue\n"
+            "    msg = json.loads(raw); rid, m = msg.get('id'), msg.get('method')\n"
+            "    if m == 'initialize': send({'jsonrpc': '2.0', 'id': rid, 'result': {'protocolVersion': 1, 'agentInfo': {'name': 'Fake'}}})\n"
+            "    elif m == 'session/new': send({'jsonrpc': '2.0', 'id': rid, 'result': {'sessionId': 'sid-grace'}})\n"
+            "    elif m == 'session/set_model': send({'jsonrpc': '2.0', 'id': rid, 'result': {}})\n"
+            "    elif m == 'session/prompt':\n"
+            "        child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], start_new_session=True)\n"
+            f"        open({str(pid_file)!r}, 'w', encoding='utf-8').write(str(child.pid))\n"
+            "        send({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': 'sid-grace', 'update': {'sessionUpdate': 'tool_call_update', 'toolCallId': 'complete-1', 'name': 'momo_complete_task', 'status': 'completed'}}})\n"
+            "        time.sleep(30)\n",
+            encoding="utf-8",
+        )
+        ch_real = WorkerCompletionChannel(allow_silent_drop=False)
+        self.assertIsNone(ch_real.get_submitted_at())
+
+        # Repeated valid submit updates packet while pinning first submitted_at (prevents infinite 3x grace extension).
+        ch_real.submit(summary="初版草稿")
+        first_ts = ch_real.get_submitted_at()
+        assert first_ts is not None
+        time.sleep(0.01)
+        ch_real.submit(summary="修订终版")
+        self.assertEqual(ch_real.get_submitted_at(), first_ts)
+        pkt_pin = ch_real.consume()
+        assert pkt_pin is not None and pkt_pin.summary == "修订终版"
+        self.assertIsNone(ch_real.get_submitted_at())
+
+        def _on_trace_submit(tr) -> None:
+            if ch_real.get_submitted_at() is None and any(a.get("id") == "complete-1" for a in tr.recent_activities(4)):
+                ch_real.submit(
+                    status="completed",
+                    summary="已修完结案超时丢包 Bug 并通过全部测试。",
+                    full_report="# 根因与修复报告\n\n- 结案宽限收口\n- 超时零丢包",
+                    deliverables=["排查报告.md"],
+                    choices=valid_choice,
+                )
+
+        real_worker = AgyWorkerRunner(
+            self.data,
+            client_factory=lambda cwd: AgyAcpClient(cwd=cwd, cmd_override=[sys.executable, "-u", str(server_script)]),
+            mcp_servers=dummy_mcp,
+            idle_timeout=30.0,
+            completion_grace_timeout=0.22,
+        )
+        t0 = time.monotonic()
+        res_real = real_worker.run_task(
+            ticket_id="agy-chat-grace-real",
+            title="修复超时丢包",
+            scope="真子进程验证",
+            is_explicit_chat=True,
+            on_trace=_on_trace_submit,
+            reply_channel=ch_real,
+        )
+        self.assertLess(time.monotonic() - t0, 4.0)
+        self.assertEqual(res_real.status, "completed")
+        self.assertTrue(res_real.used_complete_tool)
+        self.assertEqual(res_real.summary, "已修完结案超时丢包 Bug 并通过全部测试。")
+        self.assertIn("# 根因与修复报告", res_real.full_report)
+        self.assertEqual(res_real.deliverables, ("排查报告.md",))
+        self.assertEqual(res_real.choices, valid_choice)
+        self.assertIsNone(ch_real.get_submitted_at())
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int(pid_file.read_text(encoding="utf-8").strip()), 0)
+
+        def _make_stub_factory(turn_fns: list[Any], *, close_session_calls: list[str] | None = None, close_calls: list[int] | None = None):
+            idx, client_num = [0], [0]
+
+            class _StubClient:
+                alive = True
+
+                def __init__(self, cid: int) -> None:
+                    self._cid = cid
+
+                def start(self, **kw): return {}
+                def new_session(self, **kw): return f"stub-sid-{self._cid}"
+                def set_model(self, sid, model_id, **kw): pass
+
+                def prompt(self, sid, content, **kw):
+                    i = idx[0]
+                    idx[0] += 1
+                    return turn_fns[i](content, kw)
+
+                def close_session(self, sid, **kw):
+                    if close_session_calls is not None:
+                        close_session_calls.append(sid)
+
+                def close(self):
+                    if self.alive and close_calls is not None:
+                        close_calls.append(self._cid)
+                    self.alive = False
+
+            def _factory(_cwd):
+                client_num[0] += 1
+                return _StubClient(client_num[0])
+
+            return _factory
+
+        # 2. Timeout / crash fallback preserves submitted packet across idle_timeout, total_timeout, process exit, RPC error,
+        #    and works for completed, blocked, and proactive silent deposited/dropped packets (even when grace=None).
+        for err_obj, status_val, allow_silent, expected_status in (
+            (AcpTimeoutError("stalled 600s", reason="idle_timeout"), "completed", False, "completed"),
+            (AcpTimeoutError("hard cap", reason="total_timeout"), "blocked", False, "blocked"),
+            (AcpProcessExitedError("agy exited 1"), "completed", False, "completed"),
+            (AcpRpcError(-32603, "post-tool stream glitch"), "completed", False, "completed"),
+            (AcpTimeoutError("stalled 600s", reason="idle_timeout"), "deposited", True, "dropped"),
+        ):
+            ch_rec = WorkerCompletionChannel(allow_silent_drop=allow_silent)
+            close_sess: list[str] = []
+
+            def _submit_then_fail(_c, kw, ch=ch_rec, exc=err_obj, st=status_val):
+                self.assertNotIn("completion_grace_timeout", kw)
+                ch.submit(
+                    status=st,
+                    summary=f"已提交结果({st})",
+                    full_report=f"# 完整报告({st})",
+                    deliverables=["报告.md"] if st in ("completed", "blocked") else None,
+                    choices=valid_choice if st in ("completed", "blocked") else None,
+                )
+                raise exc
+
+            w_rec = AgyWorkerRunner(
+                self.data,
+                client_factory=_make_stub_factory([_submit_then_fail], close_session_calls=close_sess),
+                mcp_servers=dummy_mcp,
+                completion_grace_timeout=None,
+            )
+            r_rec = w_rec.run_task(
+                ticket_id=f"agy-rec-{status_val}-{type(err_obj).__name__}",
+                title="兜底保包",
+                scope="边界校验",
+                is_explicit_chat=not allow_silent,
+                reply_channel=ch_rec,
+            )
+            self.assertEqual(r_rec.status, expected_status)
+            self.assertTrue(r_rec.used_complete_tool)
+            self.assertIn(f"已提交结果({status_val})", r_rec.summary)
+            self.assertEqual(close_sess, [])  # skipped close_session on error/timeout recovery
+            if not allow_silent:
+                self.assertEqual(r_rec.deliverables, ("报告.md",))
+                self.assertEqual(r_rec.choices, valid_choice)
+
+        # 3. True timeout WITHOUT valid momo_complete_task (even after a rejected invalid submit) still raises AcpTimeoutError.
+        ch_fail = WorkerCompletionChannel(allow_silent_drop=False)
+
+        def _invalid_submit_then_timeout(_c, _kw):
+            with self.assertRaises(ValueError):
+                ch_fail.submit(status="completed", summary="   ")
+            self.assertIsNone(ch_fail.get_submitted_at())
+            raise AcpTimeoutError("stalled with no activity for 600.0s", reason="idle_timeout")
+
+        w_fail = AgyWorkerRunner(
+            self.data,
+            client_factory=_make_stub_factory([_invalid_submit_then_timeout]),
+            mcp_servers=dummy_mcp,
+        )
+        with self.assertRaises(AcpTimeoutError) as true_to:
+            w_fail.run_task(
+                ticket_id="agy-chat-true-timeout",
+                title="真超时",
+                scope="未结案超时",
+                is_explicit_chat=True,
+                reply_channel=ch_fail,
+            )
+        self.assertEqual(true_to.exception.reason, "idle_timeout")
+
+        # 4. User cancellation (stop set OR reason='cancelled') NEVER recovers a submitted packet as completed.
+        ch_cancel = WorkerCompletionChannel(allow_silent_drop=False)
+        stop_ev = threading.Event()
+
+        def _submit_then_user_cancel(_c, _kw):
+            ch_cancel.submit(status="completed", summary="不应在取消后返回")
+            stop_ev.set()
+            raise AcpTimeoutError("ACP session/prompt cancelled", reason="cancelled")
+
+        w_cancel = AgyWorkerRunner(
+            self.data,
+            client_factory=_make_stub_factory([_submit_then_user_cancel]),
+            mcp_servers=dummy_mcp,
+        )
+        with self.assertRaises(AcpTimeoutError) as cancel_exc:
+            w_cancel.run_task(
+                ticket_id="agy-chat-user-cancel",
+                title="用户取消",
+                scope="取消优先",
+                is_explicit_chat=True,
+                stop=stop_ev,
+                reply_channel=ch_cancel,
+            )
+        self.assertEqual(cancel_exc.exception.reason, "cancelled")
+
+        # 5. Follow-up turn boundaries:
+        # 5a. Turn 2 submits pkt2 then triggers completion_grace -> returns pkt2 (not stale pkt1).
+        ch_f1 = WorkerCompletionChannel(allow_silent_drop=False)
+        fq_f1: queue.Queue[tuple[int | None, str]] = queue.Queue()
+        fq_f1.put((None, "补充第二轮需求"))
+
+        def _f1_turn1(_c, _kw):
+            ch_f1.submit(summary="第一轮结果")
+            return AcpTurnResult(text="第一轮完")
+
+        def _f1_turn2(_c, _kw):
+            ch_f1.submit(summary="第二轮最新结果", deliverables=["二轮报告.md"])
+            raise AcpTimeoutError("completion_grace", reason="completion_grace")
+
+        w_f1 = AgyWorkerRunner(
+            self.data,
+            client_factory=_make_stub_factory([_f1_turn1, _f1_turn2]),
+            mcp_servers=dummy_mcp,
+        )
+        r_f1 = w_f1.run_task(
+            ticket_id="agy-chat-followup-grace",
+            title="二轮宽限",
+            scope="二轮收口",
+            is_explicit_chat=True,
+            followup_queue=fq_f1,
+            reply_channel=ch_f1,
+        )
+        self.assertEqual(r_f1.status, "completed")
+        self.assertEqual(r_f1.summary, "第二轮最新结果")
+        self.assertEqual(r_f1.deliverables, ("二轮报告.md",))
+
+        # 5b. Turn 2 does NOT submit momo_complete_task and hits idle_timeout -> raises (must NOT leak stale Turn 1 packet).
+        ch_f2 = WorkerCompletionChannel(allow_silent_drop=False)
+        fq_f2: queue.Queue[tuple[int | None, str]] = queue.Queue()
+        fq_f2.put((None, "再查一个新问题"))
+        w_f2 = AgyWorkerRunner(
+            self.data,
+            client_factory=_make_stub_factory([
+                lambda _c, _kw: (ch_f2.submit(summary="第一轮旧结果"), AcpTurnResult(text="第一轮完"))[1],
+                lambda _c, _kw: (_ for _ in ()).throw(AcpTimeoutError("stalled in turn 2", reason="idle_timeout")),
+            ]),
+            mcp_servers=dummy_mcp,
+        )
+        with self.assertRaises(AcpTimeoutError):
+            w_f2.run_task(
+                ticket_id="agy-chat-followup-timeout",
+                title="二轮真超时",
+                scope="不泄漏旧包",
+                is_explicit_chat=True,
+                followup_queue=fq_f2,
+                reply_channel=ch_f2,
+            )
+
+        # 5c. Explicit chat follow-up attached BEFORE Turn 1 hits completion_grace -> closes wedged client #1,
+        #     reopens fresh client #2 seeded with Turn 1's recovered summary, and delivers Turn 2's package.
+        ch_f3 = WorkerCompletionChannel(allow_silent_drop=False)
+        fq_f3: queue.Queue[tuple[int | None, str]] = queue.Queue()
+        t2_prompts_seen: list[str] = []
+        f3_close_sess, f3_closes = [], []
+
+        def _f3_turn1(_c, _kw):
+            fq_f3.put((None, "顺便把 B 也查清"))
+            ch_f3.submit(summary="第一轮查完了 A")
+            raise AcpTimeoutError("completion_grace", reason="completion_grace")
+
+        def _f3_turn2(content, _kw):
+            t2_prompts_seen.append(str(content))
+            ch_f3.submit(summary="A 和 B 都查清啦")
+            return AcpTurnResult(text="完成")
+
+        w_f3 = AgyWorkerRunner(
+            self.data,
+            client_factory=_make_stub_factory([_f3_turn1, _f3_turn2], close_session_calls=f3_close_sess, close_calls=f3_closes),
+            mcp_servers=dummy_mcp,
+        )
+        r_f3 = w_f3.run_task(
+            ticket_id="agy-chat-recover-then-followup",
+            title="恢复后续跑追附",
+            scope="不丢追附",
+            is_explicit_chat=True,
+            followup_queue=fq_f3,
+            reply_channel=ch_f3,
+        )
+        self.assertEqual(r_f3.status, "completed")
+        self.assertEqual(r_f3.summary, "A 和 B 都查清啦")
+        self.assertEqual(len(t2_prompts_seen), 1)
+        self.assertIn("第一轮查完了 A", t2_prompts_seen[0])
+        self.assertIn("顺便把 B 也查清", t2_prompts_seen[0])
+        self.assertEqual(f3_closes, [1, 2])
+        self.assertEqual(f3_close_sess, ["stub-sid-2"])
+
     async def test_worker_complete_task_mcp_http_scoping_and_end_to_end_handoff(self) -> None:
         from aiohttp.test_utils import TestClient, TestServer
         from backends.agy.acp_client import AcpTurnResult, DenyAllPolicy
@@ -5869,8 +6178,19 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
                 class _LiveWorkerClient:
                     alive = True
 
-                    def __init__(self) -> None:
+                    def __init__(
+                        self,
+                        *,
+                        submit_args: dict[str, Any] | None = None,
+                        do_submit: bool = True,
+                        raise_exc: Exception | None = None,
+                        emit_tool_update: bool = True,
+                    ) -> None:
                         self._mcp_cfg: dict[str, Any] = {}
+                        self._submit_args = submit_args
+                        self._do_submit = do_submit
+                        self._raise_exc = raise_exc
+                        self._emit_tool_update = emit_tool_update
 
                     def start(self, **kw):
                         return {}
@@ -5885,32 +6205,35 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
 
                     def prompt(self, sid, content, **kw):
                         on_update = kw.get("on_update")
-                        if on_update:
+                        if self._emit_tool_update and on_update:
                             on_update({"sessionUpdate": "tool_call", "toolCallId": "tc-1", "name": "run_command", "title": "运行单测", "status": "completed"})
-                        req_hdrs = {h["name"]: h["value"] for h in self._mcp_cfg.get("headers") or []}
-                        req_hdrs["Content-Type"] = "application/json"
-                        payload = json.dumps(
-                            {
-                                "jsonrpc": "2.0",
-                                "id": 99,
-                                "method": "tools/call",
-                                "params": {
-                                    "name": "momo_complete_task",
-                                    "arguments": {
-                                        "status": "completed",
-                                        "summary": "后端 42 项单测全绿，核验报告已写好。",
-                                        "full_report": "# 完整子线程 Markdown 报告\n\n## 根因与验证\n- 42/42 用例全绿\n- 零过程语泄露",
-                                        "deliverables": ["核验报告.md"],
-                                        "choices": expected_choice,
+                        if self._do_submit:
+                            req_hdrs = {h["name"]: h["value"] for h in self._mcp_cfg.get("headers") or []}
+                            req_hdrs["Content-Type"] = "application/json"
+                            payload = json.dumps(
+                                {
+                                    "jsonrpc": "2.0",
+                                    "id": 99,
+                                    "method": "tools/call",
+                                    "params": {
+                                        "name": "momo_complete_task",
+                                        "arguments": self._submit_args or {
+                                            "status": "completed",
+                                            "summary": "后端 42 项单测全绿，核验报告已写好。",
+                                            "full_report": "# 完整子线程 Markdown 报告\n\n## 根因与验证\n- 42/42 用例全绿\n- 零过程语泄露",
+                                            "deliverables": ["核验报告.md"],
+                                            "choices": expected_choice,
+                                        },
                                     },
                                 },
-                            },
-                            ensure_ascii=False,
-                        ).encode("utf-8")
-                        req = urllib.request.Request(str(self._mcp_cfg["url"]), data=payload, headers=req_hdrs, method="POST")
-                        with urllib.request.urlopen(req, timeout=5.0) as resp:
-                            body = json.loads(resp.read().decode("utf-8"))
-                            assert not body["result"]["isError"], body
+                                ensure_ascii=False,
+                            ).encode("utf-8")
+                            req = urllib.request.Request(str(self._mcp_cfg["url"]), data=payload, headers=req_hdrs, method="POST")
+                            with urllib.request.urlopen(req, timeout=5.0) as resp:
+                                body = json.loads(resp.read().decode("utf-8"))
+                                assert not body["result"]["isError"], body
+                        if self._raise_exc is not None:
+                            raise self._raise_exc
                         return AcpTurnResult(text="正在拉取依赖...\n\n正在等子 Agent 复审...\n\n内部过程旁白绝不能泄露。")
 
                     def close_session(self, sid, **kw):
@@ -6010,6 +6333,65 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(detail_after_restart["step_count"], 1)
                 self.assertEqual(len(detail_after_restart["activities"]), 1)
                 self.assertEqual([a["name"] for a in detail_after_restart["attachments"]], ["核验报告.md"])
+
+                # 5. Gateway E2E timeout recovery vs true timeout (reuses _LiveWorkerClient + _FakeMainHandoffClient).
+                from backends.agy.acp_client import AcpTimeoutError
+
+                for case_name, should_submit in (("recover_on_timeout", True), ("true_timeout_fails", False)):
+                    case_tid, case_run, case_work = f"agy-chat-{case_name}", f"run_{case_name}", f"work_{case_name}"
+                    case_wt = gw.dsh_work_dir / case_tid
+                    case_wt.mkdir(parents=True, exist_ok=True)
+                    (case_wt / "超时保包报告.md").write_text("# 保包核验\n\n未丢包。", encoding="utf-8")
+                    now_c = time.time()
+                    with gw.bridge.db:
+                        gw.bridge.db.execute(
+                            "INSERT INTO chat_runs(run_id, operation_id, session_id, work_id, title, status, ticket_id, created_at, updated_at) "
+                            "VALUES (?, ?, ?, ?, ?, 'started', ?, ?, ?)",
+                            (case_run, f"op-{case_run}", "main", case_work, case_name, case_tid, now_c, now_c),
+                        )
+                    fq_c, lock_c, stop_c = queue.Queue(), threading.Lock(), threading.Event()
+                    gw._active_workers[case_tid] = {
+                        "kind": "chat",
+                        "title": case_name,
+                        "attached_runs": [{"run_id": case_run, "work_id": case_work, "thread_id": f"chat:{case_work}", "message_id": ""}],
+                    }
+                    gw._active_worker_queues[case_tid], gw._worker_attach_locks[case_tid], gw._active_stops[case_tid] = fq_c, lock_c, stop_c
+                    gw._upsert_ticket({"id": case_tid, "title": case_name, "state": "active", "strength": "explicit", "threads": [f"chat:{case_work}"], "createdAt": "2026-12-31T14:00:00Z", "updatedAt": "2026-12-31T14:00:00Z"})
+
+                    timeout_exc = AcpTimeoutError("ACP session/prompt stalled with no activity for 600.0s", reason="idle_timeout")
+                    submit_payload = {
+                        "status": "completed",
+                        "summary": "超时前已成功提交结案包与附件。",
+                        "full_report": "# 超时保包详报\n\n完整交付已保留。",
+                        "deliverables": ["超时保包报告.md"],
+                    }
+                    gw._client_factory = lambda cwd, _sub=should_submit, _exc=timeout_exc, _args=submit_payload: (
+                        _FakeMainHandoffClient()
+                        if Path(cwd).name == "router"
+                        else _LiveWorkerClient(submit_args=_args, do_submit=_sub, raise_exc=_exc, emit_tool_update=False)
+                    )
+                    try:
+                        await gw._run_chat_worker(
+                            ticket_id=case_tid, title=case_name, scope="超时保包端到端校验", context_text="",
+                            work_id=case_work, chat_mode="standard", worktree_dir=case_wt,
+                            stop_ev=stop_c, followup_queue=fq_c, attach_lock=lock_c,
+                        )
+                    finally:
+                        gw._client_factory = orig_factory
+
+                    case_msgs = [m for m in gw.store.page(after=0, limit=50)["data"] if m["role"] == "assistant" and m.get("run_id") == case_run]
+                    self.assertEqual(len(case_msgs), 1)
+                    case_detail = gw._build_work_detail(f"superagent:{case_tid}")
+                    assert case_detail is not None
+                    if should_submit:
+                        self.assertIn("超时前已成功提交结案包与附件", handoff_prompts_seen[-1])
+                        self.assertNotIn("长时间无响应", case_msgs[0]["content"])
+                        self.assertEqual([a["name"] for a in case_msgs[0].get("attachments") or []], ["超时保包报告.md"])
+                        self.assertEqual(case_detail["status"], "completed")
+                        self.assertIn("完整交付已保留", case_detail["full_report"])
+                    else:
+                        self.assertIn("长时间无响应", case_msgs[0]["content"])
+                        self.assertEqual(case_detail["status"], "failed")
 
     async def test_worker_handoff_fallback_suppress_choices_preemption_and_silent_proactive(self) -> None:
         from backends.agy.acp_client import AcpError, AcpTurnResult
@@ -6279,10 +6661,14 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
         )
         self.addCleanup(gw2.bridge.close)
         self.addCleanup(gw2.store.db.close)
-        await gw2.on_startup(web.Application())
-        self.assertEqual(gw2.bridge.db.execute("SELECT status FROM chat_runs WHERE run_id='run_handoff_survive'").fetchone()["status"], "started")
-        self.assertEqual(gw2.bridge.db.execute("SELECT status FROM chat_runs WHERE run_id='run_true_orphan'").fetchone()["status"], "failed")
-        self.assertTrue(any(h["ticket_id"] == "agy-chat-survive" for h in gw2._handoff_queue))
+        app2 = web.Application()
+        await gw2.on_startup(app2)
+        try:
+            self.assertEqual(gw2.bridge.db.execute("SELECT status FROM chat_runs WHERE run_id='run_handoff_survive'").fetchone()["status"], "started")
+            self.assertEqual(gw2.bridge.db.execute("SELECT status FROM chat_runs WHERE run_id='run_true_orphan'").fetchone()["status"], "failed")
+            self.assertTrue(any(h["ticket_id"] == "agy-chat-survive" for h in gw2._handoff_queue))
+        finally:
+            await gw2.on_cleanup(app2)
 
 
 if __name__ == "__main__":
