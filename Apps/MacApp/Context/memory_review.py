@@ -625,6 +625,8 @@ def auto_link_voiceprint_memory_file(
         return []
     if not store.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='voice_profiles'").fetchone():
         return []
+    from voiceprint_store import extract_person_heading_aliases, sanitize_person_aliases
+
     raw_names: list[str] = []
     stem = Path(rel).stem.strip()
     if stem:
@@ -633,14 +635,7 @@ def auto_link_voiceprint_memory_file(
     if not heading and content:
         heading = next((ln.lstrip("#").strip() for ln in str(content).splitlines() if ln.strip().startswith("#")), "")
     if heading:
-        head_primary = _re.split(r"[·•\-—–:：|（(]", heading, maxsplit=1)[0].strip()
-        if head_primary:
-            raw_names.append(head_primary)
-        for inner in _re.findall(r"[（(]([^）)]{1,48})[）)]", heading):
-            for part in _re.split(r"[/、,，|·\s]+", inner):
-                clean_part = part.strip()
-                if len(_norm_person_key(clean_part)) >= 2:
-                    raw_names.append(clean_part)
+        raw_names.extend(extract_person_heading_aliases(heading))
     keys = {_norm_person_key(n) for n in raw_names if _norm_person_key(n)}
     old_rel = str(from_path or "").strip() or None
     linked: list[str] = []
@@ -648,9 +643,10 @@ def auto_link_voiceprint_memory_file(
         for row in store.db.execute("SELECT id, name, aliases, memory_file FROM voice_profiles WHERE is_owner=0").fetchall():
             name = str(row["name"] or "").strip()
             try:
-                aliases = [str(a).strip() for a in json.loads(row["aliases"] or "[]") if str(a).strip()]
+                raw_aliases = [str(a).strip() for a in json.loads(row["aliases"] or "[]") if str(a).strip()]
             except Exception:
-                aliases = []
+                raw_aliases = []
+            aliases = sanitize_person_aliases(raw_aliases, exclude_name=name)
             vp_keys = {_norm_person_key(x) for x in [name, *aliases] if str(x or "").strip()}
             matched = bool(vp_keys & keys) or (len(name) == 3 and _CJK_RE.match(name) and _norm_person_key(name[1:]) in keys)
             cur = str(row["memory_file"] or "").strip()
@@ -664,7 +660,7 @@ def auto_link_voiceprint_memory_file(
                 if ck and ck not in seen_keys and not _is_generic_person_label(cand) and len(cand) <= 32:
                     new_aliases.append(cand)
                     seen_keys.add(ck)
-            aliases_changed = new_aliases != aliases
+            aliases_changed = new_aliases != raw_aliases
             if cur != rel or aliases_changed:
                 store.db.execute(
                     "UPDATE voice_profiles SET memory_file=?, aliases=?, updated_at=? WHERE id=?",

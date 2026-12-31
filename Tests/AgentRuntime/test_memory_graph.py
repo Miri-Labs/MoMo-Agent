@@ -911,6 +911,21 @@ class MemoryGraphTests(unittest.TestCase):
         self.assertEqual(snap1["watermark"], snap2["watermark"])
         self.assertEqual(memory_graph.peek_memory_graph_watermark(self.data), snap1["watermark"])
 
+    def test_extract_person_meta_reuses_unified_alias_sanitization(self) -> None:
+        meta_cx = memory_graph._extract_person_meta(
+            "# 傅晨熙（晨熙；录音称：晨曦） · 访谈质量评测\n", "晨曦"
+        )
+        self.assertEqual(meta_cx["display_name"], "傅晨熙")
+        self.assertEqual(meta_cx["role_tag"], "访谈质量评测")
+        self.assertEqual(set(meta_cx["aliases"]), {"傅晨熙", "晨熙", "晨曦"})
+
+        meta_dot = memory_graph._extract_person_meta(
+            "# 阿·明（haoyu 浩宇）｜设计协作\n", "阿·明"
+        )
+        self.assertEqual(meta_dot["display_name"], "阿·明")
+        self.assertEqual(meta_dot["role_tag"], "设计协作")
+        self.assertEqual(set(meta_dot["aliases"]), {"阿·明", "haoyu", "浩宇"})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2408,6 +2408,101 @@ class VoiceprintStoreEnhancementTests(unittest.TestCase):
                 self.assertFalse(svc._voiceprint_rematch_running)
             self.assertEqual(len(calls), count_before_stop)
 
+    def test_build_hotwords_excludes_voiceprints_and_sanitizes_aliases(self) -> None:
+        from voiceprint_store import (
+            VoiceprintStore,
+            _VOICEPRINT_SCHEMA_READY_PATHS,
+            extract_person_heading_aliases,
+            sanitize_person_aliases,
+        )
+
+        # 1. Alias sanitization splits compound semicolons & strips annotation prefixes
+        # while preserving English multi-word names, middle-dot names, single-char nicknames, and normal prefixes.
+        self.assertEqual(
+            sanitize_person_aliases(["傅晨熙", "晨熙；录音称晨曦", "曾称：小傅", "晨曦"], exclude_name="晨曦"),
+            ["傅晨熙", "晨熙", "小傅"],
+        )
+        self.assertEqual(
+            sanitize_person_aliases(["Estrella Ma", "阿·明", "Akane", "即墨", "峰"]),
+            ["Estrella Ma", "阿·明", "Akane", "即墨", "峰"],
+        )
+        self.assertEqual(
+            extract_person_heading_aliases("# 傅晨熙（晨熙；录音称晨曦） · 访谈质量评测"),
+            ["傅晨熙", "晨熙", "晨曦"],
+        )
+        self.assertEqual(
+            extract_person_heading_aliases("# 傅晨熙（晨熙；录音称：晨曦） · 访谈质量评测"),
+            ["傅晨熙", "晨熙", "晨曦"],
+        )
+        self.assertEqual(
+            extract_person_heading_aliases("# 郑皓予（haoyu 浩宇）｜访谈与平台工程"),
+            ["郑皓予", "haoyu", "浩宇"],
+        )
+        self.assertEqual(
+            extract_person_heading_aliases("# 郑皓予（英文名: haoyu，浩宇） · 访谈与平台工程"),
+            ["郑皓予", "haoyu", "浩宇"],
+        )
+        self.assertEqual(
+            extract_person_heading_aliases("# 阿·明（小明） · 设计"),
+            ["阿·明", "小明"],
+        )
+        self.assertEqual(
+            extract_person_heading_aliases("# Estrella Ma（宇航） · 海外客户需求与成本协作"),
+            ["Estrella Ma", "宇航"],
+        )
+        self.assertEqual(
+            sanitize_person_aliases(["晨熙 录音称 晨曦", "haoyu 浩宇", "英文名: Estrella Ma"]),
+            ["晨熙", "晨曦", "haoyu", "浩宇", "Estrella Ma"],
+        )
+
+        # 2. Voiceprint names & memory titles must NOT auto-inject into MOSS hotwords by default.
+        self.vp.create_or_update_profile(name="子然", aliases=["周子然"])
+        self.vp.create_or_update_profile(name="妈妈", aliases=[])
+        self.vp.create_or_update_profile(name="晨曦", aliases=["傅晨熙", "晨熙；录音称晨曦"])
+        # Stored alias should be cleaned immediately on write.
+        cx = self.vp.find_profile_by_name("晨曦")
+        self.assertEqual(cx["aliases"], ["傅晨熙", "晨熙"])
+
+        # Seed both legacy `memory/` and active `memories/` dirs to verify neither auto-injects.
+        for folder in ("memory/people", "memories/people", "memory/projects"):
+            d = self.vp.data_dir / folder
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "sample.md").write_text("# 戴佳辰（佳辰） · 质量\n", encoding="utf-8")
+
+        self.assertEqual(self.vp.build_hotwords([]), [])
+        self.assertEqual(self.vp.build_hotwords(None), [])
+        self.assertEqual(
+            self.vp.build_hotwords([" MoMo ", "momo", "Tapien", "我", "说话人", "a" * 41, "欧莱雅"]),
+            ["MoMo", "Tapien", "欧莱雅"],
+        )
+        self.assertEqual(len(self.vp.build_hotwords([f"term{i}" for i in range(40)], limit=10)), 10)
+        self.assertEqual(self.vp.build_hotwords(["MoMo"], limit=0), [])
+
+        # 3. Startup self-heal cleans legacy dirty aliases already persisted in SQLite
+        # without bumping updated_at, and also works safely inside an enclosing store.write() transaction.
+        orig_updated = self.store.db.execute(
+            "SELECT updated_at FROM voice_profiles WHERE id=?", (cx["id"],)
+        ).fetchone()["updated_at"]
+        with self.store.write():
+            self.store.db.execute(
+                "UPDATE voice_profiles SET aliases=? WHERE id=?",
+                (json.dumps(["傅晨熙", "晨熙", "晨熙；录音称晨曦"], ensure_ascii=False), cx["id"]),
+            )
+        db_key = str((self.store.directory / "context.sqlite").resolve())
+        _VOICEPRINT_SCHEMA_READY_PATHS.discard(db_key)
+        self.store._voiceprint_schema_ready = False
+        with self.store.write():
+            reloaded = VoiceprintStore(self.store)
+        self.assertEqual(reloaded.find_profile_by_name("晨曦")["aliases"], ["傅晨熙", "晨熙"])
+        after_updated = self.store.db.execute(
+            "SELECT updated_at FROM voice_profiles WHERE id=?", (cx["id"],)
+        ).fetchone()["updated_at"]
+        self.assertEqual(after_updated, orig_updated)
+
+        # Renaming a profile with aliases=None deduplicates the new primary name from existing aliases.
+        reloaded.create_or_update_profile(profile_id=cx["id"], name="傅晨熙", aliases=None)
+        self.assertEqual(reloaded.find_profile_by_name("傅晨熙")["aliases"], ["晨熙"])
+
 
 if __name__ == "__main__":
     unittest.main()

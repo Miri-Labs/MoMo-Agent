@@ -24,6 +24,7 @@ from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from momo_memory import _page_id, memory_home
+from voiceprint_store import sanitize_person_aliases, split_person_heading
 
 log = logging.getLogger("momo.memory_graph")
 
@@ -487,19 +488,15 @@ def _extract_person_meta(text: str, stem: str) -> dict[str, Any]:
     fm, body = _parse_frontmatter(text)
     lines = body.splitlines()
     h1 = next((ln.strip().lstrip("#").strip() for ln in lines if ln.strip().startswith("#")), stem)
-    parts = re.split(r"\s*[·｜|]\s*", h1, maxsplit=1)
-    name_part = parts[0].strip()
-    role_tag = parts[1].strip() if len(parts) > 1 else ""
+    name_part, role_tag = split_person_heading(h1)
     status = _extract_lifecycle_status(fm, body, h1)
 
     aliases: set[str] = {stem}
-    m_paren = re.search(r"[（(]([^）)]+)[）)]", name_part)
     display_name = re.sub(r"[（(][^）)]+[）)]", "", name_part).strip() or stem
     aliases.add(display_name)
-    if m_paren:
-        for tok in re.split(r"[，,、;；/]+", m_paren.group(1)):
-            tok = re.sub(r"^(?:录音称|曾称|又称|英文名|简称)\s*", "", tok.strip())
-            if tok and len(tok) >= 2:
+    for inner in re.findall(r"[（(]([^）)]+)[）)]", name_part):
+        for tok in sanitize_person_aliases([inner], max_length=32):
+            if len(tok) >= 2:
                 aliases.add(tok)
 
     for ln in lines[1:6]:
@@ -857,18 +854,20 @@ def _extract_behavioral_signals(
 
     if "voice_profiles" in tables:
         for row in con.execute("SELECT name, aliases, memory_file, is_owner FROM voice_profiles"):
+            name = str(row["name"] or "").strip()
             try:
-                aliases = [str(a).strip() for a in json.loads(row["aliases"] or "[]") if str(a).strip()]
+                raw_aliases = json.loads(row["aliases"] or "[]")
             except Exception:
-                aliases = []
+                raw_aliases = []
+            aliases = sanitize_person_aliases(raw_aliases, exclude_name=name)
             if row["is_owner"]:
-                if row["name"]:
-                    out["owner_keys"].add(str(row["name"]).strip().lower())
+                if name:
+                    out["owner_keys"].add(name.lower())
                 for a in aliases:
                     out["owner_keys"].add(a.lower())
             else:
                 out["voice_profiles"].append({
-                    "name": str(row["name"] or "").strip(),
+                    "name": name,
                     "aliases": aliases,
                     "memory_file": row["memory_file"],
                 })

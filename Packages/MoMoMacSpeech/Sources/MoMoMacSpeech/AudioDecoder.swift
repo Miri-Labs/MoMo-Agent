@@ -177,17 +177,17 @@ public enum AudioDecoder {
         return Array(samples[s..<e])
     }
 
-    /// Computes signal RMS and estimated speech SNR (dB) using 20ms frame energy percentiles (P90 vs P15).
-    public static func computeSignalStats(_ samples: [Float], sampleRate: Int = 16_000) -> (rmsDb: Double, snrDb: Double) {
-        guard samples.count >= 320 else { return (-90.0, 0.0) }
+    /// Computes signal RMS and 20ms frame dBFS percentiles (P15 noise floor, P90 speech peak).
+    public static func frameLevelPercentilesDb(_ samples: [Float], sampleRate: Int = 16_000) -> (rmsDb: Double, p15Db: Double, p90Db: Double) {
+        guard samples.count >= 320 else { return (-90.0, -90.0, -90.0) }
         var meanSq: Float = 0
         vDSP_measqv(samples, 1, &meanSq, vDSP_Length(samples.count))
         let rms = sqrt(max(Double(meanSq), 1e-12))
         let rmsDb = 20.0 * log10(rms)
 
-        let frameSize = sampleRate / 50 // 20ms = 320 samples
+        let frameSize = max(1, sampleRate / 50) // 20ms = 320 samples at 16 kHz
         let frameCount = samples.count / frameSize
-        guard frameCount >= 4 else { return (rmsDb, 0.0) }
+        guard frameCount >= 4 else { return (rmsDb, rmsDb, rmsDb) }
         var frameDb = [Double](repeating: -90.0, count: frameCount)
         samples.withUnsafeBufferPointer { buf in
             let base = buf.baseAddress!
@@ -200,7 +200,13 @@ public enum AudioDecoder {
         frameDb.sort()
         let p15 = frameDb[min(frameCount - 1, Int(Double(frameCount) * 0.15))]
         let p90 = frameDb[min(frameCount - 1, Int(Double(frameCount) * 0.90))]
-        return (rmsDb, max(0.0, p90 - p15))
+        return (rmsDb, p15, p90)
+    }
+
+    /// Computes signal RMS and estimated speech SNR (dB) using 20ms frame energy percentiles (P90 vs P15).
+    public static func computeSignalStats(_ samples: [Float], sampleRate: Int = 16_000) -> (rmsDb: Double, snrDb: Double) {
+        let levels = frameLevelPercentilesDb(samples, sampleRate: sampleRate)
+        return (levels.rmsDb, max(0.0, levels.p90Db - levels.p15Db))
     }
 
     /// Applies gentle P98 peak normalization for quiet Apple Watch recordings before VAD/ASR.
