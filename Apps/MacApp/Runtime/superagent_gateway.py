@@ -1971,8 +1971,10 @@ class SuperAgentGateway:
     def _refresh_oauth_token(self, provider: str) -> str | None:
         if provider == "openai-codex":
             return refresh_codex_runtime_token(self.data)
-        # Resolving Claude credentials already refreshes an expired login and picks up a newer one.
-        return resolve_superagent_llm(self.data)["env"].get("ANTHROPIC_OAUTH_TOKEN")
+        if provider == "anthropic":
+            # Resolving Claude credentials already refreshes an expired login and picks up a newer one.
+            return resolve_superagent_llm(self.data)["env"].get("ANTHROPIC_OAUTH_TOKEN")
+        return None
 
     async def _try_refresh_dsh_oauth_credentials(self) -> bool:
         """Attempt one bounded OAuth refresh when a running dsh process hits a subscription auth error."""

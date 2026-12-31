@@ -6214,6 +6214,10 @@ class ClaudeAuthAutoRefreshTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(notice["kind"], "auth")
             self.assertTrue(gateway._oauth_refresh_needed)
 
+            # Only the subscription logins know how to refresh.
+            with patch.object(sg, "resolve_superagent_llm", return_value={"env": {"ANTHROPIC_OAUTH_TOKEN": "sk-ant-oat01-new"}}):
+                self.assertIsNone(gateway._refresh_oauth_token("gemini"))
+
             # 3. A lost login, an unchanged token or a fallback API key keeps the notice and hold without a restart.
             for env in (ValueError("signed out"), {"ANTHROPIC_OAUTH_TOKEN": "sk-ant-oat01-old"}, {"MOMO_LLM_API_KEY": "sk-ant-api03"}):
                 gateway._last_oauth_refresh_attempt = None
