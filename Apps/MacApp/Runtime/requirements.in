@@ -7,7 +7,6 @@ anthropic==0.87.0
 certifi==2026.5.20
 cryptography==50.0.1
 httpx==0.28.1
-mcp==2.3.0
 openai==2.24.0
 packaging==26.0
 pillow==12.3.0

@@ -35,36 +35,6 @@ import androidx.compose.ui.unit.sp
 import com.momoagent.android.R
 
 @Composable
-fun CircleAction(
-    icon: ImageVector,
-    label: String,
-    onClick: () -> Unit,
-    badge: Int? = null,
-) {
-    val palette = LocalMoMoPalette.current
-    Box(modifier = Modifier.size(44.dp)) {
-        GlassIconButton(icon, label, onClick)
-        if (badge != null && badge > 0) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .size(17.dp)
-                    .clip(CircleShape)
-                    .background(palette.ink),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    text = if (badge > 9) "9+" else badge.toString(),
-                    color = palette.canvas,
-                    fontSize = 9.sp,
-                    fontWeight = FontWeight.Bold,
-                )
-            }
-        }
-    }
-}
-
-@Composable
 fun ClientPrimaryButton(
     title: String,
     onClick: () -> Unit,

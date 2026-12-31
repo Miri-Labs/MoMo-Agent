@@ -1,1 +1,0 @@
-../../../../Tests/Support/PhoneTranscriptionFixture.swift

@@ -174,29 +174,4 @@ class HealthTests(unittest.TestCase):
                 sync_health(self.store, bad)
 
 
-class HealthMCPTests(unittest.IsolatedAsyncioTestCase):
-    async def test_actual_stdio_tool_reads_the_synced_copy_and_is_absent_from_memory_ingestion(self):
-        from mcp import ClientSession, StdioServerParameters
-        from mcp.client.stdio import stdio_client
-        with tempfile.TemporaryDirectory() as directory:
-            store = ContextStore(directory)
-            sync_health(store, dict(device_id=str(uuid.uuid4()), revision=1, state='enabled', observed_at=100000,
-                                   window_start=10000, window_end=100000, timezone='UTC', observations=[]))
-            store.close()
-            for memory_only in ('0', '1'):
-                params = StdioServerParameters(command=sys.executable, args=[str(ROOT / 'Apps/MacApp/Context/context_mcp.py')],
-                    env={'PATH': os.defpath, 'MOMO_CONTEXT_DIRECTORY': directory, 'MOMO_MEMORY_ONLY': memory_only,
-                         'PYTHONDONTWRITEBYTECODE': '1'})
-                async with stdio_client(params) as (read, write):
-                    async with ClientSession(read, write) as client:
-                        await client.initialize()
-                        tools = await client.list_tools()
-                        self.assertEqual(memory_only == '0', 'read_health' in {t.name for t in tools.tools})
-                        if memory_only == '0':
-                            result = await client.call_tool('read_health', arguments={})
-                            data = json.loads(result.content[0].text)
-                            self.assertEqual('enabled', data['items'][0]['state'])
-                            self.assertEqual([], data['items'][0]['observations'])
-
-
 if __name__ == '__main__': unittest.main()

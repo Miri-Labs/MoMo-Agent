@@ -8,8 +8,6 @@ options:
     macOS: "15.0"
   xcodeVersion: "27.0"
 packages:
-  MoMoAgentWeb:
-    path: Packages/MoMoAgentWeb
   MoMoAgentAgentClient:
     path: Packages/MoMoAgentAgentClient
   MoMoAgentKit:
@@ -132,11 +130,7 @@ targets:
       - path: Apps/iPhoneApp
         excludes:
           - Features/Assistant/Rendering/Web
-          - Resources/GmailSetup
       - path: Apps/iPhoneApp/Features/Assistant/Rendering/Web
-        type: folder
-        buildPhase: resources
-      - path: Apps/iPhoneApp/Resources/GmailSetup
         type: folder
         buildPhase: resources
       - Apps/Shared
@@ -228,8 +222,6 @@ targets:
         product: MoMoAudioDSP
       - package: MoMoAgentAgentClient
         product: MoMoAgentClient
-      - package: MoMoAgentWeb
-        product: MoMoWeb
       - package: MoMoAgentAgentClient
         product: MoMoAgentRTC
       - target: MoMoAgentWatch
@@ -385,7 +377,7 @@ targets:
         BUNDLE_LOADER: "$(TEST_HOST)"
     dependencies:
       - target: MoMoAgent
-      # The hosted test resolves Contracts, Archive and Speech from its app loader.
+      # The hosted test resolves Contracts and Archive from its app loader.
       - package: MoMoAgentKit
         product: MoMoRecording
   CaptureReplay:

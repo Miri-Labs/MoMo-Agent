@@ -82,31 +82,6 @@ private struct RecordingSourceLinkModifier: ViewModifier {
     }
 }
 
-/// A manual recording mark opens its matching spans; it is not an assistant bibliography.
-struct RecordingMarkSourceLinksView: View {
-    let sources: [SourceReference]
-    let archive: ArchiveStore
-    let playback: AudioPlaybackController
-    @State private var selected: SelectedSource?
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            ForEach(Array(sources.enumerated()), id: \.element.citationURL) { index, source in
-                Button {
-                    selected = SelectedSource(source: source)
-                } label: {
-                    Label("查看标记附近的转写 \(index + 1)", systemImage: "text.quote")
-                        .phoneText(.navigation)
-                        .frame(minHeight: 44).contentShape(Rectangle())
-                }
-            }
-        }
-        .sheet(item: $selected) { item in
-            NavigationStack { SourceExcerptView(source: item.source, archive: archive, playback: playback) }
-        }
-    }
-}
-
 private struct SelectedSource: Identifiable {
     let source: SourceReference
     var id: String { "\(source.sessionID)/\(source.spanID)/\(source.generation)/\(source.transcriptVersion)" }

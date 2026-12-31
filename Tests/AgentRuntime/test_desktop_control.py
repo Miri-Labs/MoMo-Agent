@@ -56,18 +56,6 @@ class OwnershipTests(unittest.TestCase):
 
 
 class BridgeTests(unittest.IsolatedAsyncioTestCase):
-    async def test_mcp_preserves_native_permission_reason_for_agent(self):
-        from mcp.server.mcpserver.exceptions import ToolError
-        spec = importlib.util.spec_from_file_location('desktop_mcp_fixture', ROOT / 'Apps/MacApp/Runtime/desktop_mcp.py')
-        module = importlib.util.module_from_spec(spec)
-        with patch.dict(os.environ, {'MOMO_AGENT_DIRECTORY': self.temp.name}): spec.loader.exec_module(module)
-        reason = '屏幕录制权限尚未生效，请在 Mac 的权限设置中检查。'
-        with patch.object(module, 'native_request', new=AsyncMock(return_value={'error': reason})) as request:
-            with self.assertRaisesRegex(ToolError, reason) as failure:
-                await module.server.call_tool('computer_screenshot', {'momo_control': {'epoch': 1}})
-            self.assertTrue(str(failure.exception).endswith(reason))
-            self.assertEqual(request.await_args.args[1]['op'], 'frame')
-
     async def asyncSetUp(self):
         self.temp = tempfile.TemporaryDirectory(); self.addCleanup(self.temp.cleanup)
         class Service: pass

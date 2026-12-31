@@ -136,28 +136,4 @@ class PhoneSourceTests(unittest.TestCase):
             self.assertEqual('Synthetic appointment', json.load(response)['items'][0]['records'][0]['title'])
 
 
-class PhoneSourceMCPTests(unittest.IsolatedAsyncioTestCase):
-    async def test_actual_mcp_tool_is_available_only_to_conversation_not_ingestion(self):
-        from mcp import ClientSession, StdioServerParameters
-        from mcp.client.stdio import stdio_client
-        with tempfile.TemporaryDirectory() as directory:
-            store = ContextStore(directory)
-            sync_phone_source(store, dict(device_id=str(uuid.uuid4()), kind='reminders', revision=1, state='enabled',
-                                         observed_at=1000000, window_start=950000, window_end=1000000, timezone='UTC',
-                                         records=[dict(id='fixture', title='Synthetic task', source_name='Fixture List')]))
-            store.close()
-            for memory_only in ('0', '1'):
-                params = StdioServerParameters(command=sys.executable, args=[str(ROOT / 'Apps/MacApp/Context/context_mcp.py')],
-                    env={'PATH': os.defpath, 'MOMO_CONTEXT_DIRECTORY': directory, 'MOMO_MEMORY_ONLY': memory_only,
-                         'PYTHONDONTWRITEBYTECODE': '1'})
-                async with stdio_client(params) as (read, write):
-                    async with ClientSession(read, write) as client:
-                        await client.initialize()
-                        self.assertEqual(memory_only == '0', 'read_phone_context' in {t.name for t in (await client.list_tools()).tools})
-                        if memory_only == '0':
-                            result = await client.call_tool('read_phone_context', arguments={'kind': 'reminders'})
-                            self.assertFalse(result.is_error)
-                            self.assertEqual('Synthetic task', json.loads(result.content[0].text)['items'][0]['records'][0]['title'])
-
-
 if __name__ == '__main__': unittest.main()

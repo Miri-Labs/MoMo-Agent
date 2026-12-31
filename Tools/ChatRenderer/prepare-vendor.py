@@ -63,7 +63,6 @@ def verify():
         assert hashlib.sha256((DEST / path).read_bytes()).hexdigest() == digest, path
     # The procedural Avatar has its own reproducible source build and license.
     subprocess.run(["node", ROOT / "Vendor/BibleStrongAvatar/build.mjs", "--check"], check=True)
-    subprocess.run(["uv", "run", ROOT / "Tools/ChatRenderer/prepare-pebbles.py"], check=True)
     avatar_files = {"momoagent-avatar.js", "momoagent-avatar.LICENSE.txt"}
     assert {p.relative_to(DEST).as_posix() for p in DEST.rglob("*") if p.is_file()} == set(manifest["files"]) | {"manifest.json"} | avatar_files
     print(f"Verified {len(manifest['files'])} pinned renderer resources")
