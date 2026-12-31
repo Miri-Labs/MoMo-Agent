@@ -105,6 +105,12 @@ public struct AudioCaptureInput: Sendable {
         }
         installed = false
         engine = nil
+        finishInput()
+    }
+
+    /// Ends the block stream and the live frames but leaves the microphone running, which holds the
+    /// audio session while the route changes.
+    public func finishInput() {
         continuation?.finish()
         continuation = nil
         liveSink?.finish()

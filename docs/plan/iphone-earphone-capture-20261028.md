@@ -6,7 +6,7 @@
 
 - **录音设备二选一**：Apple Watch 或蓝牙耳机，默认 Apple Watch，现有用户行为不变。选择耳机后手机才录音。
 - **只保存耳机麦克风的音频**：当前输入是蓝牙 HFP 时保存；有其他 App 播放声音、耳机关机或断开等情况下，iPhone 麦克风继续运行以保持后台录音会话，但样本全部丢弃。
-- **有外部音频就切回高音质**：音乐、视频等任何其他 App 的声音开始播放时，停止耳机录音并切回 A2DP；声音停止 1 秒后切到 HFP 开始录音。
+- **有外部音频就切回高音质**：音乐、视频等任何其他 App 的声音开始播放时，停止耳机录音并切回 A2DP；声音停止 3 秒后切到 HFP 开始录音（2026-12-30 由 1 秒改为 3 秒，减少切换次数）。
 - **自动开始**：选择耳机后，App 每次回到前台自动开始录音（iOS 只允许前台开始录音）；用户手动停止后不自动恢复，直到再次点“开始录音”。
 - 进入 HFP 后耳机按键无法恢复播放，用户接受；恢复播放靠屏幕、Siri 或以后的语音指令。
 
@@ -39,8 +39,8 @@
 
 ### 路由与采集
 
-- 会话：`.playAndRecord` + `.mixWithOthers` + `.defaultToSpeaker`；录音时加 `.allowBluetoothHFP` 并优先 HFP 输入，有外部音频时改为 `.allowBluetoothA2DP` 并优先内置麦克风。切换一律走 deactivateFirst。
-- 检测：每 0.25 秒读取 `isOtherAudioPlaying` / `secondaryAudioShouldBeSilencedHint`，并监听静音提示通知；静音持续 1 秒才切到耳机。
+- 会话：`.playAndRecord` + `.mixWithOthers` + `.defaultToSpeaker`；录音时加 `.allowBluetoothHFP` 并优先 HFP 输入，有外部音频时改为 `.allowBluetoothA2DP` 并优先内置麦克风。切换先试不停录音直接改 category（切回 A2DP 只在后台试，前台这样切更慢），失败再走 deactivateFirst。
+- 检测：每 0.25 秒读取 `isOtherAudioPlaying` / `secondaryAudioShouldBeSilencedHint`，并监听静音提示通知；静音持续 3 秒才切到耳机。
 - 输入门：沿用手表的线程安全门模式。只有“当前输入是蓝牙 HFP 且未被打断”时允许写入；路由通知先同步关门，采集流随即以 `unexpectedInputRoute` 结束并记为中断，不会把内置麦克风的样本写进耳机分段。
 - 保活：不保存时用同一个 `AudioCaptureEngine` 采集内置麦克风并直接丢弃，使后台录音会话持续存在，以便耳机回来或外部音频停止时在后台重新开始。
 - 打断：来电、Siri 等打断开始时结束当前 epoch；iOS 不保证会通知打断结束，所以不等通知，每 1–2 秒重新激活一次会话，成功即视为恢复；收到结束通知或 iOS 27 的恢复建议时提前重试。内置麦克风暂时起不来时先播静音保活，并每 5 秒再试。媒体服务重置后同样重建会话。

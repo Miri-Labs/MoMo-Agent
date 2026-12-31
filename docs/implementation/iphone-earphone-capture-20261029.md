@@ -6,7 +6,7 @@
 
 | 部分 | 位置 |
 | --- | --- |
-| 路由与输入门（deactivateFirst，等待 HFP 链路最多 2 秒） | `Apps/iPhoneApp/Platform/EarphoneAudioRoute.swift` |
+| 路由与输入门（直接切换，失败时 deactivateFirst，等待 HFP 链路最多 2 秒） | `Apps/iPhoneApp/Platform/EarphoneAudioRoute.swift` |
 | 采集运行时（切换、epoch、保活、打断、退避重试） | `Apps/iPhoneApp/Application/EarphoneCapture/EarphoneCaptureRuntime.swift` |
 | 本机交付到资料库（分段、采集事件、删除） | `Apps/iPhoneApp/Application/EarphoneCapture/EarphoneLocalDelivery.swift` |
 | 录音设备偏好 | `Apps/iPhoneApp/Application/EarphoneCapture/CaptureDeviceSettings.swift` |
@@ -23,6 +23,11 @@
 首次真机试用时，音乐暂停后切回耳机，界面一直显示“耳机未连接”。原因是会话激活后立即查找 HFP 输入，此时耳机的通话链路尚未建立；随后每 3 秒按同样方式重试。改为最多等待 2 秒，直到输入出现并成为当前路由；连续失败的重试间隔从 3 秒倍增到 60 秒。
 
 2026-10-30 用 Sony WH-1000XM6 测试时，刚切回耳机录音 0.4 秒就又开始播放，切回高音质时 iOS 返回笼统错误（`'what'`），界面变红约 10 秒后自动恢复。原因是耳机的通话链路尚未稳定。改为首次失败 1 秒后重试，之后依次 3、6……60 秒；连续失败 3 次以内界面仍显示正在切换的目标状态，不显示「耳机录音出错」。
+
+2026-12-30 的日志显示，后台反复切换后 iOS 会拒绝重新启动麦克风（`'what'`），此后没有声音播放也录不了音。拒绝都发生在切换时“停掉录音再启动”的空当里。改动两处：
+
+- 声音停止后等 3 秒（原为 1 秒）再切到耳机，减少切换次数。
+- 切换时先不停录音，在运行中的会话上直接改 category，新引擎启动后才停旧引擎；iOS 拒绝或新引擎起不来时，再走原来的 deactivateFirst。iOS 26 的实验里，后台直接切到 HFP 可行，切回 A2DP 被拒；iOS 27 尚未验证。日志 `switch.inPlace` / `switch.inPlaceRefused` 记录结果和耗时，`switch.begin` / `switch.failed` 增加 App 前后台状态。
 
 ## 录音时开始播放：开头约 1 秒通话音质
 
@@ -64,7 +69,7 @@
 | 保存的耳机录音 | 约 127 分钟，168 段，全部进入资料库；167 段已转写，1 段排队 |
 | 打断 | 2 次（2–8 秒），结束后自动恢复 |
 
-外部音频停止后，大约 1.5 秒才开始保存：检测最多 0.25 秒，静音确认 1 秒，切换到首个采样中位数 0.34 秒。用户确认可以接受，静音确认时长不调整。外部音频开始后，0.25 秒内停止保存。
+外部音频停止后，大约 1.5 秒才开始保存：检测最多 0.25 秒，静音确认 1 秒，切换到首个采样中位数 0.34 秒。用户确认可以接受，静音确认时长不调整（2026-12-30 改为 3 秒，约 3.5 秒后开始保存）。外部音频开始后，0.25 秒内停止保存。
 
 ## 已知限制
 

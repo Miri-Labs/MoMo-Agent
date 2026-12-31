@@ -1,5 +1,6 @@
 import AVFAudio
 import Foundation
+import MoMoRecording
 
 enum EarphoneRouteMode: Equatable, Sendable {
     /// HFP: the earphone microphone is the input and its audio is saved.
@@ -32,6 +33,7 @@ final class EarphoneInputGate: @unchecked Sendable {
     private var headset = false
     private var losses = 0
     private var recoveredLosses = 0
+    private var active = false
 
     func allowsInput() -> Bool { lock.withLock { headset && losses == recoveredLosses } }
     /// iOS took the session away and it has not been activated since. Only a new activation ends this:
@@ -39,15 +41,20 @@ final class EarphoneInputGate: @unchecked Sendable {
     var interruptionActive: Bool { lock.withLock { losses != recoveredLosses } }
 
     func setHeadsetSelected(_ selected: Bool) { lock.withLock { headset = selected } }
-    func sessionLost() { lock.withLock { losses += 1 } }
+    func sessionLost() { lock.withLock { losses += 1; active = false } }
     /// Read before activating, so an interruption that arrives during the activation still counts.
     var lossCount: Int { lock.withLock { losses } }
-    func activated(after count: Int) { lock.withLock { recoveredLosses = count } }
+    func activated(after count: Int) { lock.withLock { recoveredLosses = count; active = losses == count } }
+    func deactivated() { lock.withLock { active = false } }
+    /// Stays true after a switch that failed once the session was already active.
+    var sessionActive: Bool { lock.withLock { active } }
 }
 
-/// Owns the shared AVAudioSession while earphone capture runs. Every switch deactivates the session
-/// first: in the background iOS refuses a category change on an active session ('!int'), and an
-/// HFP-capable category keeps output on HFP even when the built-in microphone is preferred.
+/// Owns the shared AVAudioSession while earphone capture runs. A switch either changes the category in
+/// place, with audio still running, or deactivates the session first. In place leaves no moment without
+/// audio, after which iOS can refuse to start it again in the background, but iOS 26 refused to leave HFP
+/// that way in the background ('!int'). An HFP-capable category keeps output on HFP even when the
+/// built-in microphone is preferred.
 @MainActor
 final class EarphoneAudioRoute {
     private static let operationQueue = DispatchQueue(label: "com.momoagent.ios.earphone-route")
@@ -116,9 +123,8 @@ final class EarphoneAudioRoute {
     }
 
     /// Blocking session calls run on a serial queue. A failed switch leaves `mode` nil so the caller
-    /// knows the session must be configured again.
-    func configure(_ next: EarphoneRouteMode) async throws {
-        let wasActive = mode != nil
+    /// knows the session must be configured again. `inPlace` needs an active session.
+    func configure(_ next: EarphoneRouteMode, inPlace: Bool = false) async throws {
         mode = nil
         let gate = gate
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
@@ -127,11 +133,16 @@ final class EarphoneAudioRoute {
                     let session = AVAudioSession.sharedInstance()
                     var options: AVAudioSession.CategoryOptions = [.mixWithOthers, .defaultToSpeaker]
                     options.insert(next == .headset ? .allowBluetoothHFP : .allowBluetoothA2DP)
-                    if wasActive { try session.setActive(false, options: .notifyOthersOnDeactivation) }
+                    if !inPlace, gate.sessionActive {
+                        gate.deactivated()
+                        try session.setActive(false, options: .notifyOthersOnDeactivation)
+                    }
                     try session.setCategory(.playAndRecord, mode: .default, options: options)
-                    let losses = gate.lossCount
-                    try session.setActive(true)
-                    gate.activated(after: losses)
+                    if !inPlace {
+                        let losses = gate.lossCount
+                        try session.setActive(true)
+                        gate.activated(after: losses)
+                    }
                     let wanted: AVAudioSession.Port = next == .headset ? .bluetoothHFP : .builtInMic
                     // The HFP input appears, and becomes the route, only after the earphone's voice link
                     // is up, which can lag activation by several hundred milliseconds.
@@ -144,11 +155,13 @@ final class EarphoneAudioRoute {
                     if next == .headset, preferred == nil { throw EarphoneRouteError.headsetUnavailable }
                     try session.setPreferredInput(preferred)
                     var selected = Self.isHeadsetInputSelected()
-                    while next == .headset, !selected, ProcessInfo.processInfo.systemUptime < deadline {
+                    while next == .headset ? !selected : inPlace && selected,
+                          ProcessInfo.processInfo.systemUptime < deadline {
                         Thread.sleep(forTimeInterval: 0.05)
                         selected = Self.isHeadsetInputSelected()
                     }
                     gate.setHeadsetSelected(selected)
+                    if next == .standby, inPlace, selected { throw AudioCaptureError.unexpectedInputRoute }
                     if next == .headset, !gate.allowsInput() { throw EarphoneRouteError.headsetUnavailable }
                     continuation.resume()
                 } catch { continuation.resume(throwing: error) }
@@ -160,6 +173,7 @@ final class EarphoneAudioRoute {
     func deactivate() async throws {
         mode = nil
         gate.setHeadsetSelected(false)
+        gate.deactivated()
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
             Self.operationQueue.async { @Sendable in
                 do {

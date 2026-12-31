@@ -25,6 +25,21 @@ final class AudioPlaybackIntegrationTests: XCTestCase {
         XCTAssertFalse(gate.allowsInput())
     }
 
+    func testEarphoneSessionCountsAsActiveOnlyWhileIOSHasNotTakenItAway() {
+        let gate = EarphoneInputGate()
+        XCTAssertFalse(gate.sessionActive)
+        gate.activated(after: gate.lossCount)
+        XCTAssertTrue(gate.sessionActive)
+        gate.deactivated()
+        XCTAssertFalse(gate.sessionActive)
+        XCTAssertFalse(gate.interruptionActive)
+        // Lost while it was being activated.
+        let losses = gate.lossCount
+        gate.sessionLost()
+        gate.activated(after: losses)
+        XCTAssertFalse(gate.sessionActive)
+    }
+
     func testSelectingPositionBeforePlayValidatesAudioWithoutStartingSound() async throws {
         let fixture = try await makeRecording()
         let probe = PlaybackSessionProbe()

@@ -20,7 +20,7 @@ final class EarphoneCaptureRuntime {
     private static let pollInterval: TimeInterval = 0.25
     private static let latePoll: TimeInterval = 0.5
     /// Pauses shorter than this, such as a track change, do not switch the earphone to HFP.
-    private static let quietDelay: TimeInterval = 1
+    private static let quietDelay: TimeInterval = 3
     /// A failed switch retries after 1 s, then backs off up to a minute, so a stuck route is not churned.
     private static let retryDelays: [TimeInterval] = [1, 3, 6, 12, 24, 48, 60]
     /// A switch can fail once while the earphone is still changing profile, for example when playback
@@ -457,12 +457,11 @@ final class EarphoneCaptureRuntime {
             return
         }
         let began = ProcessInfo.processInfo.systemUptime
-        log.record("switch.begin", ["to": "\(desired)", "route": route.routeDescription])
+        log.record("switch.begin", ["to": "\(desired)", "app": Self.appState, "route": route.routeDescription])
         beginRecoveryTask()
         // Input stops now; the encoder seals its last chunk while the route switches. Other audio
         // plays at call quality until A2DP returns, so the switch must not wait for the seal.
         let ending = endEpoch(reason: .paused)
-        stopEngine()
         target = nil
         let standbyStatus: EarphoneCaptureStatus
         switch desired {
@@ -470,8 +469,11 @@ final class EarphoneCaptureRuntime {
         case .headset:
             await ending?.value
             do {
-                try await route.configure(.headset)
-                try await launchEpoch()
+                if try await !switchInPlace(to: .headset, start: launchEpoch) {
+                    stopEngine()
+                    try await route.configure(.headset)
+                    try await launchEpoch()
+                }
                 target = .headset; status = .recording
                 consecutiveFailures = 0
                 switched(to: desired, since: began)
@@ -485,8 +487,11 @@ final class EarphoneCaptureRuntime {
         }
         // Standby, or a failed headset switch: keep an unsaved input alive so the app is not suspended.
         do {
-            try await route.configure(.standby)
-            try await startKeepAlive()
+            if try await !switchInPlace(to: .standby, start: startUnsavedMicrophone) {
+                stopEngine()
+                try await route.configure(.standby)
+                try await startKeepAlive()
+            }
             target = .standby(standbyStatus)
             status = standbyStatus
             switched(to: .standby(standbyStatus), since: began)
@@ -498,6 +503,46 @@ final class EarphoneCaptureRuntime {
             audioLost = true
             scheduleRetry(after: error, to: .standby(standbyStatus), atMost: Self.longestSilentDelay)
             status = failureStatus(error, pending: standbyStatus)
+        }
+    }
+
+    /// Changes the route while the outgoing audio still runs, so iOS has no gap in which to refuse the
+    /// next start. Returns false when the session has to be deactivated first instead. In the foreground
+    /// iOS does not refuse a start, and leaving HFP in place takes about a second longer, during which
+    /// other audio stays at call quality.
+    private func switchInPlace(to mode: EarphoneRouteMode, start: () async throws -> Void) async throws -> Bool {
+        guard audioRunning, route.gate.sessionActive,
+              mode == .headset || UIApplication.shared.applicationState == .background else { return false }
+        let began = ProcessInfo.processInfo.systemUptime
+        let outgoing = engine, outgoingSilence = silence
+        func record(_ event: String, _ fields: [String: String] = [:]) {
+            let elapsed = Int((ProcessInfo.processInfo.systemUptime - began) * 1000)
+            log.record(event, fields.merging(["to": "\(mode)", "ms": "\(elapsed)", "app": Self.appState,
+                                              "route": route.routeDescription]) { $1 })
+        }
+        do {
+            try await route.configure(mode, inPlace: true)
+            try await start()
+        } catch {
+            record("switch.inPlaceRefused", ["error": EarphoneCaptureLog.describe(error)])
+            // Deactivating first would not make a missing earphone appear.
+            if error as? EarphoneRouteError == .headsetUnavailable { throw error }
+            return false
+        }
+        outgoing?.stop()
+        outgoingSilence?.stop()
+        silence = nil
+        record("switch.inPlace")
+        return true
+    }
+
+    /// iOS refuses audio changes mostly in the background, so the log says where a switch happened.
+    private static var appState: String {
+        switch UIApplication.shared.applicationState {
+        case .active: "active"
+        case .inactive: "inactive"
+        case .background: "background"
+        @unknown default: "unknown"
         }
     }
 
@@ -528,7 +573,9 @@ final class EarphoneCaptureRuntime {
         consecutiveFailures += 1
         retryAfter = ProcessInfo.processInfo.systemUptime + delay
         log.record("switch.failed", ["to": "\(target)", "error": EarphoneCaptureLog.describe(error),
-                                     "retryIn": "\(Int(delay))", "route": route.routeDescription])
+                                     "retryIn": "\(Int(delay))", "app": Self.appState,
+                                     "step": route.mode == nil ? "session" : "engine",
+                                     "route": route.routeDescription])
     }
 
     private func beginRecoveryTask() {
@@ -641,14 +688,17 @@ final class EarphoneCaptureRuntime {
     }
 
     private func finishEpoch(reason: CaptureEndReason) async {
-        await endEpoch(reason: reason)?.value
+        let ending = endEpoch(reason: reason)
+        engine?.stop()
+        await ending?.value
     }
 
-    /// Stops input at once; the returned task seals the last chunk and records the epoch end.
+    /// Ends input at once but leaves the engine to the caller; the returned task seals the last chunk and
+    /// records the epoch end.
     private func endEpoch(reason: CaptureEndReason) -> Task<Void, Never>? {
         guard let epoch else { return nil }
         self.epoch = nil
-        engine?.stop()
+        engine?.finishInput()
         let frames = epochFrames
         return Task { @MainActor [self] in
             let result = await epoch.worker.result
