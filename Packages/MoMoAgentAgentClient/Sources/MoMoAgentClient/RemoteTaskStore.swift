@@ -148,6 +148,10 @@ public final class RemoteTaskStore {
     @ObservationIgnored private var staleSubscriptionEpoch: UInt64? { didSet { notifyForegroundChatSyncChangedIfNeeded() } }
     @ObservationIgnored private var observing: Task<Void, Never>?
 
+    private struct InFlightAttachmentDownload {
+        let task: Task<Void, Never>
+        var waiters: [UUID: CheckedContinuation<Void, Error>] = [:]
+    }
     private struct InternalState {
         var connectionFailures = 0, connectionConfirmation: UInt64 = 0, absorbedInitialStreamSocketFailure = false
         var serverRetryNotBefore: Date?, lifetime = UUID(), needsHistoryBadgeBaseline = false, historyBadgeBaselineSeq: Int?
@@ -169,6 +173,7 @@ public final class RemoteTaskStore {
         var dirtyTaskRevisions: [UUID: UInt64] = [:], dirtyMessageRevisions: [String: UInt64] = [:], dirtySharedRunsOutboxRev: UInt64 = 0
         var lastCommittedJournalGeneration: UInt64 = 0, checkpointSaveTask: Task<Void, Never>?, journalDirty = false, persistGeneration: UInt64 = 0
         var lastNotifiedOutboxUploadActive = false, cachedWorkAttachments: [UUID: AgentAttachment] = [:]
+        var inFlightAttachmentDownloads: [String: InFlightAttachmentDownload] = [:]
     }
 
     @ObservationIgnored private var st = InternalState()
@@ -628,7 +633,7 @@ public final class RemoteTaskStore {
 
     public func resolveAttachment(_ attachment: AgentAttachment) async throws -> AgentAttachment {
         guard attachment.needsRemotePayload, let digest = attachment.assetSHA256 else { return attachment }
-        guard digest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil else { throw AgentClientError.invalidInput }
+        guard Self.isValidSHA256(digest) else { throw AgentClientError.invalidInput }
         if let cached = await Self.readCachedAttachment(sha256: digest) { return attachment.withResolvedPayload(cached) }
         let fetched = try await request { [client] in try await client.conversationAttachment(sha256: digest) }
         guard Self.sha256Hex(fetched) == digest else { throw AgentClientError.invalidResponse }
@@ -636,17 +641,222 @@ public final class RemoteTaskStore {
         return attachment.withResolvedPayload(fetched)
     }
 
+    public func streamConversationAttachment(sha256: String, range: ClosedRange<Int64>? = nil) async throws -> AgentByteStream {
+        try await request { [client] in try await client.streamConversationAttachment(sha256: sha256, range: range) }
+    }
+
+    public func cachedAttachmentFileURL(sha256: String, filename: String) async -> URL? {
+        guard Self.isValidSHA256(sha256) else { return nil }
+        return await Self.cachedLinkedFileURL(sha256: sha256, filename: filename)
+    }
+
+    public func resolveAttachmentFileURL(_ attachment: AgentAttachment, filename: String? = nil) async throws -> URL {
+        guard let digest = attachment.assetSHA256, Self.isValidSHA256(digest) else {
+            throw AgentClientError.invalidInput
+        }
+        let targetName = filename ?? attachment.name
+        if let existing = await Self.cachedLinkedFileURL(sha256: digest, filename: targetName) {
+            return existing
+        }
+        try await ensureRawAttachmentCached(sha256: digest)
+        guard let linked = await Self.cachedLinkedFileURL(sha256: digest, filename: targetName, verifyDigest: false) else {
+            throw AgentClientError.invalidResponse
+        }
+        return linked
+    }
+
+    private func ensureRawAttachmentCached(sha256 digest: String) async throws {
+        try Task.checkCancellation()
+        let waiterID = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                if Task.isCancelled {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                if var existing = st.inFlightAttachmentDownloads[digest] {
+                    existing.waiters[waiterID] = continuation
+                    st.inFlightAttachmentDownloads[digest] = existing
+                    return
+                }
+                let downloadTask = Task<Void, Never> { [weak self] in
+                    let result: Result<Void, Error>
+                    do {
+                        guard let self else { throw CancellationError() }
+                        let stream = try await self.streamConversationAttachment(sha256: digest, range: nil)
+                        guard stream.status == 200 else {
+                            stream.cancel()
+                            throw AgentClientError.invalidResponse
+                        }
+                        try await Self.persistStreamedAttachmentToCache(stream: stream, sha256: digest)
+                        result = .success(())
+                    } catch {
+                        result = .failure(error)
+                    }
+                    self?.finishRawAttachmentDownload(sha256: digest, result: result)
+                }
+                st.inFlightAttachmentDownloads[digest] = InFlightAttachmentDownload(
+                    task: downloadTask,
+                    waiters: [waiterID: continuation]
+                )
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.cancelRawAttachmentDownloadWaiter(sha256: digest, waiterID: waiterID)
+            }
+        }
+    }
+
+    private func finishRawAttachmentDownload(sha256 digest: String, result: Result<Void, Error>) {
+        guard let entry = st.inFlightAttachmentDownloads.removeValue(forKey: digest) else { return }
+        for continuation in entry.waiters.values {
+            continuation.resume(with: result)
+        }
+    }
+
+    private func cancelRawAttachmentDownloadWaiter(sha256 digest: String, waiterID: UUID) {
+        guard var entry = st.inFlightAttachmentDownloads[digest],
+              let continuation = entry.waiters.removeValue(forKey: waiterID) else { return }
+        if entry.waiters.isEmpty {
+            st.inFlightAttachmentDownloads.removeValue(forKey: digest)
+            entry.task.cancel()
+        } else {
+            st.inFlightAttachmentDownloads[digest] = entry
+        }
+        continuation.resume(throwing: CancellationError())
+    }
+
+    private nonisolated static func persistStreamedAttachmentToCache(stream: AgentByteStream, sha256 digest: String) async throws {
+        let worker = Task.detached(priority: .utility) {
+            guard var dir = attachmentCacheDirectory() else {
+                stream.cancel()
+                throw AgentClientError.invalidResponse
+            }
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            var values = URLResourceValues(); values.isExcludedFromBackup = true; try? dir.setResourceValues(values)
+            let tempURL = dir.appendingPathComponent(".download-\(UUID().uuidString.lowercased())", isDirectory: false)
+            guard FileManager.default.createFile(atPath: tempURL.path, contents: nil) else {
+                stream.cancel()
+                throw AgentClientError.invalidResponse
+            }
+            var handle: FileHandle?
+            var hasher = SHA256()
+            var totalBytes = 0
+            do {
+                let opened = try FileHandle(forWritingTo: tempURL)
+                handle = opened
+                for try await chunk in stream.chunks {
+                    try Task.checkCancellation()
+                    guard totalBytes + chunk.count <= AgentClient.maxAttachmentDownloadBytes else {
+                        throw AgentClientError.responseTooLarge
+                    }
+                    if !chunk.isEmpty {
+                        hasher.update(data: chunk)
+                        try opened.write(contentsOf: chunk)
+                        totalBytes += chunk.count
+                    }
+                }
+                try opened.close()
+                handle = nil
+            } catch {
+                stream.cancel()
+                try? handle?.close()
+                try? FileManager.default.removeItem(at: tempURL)
+                throw error
+            }
+            let actualDigest = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+            guard totalBytes > 0, actualDigest == digest else {
+                try? FileManager.default.removeItem(at: tempURL)
+                throw AgentClientError.invalidResponse
+            }
+            let target = dir.appendingPathComponent(digest, isDirectory: false)
+            if !FileManager.default.fileExists(atPath: target.path) {
+                try? FileManager.default.removeItem(at: dir.appendingPathComponent("files", isDirectory: true).appendingPathComponent(digest, isDirectory: true))
+                try? FileManager.default.moveItem(at: tempURL, to: target)
+            }
+            try? FileManager.default.removeItem(at: tempURL)
+        }
+        try await withTaskCancellationHandler {
+            try await worker.value
+        } onCancel: {
+            stream.cancel()
+            worker.cancel()
+        }
+    }
+
+    private nonisolated static func linkCachedFile(in dir: URL, sha256: String, filename: String) -> URL? {
+        let rawFile = dir.appendingPathComponent(sha256, isDirectory: false)
+        guard FileManager.default.fileExists(atPath: rawFile.path) else { return nil }
+        let linkDir = dir.appendingPathComponent("files", isDirectory: true).appendingPathComponent(sha256, isDirectory: true)
+        try? FileManager.default.createDirectory(at: linkDir, withIntermediateDirectories: true)
+        let linkURL = linkDir.appendingPathComponent(sanitizedCacheFilename(filename), isDirectory: false)
+        if FileManager.default.fileExists(atPath: linkURL.path) { return linkURL }
+        do {
+            try FileManager.default.linkItem(at: rawFile, to: linkURL)
+            return linkURL
+        } catch {
+            if FileManager.default.fileExists(atPath: linkURL.path) { return linkURL }
+            do {
+                try FileManager.default.copyItem(at: rawFile, to: linkURL)
+                return linkURL
+            } catch {
+                return FileManager.default.fileExists(atPath: linkURL.path) ? linkURL : nil
+            }
+        }
+    }
+
+    private nonisolated static func isValidSHA256(_ value: String) -> Bool {
+        value.count == 64 && value.utf8.allSatisfy { ($0 >= 48 && $0 <= 57) || ($0 >= 97 && $0 <= 102) }
+    }
     private nonisolated static func sha256Hex(_ data: Data) -> String { SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() }
+    private nonisolated static func sha256Hex(fileAt url: URL, maxBytes: Int) -> String? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        var total = 0
+        while true {
+            guard let chunk = try? handle.read(upToCount: 256 * 1024) else { return nil }
+            if chunk.isEmpty { break }
+            total += chunk.count
+            if total > maxBytes { return nil }
+            hasher.update(data: chunk)
+        }
+        guard total > 0 else { return nil }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+    private nonisolated static func sanitizedCacheFilename(_ raw: String) -> String {
+        let cleaned = raw
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
+            .replacingOccurrences(of: "\0", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return (cleaned.isEmpty || cleaned == "." || cleaned == "..") ? "attachment.bin" : cleaned
+    }
     private nonisolated static func attachmentCacheDirectory() -> URL? {
         FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
             .appendingPathComponent("MoMoAgent", isDirectory: true).appendingPathComponent("conversation-attachments-v1", isDirectory: true)
+    }
+    private nonisolated static func cachedLinkedFileURL(sha256: String, filename: String, verifyDigest: Bool = true) async -> URL? {
+        await Task.detached(priority: .utility) {
+            guard let dir = attachmentCacheDirectory() else { return nil }
+            let rawFile = dir.appendingPathComponent(sha256, isDirectory: false)
+            guard FileManager.default.fileExists(atPath: rawFile.path) else { return nil }
+            if verifyDigest, sha256Hex(fileAt: rawFile, maxBytes: AgentClient.maxAttachmentDownloadBytes) != sha256 {
+                try? FileManager.default.removeItem(at: rawFile)
+                try? FileManager.default.removeItem(at: dir.appendingPathComponent("files", isDirectory: true).appendingPathComponent(sha256, isDirectory: true))
+                return nil
+            }
+            return linkCachedFile(in: dir, sha256: sha256, filename: filename)
+        }.value
     }
     private nonisolated static func readCachedAttachment(sha256: String) async -> Data? {
         await Task.detached(priority: .utility) {
             guard let dir = attachmentCacheDirectory() else { return nil }
             let f = dir.appendingPathComponent(sha256, isDirectory: false)
             guard let d = try? Data(contentsOf: f, options: .mappedIfSafe), !d.isEmpty, d.count <= AgentClient.maxAttachmentDownloadBytes, sha256Hex(d) == sha256 else {
-                try? FileManager.default.removeItem(at: f); return nil
+                try? FileManager.default.removeItem(at: f)
+                try? FileManager.default.removeItem(at: dir.appendingPathComponent("files", isDirectory: true).appendingPathComponent(sha256, isDirectory: true))
+                return nil
             }
             return d
         }.value

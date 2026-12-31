@@ -111,7 +111,9 @@ def permitted_route(method, path):
         if target.startswith('/momo/v1/conversation'):
             suf = target[len('/momo/v1/conversation'):]
             if not qstr:
-                if (method == 'GET' and (suf in ('', '/push', '/mode') or re.fullmatch(r'/attachments/[a-f0-9]{64}', suf) or (re.fullmatch(r'/work/[A-Za-z0-9_%:-]+', suf) and '..' not in suf))) or (
+                if (method == 'GET' and (suf in ('', '/push', '/mode') or (re.fullmatch(r'/work/[A-Za-z0-9_%:-]+', suf) and '..' not in suf))) or (
+                    method in ('GET', 'HEAD') and re.fullmatch(r'/attachments/[a-f0-9]{64}', suf)
+                ) or (
                     method == 'POST' and (suf in _CONV_POST or (re.fullmatch(r'/work/[A-Za-z0-9_%:-]+/(cancel|report-retry)', suf) and '..' not in suf))
                 ):
                     return path, False, False

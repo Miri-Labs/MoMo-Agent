@@ -1,5 +1,5 @@
 """Durable product inbox, visible messages, completion receipts and notification outbox."""
-import base64, hashlib, io, json, math, os, re, shutil, sqlite3, subprocess, tempfile, threading, time, uuid
+import base64, hashlib, io, json, math, os, re, shutil, sqlite3, struct, subprocess, sys, tempfile, threading, time, uuid
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -37,7 +37,7 @@ _DELIVERABLE_BINARY_TYPES = {
     '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
     '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
     '.zip': 'application/zip', '.mp3': 'audio/mpeg', '.m4a': 'audio/mp4', '.wav': 'audio/wav',
-    '.mp4': 'video/mp4', '.mov': 'video/quicktime',
+    '.mp4': 'video/mp4', '.mov': 'video/quicktime', '.m4v': 'video/x-m4v', '.webm': 'video/webm',
 }
 _AUTO_SCAN_PRIORITY = {'.html': 0, '.htm': 0, '.md': 1, '.markdown': 1, '.csv': 2, '.png': 3, '.jpg': 3, '.jpeg': 3}
 _DELIVERABLE_EXTENSIONS = _DELIVERABLE_DOC_TYPES.keys() | _DELIVERABLE_IMAGE_TYPES.keys() | _DELIVERABLE_BINARY_TYPES.keys()
@@ -338,33 +338,181 @@ def _generate_image_preview_jpeg(source_path: Path, max_bytes: int = 64_000) -> 
     return None
 
 
-def _generate_video_preview_and_duration(source_path: Path, max_bytes: int = 64_000) -> tuple[bytes | None, float | None]:
+def sniff_attachment_media_type(source_path: Path) -> str:
+    """Identify canonical media MIME type from magic bytes without trusting extensionless filenames."""
+    try:
+        with source_path.open("rb") as f:
+            head = f.read(64)
+    except OSError:
+        return "application/octet-stream"
+    if len(head) >= 12 and head[4:8] == b"ftyp":
+        ftyp_size = struct.unpack(">I", head[:4])[0]
+        compat_end = min(len(head), ftyp_size) if ftyp_size >= 16 else 16
+        major = head[8:12]
+        compat = {head[i : i + 4] for i in range(16, compat_end, 4) if i + 4 <= compat_end}
+        brands = {major} | compat
+        if major == b"qt  ":
+            return "video/quicktime"
+        if major in (b"M4V ", b"M4VH", b"M4VP"):
+            return "video/x-m4v"
+        if major in (b"heic", b"heix", b"hevc", b"hevx"):
+            return "image/heic"
+        if major in (b"mif1", b"msf1"):
+            return "image/heif"
+        if major in (b"avif", b"avis"):
+            return "image/avif"
+        if major == b"M4A ":
+            return "audio/mp4"
+        if brands & {b"mp41", b"mp42", b"isom", b"iso2", b"iso5", b"iso6", b"avc1", b"mp71", b"dash", b"3gp4", b"3gp5", b"f4v "}:
+            return "video/mp4"
+        if b"qt  " in brands:
+            return "video/quicktime"
+        if brands & {b"M4V ", b"M4VH", b"M4VP"}:
+            return "video/x-m4v"
+    if head.startswith(b"\x1a\x45\xdf\xa3") and b"webm" in head.lower():
+        return "video/webm"
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if head.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if head.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "image/webp"
+    if head.startswith(b"%PDF-"):
+        return "application/pdf"
+    if len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WAVE":
+        return "audio/wav"
+    if head.startswith(b"ID3") or (
+        len(head) >= 3
+        and head[0] == 0xFF
+        and head[1] in (0xFB, 0xFA, 0xF3, 0xF2)
+        and (head[2] >> 4) not in (0x00, 0x0F)
+        and ((head[2] >> 2) & 0x03) != 0x03
+    ):
+        return "audio/mpeg"
+    return "application/octet-stream"
+
+
+def _probe_iso_bmff_duration(source_path: Path) -> float | None:
+    """Pure-Python MP4/MOV/M4V duration reader via ISO BMFF `moov -> mvhd` box (zero subprocesses)."""
+    try:
+        file_size = source_path.stat().st_size
+        if file_size < 16:
+            return None
+        with source_path.open("rb") as f:
+            def _walk(start: int, end: int, depth: int = 0) -> float | None:
+                pos = start
+                boxes = 0
+                while pos + 8 <= end and boxes < 256:
+                    boxes += 1
+                    f.seek(pos)
+                    hdr = f.read(8)
+                    if len(hdr) < 8:
+                        break
+                    size, btype = struct.unpack(">I4s", hdr)
+                    hdr_len = 8
+                    if size == 1:
+                        ext = f.read(8)
+                        if len(ext) < 8:
+                            break
+                        size = struct.unpack(">Q", ext)[0]
+                        hdr_len = 16
+                    elif size == 0:
+                        size = end - pos
+                    if size < hdr_len or pos + size > end:
+                        break
+                    payload_start = pos + hdr_len
+                    payload_end = pos + size
+                    if btype == b"moov" and depth < 2:
+                        if (found := _walk(payload_start, payload_end, depth + 1)) is not None:
+                            return found
+                    elif btype == b"mvhd" and payload_end - payload_start >= 20:
+                        f.seek(payload_start)
+                        data = f.read(min(32, payload_end - payload_start))
+                        version = data[0]
+                        if version == 0 and len(data) >= 20:
+                            timescale, duration = struct.unpack(">II", data[12:20])
+                            if duration == 0xFFFFFFFF:
+                                duration = 0
+                        elif version == 1 and len(data) >= 32:
+                            timescale, duration = struct.unpack(">IQ", data[20:32])
+                            if duration == 0xFFFFFFFFFFFFFFFF:
+                                duration = 0
+                        else:
+                            timescale, duration = 0, 0
+                        if timescale > 0 and duration > 0:
+                            val = duration / timescale
+                            if math.isfinite(val) and 0 < val <= 86_400:
+                                return round(val, 1)
+                    pos = payload_end
+                return None
+
+            return _walk(0, file_size)
+    except OSError:
+        return None
+
+
+def _generate_video_preview_and_duration(
+    source_path: Path,
+    max_bytes: int = 64_000,
+    *,
+    ext_hint: str = "",
+    need_preview: bool = True,
+    need_duration: bool = True,
+) -> tuple[bytes | None, float | None]:
     dur, preview = None, None
-    if ffprobe := _find_media_binary("ffprobe"):
-        try:
-            proc = subprocess.run([ffprobe, "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", str(source_path)],
-                                  capture_output=True, text=True, timeout=3, check=False)
-            if proc.returncode == 0:
-                val = float((proc.stdout or "").strip())
-                if math.isfinite(val) and 0 < val <= 86_400:
-                    dur = round(val, 1)
-        except (OSError, ValueError, subprocess.SubprocessError):
-            pass
+    if need_duration:
+        if ffprobe := _find_media_binary("ffprobe"):
+            try:
+                proc = subprocess.run([ffprobe, "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", str(source_path)],
+                                      capture_output=True, text=True, timeout=3, check=False)
+                if proc.returncode == 0:
+                    val = float((proc.stdout or "").strip())
+                    if math.isfinite(val) and 0 < val <= 86_400:
+                        dur = round(val, 1)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                pass
+        if dur is None:
+            dur = _probe_iso_bmff_duration(source_path)
+    if not need_preview:
+        return None, dur
     if ffmpeg := _find_media_binary("ffmpeg"):
         try:
             with tempfile.TemporaryDirectory(prefix="momo-vid-thumb-") as tmp:
                 out = Path(tmp) / "poster.jpg"
-                seek = "0.2" if (dur is not None and dur >= 0.4) else "0"
-                for side, qs in ((640, "5"), (480, "8"), (320, "12")):
-                    proc = subprocess.run([ffmpeg, "-y", "-v", "error", "-ss", seek, "-i", str(source_path), "-frames:v", "1",
-                                           "-vf", f"scale='min({side},iw)':'min({side},ih)':force_original_aspect_ratio=decrease", "-q:v", qs, str(out)],
-                                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3, check=False)
-                    if proc.returncode != 0 or not out.is_file():
+                seeks = ("0.2", "0") if (dur is not None and dur >= 0.4) else ("0",)
+                for seek in seeks:
+                    for side, qs in ((640, "5"), (480, "8"), (320, "12")):
+                        proc = subprocess.run([ffmpeg, "-y", "-v", "error", "-ss", seek, "-i", str(source_path), "-frames:v", "1",
+                                               "-vf", f"scale='min({side},iw)':'min({side},ih)':force_original_aspect_ratio=decrease", "-q:v", qs, str(out)],
+                                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3, check=False)
+                        if proc.returncode != 0 or not out.is_file():
+                            break
+                        data = out.read_bytes()
+                        if 0 < len(data) <= max_bytes:
+                            preview = data
+                            break
+                    if preview is not None:
                         break
-                    data = out.read_bytes()
-                    if 0 < len(data) <= max_bytes:
-                        preview = data
-                        break
+        except (OSError, subprocess.SubprocessError):
+            pass
+    if preview is None and sys.platform == "darwin" and (qlmanage := _find_media_binary("qlmanage")):
+        try:
+            with tempfile.TemporaryDirectory(prefix="momo-vid-ql-") as tmp:
+                tmp_dir = Path(tmp)
+                target = source_path
+                if not target.suffix:
+                    suffix = ext_hint if ext_hint.startswith(".") else (f".{ext_hint}" if ext_hint else ".mp4")
+                    linked = tmp_dir / f"video{suffix}"
+                    os.symlink(source_path.resolve(), linked)
+                    target = linked
+                proc = subprocess.run([qlmanage, "-t", "-s", "640", "-o", str(tmp_dir), str(target)],
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, check=False)
+                if proc.returncode == 0:
+                    thumb_png = tmp_dir / f"{target.name}.png"
+                    if thumb_png.is_file():
+                        preview = _generate_image_preview_jpeg(thumb_png, max_bytes=max_bytes)
         except (OSError, subprocess.SubprocessError):
             pass
     return preview, dur
@@ -421,6 +569,21 @@ def externalize_attachments(attachments: list[dict], asset_directory: Path, *, i
                         preview_cache[digest] = prev
                 if prev is not None:
                     rewritten["preview"] = prev
+            elif (
+                str(rewritten.get("media_type") or "").lower().startswith("video/")
+                or Path(str(rewritten.get("name") or "")).suffix.lower() in {".mp4", ".mov", ".m4v", ".webm"}
+            ) and (not rewritten.get("preview") or rewritten.get("duration_seconds") is None):
+                ext_hint = Path(str(rewritten.get("name") or "")).suffix.lower() or ".mp4"
+                poster, dur = _generate_video_preview_and_duration(
+                    asset_directory / digest,
+                    ext_hint=ext_hint,
+                    need_preview=not rewritten.get("preview"),
+                    need_duration=rewritten.get("duration_seconds") is None,
+                )
+                if not rewritten.get("preview") and poster is not None:
+                    rewritten["preview"] = base64.b64encode(poster).decode("ascii")
+                if rewritten.get("duration_seconds") is None and dur is not None:
+                    rewritten["duration_seconds"] = dur
             updated.append(rewritten)
             changed = True
         else:

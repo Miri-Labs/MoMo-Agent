@@ -878,7 +878,7 @@ class AgyWorkerRunner:
                 "  - `status`：完成填 `'completed'`，需要主人补充信息/授权才卡住时填 `'blocked'`（显式对话任务禁止 `'deposited'`/`'dropped'`）；\n"
                 "  - `summary`（必填，<= 1200 字）：写清核心结论、关键数字、以及每一项已执行可见变更的对象完整标题与关键参数，供主 Agent 提炼 2–4 句回复；\n"
                 "  - `full_report`（可选）：完整 Markdown 详尽报告（根因、方案对比、批量明细、验证证据），将在子线程详情页独立展示；\n"
-                "  - `deliverables`（可选）：当前工作区需随气泡附带的相对文件路径数组（如 `[\"核验报告.md\"]`），宿主会自动校验并挂载，无需在 `summary` 里手写 `附件：` 行；\n"
+                "  - `deliverables`（可选）：当前工作区需随气泡附带的相对文件路径数组（如 `[\"核验报告.md\"]`、`[\"演示.mp4\"]`），宿主会自动校验并挂载，无需在 `summary` 里手写 `附件：` 行；\n"
                 "  - `choices`（可选）：结构化 `momo-choices` JSON 对象，宿主会自动校验并挂载，无需在 `summary` 里贴 JSON 代码块。\n"
                 "  提交后简短结束本轮，勿重复输出全文。\n"
                 if has_complete_tool
@@ -893,7 +893,7 @@ class AgyWorkerRunner:
                 "- 多个互不依赖的只读查证尽量在同一轮并行发起多个工具调用，减少不必要的串行往返。\n"
                 "- 更新 `memories/` 活页前先用 `momo_read_notebook` 读取现有内容再精准合并，避免覆盖旧细节。\n"
                 "- 仅当涉及真正不可逆或对外产生外部影响的操作（如替主人发送飞书/邮件、`git push`、修改生产配置或删除重要数据）前，先核实前提，再在 `choices` 中提交一键确认卡。\n"
-                "- 交付文件（`.md` / `.html` / `.pdf` 等）直接写入当前工作区并在 `deliverables` 列出相对路径。\n"
+                "- 交付文件（`.md` / `.html` / `.pdf` / `.png` / `.mp4` / `.mov` / `.m4v` 等，单文件 ≤ 50 MiB）直接写入或复制到当前工作区并在 `deliverables` 列出相对路径。\n"
                 f"{delivery_rule}"
                 "- **严禁静默丢单**：这是主人显式发起的对话请求，禁止传 `status='deposited'/'dropped'` 静默跳过，务必给出诚实、有用的结案结果。"
             )

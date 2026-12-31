@@ -1723,10 +1723,7 @@ struct AgentTaskDetailView: View {
             }
         }
         .phonePageSurface(background: isPopover ? MoMoPalette.pane : MoMoPalette.paper)
-        .clientAttachmentPreviewPresenter($previewAttachment) { item in
-            guard let store else { return item }
-            return try await store.resolveAttachment(item)
-        }
+        .clientAttachmentPreviewPresenter($previewAttachment, store: store)
         .task(id: initialWork.id) {
             isActivitiesExpanded = false
             await fetchDetail()

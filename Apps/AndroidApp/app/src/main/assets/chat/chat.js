@@ -1003,7 +1003,7 @@
       if (turn.role === 'user') {
         const showReceipt = ['delivered','read'].includes(turn.delivery) && index === receiptIndex && !items.slice(index + 1).some(item => item.role === 'assistant');
         const replySig = turn.replyTo ? [turn.replyTo.message_id || turn.replyTo.messageID || '', turn.replyTo.role || '', turn.replyTo.excerpt || ''] : null;
-        const signature = JSON.stringify([turn.text, replySig, turn.attachments.map(item => [item.attachmentID,item.name,item.preview,item.format,item.size])]);
+        const signature = JSON.stringify([turn.text, replySig, turn.attachments.map(item => [item.attachmentID,item.name,item.preview,item.format,item.size,item.cardKind,item.duration])]);
         if (view.userSignature !== signature) {
           const firstBubble = view.userSignature === undefined;
           view.userSignature = signature;
@@ -1032,10 +1032,26 @@
           if (turn.attachments.length) {
             const attachments = element('div','message-attachments');
             for (const item of turn.attachments) {
+              const cardKind = core.classifyAttachmentCard(item);
               const card = element('button','message-attachment');
-              card.type = 'button'; card.setAttribute('aria-label',t("预览{0}", item.name || t("附件")));
+              card.type = 'button';
+              card.setAttribute('aria-label', cardKind === 'video' ? `${t("播放视频")} ${item.name || t("附件")}` : t("预览{0}", item.name || t("附件")));
               card.addEventListener('click',() => post('attachment',{attachmentID:item.attachmentID,sessionID:latest.sessionID}));
-              if (isSafeImageDataURL(item.preview)) {
+              if (cardKind === 'video') {
+                card.classList.add('is-image', 'is-video');
+                if (isSafeImageDataURL(item.preview)) {
+                  const image = element('img','attachment-preview'); image.src = item.preview; image.alt = ''; image.decoding = 'async'; card.append(image);
+                } else {
+                  card.append(element('div', 'assistant-media-video-fallback'));
+                }
+                card.append(element('div', 'video-scrim'));
+                const orb = element('div', 'video-play-orb video-play-orb-sm');
+                orb.innerHTML = '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7.5 5.2v13.6L19 12 7.5 5.2Z"/></svg>';
+                card.append(orb);
+                if (item.duration) {
+                  card.append(element('span', 'video-duration video-duration-sm', item.duration));
+                }
+              } else if (isSafeImageDataURL(item.preview)) {
                 card.classList.add('is-image');
                 const image = element('img','attachment-preview'); image.src = item.preview; image.alt = ''; image.decoding = 'async'; card.append(image);
               } else {

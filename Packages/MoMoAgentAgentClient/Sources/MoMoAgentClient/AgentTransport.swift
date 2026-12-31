@@ -87,11 +87,29 @@ public struct AgentByteStream: Sendable {
     public let status: Int
     public let contentType: String?
     public let retryAfter: String?
+    public let contentLength: Int64?
+    public let contentRange: String?
+    public let acceptRanges: String?
     public let chunks: AsyncThrowingStream<Data, Error>
     private let cancellation: @Sendable () -> Void
 
-    public init(status: Int, contentType: String?, retryAfter: String? = nil, chunks: AsyncThrowingStream<Data, Error>, cancel: @escaping @Sendable () -> Void = {}) {
-        self.status = status; self.contentType = contentType; self.chunks = chunks; self.retryAfter = retryAfter
+    public init(
+        status: Int,
+        contentType: String?,
+        retryAfter: String? = nil,
+        contentLength: Int64? = nil,
+        contentRange: String? = nil,
+        acceptRanges: String? = nil,
+        chunks: AsyncThrowingStream<Data, Error>,
+        cancel: @escaping @Sendable () -> Void = {}
+    ) {
+        self.status = status
+        self.contentType = contentType
+        self.retryAfter = retryAfter
+        self.contentLength = contentLength
+        self.contentRange = contentRange
+        self.acceptRanges = acceptRanges
+        self.chunks = chunks
         self.cancellation = cancel
     }
     public func cancel() { cancellation() }

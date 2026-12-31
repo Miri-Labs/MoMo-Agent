@@ -807,6 +807,143 @@ final class RemoteTaskStoreTests: XCTestCase {
         XCTAssertFalse(conflictTask.needsReview, "Recoverable 409 upload_offset_mismatch must never strand outbox behind needsReview")
         XCTAssertTrue(reopened.hasPendingOutboxDelivery)
     }
+
+    func testResolveAttachmentFileURLCoalescesConcurrentDownloadsHandlesCorruptionAndCancellation() async throws {
+        let payload = Data("synthetic-mp4-\(UUID().uuidString)-\(String(repeating: "A", count: 4096))".utf8)
+        let digest = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
+        let cacheDir = try XCTUnwrap(
+            FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
+                .appendingPathComponent("MoMoAgent", isDirectory: true)
+                .appendingPathComponent("conversation-attachments-v1", isDirectory: true)
+        )
+        addTeardownBlock {
+            try? FileManager.default.removeItem(at: cacheDir.appendingPathComponent(digest))
+            try? FileManager.default.removeItem(at: cacheDir.appendingPathComponent("files").appendingPathComponent(digest))
+        }
+        try? FileManager.default.removeItem(at: cacheDir.appendingPathComponent(digest))
+        try? FileManager.default.removeItem(at: cacheDir.appendingPathComponent("files").appendingPathComponent(digest))
+
+        actor VideoStreamTransport: AgentTransport {
+            let payload: Data
+            var openCount = 0
+            var cancelCount = 0
+            var holdUntilCancelled = false
+            var delayNanos: UInt64 = 80_000_000
+            let requiresExclusiveRouting = true
+            init(payload: Data) { self.payload = payload }
+            func setHoldMode(_ hold: Bool) { holdUntilCancelled = hold }
+            func setDelay(_ ns: UInt64) { delayNanos = ns }
+            func recordCancel() { cancelCount += 1 }
+            func open(_ request: URLRequest) async throws -> AgentByteStream? {
+                openCount += 1
+                let body = payload
+                let hold = holdUntilCancelled
+                let delay = delayNanos
+                let stream = AsyncThrowingStream<Data, Error> { continuation in
+                    let producer = Task {
+                        if hold {
+                            continuation.yield(body.prefix(16))
+                            while !Task.isCancelled {
+                                try? await Task.sleep(nanoseconds: 20_000_000)
+                            }
+                            continuation.finish(throwing: CancellationError())
+                        } else {
+                            try? await Task.sleep(nanoseconds: delay)
+                            continuation.yield(body.prefix(body.count / 2))
+                            continuation.yield(body.suffix(from: body.count / 2))
+                            continuation.finish()
+                        }
+                    }
+                    continuation.onTermination = { _ in
+                        producer.cancel()
+                        Task { await self.recordCancel() }
+                    }
+                }
+                return AgentByteStream(
+                    status: 200,
+                    contentType: "video/mp4",
+                    contentLength: Int64(body.count),
+                    acceptRanges: "bytes",
+                    chunks: stream,
+                    cancel: { Task { await self.recordCancel() } }
+                )
+            }
+        }
+
+        let transport = VideoStreamTransport(payload: payload)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let connection = AgentConnection(
+            workspaceID: UUID(),
+            assistantID: UUID(),
+            instanceID: UUID(),
+            baseURL: URL(string: "https://video-fixture.invalid")!
+        )
+        let client = try AgentClient(
+            baseURL: connection.baseURL,
+            credential: "synthetic",
+            assistantID: connection.assistantID,
+            transport: transport
+        )
+        let store = try RemoteTaskStore(file: root.appendingPathComponent("tasks.json"), connection: connection, client: client)
+        let attachment = AgentAttachment(
+            name: "demo.mp4",
+            kind: .document,
+            mediaType: "video/mp4",
+            byteCount: payload.count,
+            assetSHA256: digest
+        )
+
+        // 1. Concurrent downloads for the same sha256 coalesce to a single upstream stream.
+        async let firstURL = store.resolveAttachmentFileURL(attachment, filename: "demo.mp4")
+        async let secondURL = store.resolveAttachmentFileURL(attachment, filename: "demo-copy.mp4")
+        let (url1, url2) = try await (firstURL, secondURL)
+        let opensAfterCoalesced = await transport.openCount
+        XCTAssertEqual(opensAfterCoalesced, 1, "Concurrent resolveAttachmentFileURL calls must coalesce into one upstream request")
+        XCTAssertEqual(try Data(contentsOf: url1), payload)
+        XCTAssertEqual(try Data(contentsOf: url2), payload)
+
+        // 2. Corrupting the cached raw file purges both raw + hardlinked files and re-fetches cleanly.
+        try Data("corrupted".utf8).write(to: cacheDir.appendingPathComponent(digest), options: .atomic)
+        let cachedAfterCorruption = await store.cachedAttachmentFileURL(sha256: digest, filename: "demo.mp4")
+        XCTAssertNil(cachedAfterCorruption)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url1.path), "Stale hardlink/copy must be purged when raw cache fails SHA-256")
+        await transport.setDelay(5_000_000)
+        let repairedURL = try await store.resolveAttachmentFileURL(attachment, filename: "demo.mp4")
+        XCTAssertEqual(try Data(contentsOf: repairedURL), payload)
+        let opensAfterRepair = await transport.openCount
+        XCTAssertEqual(opensAfterRepair, 2)
+
+        // 3. Cancellation cancels the underlying stream and leaves no leftover .download-* temp files.
+        let cancelPayload = Data("cancel-mp4-\(UUID().uuidString)".utf8)
+        let cancelDigest = SHA256.hash(data: cancelPayload).map { String(format: "%02x", $0) }.joined()
+        addTeardownBlock {
+            try? FileManager.default.removeItem(at: cacheDir.appendingPathComponent(cancelDigest))
+            try? FileManager.default.removeItem(at: cacheDir.appendingPathComponent("files").appendingPathComponent(cancelDigest))
+        }
+        await transport.setHoldMode(true)
+        let cancelAttachment = AgentAttachment(
+            name: "cancel.mp4",
+            kind: .document,
+            mediaType: "video/mp4",
+            byteCount: cancelPayload.count,
+            assetSHA256: cancelDigest
+        )
+        let downloadTask = Task { try await store.resolveAttachmentFileURL(cancelAttachment, filename: "cancel.mp4") }
+        try await Task.sleep(nanoseconds: 60_000_000)
+        downloadTask.cancel()
+        do {
+            _ = try await downloadTask.value
+            XCTFail("Expected CancellationError")
+        } catch is CancellationError {
+            // Expected.
+        }
+        try await Task.sleep(nanoseconds: 60_000_000)
+        let cancels = await transport.cancelCount
+        XCTAssertGreaterThan(cancels, 0, "Cancelling resolveAttachmentFileURL must cancel the underlying byte stream")
+        let leftoverTemps = (try? FileManager.default.contentsOfDirectory(atPath: cacheDir.path))?.filter { $0.hasPrefix(".download-") } ?? []
+        XCTAssertTrue(leftoverTemps.isEmpty, "Cancelled download must clean up .download-* temp files")
+    }
 }
 
 private final class DeliveryScenario: @unchecked Sendable {

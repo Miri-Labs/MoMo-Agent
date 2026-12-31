@@ -109,8 +109,10 @@ enum ClientAttachmentImportError: LocalizedError {
 enum ClientAttachmentImporter {
     static let allowedTypes: [UTType] = {
         var types: [UTType] = [.image, .mpeg4Movie, .quickTimeMovie, .movie, .pdf, .html, .plainText, .json, .sourceCode, .commaSeparatedText]
-        if let markdown = UTType(filenameExtension: "md"), !types.contains(markdown) {
-            types.append(markdown)
+        for ext in ["md", "webm"] {
+            if let ut = UTType(filenameExtension: ext), !types.contains(ut) {
+                types.append(ut)
+            }
         }
         return types
     }()
@@ -185,7 +187,7 @@ enum ClientAttachmentImporter {
         let ext = targetURL.pathExtension.lowercased()
         let type = properties.contentType ?? UTType(filenameExtension: ext)
         if type?.conforms(to: .image) == true { return try image(at: targetURL, name: rawName) }
-        if type?.conforms(to: .movie) == true || ["mp4", "mov", "m4v"].contains(ext) {
+        if type?.conforms(to: .movie) == true || ["mp4", "mov", "m4v", "webm"].contains(ext) {
             return try video(at: targetURL, name: sanitizedAttachmentName(rawName, fallbackStem: "video", fallbackExtension: ext.isEmpty ? "mp4" : ext), ext: ext, type: type)
         }
         let data = try Data(contentsOf: targetURL, options: .mappedIfSafe)
@@ -231,6 +233,11 @@ enum ClientAttachmentImporter {
     }
 
     nonisolated static func video(at url: URL, name: String? = nil, ext: String? = nil, type: UTType? = nil) throws -> AgentAttachment {
+        let properties = try? url.resourceValues(forKeys: [.fileSizeKey])
+        if let size = properties?.fileSize {
+            guard size > 0 else { throw ClientAttachmentImportError.unreadable }
+            guard size <= AgentAttachment.maxAttachmentBytes else { throw ClientAttachmentImportError.tooLarge }
+        }
         let data = try Data(contentsOf: url, options: .mappedIfSafe)
         guard !data.isEmpty else { throw ClientAttachmentImportError.unreadable }
         guard data.count <= AgentAttachment.maxAttachmentBytes else { throw ClientAttachmentImportError.tooLarge }
@@ -419,7 +426,34 @@ struct ClientAttachmentStrip: View {
                         } else {
                             Button { preview(item) } label: {
                                 Group {
-                                    if let bytes = item.preview ?? item.data, let image = platformImage(from: bytes) {
+                                    if item.isVideoDocument {
+                                        ZStack {
+                                            if let bytes = item.preview, let image = platformImage(from: bytes) {
+                                                image.resizable().scaledToFill()
+                                                    .frame(width: 96, height: 96).clipped().accessibilityHidden(true)
+                                            } else {
+                                                Color(red: 16/255, green: 17/255, blue: 22/255)
+                                            }
+                                            Color.black.opacity(0.22)
+                                            Image(systemName: "play.fill")
+                                                .font(.system(size: 13, weight: .semibold))
+                                                .foregroundStyle(.white)
+                                                .offset(x: 1)
+                                                .frame(width: 30, height: 30)
+                                                .background(.ultraThinMaterial, in: Circle())
+                                                .overlay(Circle().stroke(.white.opacity(0.32), lineWidth: 0.5))
+                                            if let dur = item.displayDuration {
+                                                Text(dur)
+                                                    .font(.system(size: 9.5, weight: .semibold).monospacedDigit())
+                                                    .foregroundStyle(.white)
+                                                    .shadow(color: .black.opacity(0.7), radius: 2, y: 1)
+                                                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+                                                    .padding(.trailing, 6)
+                                                    .padding(.bottom, 5)
+                                            }
+                                        }
+                                        .frame(width: 96, height: 96)
+                                    } else if let bytes = item.preview ?? item.data, let image = platformImage(from: bytes) {
                                         image.resizable().scaledToFit()
                                             .frame(width: 96, height: 96).accessibilityHidden(true)
                                     } else {
@@ -498,6 +532,9 @@ struct ClientAttachmentPreview: View {
     let attachment: AgentAttachment
     var initialAction: ChatAttachmentAction = .preview
     var loadAttachment: (@MainActor (AgentAttachment) async throws -> AgentAttachment)? = nil
+    var cachedVideoURL: (@MainActor (AgentAttachment) async -> URL?)? = nil
+    var streamVideo: (@Sendable (String, ClosedRange<Int64>?) async throws -> AgentByteStream)? = nil
+    var resolveVideoFileURL: (@MainActor (AgentAttachment) async throws -> URL)? = nil
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.openURL) private var openURL
@@ -507,8 +544,14 @@ struct ClientAttachmentPreview: View {
     @State private var remoteLoadFailed = false
     @State private var loadNonce = 0
     @State private var exportURL: URL?
+    @State private var exportURLIsTemporary = false
     @State private var exportFailed = false
+    @State private var exportingRemoteVideo = false
+    @State private var exportTask: Task<Void, Never>?
     @State private var triggeredDirectExport = false
+    @State private var videoSource: VideoPlaybackSource?
+    @State private var videoReady = false
+    @State private var videoPlaybackFailed = false
     #if os(iOS)
     @State private var storyShareItem: StoryShareSheetItem?
     @State private var directExportShareURL: URL?
@@ -517,11 +560,17 @@ struct ClientAttachmentPreview: View {
     init(
         attachment: AgentAttachment,
         initialAction: ChatAttachmentAction = .preview,
-        loadAttachment: (@MainActor (AgentAttachment) async throws -> AgentAttachment)? = nil
+        loadAttachment: (@MainActor (AgentAttachment) async throws -> AgentAttachment)? = nil,
+        cachedVideoURL: (@MainActor (AgentAttachment) async -> URL?)? = nil,
+        streamVideo: (@Sendable (String, ClosedRange<Int64>?) async throws -> AgentByteStream)? = nil,
+        resolveVideoFileURL: (@MainActor (AgentAttachment) async throws -> URL)? = nil
     ) {
         self.attachment = attachment
         self.initialAction = initialAction
         self.loadAttachment = loadAttachment
+        self.cachedVideoURL = cachedVideoURL
+        self.streamVideo = streamVideo
+        self.resolveVideoFileURL = resolveVideoFileURL
         _displayMode = State(initialValue: initialAction == .source ? .source : .preview)
     }
 
@@ -711,6 +760,16 @@ struct ClientAttachmentPreview: View {
                         Label("分享", systemImage: "square.and.arrow.up")
                     }
                     .accessibilityIdentifier("attachmentPreview.share")
+                } else if canExportRemoteVideoOnDemand {
+                    Button { startRemoteVideoExport() } label: {
+                        if exportingRemoteVideo {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Label("分享", systemImage: "square.and.arrow.up")
+                        }
+                    }
+                    .disabled(exportingRemoteVideo)
+                    .accessibilityIdentifier("attachmentPreview.share")
                 } else {
                     exportStatus
                 }
@@ -721,10 +780,10 @@ struct ClientAttachmentPreview: View {
             Divider()
             content
                 .frame(
-                    minWidth: current.supportsRichDocumentPreview ? 760 : 520,
-                    idealWidth: current.supportsRichDocumentPreview ? 860 : 600,
-                    minHeight: current.supportsRichDocumentPreview ? 560 : 400,
-                    idealHeight: current.supportsRichDocumentPreview ? 680 : 460
+                    minWidth: current.supportsRichDocumentPreview ? 760 : (current.isVideoDocument ? 640 : 520),
+                    idealWidth: current.supportsRichDocumentPreview ? 860 : (current.isVideoDocument ? 760 : 600),
+                    minHeight: current.supportsRichDocumentPreview ? 560 : (current.isVideoDocument ? 420 : 400),
+                    idealHeight: current.supportsRichDocumentPreview ? 680 : (current.isVideoDocument ? 500 : 460)
                 )
         }
         .background(MoMoPalette.canvas)
@@ -760,6 +819,19 @@ struct ClientAttachmentPreview: View {
                         .accessibilityLabel("分享或导出文件")
                         .accessibilityIdentifier("attachmentPreview.share")
                     }
+                } else if canExportRemoteVideoOnDemand {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button { startRemoteVideoExport() } label: {
+                            if exportingRemoteVideo {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Image(systemName: "square.and.arrow.up")
+                            }
+                        }
+                        .disabled(exportingRemoteVideo)
+                        .accessibilityLabel("分享或导出文件")
+                        .accessibilityIdentifier("attachmentPreview.share")
+                    }
                 } else {
                     ToolbarItem(placement: .topBarLeading) { exportStatus }
                 }
@@ -788,12 +860,95 @@ struct ClientAttachmentPreview: View {
         }
     }
 
+    private var canExportRemoteVideoOnDemand: Bool {
+        let current = activeAttachment
+        return current.isVideoDocument && current.needsRemotePayload && resolveVideoFileURL != nil && !remoteLoadFailed && !exportFailed
+    }
+
+    private func startRemoteVideoExport() {
+        guard !exportingRemoteVideo else { return }
+        exportTask?.cancel()
+        exportTask = Task { await downloadAndExportRemoteVideo() }
+    }
+
+    private func downloadAndExportRemoteVideo() async {
+        guard !exportingRemoteVideo, let resolveVideoFileURL else { return }
+        exportingRemoteVideo = true
+        defer {
+            exportingRemoteVideo = false
+            exportTask = nil
+        }
+        do {
+            let fileURL = try await resolveVideoFileURL(activeAttachment)
+            guard !Task.isCancelled else { return }
+            let previousURL = exportURL
+            let previousTemp = exportURLIsTemporary
+            exportURL = fileURL
+            exportURLIsTemporary = false
+            if previousTemp, let previousURL {
+                try? FileManager.default.removeItem(at: previousURL.deletingLastPathComponent())
+            }
+            presentDirectExport(url: fileURL, filename: activeAttachment.safeExportFilename)
+        } catch {
+            if !Task.isCancelled { exportFailed = true }
+        }
+    }
+
     private func loadAndPrepareAttachment() async {
         guard !Task.isCancelled else { return }
         cleanupExportFile()
         exportFailed = false
         remoteLoadFailed = false
+        videoSource = nil
+        videoReady = false
+        videoPlaybackFailed = false
         var item = activeAttachment
+
+        if item.isVideoDocument && item.needsRemotePayload {
+            if initialAction == .export {
+                if let resolveVideoFileURL {
+                    loadingRemote = true
+                    do {
+                        let cachedURL = try await resolveVideoFileURL(item)
+                        guard !Task.isCancelled else { return }
+                        loadingRemote = false
+                        exportURL = cachedURL
+                        exportURLIsTemporary = false
+                        videoSource = .localFile(cachedURL)
+                        if !triggeredDirectExport {
+                            triggeredDirectExport = true
+                            presentDirectExport(url: cachedURL, filename: item.safeExportFilename)
+                        }
+                        return
+                    } catch {
+                        guard !Task.isCancelled else { return }
+                        loadingRemote = false
+                        remoteLoadFailed = true
+                        exportFailed = true
+                        return
+                    }
+                }
+            } else {
+                if let cachedVideoURL, let cachedURL = await cachedVideoURL(item) {
+                    guard !Task.isCancelled else { return }
+                    exportURL = cachedURL
+                    exportURLIsTemporary = false
+                    videoSource = .localFile(cachedURL)
+                    return
+                }
+                if let sha = item.assetSHA256, streamVideo != nil {
+                    videoSource = .remoteStream(
+                        id: item.id,
+                        sha256: sha,
+                        mediaType: item.mediaType,
+                        filename: item.safeExportFilename,
+                        byteCount: Int64(item.byteCount)
+                    )
+                    return
+                }
+            }
+        }
+
         if item.needsRemotePayload {
             guard let loadAttachment else {
                 remoteLoadFailed = true
@@ -804,6 +959,12 @@ struct ClientAttachmentPreview: View {
             do {
                 let resolved = try await loadAttachment(item)
                 guard !Task.isCancelled else { return }
+                guard !resolved.needsRemotePayload, (!resolved.isImmersiveStory || resolved.text != nil) else {
+                    loadingRemote = false
+                    remoteLoadFailed = true
+                    exportFailed = true
+                    return
+                }
                 loadedAttachment = resolved
                 loadingRemote = false
                 item = resolved
@@ -817,6 +978,9 @@ struct ClientAttachmentPreview: View {
         }
         if !item.isImmersiveStory || initialAction != .preview {
             await prepareExportFile(for: item)
+            if item.isVideoDocument, let localURL = exportURL {
+                videoSource = .localFile(localURL)
+            }
         }
     }
 
@@ -835,6 +999,7 @@ struct ClientAttachmentPreview: View {
             return
         }
         exportURL = url
+        exportURLIsTemporary = true
         if initialAction == .export, !triggeredDirectExport {
             triggeredDirectExport = true
             presentDirectExport(url: url, filename: item.safeExportFilename)
@@ -857,10 +1022,16 @@ struct ClientAttachmentPreview: View {
     }
 
     private func cleanupExportFile() {
+        exportTask?.cancel()
+        exportTask = nil
         guard let exportURL else { return }
+        let shouldDelete = exportURLIsTemporary
         let directory = exportURL.deletingLastPathComponent()
         self.exportURL = nil
-        try? FileManager.default.removeItem(at: directory)
+        self.exportURLIsTemporary = false
+        if shouldDelete {
+            try? FileManager.default.removeItem(at: directory)
+        }
     }
 
     @ViewBuilder private var content: some View {
@@ -919,18 +1090,41 @@ struct ClientAttachmentPreview: View {
 
     @ViewBuilder
     private func videoPreviewContent(_ current: AgentAttachment) -> some View {
-        if let videoURL = exportURL {
-            NativeVideoPlayerView(url: videoURL)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(Color.black)
-                .accessibilityIdentifier("attachmentPreview.videoPlayer")
-        } else if exportFailed {
+        if videoPlaybackFailed || (videoSource == nil && exportFailed) {
             VStack(spacing: 10) {
                 Text(current.name).phoneText(.heading)
                 Text("无法准备视频播放文件，请稍后重试").phoneText(.metadata).foregroundStyle(MoMoPalette.muted)
                 Button("重试") { loadNonce &+= 1 }
                     .buttonStyle(.bordered)
             }.frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if let source = videoSource {
+            ZStack {
+                NativeVideoPlayerView(
+                    source: source,
+                    streamVideo: streamVideo,
+                    onReady: { videoReady = true },
+                    onFailed: { videoPlaybackFailed = true }
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color.black)
+                .accessibilityIdentifier("attachmentPreview.videoPlayer")
+
+                if !videoReady {
+                    ZStack {
+                        Color.black.opacity(0.6)
+                        if let posterData = current.preview, let poster = platformImage(from: posterData) {
+                            poster.resizable().scaledToFit()
+                        }
+                        ProgressView()
+                            .tint(.white)
+                            .padding(14)
+                            .background(.ultraThinMaterial, in: Circle())
+                    }
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
+                }
+            }
+            .animation(.easeOut(duration: 0.18), value: videoReady)
         } else if let posterData = current.preview, let poster = platformImage(from: posterData) {
             ZStack {
                 Color.black
@@ -996,8 +1190,50 @@ extension View {
     func clientAttachmentPreviewPresenter(
         _ attachment: Binding<AgentAttachment?>,
         initialAction: ChatAttachmentAction = .preview,
-        loadAttachment: (@MainActor (AgentAttachment) async throws -> AgentAttachment)? = nil
+        store: RemoteTaskStore?
     ) -> some View {
+        self.clientAttachmentPreviewPresenter(
+            attachment,
+            initialAction: initialAction,
+            loadAttachment: { item in
+                guard let store else { throw URLError(.notConnectedToInternet) }
+                return try await store.resolveAttachment(item)
+            },
+            cachedVideoURL: { item in
+                guard let store, let sha = item.assetSHA256 else { return nil }
+                return await store.cachedAttachmentFileURL(sha256: sha, filename: item.safeExportFilename)
+            },
+            streamVideo: store.map { s in
+                { @Sendable sha, range in
+                    try await s.streamConversationAttachment(sha256: sha, range: range)
+                }
+            },
+            resolveVideoFileURL: { item in
+                guard let store else { throw URLError(.notConnectedToInternet) }
+                return try await store.resolveAttachmentFileURL(item, filename: item.safeExportFilename)
+            }
+        )
+    }
+
+    @ViewBuilder
+    func clientAttachmentPreviewPresenter(
+        _ attachment: Binding<AgentAttachment?>,
+        initialAction: ChatAttachmentAction = .preview,
+        loadAttachment: (@MainActor (AgentAttachment) async throws -> AgentAttachment)? = nil,
+        cachedVideoURL: (@MainActor (AgentAttachment) async -> URL?)? = nil,
+        streamVideo: (@Sendable (String, ClosedRange<Int64>?) async throws -> AgentByteStream)? = nil,
+        resolveVideoFileURL: (@MainActor (AgentAttachment) async throws -> URL)? = nil
+    ) -> some View {
+        let makePreview: (AgentAttachment) -> ClientAttachmentPreview = { item in
+            ClientAttachmentPreview(
+                attachment: item,
+                initialAction: initialAction,
+                loadAttachment: loadAttachment,
+                cachedVideoURL: cachedVideoURL,
+                streamVideo: streamVideo,
+                resolveVideoFileURL: resolveVideoFileURL
+            )
+        }
         #if os(iOS)
         let storyBinding = Binding<AgentAttachment?>(
             get: { (attachment.wrappedValue?.isImmersiveStory == true && initialAction == .preview) ? attachment.wrappedValue : nil },
@@ -1020,92 +1256,489 @@ extension View {
             }
         )
         self
-            .fullScreenCover(item: storyBinding) { ClientAttachmentPreview(attachment: $0, initialAction: initialAction, loadAttachment: loadAttachment) }
-            .sheet(item: sheetBinding) { ClientAttachmentPreview(attachment: $0, initialAction: initialAction, loadAttachment: loadAttachment) }
+            .fullScreenCover(item: storyBinding, content: makePreview)
+            .sheet(item: sheetBinding, content: makePreview)
         #else
-        self.sheet(item: attachment) { ClientAttachmentPreview(attachment: $0, initialAction: initialAction, loadAttachment: loadAttachment) }
+        self.sheet(item: attachment, content: makePreview)
         #endif
+    }
+}
+
+#if os(iOS)
+enum ClientVideoThumbnailOverlay {
+    @MainActor
+    static func install(
+        on container: UIView,
+        duration: String?,
+        orbSize: CGFloat,
+        iconPointSize: CGFloat,
+        durationFontSize: CGFloat,
+        durationInsets: UIEdgeInsets
+    ) {
+        let scrim = UIView()
+        scrim.translatesAutoresizingMaskIntoConstraints = false
+        scrim.backgroundColor = UIColor.black.withAlphaComponent(0.24)
+        scrim.isUserInteractionEnabled = false
+        container.addSubview(scrim)
+
+        let orb = UIView()
+        orb.translatesAutoresizingMaskIntoConstraints = false
+        orb.isUserInteractionEnabled = false
+        orb.backgroundColor = UIColor(white: 0.1, alpha: 0.56)
+        orb.layer.cornerRadius = orbSize / 2
+        orb.layer.borderWidth = orbSize >= 34 ? 0.75 : 0.5
+        orb.layer.borderColor = UIColor.white.withAlphaComponent(0.35).cgColor
+        let play = UIImageView(
+            image: UIImage(
+                systemName: "play.fill",
+                withConfiguration: UIImage.SymbolConfiguration(pointSize: iconPointSize, weight: .semibold)
+            )
+        )
+        play.translatesAutoresizingMaskIntoConstraints = false
+        play.tintColor = .white
+        orb.addSubview(play)
+        container.addSubview(orb)
+
+        NSLayoutConstraint.activate([
+            scrim.topAnchor.constraint(equalTo: container.topAnchor),
+            scrim.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+            scrim.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            scrim.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            orb.centerXAnchor.constraint(equalTo: container.centerXAnchor),
+            orb.centerYAnchor.constraint(equalTo: container.centerYAnchor),
+            orb.widthAnchor.constraint(equalToConstant: orbSize),
+            orb.heightAnchor.constraint(equalToConstant: orbSize),
+            play.centerXAnchor.constraint(equalTo: orb.centerXAnchor, constant: 1),
+            play.centerYAnchor.constraint(equalTo: orb.centerYAnchor),
+        ])
+
+        if let duration, !duration.isEmpty {
+            let label = UILabel()
+            label.translatesAutoresizingMaskIntoConstraints = false
+            label.isUserInteractionEnabled = false
+            label.text = duration
+            label.font = .monospacedDigitSystemFont(ofSize: durationFontSize, weight: .semibold)
+            label.textColor = .white
+            label.layer.shadowColor = UIColor.black.cgColor
+            label.layer.shadowOpacity = 0.75
+            label.layer.shadowRadius = 2
+            label.layer.shadowOffset = CGSize(width: 0, height: 1)
+            container.addSubview(label)
+            NSLayoutConstraint.activate([
+                label.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -durationInsets.right),
+                label.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -durationInsets.bottom),
+            ])
+        }
+    }
+}
+#endif
+
+enum VideoPlaybackSource: Equatable, Sendable {
+    case localFile(URL)
+    case remoteStream(id: UUID, sha256: String, mediaType: String, filename: String, byteCount: Int64)
+}
+
+/// Streams HTTP `Range` slices into `AVURLAsset` over localhost, Tailscale, or E2EE Relay
+/// without buffering multi-MB video files in memory before frame 1.
+final class AttachmentVideoResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked Sendable {
+    private struct UncheckedRequest: @unchecked Sendable {
+        let value: AVAssetResourceLoadingRequest
+    }
+
+    static let scheme = "momo-attachment-stream"
+
+    let queue = DispatchQueue(label: "com.momoagent.video-resource-loader")
+    private let sha256: String
+    private let contentTypeIdentifier: String
+    private var totalByteCount: Int64
+    private let streamVideo: @Sendable (String, ClosedRange<Int64>?) async throws -> AgentByteStream
+    private var activeTasks: [ObjectIdentifier: Task<Void, Never>] = [:]
+    private var invalidated = false
+
+    init(
+        sha256: String,
+        mediaType: String,
+        filename: String,
+        byteCount: Int64,
+        streamVideo: @escaping @Sendable (String, ClosedRange<Int64>?) async throws -> AgentByteStream
+    ) {
+        self.sha256 = sha256
+        self.contentTypeIdentifier = Self.resolveUTTypeIdentifier(mediaType: mediaType, filename: filename)
+        self.totalByteCount = max(0, byteCount)
+        self.streamVideo = streamVideo
+        super.init()
+    }
+
+    static func makeAssetURL(sha256: String, filename: String) -> URL {
+        let safeName = filename
+            .addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? "video.mp4"
+        return URL(string: "\(scheme)://attachment/\(sha256)/\(safeName)")
+            ?? URL(string: "\(scheme)://attachment/\(sha256)/video.mp4")!
+    }
+
+    private static func resolveUTTypeIdentifier(mediaType: String, filename: String) -> String {
+        let lower = mediaType.lowercased()
+        if lower == "video/quicktime" { return UTType.quickTimeMovie.identifier }
+        if lower == "video/mp4" { return UTType.mpeg4Movie.identifier }
+        if let ut = UTType(mimeType: lower) { return ut.identifier }
+        let ext = (filename as NSString).pathExtension.lowercased()
+        if !ext.isEmpty, let ut = UTType(filenameExtension: ext) { return ut.identifier }
+        return UTType.mpeg4Movie.identifier
+    }
+
+    static func parseContentRange(_ raw: String?) -> (start: Int64, end: Int64, total: Int64?)? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.lowercased().hasPrefix("bytes ") else { return nil }
+        let spec = trimmed.dropFirst(6).trimmingCharacters(in: .whitespaces)
+        let parts = spec.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false)
+        guard parts.count == 2 else { return nil }
+        let bounds = parts[0].split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
+        guard bounds.count == 2,
+              let start = Int64(bounds[0]),
+              let end = Int64(bounds[1]),
+              start >= 0, end >= start else { return nil }
+        let totalStr = parts[1].trimmingCharacters(in: .whitespaces)
+        let total: Int64? = totalStr == "*" ? nil : Int64(totalStr).flatMap { $0 > 0 ? $0 : nil }
+        return (start, end, total)
+    }
+
+    func invalidate() {
+        queue.async {
+            self.invalidated = true
+            let tasks = self.activeTasks.values
+            self.activeTasks.removeAll()
+            for task in tasks { task.cancel() }
+        }
+    }
+
+    private func onQueue<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                continuation.resume(returning: work())
+            }
+        }
+    }
+
+    func resourceLoader(
+        _ resourceLoader: AVAssetResourceLoader,
+        shouldWaitForLoadingOfRequestedResource loadingRequest: AVAssetResourceLoadingRequest
+    ) -> Bool {
+        guard !invalidated else { return false }
+        let wantsInfo = loadingRequest.contentInformationRequest != nil
+        guard totalByteCount > 0 || wantsInfo else { return false }
+        let key = ObjectIdentifier(loadingRequest)
+        let box = UncheckedRequest(value: loadingRequest)
+        let knownTotal = totalByteCount
+        let dataSpec: (start: Int64, end: Int64, requestedLength: Int64)?
+        if let dataReq = loadingRequest.dataRequest {
+            let start = dataReq.currentOffset
+            guard start >= 0 else {
+                loadingRequest.finishLoading(with: URLError(.badServerResponse))
+                return true
+            }
+            if knownTotal > 0 {
+                guard start < knownTotal else {
+                    loadingRequest.finishLoading(with: URLError(.badServerResponse))
+                    return true
+                }
+                let end = dataReq.requestsAllDataToEndOfResource
+                    ? (knownTotal - 1)
+                    : min(knownTotal - 1, start + Int64(max(1, dataReq.requestedLength)) - 1)
+                dataSpec = (start, end, end - start + 1)
+            } else {
+                let len = Int64(max(1, min(dataReq.requestedLength, 65_536)))
+                dataSpec = (start, start + len - 1, len)
+            }
+        } else {
+            dataSpec = nil
+        }
+
+        let sha = sha256
+        let uti = contentTypeIdentifier
+        let fetcher = streamVideo
+        let task = Task.detached(priority: .userInitiated) { [weak self] in
+            guard let self else { return }
+            let fetchRange: ClosedRange<Int64> = if let dataSpec {
+                dataSpec.start...dataSpec.end
+            } else {
+                0...0
+            }
+            do {
+                let stream = try await fetcher(sha, fetchRange)
+                defer { stream.cancel() }
+                let supportsRanges = stream.status == 206
+                let parsedRange = supportsRanges ? Self.parseContentRange(stream.contentRange) : nil
+                let resolvedTotal: Int64 = parsedRange?.total
+                    ?? (stream.status == 200 ? stream.contentLength : nil)
+                    ?? knownTotal
+                let streamVideoType = stream.contentType
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                    .flatMap { $0.hasPrefix("video/") ? UTType(mimeType: $0)?.identifier : nil }
+                let resolvedType = streamVideoType ?? uti
+                if wantsInfo {
+                    guard resolvedTotal > 0 else {
+                        self.finish(box: box, key: key, error: URLError(.badServerResponse))
+                        return
+                    }
+                    let infoActive: Bool = await self.onQueue {
+                        if self.totalByteCount == 0 { self.totalByteCount = resolvedTotal }
+                        guard !self.invalidated, !box.value.isCancelled, !box.value.isFinished else { return false }
+                        if let info = box.value.contentInformationRequest {
+                            info.contentType = resolvedType
+                            info.contentLength = resolvedTotal
+                            info.isByteRangeAccessSupported = supportsRanges
+                        }
+                        return true
+                    }
+                    guard infoActive else {
+                        self.removeTask(key: key)
+                        return
+                    }
+                }
+                guard let dataSpec else {
+                    self.finish(box: box, key: key, error: nil)
+                    return
+                }
+                var streamOffset: Int64
+                if supportsRanges {
+                    if let parsedRange, parsedRange.start > dataSpec.start {
+                        self.finish(box: box, key: key, error: URLError(.badServerResponse))
+                        return
+                    }
+                    streamOffset = parsedRange?.start ?? dataSpec.start
+                } else {
+                    streamOffset = 0
+                }
+                let effectiveEnd = resolvedTotal > 0 ? min(dataSpec.end, resolvedTotal - 1) : dataSpec.end
+                var remaining: Int64 = max(0, effectiveEnd - dataSpec.start + 1)
+                for try await chunk in stream.chunks {
+                    try Task.checkCancellation()
+                    guard !chunk.isEmpty else { continue }
+                    let chunkStart = streamOffset
+                    let chunkEnd = streamOffset + Int64(chunk.count) - 1
+                    streamOffset += Int64(chunk.count)
+                    if chunkEnd < dataSpec.start { continue }
+                    let sliceLower = Int(max(0, dataSpec.start - chunkStart))
+                    let available = chunk.count - sliceLower
+                    let take = Int(min(Int64(available), remaining))
+                    guard take > 0 else { break }
+                    let slice = (sliceLower == 0 && take == chunk.count)
+                        ? chunk
+                        : chunk.subdata(in: sliceLower..<(sliceLower + take))
+                    remaining -= Int64(slice.count)
+                    let stillActive: Bool = await self.onQueue {
+                        guard !self.invalidated, !box.value.isCancelled, !box.value.isFinished else { return false }
+                        box.value.dataRequest?.respond(with: slice)
+                        return true
+                    }
+                    if !stillActive {
+                        self.removeTask(key: key)
+                        return
+                    }
+                    if remaining <= 0 {
+                        break
+                    }
+                }
+                if remaining > 0 {
+                    self.finish(box: box, key: key, error: URLError(.networkConnectionLost))
+                } else {
+                    self.finish(box: box, key: key, error: nil)
+                }
+            } catch is CancellationError {
+                self.removeTask(key: key)
+            } catch {
+                self.finish(box: box, key: key, error: error)
+            }
+        }
+        activeTasks[key] = task
+        return true
+    }
+
+    func resourceLoader(_ resourceLoader: AVAssetResourceLoader, didCancel loadingRequest: AVAssetResourceLoadingRequest) {
+        let key = ObjectIdentifier(loadingRequest)
+        activeTasks.removeValue(forKey: key)?.cancel()
+    }
+
+    private func removeTask(key: ObjectIdentifier) {
+        queue.async { self.activeTasks.removeValue(forKey: key) }
+    }
+
+    private func finish(box: UncheckedRequest, key: ObjectIdentifier, error: Error?) {
+        queue.async {
+            self.activeTasks.removeValue(forKey: key)
+            guard !self.invalidated, !box.value.isCancelled, !box.value.isFinished else { return }
+            if let error {
+                box.value.finishLoading(with: error)
+            } else {
+                box.value.finishLoading()
+            }
+        }
+    }
+}
+
+@MainActor
+final class VideoPlayerCoordinator {
+    var currentSource: VideoPlaybackSource?
+    var player: AVPlayer?
+    var loader: AttachmentVideoResourceLoader?
+    var statusObservation: NSKeyValueObservation?
+    private var installGeneration: UInt64 = 0
+    #if os(iOS)
+    private var configuredPlaybackAudioSession = false
+
+    private func configureAudioSessionForPlayback() {
+        let session = AVAudioSession.sharedInstance()
+        // Preserve an active `.playAndRecord` earphone capture session (CODING_STANDARDS.md §5).
+        guard session.category != .playAndRecord else { return }
+        do {
+            try session.setCategory(.playback, mode: .moviePlayback, options: [])
+            try session.setActive(true)
+            configuredPlaybackAudioSession = true
+        } catch {
+            // Non-fatal: AVPlayerViewController still attempts playback with system default route.
+        }
+    }
+
+    private func restoreAudioSessionIfNeeded() {
+        guard configuredPlaybackAudioSession else { return }
+        configuredPlaybackAudioSession = false
+        let session = AVAudioSession.sharedInstance()
+        guard session.category != .playAndRecord else { return }
+        try? session.setActive(false, options: .notifyOthersOnDeactivation)
+    }
+    #endif
+
+    func teardown() {
+        installGeneration &+= 1
+        statusObservation?.invalidate()
+        statusObservation = nil
+        (player?.currentItem?.asset as? AVURLAsset)?.cancelLoading()
+        loader?.invalidate()
+        loader = nil
+        player?.pause()
+        player?.replaceCurrentItem(with: nil)
+        player = nil
+        currentSource = nil
+        #if os(iOS)
+        restoreAudioSessionIfNeeded()
+        #endif
+    }
+
+    func install(
+        source: VideoPlaybackSource,
+        streamVideo: (@Sendable (String, ClosedRange<Int64>?) async throws -> AgentByteStream)?,
+        attach: (AVPlayer) -> Void,
+        onReady: @escaping @MainActor () -> Void,
+        onFailed: @escaping @MainActor () -> Void
+    ) {
+        teardown()
+        let gen = installGeneration
+        #if os(iOS)
+        configureAudioSessionForPlayback()
+        #endif
+        let player: AVPlayer
+        let loader: AttachmentVideoResourceLoader?
+        switch source {
+        case .localFile(let url):
+            player = AVPlayer(url: url)
+            loader = nil
+        case .remoteStream(_, let sha256, let mediaType, let filename, let byteCount):
+            if let streamVideo {
+                let resourceLoader = AttachmentVideoResourceLoader(
+                    sha256: sha256,
+                    mediaType: mediaType,
+                    filename: filename,
+                    byteCount: byteCount,
+                    streamVideo: streamVideo
+                )
+                let asset = AVURLAsset(url: AttachmentVideoResourceLoader.makeAssetURL(sha256: sha256, filename: filename))
+                asset.resourceLoader.setDelegate(resourceLoader, queue: resourceLoader.queue)
+                let avPlayer = AVPlayer(playerItem: AVPlayerItem(asset: asset))
+                avPlayer.automaticallyWaitsToMinimizeStalling = true
+                player = avPlayer
+                loader = resourceLoader
+            } else {
+                player = AVPlayer()
+                loader = nil
+            }
+        }
+        currentSource = source
+        self.player = player
+        self.loader = loader
+        if let item = player.currentItem {
+            statusObservation = item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
+                let status = item.status
+                guard status == .readyToPlay || status == .failed else { return }
+                Task { @MainActor [weak self] in
+                    guard self?.installGeneration == gen else { return }
+                    if status == .readyToPlay { onReady() } else { onFailed() }
+                }
+            }
+        } else {
+            Task { @MainActor [weak self] in
+                guard self?.installGeneration == gen else { return }
+                onFailed()
+            }
+        }
+        attach(player)
+        player.play()
     }
 }
 
 #if os(macOS)
 struct NativeVideoPlayerView: NSViewRepresentable {
-    let url: URL
+    let source: VideoPlaybackSource
+    var streamVideo: (@Sendable (String, ClosedRange<Int64>?) async throws -> AgentByteStream)? = nil
+    var onReady: @MainActor () -> Void = {}
+    var onFailed: @MainActor () -> Void = {}
 
-    final class Coordinator {
-        var currentURL: URL?
-        var player: AVPlayer?
-    }
-
-    func makeCoordinator() -> Coordinator { Coordinator() }
+    func makeCoordinator() -> VideoPlayerCoordinator { VideoPlayerCoordinator() }
 
     func makeNSView(context: Context) -> AVPlayerView {
         let view = AVPlayerView()
         view.controlsStyle = .inline
         view.showsFullScreenToggleButton = true
         view.updatesNowPlayingInfoCenter = false
-        let player = AVPlayer(url: url)
-        context.coordinator.currentURL = url
-        context.coordinator.player = player
-        view.player = player
-        player.play()
+        context.coordinator.install(source: source, streamVideo: streamVideo, attach: { view.player = $0 }, onReady: onReady, onFailed: onFailed)
         return view
     }
 
     func updateNSView(_ nsView: AVPlayerView, context: Context) {
-        guard context.coordinator.currentURL != url else { return }
-        context.coordinator.player?.pause()
-        let player = AVPlayer(url: url)
-        context.coordinator.currentURL = url
-        context.coordinator.player = player
-        nsView.player = player
-        player.play()
+        guard context.coordinator.currentSource != source else { return }
+        context.coordinator.install(source: source, streamVideo: streamVideo, attach: { nsView.player = $0 }, onReady: onReady, onFailed: onFailed)
     }
 
-    static func dismantleNSView(_ nsView: AVPlayerView, coordinator: Coordinator) {
-        coordinator.player?.pause()
-        coordinator.player?.replaceCurrentItem(with: nil)
-        coordinator.player = nil
+    static func dismantleNSView(_ nsView: AVPlayerView, coordinator: VideoPlayerCoordinator) {
+        coordinator.teardown()
         nsView.player = nil
     }
 }
 #else
 struct NativeVideoPlayerView: UIViewControllerRepresentable {
-    let url: URL
+    let source: VideoPlaybackSource
+    var streamVideo: (@Sendable (String, ClosedRange<Int64>?) async throws -> AgentByteStream)? = nil
+    var onReady: @MainActor () -> Void = {}
+    var onFailed: @MainActor () -> Void = {}
 
-    final class Coordinator {
-        var currentURL: URL?
-        var player: AVPlayer?
-    }
-
-    func makeCoordinator() -> Coordinator { Coordinator() }
+    func makeCoordinator() -> VideoPlayerCoordinator { VideoPlayerCoordinator() }
 
     func makeUIViewController(context: Context) -> AVPlayerViewController {
         let controller = AVPlayerViewController()
         controller.showsPlaybackControls = true
         controller.allowsPictureInPicturePlayback = true
-        let player = AVPlayer(url: url)
-        context.coordinator.currentURL = url
-        context.coordinator.player = player
-        controller.player = player
-        player.play()
+        controller.updatesNowPlayingInfoCenter = false
+        context.coordinator.install(source: source, streamVideo: streamVideo, attach: { controller.player = $0 }, onReady: onReady, onFailed: onFailed)
         return controller
     }
 
     func updateUIViewController(_ uiViewController: AVPlayerViewController, context: Context) {
-        guard context.coordinator.currentURL != url else { return }
-        context.coordinator.player?.pause()
-        let player = AVPlayer(url: url)
-        context.coordinator.currentURL = url
-        context.coordinator.player = player
-        uiViewController.player = player
-        player.play()
+        guard context.coordinator.currentSource != source else { return }
+        context.coordinator.install(source: source, streamVideo: streamVideo, attach: { uiViewController.player = $0 }, onReady: onReady, onFailed: onFailed)
     }
 
-    static func dismantleUIViewController(_ uiViewController: AVPlayerViewController, coordinator: Coordinator) {
-        coordinator.player?.pause()
-        coordinator.player?.replaceCurrentItem(with: nil)
-        coordinator.player = nil
+    static func dismantleUIViewController(_ uiViewController: AVPlayerViewController, coordinator: VideoPlayerCoordinator) {
+        coordinator.teardown()
         uiViewController.player = nil
     }
 }

@@ -344,7 +344,7 @@ WORKER_MCP_TOOL_SPECS: list[dict[str, Any]] = [
             "deliverables": _p(
                 "array",
                 items=_p("string"),
-                description="Optional relative file paths created in this task worktree (e.g. ['报告.md', '原型.html']) to attach to the chat bubble.",
+                description="Optional relative file paths created or copied in this task worktree (e.g. ['报告.md', '原型.html', '演示.mp4']) to attach to the chat bubble (<= 50 MiB per file).",
             ),
             "choices": _p(
                 "object",

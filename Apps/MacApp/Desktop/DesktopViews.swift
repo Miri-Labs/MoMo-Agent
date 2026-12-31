@@ -2128,10 +2128,7 @@ struct DesktopChat: View {
         .onChange(of: isActive) { _, active in
             if active, model.notifications.consumePendingScrollToLatest() { composerScroll.requestLatest() }
         }
-        .clientAttachmentPreviewPresenter($previewAttachment, initialAction: previewAttachmentAction) { item in
-            guard let store = model.taskStore else { return item }
-            return try await store.resolveAttachment(item)
-        }
+        .clientAttachmentPreviewPresenter($previewAttachment, initialAction: previewAttachmentAction, store: model.taskStore)
         .animation(reduced ? nil : .spring(response: 0.5, dampingFraction: 0.86), value: model.taskStore?.isEmpty)
     }
 }

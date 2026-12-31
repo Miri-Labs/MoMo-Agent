@@ -285,7 +285,7 @@ class AccessService:
                    **{k: request.headers[k] for k in _PASSTHROUGH_HEADERS if k in request.headers}}
         if request.method == 'POST' and target == ATTACHMENT_UPLOAD_PATH:
             return await self._proxy_attachment_upload(request, target, headers)
-        if request.method == 'GET' and target.startswith('/momo/v1/conversation/attachments/'):
+        if request.method in ('GET', 'HEAD') and target.startswith('/momo/v1/conversation/attachments/'):
             return await self._proxy_attachment_download(request, target, headers)
 
         has_body = request.method in ('POST', 'PATCH', 'PUT', 'DELETE')
@@ -367,16 +367,19 @@ class AccessService:
             raise
 
     async def _proxy_attachment_download(self, request, target, headers):
-        async with await self.upstream('GET', target, None, False, headers, streaming=True) as upstream:
-            if upstream.status != 200:
-                return web.Response(status=upstream.status, body=await upstream.read(), content_type=upstream.content_type, headers={'Cache-Control': 'no-store'})
+        async with await self.upstream(request.method, target, None, False, headers, streaming=True) as upstream:
+            if upstream.status not in (200, 206):
+                err_headers = self._forward_headers(upstream, ('Accept-Ranges', 'Content-Range', 'X-Content-Type-Options'))
+                err_headers['Cache-Control'] = 'no-store'
+                return web.Response(status=upstream.status, body=b'' if request.method == 'HEAD' else await upstream.read(), content_type=upstream.content_type, headers=err_headers)
             resp_headers = {'Content-Type': upstream.headers.get('Content-Type', 'application/octet-stream'),
-                            **self._forward_headers(upstream, ('Content-Length', 'X-Content-Type-Options'))}
+                            **self._forward_headers(upstream, ('Content-Length', 'Accept-Ranges', 'Content-Range', 'X-Content-Type-Options'))}
             response = web.StreamResponse(status=upstream.status, headers=resp_headers)
             await response.prepare(request)
-            async for chunk in upstream.content.iter_chunked(64 * 1024):
-                if chunk:
-                    await response.write(chunk)
+            if request.method != 'HEAD':
+                async for chunk in upstream.content.iter_chunked(64 * 1024):
+                    if chunk:
+                        await response.write(chunk)
             await response.write_eof()
             return response
 
