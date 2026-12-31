@@ -66,68 +66,68 @@ final class EarphoneLocalDeliveryTests: XCTestCase {
     }
 
     @MainActor
-    func testCaptureDeviceSettingsPersistsPhoneSelectionAndBluetoothHighQualityFlag() throws {
+    func testCaptureDeviceSettingsPersistsPhoneSelectionAndMigratesLegacyEarphone() throws {
         let suiteName = "com.momoagent.tests.capture-settings.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
-        XCTAssertEqual(CaptureDevice.allCases, [.watch, .phone, .earphone])
+        XCTAssertEqual(CaptureDevice.allCases, [.watch, .phone])
         XCTAssertFalse(CaptureDevice.watch.capturesOnPhone)
         XCTAssertTrue(CaptureDevice.phone.capturesOnPhone)
-        XCTAssertTrue(CaptureDevice.earphone.capturesOnPhone)
         XCTAssertEqual(CaptureDevice.phone.symbol, "iphone")
 
         let settings = CaptureDeviceSettings(defaults: defaults)
         XCTAssertEqual(settings.device, .watch)
         XCTAssertFalse(settings.earphoneStoppedByUser)
-        XCTAssertFalse(settings.preferBluetoothHighQualityRecording)
 
         settings.setEarphoneStoppedByUser(true)
         settings.select(.phone)
         XCTAssertEqual(settings.device, .phone)
         XCTAssertFalse(settings.earphoneStoppedByUser, "Selecting iPhone must clear prior manual stop flag")
 
-        settings.setPreferBluetoothHighQualityRecording(true)
         let reloaded = CaptureDeviceSettings(defaults: defaults)
         XCTAssertEqual(reloaded.device, .phone)
-        XCTAssertTrue(reloaded.preferBluetoothHighQualityRecording)
+
+        // Legacy "earphone" value from older installs silently migrates to .phone and rewrites UserDefaults.
+        defaults.set("earphone", forKey: CaptureDeviceSettings.deviceKey)
+        let migrated = CaptureDeviceSettings(defaults: defaults)
+        XCTAssertEqual(migrated.device, .phone)
+        XCTAssertEqual(defaults.string(forKey: CaptureDeviceSettings.deviceKey), CaptureDevice.phone.rawValue)
     }
 
     func testAudioRouteCategoryOptionsAndInputGateEnforceZeroDegradationAndIOS26Fallback() {
-        // Default iPhone direct capture: A2DP stereo only, never HFP or HQ.
-        let phoneDefault = EarphoneAudioRoute.categoryOptions(for: .phoneBuiltIn(preferBluetoothHighQuality: false))
+        // Unified iPhone capture automatically enables iOS 26 AirPods HQ when supported, and NEVER enables HFP fallback.
+        let phoneDefault = EarphoneAudioRoute.categoryOptions(for: .phoneBuiltIn)
         XCTAssertTrue(phoneDefault.contains(.mixWithOthers))
         XCTAssertTrue(phoneDefault.contains(.defaultToSpeaker))
         XCTAssertTrue(phoneDefault.contains(.allowBluetoothA2DP))
         XCTAssertFalse(phoneDefault.contains(.allowBluetoothHFP))
         if #available(iOS 26.0, *) {
-            XCTAssertFalse(phoneDefault.contains(.bluetoothHighQualityRecording))
+            XCTAssertTrue(phoneDefault.contains(.bluetoothHighQualityRecording))
+            XCTAssertEqual(EarphoneAudioRoute.expectedInput(for: .phoneBuiltIn), .phoneBuiltInOrBluetoothHQ)
+        } else {
+            XCTAssertEqual(EarphoneAudioRoute.expectedInput(for: .phoneBuiltIn), .phoneBuiltIn)
         }
 
-        // iPhone direct capture with iOS 26 AirPods HQ enabled: still NEVER enables HFP fallback.
-        let phoneHQ = EarphoneAudioRoute.categoryOptions(for: .phoneBuiltIn(preferBluetoothHighQuality: true))
-        XCTAssertTrue(phoneHQ.contains(.allowBluetoothA2DP))
-        XCTAssertFalse(phoneHQ.contains(.allowBluetoothHFP))
-        if #available(iOS 26.0, *) {
-            XCTAssertTrue(phoneHQ.contains(.bluetoothHighQualityRecording))
-        }
-
-        // Graceful downgrade when iOS 26 HQ API is disabled/unavailable.
+        // Graceful downgrade when iOS 26 HQ API fails or is unavailable.
         let phoneHQDowngraded = EarphoneAudioRoute.categoryOptions(
-            for: .phoneBuiltIn(preferBluetoothHighQuality: true),
+            for: .phoneBuiltIn,
             enableIOS26HighQuality: false
         )
         XCTAssertTrue(phoneHQDowngraded.contains(.allowBluetoothA2DP))
         XCTAssertFalse(phoneHQDowngraded.contains(.allowBluetoothHFP))
+        XCTAssertEqual(EarphoneAudioRoute.expectedInput(for: .phoneBuiltIn, enableIOS26HighQuality: false), .phoneBuiltIn)
         if #available(iOS 26.0, *) {
             XCTAssertFalse(phoneHQDowngraded.contains(.bluetoothHighQualityRecording))
         }
 
-        // Earphone mode with iOS 26 HQ enabled combines HQ with HFP fallback.
-        let headsetHQ = EarphoneAudioRoute.categoryOptions(for: .headset(preferBluetoothHighQuality: true))
-        XCTAssertTrue(headsetHQ.contains(.allowBluetoothHFP))
+        // Standby keeps A2DP only and never enables HFP or HQ.
+        let standby = EarphoneAudioRoute.categoryOptions(for: .standby)
+        XCTAssertTrue(standby.contains(.allowBluetoothA2DP))
+        XCTAssertFalse(standby.contains(.allowBluetoothHFP))
+        XCTAssertEqual(EarphoneAudioRoute.expectedInput(for: .standby), .none)
         if #available(iOS 26.0, *) {
-            XCTAssertTrue(headsetHQ.contains(.bluetoothHighQualityRecording))
+            XCTAssertFalse(standby.contains(.bluetoothHighQualityRecording))
         }
 
         // Input gate matching across built-in mic, degraded HFP, and iOS 26 full-bandwidth BT HQ.
@@ -145,10 +145,6 @@ final class EarphoneLocalDeliveryTests: XCTestCase {
         XCTAssertTrue(EarphoneInputGate.matches(btHQ, expected: .phoneBuiltInOrBluetoothHQ))
         XCTAssertFalse(EarphoneInputGate.matches(hfp, expected: .phoneBuiltInOrBluetoothHQ),
                        "Degraded non-HQ HFP must never pass the iPhone HQ gate")
-
-        XCTAssertFalse(EarphoneInputGate.matches(builtIn, expected: .headset))
-        XCTAssertTrue(EarphoneInputGate.matches(hfp, expected: .headset))
-        XCTAssertTrue(EarphoneInputGate.matches(btHQ, expected: .headset))
 
         // Occupied microphone error classification (aligned with WatchAudioSession).
         let occupiedCodes: [AVAudioSession.ErrorCode] = [
@@ -220,10 +216,6 @@ final class EarphoneLocalDeliveryTests: XCTestCase {
         XCTAssertNil(runtime.watchActiveWarning, "Superseded switch must not set warning on Watch mode")
         XCTAssertEqual(runtime.switchNotice?.symbol, CaptureDevice.watch.symbol, "Superseded switch must not overwrite Watch notice")
 
-        // Toggling iOS 26 HQ preference updates settings and emits user feedback.
-        runtime.setPreferBluetoothHighQualityRecording(true)
-        XCTAssertTrue(runtime.settings.preferBluetoothHighQualityRecording)
-        XCTAssertNotNil(runtime.switchNotice)
         runtime.dismissSwitchNotice()
         XCTAssertNil(runtime.switchNotice)
     }
@@ -275,12 +267,12 @@ final class EarphoneLocalDeliveryTests: XCTestCase {
                 shouldContinue: { true },
                 operation: {
                     nonOccupiedAttempts += 1
-                    throw EarphoneRouteError.headsetUnavailable
+                    throw EarphoneRouteError.builtInMicrophoneUnavailable
                 }
             )
             XCTFail("Expected immediate failure on non-occupied error")
         } catch let err as EarphoneRouteError {
-            XCTAssertEqual(err, .headsetUnavailable)
+            XCTAssertEqual(err, .builtInMicrophoneUnavailable)
             XCTAssertEqual(nonOccupiedAttempts, 1)
         }
 
@@ -353,14 +345,12 @@ final class EarphoneLocalDeliveryTests: XCTestCase {
 
     func testIOS26BluetoothHighQualityNegotiationFallbackAndInputGateTransitions() throws {
         func negotiate(
-            preferHQ: Bool,
             hasHQ: Bool,
             hq: () throws -> Bool = { true },
             builtIn: () throws -> Bool = { true }
         ) throws -> (matched: Bool, hqTried: Bool, builtInTried: Bool) {
             var hqTried = false, builtInTried = false
             let matched = try EarphoneAudioRoute.negotiatePhoneBuiltInInput(
-                preferHighQuality: preferHQ,
                 hasHQPort: hasHQ,
                 selectHQ: { hqTried = true; return try hq() },
                 selectBuiltIn: { builtInTried = true; return try builtIn() }
@@ -370,26 +360,23 @@ final class EarphoneLocalDeliveryTests: XCTestCase {
 
         struct TransientBluetoothError: Error {}
 
-        // 1. HQ disabled or no supported port goes straight to built-in mic without touching HQ.
-        let off = try negotiate(preferHQ: false, hasHQ: true)
-        XCTAssertEqual([off.matched, off.hqTried, off.builtInTried], [true, false, true])
-
-        let noPort = try negotiate(preferHQ: true, hasHQ: false)
+        // 1. No supported HQ port goes straight to built-in mic without touching HQ.
+        let noPort = try negotiate(hasHQ: false)
         XCTAssertEqual([noPort.matched, noPort.hqTried, noPort.builtInTried], [true, false, true])
 
-        // 2. HQ enabled with supported H2 port succeeding stays on AirPods HQ.
-        let hqSuccess = try negotiate(preferHQ: true, hasHQ: true)
+        // 2. Supported H2 port succeeding stays on AirPods HQ automatically.
+        let hqSuccess = try negotiate(hasHQ: true)
         XCTAssertEqual([hqSuccess.matched, hqSuccess.hqTried, hqSuccess.builtInTried], [true, true, false])
 
         // 3. HQ timeout or transient error smoothly falls back to built-in mic.
-        let hqTimeout = try negotiate(preferHQ: true, hasHQ: true, hq: { false })
+        let hqTimeout = try negotiate(hasHQ: true, hq: { false })
         XCTAssertEqual([hqTimeout.matched, hqTimeout.hqTried, hqTimeout.builtInTried], [true, true, true])
 
-        let hqError = try negotiate(preferHQ: true, hasHQ: true, hq: { throw TransientBluetoothError() })
+        let hqError = try negotiate(hasHQ: true, hq: { throw TransientBluetoothError() })
         XCTAssertEqual([hqError.matched, hqError.hqTried, hqError.builtInTried], [true, true, true])
 
         // 4. Both HQ and built-in unavailable returns false so caller surfaces builtInMicrophoneUnavailable.
-        let bothFailed = try negotiate(preferHQ: true, hasHQ: true, hq: { false }, builtIn: { false })
+        let bothFailed = try negotiate(hasHQ: true, hq: { false }, builtIn: { false })
         XCTAssertEqual([bothFailed.matched, bothFailed.hqTried, bothFailed.builtInTried], [false, true, true])
 
         // 5. Live EarphoneInputGate transitions across built-in, H2 HQ, degraded HFP rejection, and interruption.
@@ -467,23 +454,24 @@ final class EarphoneLocalDeliveryTests: XCTestCase {
         XCTAssertFalse(runtime.isActive, "stop() during begin() must prevent committing a session")
         XCTAssertEqual(runtime.status, .off)
 
-        // 4. Stale superseded begin() resuming while a newer device's begin() is .starting must NOT clobber status to .off.
+        // 4. Stale superseded begin() resuming while a newer start() is .starting must NOT clobber status to .off.
         await runtime.select(.watch)
         let stalePhone = Task { @MainActor in await runtime.select(.phone) }
         while claimGates.count < 1 { await Task.yield() }
-        let newerEarphone = Task { @MainActor in await runtime.select(.earphone) }
+        await runtime.stop()
+        let newerStart = Task { @MainActor in await runtime.start() }
         while claimGates.count < 2 { await Task.yield() }
         XCTAssertEqual(runtime.status, .starting)
 
         let staleGate = claimGates.removeFirst()
         staleGate.resume()
         await stalePhone.value
-        XCTAssertEqual(runtime.settings.device, .earphone)
+        XCTAssertEqual(runtime.settings.device, .phone)
         XCTAssertEqual(runtime.status, .starting, "Superseded begin() must never reset a newer begin()'s status to .off")
 
         await runtime.stop()
         claimGates.removeFirst().resume()
-        await newerEarphone.value
+        await newerStart.value
         XCTAssertEqual(runtime.status, .off)
     }
 
@@ -600,15 +588,6 @@ final class EarphoneLocalDeliveryTests: XCTestCase {
         XCTAssertFalse(runtime.isActive)
         XCTAssertEqual(runtime.switchNotice?.tone, .info)
         XCTAssertEqual(runtime.switchNotice?.symbol, CaptureDevice.watch.symbol)
-
-        // 5. Toggling HQ preference to the same value is a no-op; toggling off/on replaces notice cleanly.
-        runtime.setPreferBluetoothHighQualityRecording(true)
-        let hqOnNotice = runtime.switchNotice
-        XCTAssertNotNil(hqOnNotice)
-        runtime.setPreferBluetoothHighQualityRecording(true)
-        XCTAssertEqual(runtime.switchNotice?.id, hqOnNotice?.id)
-        runtime.setPreferBluetoothHighQualityRecording(false)
-        XCTAssertNotEqual(runtime.switchNotice?.id, hqOnNotice?.id)
     }
 
     @MainActor

@@ -17,60 +17,26 @@ struct EarphoneStatusPresentation {
     }
 
     @MainActor init(_ runtime: EarphoneCaptureRuntime) {
-        let currentDevice = runtime.settings.device
-        device = currentDevice
+        device = runtime.settings.device
         isRunning = runtime.isActive
-        let isPhone = currentDevice == .phone
         let inputLabel = runtime.activeInputDisplayName
-        let headsetLabel = runtime.headsetName ?? String(localized: "蓝牙耳机")
-        if isPhone {
-            footerNote = runtime.settings.preferBluetoothHighQualityRecording && runtime.supportsBluetoothHighQualityAPI
-                ? String(localized: "已开启 AirPods 高音质优先；不支持时自动使用 iPhone 麦克风，听歌保持高音质。")
-                : String(localized: "使用 iPhone 麦克风持续录音；听歌或看视频时蓝牙耳机保持高音质。")
-            switch runtime.status {
-            case .off:
-                title = String(localized: "iPhone 录音已停止"); indicator = .yellow
-                subtitle = String(localized: "点按开始录音")
-            case .starting, .otherAudioPlaying, .headsetUnavailable:
-                title = String(localized: "正在开始 iPhone 录音"); indicator = .yellow
-                subtitle = inputLabel
-            case .recording:
-                title = String(localized: "iPhone 正在录音"); indicator = .green
-                subtitle = String(localized: "\(inputLabel) · 已录 \(Self.duration(runtime.savedSeconds))")
-            case .interrupted:
-                title = String(localized: "iPhone 录音已中断"); indicator = .red
-                subtitle = String(localized: "通话等占用麦克风，结束后自动恢复")
-            case .failed(let message):
-                title = String(localized: "iPhone 录音出错"); indicator = .red
-                subtitle = message
-            }
-        } else {
-            footerNote = runtime.settings.preferBluetoothHighQualityRecording && runtime.supportsBluetoothHighQualityAPI
-                ? String(localized: "已开启 AirPods 高音质优先；不支持时自动回退标准蓝牙麦，其他 App 播放时暂停保存。")
-                : String(localized: "只保存耳机麦克风的声音；其他 App 播放声音时暂停保存。")
-            switch runtime.status {
-            case .off:
-                title = String(localized: "耳机录音已停止"); indicator = .yellow
-                subtitle = String(localized: "点按开始录音")
-            case .starting:
-                title = String(localized: "正在开始耳机录音"); indicator = .yellow
-                subtitle = headsetLabel
-            case .recording:
-                title = String(localized: "耳机正在录音"); indicator = .green
-                subtitle = String(localized: "\(inputLabel) · 已录 \(Self.duration(runtime.savedSeconds))")
-            case .otherAudioPlaying:
-                title = String(localized: "正在播放，暂停录音"); indicator = .yellow
-                subtitle = String(localized: "声音停止后自动继续录音")
-            case .headsetUnavailable:
-                title = String(localized: "耳机未连接"); indicator = .yellow
-                subtitle = String(localized: "在系统设置的蓝牙中连接耳机后自动开始")
-            case .interrupted:
-                title = String(localized: "耳机录音已中断"); indicator = .red
-                subtitle = String(localized: "通话等占用麦克风，结束后自动恢复")
-            case .failed(let message):
-                title = String(localized: "耳机录音出错"); indicator = .red
-                subtitle = message
-            }
+        footerNote = String(localized: "使用 iPhone 麦克风持续录音；听歌或看视频时蓝牙耳机保持高音质。")
+        switch runtime.status {
+        case .off:
+            title = String(localized: "iPhone 录音已停止"); indicator = .yellow
+            subtitle = String(localized: "点按开始录音")
+        case .starting:
+            title = String(localized: "正在开始 iPhone 录音"); indicator = .yellow
+            subtitle = inputLabel
+        case .recording:
+            title = String(localized: "iPhone 正在录音"); indicator = .green
+            subtitle = String(localized: "\(inputLabel) · 已录 \(Self.duration(runtime.savedSeconds))")
+        case .interrupted:
+            title = String(localized: "iPhone 录音已中断"); indicator = .red
+            subtitle = String(localized: "通话等占用麦克风，结束后自动恢复")
+        case .failed(let message):
+            title = String(localized: "iPhone 录音出错"); indicator = .red
+            subtitle = message
         }
     }
 

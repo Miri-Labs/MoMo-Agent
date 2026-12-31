@@ -181,6 +181,7 @@ enum NativeChatItem: Equatable, Sendable {
         let spec: NativeChoiceSpec
         let serverState: ChatChoiceState?
         let supportsFeedback: Bool
+        var continuesToNext = false
     }
 
     struct TypingRow: Equatable, Sendable {
@@ -525,6 +526,18 @@ enum NativeChatModel {
             }
         }
         flush(items.count)
+        // Tighten the gap between an assistant bubble, attachment, or choice card and its trailing
+        // work-ref disclosure so the disclosure stays visually grouped with MoMo's turn rather than
+        // floating toward the next message.
+        for i in items.indices where i + 1 < items.count {
+            guard case .workRef = items[i + 1] else { continue }
+            switch items[i] {
+            case .assistantBubble(var r): r.continuesToNext = true; items[i] = .assistantBubble(r)
+            case .assistantAttachment(var r): r.continuesToNext = true; items[i] = .assistantAttachment(r)
+            case .choiceCard(var r): r.continuesToNext = true; items[i] = .choiceCard(r)
+            default: break
+            }
+        }
     }
 
     private static func activityLabel(snapshot: ChatRenderSnapshot, waiting: Bool) -> String? {

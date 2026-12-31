@@ -1101,8 +1101,7 @@ final class WatchRuntime {
             let didStop = (sessionID == activeSessionID && captureState.intent == .stopped)
             if didStop {
                 remoteStopNotice = switch command.takeoverDevice {
-                case "phone": String(localized: "已切至 iPhone 录音")
-                case "earphone": String(localized: "已切至蓝牙耳机录音")
+                case "phone", "earphone": String(localized: "已切至 iPhone 录音")
                 default: String(localized: "已切换录音设备")
                 }
                 remoteStopNoticeSetAt = now

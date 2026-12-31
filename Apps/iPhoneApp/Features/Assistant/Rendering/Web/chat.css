@@ -1600,9 +1600,9 @@ input[type=checkbox] { accent-color: var(--ink); }
   border-color: var(--line-strong);
 }
 
-/* Sub-thread work reference chip beneath assistant bubbles */
+/* Sub-thread work reference disclosure beneath assistant turns */
 .work-ref-row {
-  margin-top: 6px;
+  margin-top: 4px;
   display: flex;
   align-items: center;
 }
@@ -1612,48 +1612,43 @@ input[type=checkbox] { accent-color: var(--ink); }
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  max-width: min(86%, 460px);
-  padding: 5px 11px;
-  border-radius: 999px;
-  border: 0.5px solid var(--line);
-  background: var(--surface);
+  max-width: min(88%, 460px);
+  padding: 4px 6px 4px 2px;
+  border-radius: 8px;
+  border: none;
+  background: transparent;
   color: var(--muted);
   font-family: var(--ui);
   font-size: calc(var(--chat-font-size) * 0.8);
   line-height: 1.35;
   cursor: pointer;
-  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+  transition: color 120ms ease, opacity 120ms ease;
 }
 .work-ref-chip:hover {
-  background: var(--elevated);
-  border-color: var(--line-strong);
   color: var(--ink);
 }
 .work-ref-chip:active {
-  transform: scale(0.985);
-}
-.work-ref-mark {
-  flex: none;
-  font-size: 0.9em;
-  opacity: 0.78;
+  opacity: 0.65;
 }
 .work-ref-title {
-  color: var(--ink);
-  font-weight: 500;
+  color: inherit;
+  font-weight: 400;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .work-ref-meta {
   flex: none;
-  color: var(--muted);
+  color: inherit;
+  opacity: 0.72;
+  font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
 .work-ref-chevron {
   flex: none;
-  font-size: 1.1em;
+  font-size: 1.05em;
   line-height: 1;
-  opacity: 0.7;
+  opacity: 0.58;
 }
 .momo-choice-box,
 .momo-choice-radio {

@@ -96,6 +96,53 @@ final class ChatRendererTests: XCTestCase {
         XCTAssertTrue(items.contains { if case .timestamp = $0 { return true }; return false })
     }
 
+    func testWorkRefTightensTrailingGapAfterBubbleAttachmentAndChoiceCard() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let file = folder.appendingPathComponent("tasks.json")
+        let connection = AgentConnection(
+            workspaceID: UUID(),
+            assistantID: UUID(),
+            instanceID: UUID(),
+            baseURL: URL(string: "https://workref-ui.invalid")!
+        )
+        let client = try AgentClient(baseURL: connection.baseURL, credential: "fixture", assistantID: connection.assistantID)
+        let sessionID = "momo-main-" + connection.assistantID.uuidString.lowercased()
+        let baseTs = 1_796_965_800.0
+
+        let seedStore = try RemoteTaskStore(file: file, connection: connection, client: client)
+        seedStore.background()
+        var doc = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+        doc["conversation"] = [
+            "conversation_id": "conv-workref-ui", "session_id": sessionID,
+            "assistant_id": connection.assistantID.uuidString, "instance_id": connection.instanceID.uuidString,
+            "capabilities": ["shared_conversation": true]
+        ]
+        let choiceMarkdown = """
+        确认一下方案。
+
+        ```momo-choices
+        {"kind":"decision","title":"要继续吗？","reply":"继续"}
+        ```
+        """
+        let workRefPayload: [String: Any] = ["id": "work-42", "title": "排查并解决截图问题", "step_count": 12]
+        doc["messages"] = [
+            ["id": "a-bubble", "seq": 1, "role": "assistant", "content": "纯文本回复", "created_at": baseTs, "run_id": "run-1", "work_ref": workRefPayload],
+            ["id": "a-choice", "seq": 2, "role": "assistant", "content": choiceMarkdown, "created_at": baseTs + 10, "run_id": "run-2", "work_ref": workRefPayload]
+        ]
+        doc["messageCursor"] = 2
+        try JSONSerialization.data(withJSONObject: doc).write(to: file)
+
+        let store = try RemoteTaskStore(file: file, connection: connection, client: client)
+        let items = NativeChatModel.buildItems(from: ChatRenderSnapshot(store: store))
+        let bubbleRow = items.compactMap { if case .assistantBubble(let r) = $0, r.messageID == "a-bubble" { return r }; return nil }.first
+        let choiceRow = items.compactMap { if case .choiceCard(let r) = $0, r.messageID == "a-choice" { return r }; return nil }.first
+        let workRefCount = items.filter { if case .workRef = $0 { return true }; return false }.count
+        XCTAssertEqual(workRefCount, 2)
+        XCTAssertEqual(bubbleRow?.continuesToNext, true, "Bubble immediately preceding workRef should tighten bottom spacing")
+        XCTAssertEqual(choiceRow?.continuesToNext, true, "ChoiceCard immediately preceding workRef should tighten bottom spacing")
+    }
+
     func testQuoteReplyModelContextMenuBubblePillAndComposerBanner() async throws {
         // 1. Model & Snapshot propagation from RemoteTaskStore (including spine break on quoted user turn)
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
