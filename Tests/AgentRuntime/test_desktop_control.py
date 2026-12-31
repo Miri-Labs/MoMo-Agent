@@ -1,8 +1,6 @@
 import asyncio
 import base64
 import json
-import importlib.util
-import os
 from pathlib import Path
 import secrets
 import sys

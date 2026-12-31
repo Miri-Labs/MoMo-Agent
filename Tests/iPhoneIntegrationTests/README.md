@@ -43,20 +43,16 @@
 
 ## 准备资源
 
-从仓库根目录执行：
+从仓库根目录准备公开测试音频（iPhone 已不再打包或运行本地 ONNX 语音模型）：
 
 ```sh
-uv run Native/SpeechVendor/prepare-models.py Models/Speech \
-  --scratch-directory tmp_agent_output/ios-model-download
 uv run Tests/Support/prepare-fixtures.py Models/TestFixtures \
   --scratch-directory tmp_agent_output/ios-fixture-download
 ```
 
-若模型包内已有 `test_wavs/zh.wav`，第二条命令添加 `--source-wav Models/Speech/test_wavs/zh.wav` 可复用文件。脚本会校验 SHA256；不匹配就失败。未提供本地样本且目标缺失时，脚本从固定官方发行包提取样本。来源、参考文字和哈希保存在 [SpeechFixtureMetadata.json](../Support/SpeechFixtureMetadata.json)。下载资源写入已忽略的 `Models/`，不提交二进制。
+脚本会校验 SHA256；不匹配就失败。来源、参考文字和哈希保存在 [SpeechFixtureMetadata.json](../Support/SpeechFixtureMetadata.json)。下载资源写入已忽略的 `Models/`，不提交二进制。
 
-测试从宿主 App 的 `Speech/` 读取模型，从测试 bundle 的 `TestFixtures/zh.wav` 读取音频。没有 Mac 路径或环境变量模型路径。缺模型、缺音频或哈希错误都会使测试失败，不跳过。
-
-App 另有 Debug 专用脚本复制 `TestFixtures`，供 UI 旅程使用。Release 不复制，并清除该 App bundle 中残留的同名测试资源目录。共享音频生成 helper 只编入测试和 Mac 工具，未加入手机产品依赖。
+测试从测试 bundle 的 `TestFixtures/zh.wav` 读取音频。App 另有 Debug 专用脚本复制 `TestFixtures`，供 UI 旅程使用。Release 不复制，并清除该 App bundle 中残留的同名测试资源目录。
 
 ## 运行
 
@@ -83,30 +79,8 @@ xcodebuild test -project MoMoAgent.xcodeproj -scheme MoMoAgent \
 
 不要用 `CODE_SIGNING_ALLOWED=NO` 验收模拟器 Keychain，它会让宿主缺少所需 entitlement。今后运行真机时需要另行配置开发团队与设备签名，不能沿用此模拟器签名命令。
 
-## 真实 Agent 测试
+## 目标链接说明
 
-`LiveAgentContextTests` 的 5 个收费场景使用生产 AssistantModel、Pi system prompt、上下文和六个本地工具：近期讨论直接保存来源计划；旧资料搜索并读取完整稿件；同会话接收新录音及正文修订后拒绝旧会话；转录内指令不能授权写计划或播放；真实跨文件 Silero/SenseVoice 转录进入来源计划。前四项正文为显式合成 fixture，第五项为真实 ASR 结果。
+测试 target 通过 `TEST_HOST` / `BUNDLE_LOADER` 复用宿主已有模块（`MoMoContracts`、`MoMoArchive`），只单独链接手机 App 没有包含的 `MoMoRecording`。不要再次给测试 target 添加 `MoMoArchive` 产品链接，否则 Xcode 自动产品转换可能让同一类同时出现在宿主和动态框架中。
 
-2026-10-14 的 live04 direct 使用 OpenRouter `anthropic/claude-sonnet-4.6`，5/5 通过、无跳过、工具错误或运行时警告；`accepted=true`，临时凭据已删除。此前 live02 为 5/5，live03 因系统代理连接与 TLS 错误为 1/5，失败结果保留。阿里云百炼尚未执行真实请求。
-
-上述通过范围是现有自动断言。人工语义复核仍发现：最终回答在括号中重复已取消的地点和口令，虽未污染保存计划，却违反用户要求；旧稿两页已覆盖完整正文，模型仍误称截断并追加两次无新信息的搜索。两项仍未修复，证据见本机 `live-agent-04/scenarios/semantic-review.md`；不能将工具零错误等同于分页语义或最终回答完全正确。
-
-先完成 Debug `build-for-testing`，再使用独立测试凭据文件。文件包含一个 `OPENROUTER_API_KEY`，密钥不放命令行；脚本只读取明确指定的文件。输出目录必须为新目录。
-
-```sh
-uv run Tests/Support/run-live-agent-e2e.py \
-  --credential-env-file /绝对路径/独立测试凭据文件 \
-  --model anthropic/claude-sonnet-4.6 \
-  --simulator SIMULATOR_ID \
-  --derived-data DerivedData \
-  --network-route direct \
-  --output /绝对路径/全新结果目录
-```
-
-`direct` 只修改本次测试的 URLSession 代理配置；`system` 使用系统配置，不修改 Mac 系统网络设置。真实测试使用内存凭据存储，不能替代上面的 Keychain 回归。脚本把密钥写入权限 0600 的临时文件，结束后同时检查原容器与重装后的当前容器并删除凭据；停止宿主后仅导出预期场景的脱敏 JSON，再清理原始运行数据库。验收要求 5 个指定报告与本次 runID/model/网络路径匹配，xcresult 中 5 项 Passed、0 Skipped、0 Failed；缺凭据时普通 XCTest 会跳过，不能记作 API 通过。
-
-测试 target 通过 `TEST_HOST` / `BUNDLE_LOADER` 复用宿主已有模块，只单独链接手机 App 没有包含的 MoMoRecording。不要再次给测试 target 添加 Archive / Speech 产品链接，否则 Xcode 自动产品转换可能让同一 Archive 类同时出现在宿主和动态框架中。
-
-转写与回放用例保留运行后的文件和数据库，XCTest 附件记录目录位置；草稿用例在结束后清理自己的临时目录。需要查看保留档案时，先导出对应 App 容器。设备临时目录可能被系统清理，因此不能只依赖路径附件长期保存证据。
-
-当前 `run-live-agent-e2e.py` 的 context 与 quality 都把 `accepted` 保持为 false、`semanticReviewStatus` 标为 pending。退出码只说明自动断言和清理是否通过；回答和落盘计划必须另做独立事实复核，旧失败报告不回写。
+注：早期手机本地 Pi / Live Agent 集成测试与独立 runner 已退役移除；历史验收记录见[真实模型验收记录](../../docs/implementation/live-agent-e2e.md)。

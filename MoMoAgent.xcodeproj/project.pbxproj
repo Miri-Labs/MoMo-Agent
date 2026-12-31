@@ -123,7 +123,6 @@
 		576F6F68B0E09351942E4EB1 /* EmbeddedTailnetTransport.swift in Sources */ = {isa = PBXBuildFile; fileRef = D3D262D72EA8298DD0F1173C /* EmbeddedTailnetTransport.swift */; };
 		5784F132DD424C43117E413C /* PhoneComposition.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4EDFE80B44C8266004905235 /* PhoneComposition.swift */; };
 		582A5AFCE6F019CEF826F8E5 /* AssistantContextSettingsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 95B6DFA8E067215717D8BF7F /* AssistantContextSettingsTests.swift */; };
-		592B1B9D9B548A00BF3B5A87 /* README-agent-quality.md in Resources */ = {isa = PBXBuildFile; fileRef = BB724CE8A3203FC582841046 /* README-agent-quality.md */; };
 		5A09BFEBF75E0A9154AB81E4 /* MarkdownDocument.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2FE06418D3C569AF302F4591 /* MarkdownDocument.swift */; };
 		5A1BC6B5EF24A71EDD658328 /* MoMoRecording in Frameworks */ = {isa = PBXBuildFile; productRef = E817ED3F1E096CFB47A4C36D /* MoMoRecording */; };
 		5C9B00124463F2ACFE57C19C /* RemoteTaskRecoveryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 24C91D431FD2ECDA02BD7000 /* RemoteTaskRecoveryView.swift */; };
@@ -661,7 +660,6 @@
 		B9AE3666B077EC5391711021 /* MacAppIcon.icon */ = {isa = PBXFileReference; lastKnownFileType = wrapper.icon; path = MacAppIcon.icon; sourceTree = "<group>"; };
 		B9DAE6740A6FF13FDFDECE9E /* ChatMicrophoneRecording.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatMicrophoneRecording.swift; sourceTree = "<group>"; };
 		B9E3B87B4F8AAB9CEDEC8527 /* DesktopTranscripts.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopTranscripts.swift; sourceTree = "<group>"; };
-		BB724CE8A3203FC582841046 /* README-agent-quality.md */ = {isa = PBXFileReference; lastKnownFileType = net.daringfireball.markdown; path = "README-agent-quality.md"; sourceTree = "<group>"; };
 		BBE3F28E5400A8D84465E299 /* PairingFlowTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PairingFlowTests.swift; sourceTree = "<group>"; };
 		BD47AD83F58AE3494D08F171 /* PhoneConnectionOnboardingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneConnectionOnboardingTests.swift; sourceTree = "<group>"; };
 		BD8C71E39029142B24898B4F /* WatchMicrophoneGateTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchMicrophoneGateTests.swift; sourceTree = "<group>"; };
@@ -1191,7 +1189,6 @@
 				640818A4C07247606458A8D0 /* PhoneSpeechSettingsTests.swift */,
 				D6AB35B4F98BA77FC8465F2C /* PhoneUpdaterTests.swift */,
 				7D4C04D0754DA6895C9BB701 /* ReadingTargetLayoutProbeTests.swift */,
-				BB724CE8A3203FC582841046 /* README-agent-quality.md */,
 				F1DC5D13CE49EF0AD8803B5B /* README.md */,
 				E8916A618ACFCE7A423E2E90 /* RemoteContextSyncTests.swift */,
 				75420E43C0116B3E258CFD9F /* SelectedWatchStatusIntegrationTests.swift */,
@@ -1838,7 +1835,6 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				592B1B9D9B548A00BF3B5A87 /* README-agent-quality.md in Resources */,
 				D700B739E957A2953E6B8358 /* README.md in Resources */,
 				DD5E374AA774A3E770F2B851 /* TestFixtures in Resources */,
 			);

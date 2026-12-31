@@ -1,7 +1,6 @@
-"""Health source contract, replay safety, opt-out and authenticated HTTP/MCP boundaries."""
+"""Health source contract, replay safety, opt-out and authenticated HTTP boundaries."""
 import copy
 import json
-import os
 from pathlib import Path
 import sys
 import tempfile

@@ -167,7 +167,7 @@ def _build_agent_client(scratch_path: Path, cache_path: Path) -> Path:
 
 
 def _build_audio_dsp(tmp_root: Path) -> tuple[Path, Path]:
-    """Compile pure-Swift MoMoAudioDSP into a standalone static library without needing SherpaOnnx binaries."""
+    """Compile pure-Swift MoMoAudioDSP into a standalone static library."""
     dsp_dir = tmp_root / "momo-audio-dsp"
     dsp_dir.mkdir(parents=True, exist_ok=True)
     dsp_sources = sorted((ROOT / "Packages/MoMoAgentKit/Sources/MoMoAudioDSP").glob("*.swift"))
@@ -197,7 +197,7 @@ def _build_audio_dsp(tmp_root: Path) -> tuple[Path, Path]:
 
 
 def _build_agent_kit(tmp_root: Path) -> tuple[list[Path], list[Path]]:
-    """Compile pure-Swift MoMoAgentKit core modules directly without pulling SherpaOnnx binaries."""
+    """Compile pure-Swift MoMoAgentKit core modules directly."""
     kit_dir = tmp_root / "momo-agent-kit"
     kit_dir.mkdir(parents=True, exist_ok=True)
     csqlite_dir = ROOT / "Packages/MoMoAgentKit/Sources/CSQLite"

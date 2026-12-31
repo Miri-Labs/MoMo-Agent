@@ -76,7 +76,6 @@ Welcome experience → Pairing (QR / Manual) → Chat / Today / Transcripts / Me
 
 ```text
 app/src/main/assets/chat/        # v0.8.38 Web renderer + Chrome 83 compat & avatar
-app/src/main/assets/brand/       # Pebble wordmarks and MoMoStill
 app/src/main/java/com/momoagent/android/
 ├── capture/                     # CaptureForegroundService + CaptureController
 ├── data/                        # AgentApi, AgentModels, RelayCipher/Transport,

@@ -1,7 +1,6 @@
 """Synthetic source evidence: durable revocation, complete pagination and authenticated routes."""
 import copy
 import json
-import os
 from pathlib import Path
 import sys
 import tempfile
