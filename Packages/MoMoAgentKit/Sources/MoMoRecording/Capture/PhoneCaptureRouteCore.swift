@@ -1,24 +1,21 @@
 import Foundation
 
 public enum EarphoneRouteMode: Equatable, Sendable {
-    /// iPhone built-in microphone with A2DP stereo output (zero Bluetooth degradation).
-    /// When `preferBluetoothHighQuality` is true on iOS 26+, adds `.bluetoothHighQualityRecording`
-    /// without `.allowBluetoothHFP` so H2 AirPods capture full-bandwidth audio while other headsets
-    /// stay on A2DP output and seamlessly fall back to the built-in mic.
-    case phoneBuiltIn(preferBluetoothHighQuality: Bool)
-    /// Bluetooth headset microphone capture (HFP, or full-bandwidth HQ on iOS 26+ when preferred and supported).
-    case headset(preferBluetoothHighQuality: Bool)
-    /// A2DP standby: other apps keep hi-fi output; the built-in microphone only keeps the session alive.
+    /// Unified iPhone capture with A2DP stereo output (zero Bluetooth degradation).
+    /// On iOS 26+, automatically adds `.bluetoothHighQualityRecording` without `.allowBluetoothHFP`
+    /// so supported H2 AirPods capture full-bandwidth audio while other headsets stay on A2DP
+    /// output and seamlessly fall back to the built-in mic.
+    case phoneBuiltIn
+    /// A2DP standby keep-alive used while backing off after a transient active route failure.
     case standby
 }
 
 public enum EarphoneRouteError: LocalizedError, Equatable, Sendable {
-    case permissionDenied, headsetUnavailable, builtInMicrophoneUnavailable
+    case permissionDenied, builtInMicrophoneUnavailable
 
     public var errorDescription: String? {
         switch self {
         case .permissionDenied: String(localized: "请允许 MoMo Agent 使用麦克风，才能开始录音。")
-        case .headsetUnavailable: String(localized: "没有可用的蓝牙耳机麦克风。")
         case .builtInMicrophoneUnavailable: String(localized: "iPhone 麦克风暂不可用，请稍后重试。")
         }
     }
@@ -39,26 +36,20 @@ public enum EarphoneInputPortKind: Equatable, Sendable {
 }
 
 public struct EarphoneRouteSnapshot: Equatable, Sendable {
-    public let otherAudioPlaying: Bool
     public let connectedHeadsetName: String?
-    public let hasHeadsetInputPort: Bool
     public let isBluetoothHighQualityActive: Bool
     public let hasSupportedBluetoothHighQualityInput: Bool
     public let activeBluetoothHighQualityInputName: String?
     public let routeDescription: String
 
     public init(
-        otherAudioPlaying: Bool = false,
         connectedHeadsetName: String? = nil,
-        hasHeadsetInputPort: Bool = false,
         isBluetoothHighQualityActive: Bool = false,
         hasSupportedBluetoothHighQualityInput: Bool = false,
         activeBluetoothHighQualityInputName: String? = nil,
         routeDescription: String = ""
     ) {
-        self.otherAudioPlaying = otherAudioPlaying
         self.connectedHeadsetName = connectedHeadsetName
-        self.hasHeadsetInputPort = hasHeadsetInputPort
         self.isBluetoothHighQualityActive = isBluetoothHighQualityActive
         self.hasSupportedBluetoothHighQualityInput = hasSupportedBluetoothHighQualityInput
         self.activeBluetoothHighQualityInputName = activeBluetoothHighQualityInputName
@@ -73,7 +64,6 @@ public struct EarphoneRouteSnapshot: Equatable, Sendable {
 public final class EarphoneInputGate: @unchecked Sendable {
     public enum ExpectedInput: Equatable, Sendable {
         case none
-        case headset
         case phoneBuiltIn
         case phoneBuiltInOrBluetoothHQ
     }
@@ -107,8 +97,6 @@ public final class EarphoneInputGate: @unchecked Sendable {
         switch expected {
         case .none:
             return false
-        case .headset:
-            return ports.allSatisfy { $0.portKind == .bluetoothHFP || $0.highQualityRecordingEnabled }
         case .phoneBuiltIn:
             return ports.allSatisfy { $0.portKind == .builtInMic }
         case .phoneBuiltInOrBluetoothHQ:
@@ -242,10 +230,8 @@ public enum OccupiedMicrophoneRetry {
 public protocol CaptureRouteControlling: AnyObject {
     var gate: EarphoneInputGate { get }
     var mode: EarphoneRouteMode? { get }
-    var supportsBluetoothHighQualityAPI: Bool { get }
     var snapshot: EarphoneRouteSnapshot { get }
     var onEvent: (@MainActor (EarphoneRouteEvent) -> Void)? { get set }
-    var onHint: (@MainActor () -> Void)? { get set }
     var onRouteChanged: (@MainActor () -> Void)? { get set }
 
     func isMicrophoneOccupied(_ error: any Error) -> Bool

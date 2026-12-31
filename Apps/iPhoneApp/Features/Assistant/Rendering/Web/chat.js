@@ -1341,15 +1341,16 @@
         chip.type = 'button';
         chip.dataset.action = 'openWorkDetail';
         chip.dataset.workId = String(workRef.id);
-        chip.setAttribute('aria-label', `${wrTitle} · ${t('查看详情')}`);
-        const mark = element('span', 'work-ref-mark', '✦');
-        mark.setAttribute('aria-hidden', 'true');
+        chip.setAttribute('aria-label', wrSteps > 0 ? `${wrTitle} · ${t('{0} 步', wrSteps)} · ${t('查看详情')}` : `${wrTitle} · ${t('查看详情')}`);
         const titleEl = element('span', 'work-ref-title', wrTitle);
-        const metaText = wrSteps > 0 ? `· ${t('{0} 步', wrSteps)} · ${t('查看详情')}` : `· ${t('查看详情')}`;
-        const metaEl = element('span', 'work-ref-meta', metaText);
         const chev = element('span', 'work-ref-chevron', '›');
         chev.setAttribute('aria-hidden', 'true');
-        chip.append(mark, titleEl, metaEl, chev);
+        if (wrSteps > 0) {
+          const metaEl = element('span', 'work-ref-meta', `· ${t('{0} 步', wrSteps)}`);
+          chip.append(titleEl, metaEl, chev);
+        } else {
+          chip.append(titleEl, chev);
+        }
         view.workRefRow.replaceChildren(chip);
       }
     } else if (view.workRefRow) {

@@ -218,25 +218,25 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "选择 iPhone 或蓝牙耳机作为录音设备后持续录制音频并同步至 Mac 转录；录入声纹或点击语音输入时录制声音。"
+            "value": "选择 iPhone 作为录音设备后持续录制音频并同步至 Mac 转录；录入声纹或点击语音输入时录制声音。"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Record continuous audio on iPhone or via Bluetooth earphones and sync it to your paired Mac for transcription, or capture your voice for voiceprint enrollment and chat dictation."
+            "value": "Record continuous audio on iPhone and sync it to your paired Mac for transcription, or capture your voice for voiceprint enrollment and chat dictation."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "iPhone または Bluetooth イヤホンを録音デバイスとして選択した際の連続録音と Mac への文字起こし同期、および声紋登録や音声入力の録音に使用します。"
+            "value": "iPhone を録音デバイスとして選択した際の連続録音と Mac への文字起こし同期、および声紋登録や音声入力の録音に使用します。"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "iPhone 또는 Bluetooth 이어폰을 녹음 기기로 선택했을 때 연속 녹음 후 페어링된 Mac으로 동기화해 전사하거나, 성문 등록 및 음성 입력 시 음성을 녹음하는 데 사용합니다."
+            "value": "iPhone을 녹음 기기로 선택했을 때 연속 녹음 후 페어링된 Mac으로 동기화해 전사하거나, 성문 등록 및 음성 입력 시 음성을 녹음하는 데 사용합니다."
           }
         }
       }

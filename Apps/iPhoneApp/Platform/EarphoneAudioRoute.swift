@@ -37,18 +37,15 @@ private final class AtomicCancellationFlag: @unchecked Sendable {
     var isCancelled: Bool { lock.withLock { cancelled } }
 }
 
-/// Owns the shared `AVAudioSession` while phone or earphone capture runs. Every switch deactivates
-/// the session first: in the background iOS refuses a category change on an active session (`'!int'`),
-/// and an HFP-capable category keeps output on HFP even when the built-in microphone is preferred.
+/// Owns the shared `AVAudioSession` while iPhone capture runs. Every switch deactivates the session
+/// first: in the background iOS refuses a category change on an active session (`'!int'`).
 @MainActor
 final class EarphoneAudioRoute: CaptureRouteControlling {
     nonisolated private static let operationQueue = DispatchQueue(label: "com.momoagent.ios.earphone-route")
-    nonisolated private static let headsetLinkTimeout: TimeInterval = 2
     nonisolated private static let hqNegotiationTimeout: TimeInterval = 1
     nonisolated private static let builtInLinkTimeout: TimeInterval = 0.5
     let gate = EarphoneInputGate()
     var onEvent: (@MainActor (EarphoneRouteEvent) -> Void)?
-    var onHint: (@MainActor () -> Void)?
     var onRouteChanged: (@MainActor () -> Void)?
     private(set) var mode: EarphoneRouteMode?
     private let observerBag = RouteObserverBag()
@@ -59,12 +56,10 @@ final class EarphoneAudioRoute: CaptureRouteControlling {
     nonisolated private let sessionActiveLock = NSLock()
     nonisolated(unsafe) private var sessionIsActive = false
 
-    nonisolated static var supportsBluetoothHighQualityAPI: Bool {
+    private nonisolated static var supportsBluetoothHighQualityAPI: Bool {
         if #available(iOS 26.0, *) { return true }
         return false
     }
-
-    var supportsBluetoothHighQualityAPI: Bool { Self.supportsBluetoothHighQualityAPI }
 
     init() {
         let center = NotificationCenter.default
@@ -92,9 +87,6 @@ final class EarphoneAudioRoute: CaptureRouteControlling {
         observerBag.add(center.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: nil) { [weak self] _ in
             gate.mediaServicesReset()
             Task { @MainActor [weak self] in self?.deliverPendingEvents() }
-        })
-        observerBag.add(center.addObserver(forName: AVAudioSession.silenceSecondaryAudioHintNotification, object: nil, queue: nil) { [weak self] _ in
-            Task { @MainActor [weak self] in self?.onHint?() }
         })
     }
 
@@ -126,13 +118,8 @@ final class EarphoneAudioRoute: CaptureRouteControlling {
     }
 
     var snapshot: EarphoneRouteSnapshot {
-        let session = AVAudioSession.sharedInstance()
-        let available = session.availableInputs ?? []
-        let hasHeadsetInput = available.contains { $0.portType == .bluetoothHFP || Self.supportsBluetoothHighQualityPort($0) }
-        return EarphoneRouteSnapshot(
-            otherAudioPlaying: otherAudioPlaying,
+        EarphoneRouteSnapshot(
             connectedHeadsetName: connectedHeadsetName,
-            hasHeadsetInputPort: hasHeadsetInput,
             isBluetoothHighQualityActive: isBluetoothHighQualityActive,
             hasSupportedBluetoothHighQualityInput: hasSupportedBluetoothHighQualityInput,
             activeBluetoothHighQualityInputName: activeBluetoothHighQualityInputName,
@@ -140,19 +127,13 @@ final class EarphoneAudioRoute: CaptureRouteControlling {
         )
     }
 
-    /// Any other app's audio, including video, podcasts and navigation prompts.
-    var otherAudioPlaying: Bool {
-        let session = AVAudioSession.sharedInstance()
-        return session.isOtherAudioPlaying || session.secondaryAudioShouldBeSilencedHint
-    }
-
-    /// In standby or phone mode only A2DP output may be visible, so a connected headset is recognized by output too.
+    /// Connected Bluetooth headset name (detected via HQ input or Bluetooth A2DP/LE output).
     var connectedHeadsetName: String? {
         let session = AVAudioSession.sharedInstance()
-        let bluetooth: Set<AVAudioSession.Port> = [.bluetoothHFP, .bluetoothA2DP, .bluetoothLE]
-        if let input = session.availableInputs?.first(where: { $0.portType == .bluetoothHFP || Self.supportsBluetoothHighQualityPort($0) }) {
+        if let input = session.availableInputs?.first(where: Self.supportsBluetoothHighQualityPort) {
             return input.portName
         }
+        let bluetooth: Set<AVAudioSession.Port> = [.bluetoothHFP, .bluetoothA2DP, .bluetoothLE]
         return session.currentRoute.outputs.first { bluetooth.contains($0.portType) }?.portName
     }
 
@@ -184,35 +165,18 @@ final class EarphoneAudioRoute: CaptureRouteControlling {
     }
 
     nonisolated static func categoryOptions(for mode: EarphoneRouteMode, enableIOS26HighQuality: Bool = true) -> AVAudioSession.CategoryOptions {
-        var options: AVAudioSession.CategoryOptions = [.mixWithOthers, .defaultToSpeaker]
-        switch mode {
-        case .phoneBuiltIn(let preferHQ):
-            options.insert(.allowBluetoothA2DP)
-            if preferHQ, enableIOS26HighQuality {
-                if #available(iOS 26.0, *) {
-                    options.insert(.bluetoothHighQualityRecording)
-                }
-            }
-        case .headset(let preferHQ):
-            options.insert(.allowBluetoothHFP)
-            if preferHQ, enableIOS26HighQuality {
-                if #available(iOS 26.0, *) {
-                    options.insert(.bluetoothHighQualityRecording)
-                }
-            }
-        case .standby:
-            options.insert(.allowBluetoothA2DP)
+        var options: AVAudioSession.CategoryOptions = [.mixWithOthers, .defaultToSpeaker, .allowBluetoothA2DP]
+        if mode == .phoneBuiltIn, enableIOS26HighQuality, #available(iOS 26.0, *) {
+            options.insert(.bluetoothHighQualityRecording)
         }
         return options
     }
 
     nonisolated static func expectedInput(for mode: EarphoneRouteMode, enableIOS26HighQuality: Bool = true) -> EarphoneInputGate.ExpectedInput {
         switch mode {
-        case .phoneBuiltIn(let preferHQ):
-            if preferHQ, enableIOS26HighQuality, #available(iOS 26.0, *) { return .phoneBuiltInOrBluetoothHQ }
+        case .phoneBuiltIn:
+            if enableIOS26HighQuality, #available(iOS 26.0, *) { return .phoneBuiltInOrBluetoothHQ }
             return .phoneBuiltIn
-        case .headset:
-            return .headset
         case .standby:
             return .none
         }
@@ -251,14 +215,12 @@ final class EarphoneAudioRoute: CaptureRouteControlling {
     }
 
     nonisolated static func negotiatePhoneBuiltInInput(
-        preferHighQuality: Bool,
         hasHQPort: Bool,
         selectHQ: () throws -> Bool,
         selectBuiltIn: () throws -> Bool
     ) throws -> Bool {
-        if preferHighQuality && hasHQPort {
-            let hqMatched = (try? selectHQ()) ?? false
-            if hqMatched { return true }
+        if hasHQPort {
+            if (try? selectHQ()) == true { return true }
         }
         return try selectBuiltIn()
     }
@@ -309,52 +271,20 @@ final class EarphoneAudioRoute: CaptureRouteControlling {
                             setSessionActiveFlag(false)
                         }
                         guard !isAborted() else { throw CancellationError() }
-                        let expected = try Self.applyCategoryWithHQFallback(on: session, for: next)
-                        guard !isAborted() else { throw CancellationError() }
-                        try session.setActive(true)
+                        let category = try Self.activateSessionWithHQFallback(on: session, for: next, isAborted: isAborted)
+                        let expected = category.expected
                         activatedNow = true
                         setSessionActiveFlag(true)
                         guard !isAborted() else { throw CancellationError() }
 
                         switch next {
-                        case .headset(let preferHQ):
-                            let deadline = ProcessInfo.processInfo.systemUptime + Self.headsetLinkTimeout
-                            var preferred = Self.findHeadsetInput(in: session, preferHighQuality: preferHQ)
-                            if preferred == nil {
-                                _ = Self.waitUntil(deadline: deadline, isCancelled: isAborted) {
-                                    preferred = Self.findHeadsetInput(in: session, preferHighQuality: preferHQ)
-                                    return preferred != nil
-                                }
-                            }
-                            guard !isAborted() else { throw CancellationError() }
-                            guard let preferred else { throw EarphoneRouteError.headsetUnavailable }
-                            try session.setPreferredInput(preferred)
-                            if preferHQ && Self.supportsBluetoothHighQualityPort(preferred) {
-                                let hqDeadline = min(deadline, ProcessInfo.processInfo.systemUptime + Self.hqNegotiationTimeout)
-                                _ = Self.waitUntil(deadline: hqDeadline, isCancelled: isAborted) {
-                                    let ports = Self.currentInputSnapshots()
-                                    return !ports.isEmpty && ports.allSatisfy(\.highQualityRecordingEnabled)
-                                }
-                            }
-                            var matched = false
-                            var observation = gate.beginObservation()
-                            _ = Self.waitUntil(deadline: deadline, isCancelled: isAborted) {
-                                observation = gate.beginObservation()
-                                matched = EarphoneInputGate.matches(Self.currentInputSnapshots(), expected: expected)
-                                return matched
-                            }
-                            guard !isAborted() else { throw CancellationError() }
-                            if !gate.confirmExpected(expected, observation: observation, matched: matched) {
-                                throw EarphoneRouteError.headsetUnavailable
-                            }
-                        case .phoneBuiltIn(let preferHQ):
+                        case .phoneBuiltIn:
                             let builtIn = session.availableInputs?.first { $0.portType == .builtInMic }
-                            let hqPort = (preferHQ && expected == .phoneBuiltInOrBluetoothHQ)
+                            let hqPort = category.highQualityEnabled
                                 ? session.availableInputs?.first(where: Self.supportsBluetoothHighQualityPort)
                                 : nil
                             var finalObservation = gate.beginObservation()
                             let matched = try Self.negotiatePhoneBuiltInInput(
-                                preferHighQuality: preferHQ && expected == .phoneBuiltInOrBluetoothHQ,
                                 hasHQPort: hqPort != nil,
                                 selectHQ: {
                                     guard let hqPort else { return false }
@@ -409,25 +339,23 @@ final class EarphoneAudioRoute: CaptureRouteControlling {
         }
     }
 
-    nonisolated private static func applyCategoryWithHQFallback(
+    nonisolated private static func activateSessionWithHQFallback(
         on session: AVAudioSession,
-        for mode: EarphoneRouteMode
-    ) throws -> EarphoneInputGate.ExpectedInput {
-        let wantsHQ: Bool = switch mode {
-        case .phoneBuiltIn(let preferHQ), .headset(let preferHQ): preferHQ
-        case .standby: false
-        }
-        let options = Self.categoryOptions(for: mode, enableIOS26HighQuality: true)
+        for mode: EarphoneRouteMode,
+        isAborted: () -> Bool
+    ) throws -> (expected: EarphoneInputGate.ExpectedInput, highQualityEnabled: Bool) {
+        let wantsHQ = mode != .standby && supportsBluetoothHighQualityAPI
         do {
-            try session.setCategory(.playAndRecord, mode: .default, options: options)
-            return Self.expectedInput(for: mode, enableIOS26HighQuality: true)
+            try session.setCategory(.playAndRecord, mode: .default, options: categoryOptions(for: mode, enableIOS26HighQuality: wantsHQ))
+            guard !isAborted() else { throw CancellationError() }
+            try session.setActive(true)
+            return (expected: expectedInput(for: mode, enableIOS26HighQuality: wantsHQ), highQualityEnabled: wantsHQ)
         } catch {
-            guard wantsHQ, supportsBluetoothHighQualityAPI, !microphoneIsOccupied(error) else {
-                throw error
-            }
-            let fallbackOptions = Self.categoryOptions(for: mode, enableIOS26HighQuality: false)
-            try session.setCategory(.playAndRecord, mode: .default, options: fallbackOptions)
-            return Self.expectedInput(for: mode, enableIOS26HighQuality: false)
+            guard wantsHQ, !isAborted(), !microphoneIsOccupied(error) else { throw error }
+            try session.setCategory(.playAndRecord, mode: .default, options: categoryOptions(for: mode, enableIOS26HighQuality: false))
+            guard !isAborted() else { throw CancellationError() }
+            try session.setActive(true)
+            return (expected: expectedInput(for: mode, enableIOS26HighQuality: false), highQualityEnabled: false)
         }
     }
 
@@ -474,14 +402,6 @@ final class EarphoneAudioRoute: CaptureRouteControlling {
             if condition() { return true }
         }
         return !isCancelled() && condition()
-    }
-
-    nonisolated private static func findHeadsetInput(in session: AVAudioSession, preferHighQuality: Bool) -> AVAudioSessionPortDescription? {
-        let inputs = session.availableInputs ?? []
-        if preferHighQuality, let hq = inputs.first(where: Self.supportsBluetoothHighQualityPort) {
-            return hq
-        }
-        return inputs.first { $0.portType == .bluetoothHFP || Self.supportsBluetoothHighQualityPort($0) }
     }
 
     nonisolated private static func portKind(for portType: AVAudioSession.Port) -> EarphoneInputPortKind {

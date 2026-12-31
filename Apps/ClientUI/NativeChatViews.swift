@@ -944,12 +944,16 @@ private struct NativeWorkRefRowView: View {
         return t.isEmpty ? VL("子任务详情") : t
     }
 
-    private var metaText: String {
-        if ref.stepCount > 0 {
-            let steps = VL("{0} 步").replacingOccurrences(of: "{0}", with: "\(ref.stepCount)")
-            return "\(steps) · \(VL("查看详情"))"
+    private var stepsText: String? {
+        guard ref.stepCount > 0 else { return nil }
+        return VL("{0} 步").replacingOccurrences(of: "{0}", with: "\(ref.stepCount)")
+    }
+
+    private var accessibilityLabelText: String {
+        if let stepsText {
+            return "\(displayTitle)，\(stepsText)，\(VL("查看详情"))"
         }
-        return VL("查看详情")
+        return "\(displayTitle)，\(VL("查看详情"))"
     }
 
     var body: some View {
@@ -957,39 +961,36 @@ private struct NativeWorkRefRowView: View {
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
             onOpen(ref.id)
         } label: {
-            HStack(spacing: 6) {
-                Image(systemName: "sparkles")
-                    .font(.system(size: 11 * scale, weight: .semibold))
-                    .foregroundStyle(MoMoPalette.muted)
+            HStack(spacing: 5) {
                 Text(displayTitle)
-                    .font(.system(size: 12.5 * scale, weight: .medium))
-                    .foregroundStyle(MoMoPalette.ink)
+                    .font(.system(size: 12.5 * scale, weight: .regular))
+                    .foregroundStyle(MoMoPalette.muted)
                     .lineLimit(1)
                     .truncationMode(.tail)
-                Text("·")
-                    .font(.system(size: 12 * scale))
-                    .foregroundStyle(MoMoPalette.muted.opacity(0.65))
-                Text(metaText)
-                    .font(.system(size: 12 * scale))
-                    .foregroundStyle(MoMoPalette.muted)
-                    .fixedSize(horizontal: true, vertical: false)
+                if let stepsText {
+                    Text("·")
+                        .font(.system(size: 12 * scale))
+                        .foregroundStyle(MoMoPalette.muted.opacity(0.48))
+                    Text(stepsText)
+                        .font(.system(size: 12 * scale).monospacedDigit())
+                        .foregroundStyle(MoMoPalette.muted.opacity(0.78))
+                        .fixedSize(horizontal: true, vertical: false)
+                }
                 Image(systemName: "chevron.right")
-                    .font(.system(size: 10 * scale, weight: .semibold))
-                    .foregroundStyle(MoMoPalette.muted.opacity(0.75))
+                    .font(.system(size: 9.5 * scale, weight: .semibold))
+                    .foregroundStyle(MoMoPalette.muted.opacity(0.6))
             }
-            .padding(.horizontal, 11)
-            .padding(.vertical, 6)
-            .background(MoMoPalette.surface, in: Capsule())
-            .overlay(Capsule().stroke(MoMoPalette.line, lineWidth: 0.5))
-            .contentShape(Capsule())
+            .frame(minHeight: 32)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 20)
-        .padding(.top, 2)
-        .padding(.bottom, 10)
-        .accessibilityElement(children: .combine)
+        .accessibilityLabel(accessibilityLabelText)
         .accessibilityIdentifier("assistant.workRef.\(ref.id)")
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.leading, 24)
+        .padding(.trailing, 20)
+        .padding(.top, 0)
+        .padding(.bottom, 14)
     }
 }
 
@@ -1140,7 +1141,7 @@ private struct NativeChoiceCardRowView: View {
         .padding(12).frame(maxWidth: 348, alignment: .leading)
         .background(MoMoPalette.paper, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(MoMoPalette.line, lineWidth: 0.5))
-        .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 20).padding(.top, 2).padding(.bottom, 12)
+        .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 20).padding(.top, 2).padding(.bottom, row.continuesToNext ? 2 : 12)
     }
 
     private func badge(_ text: String, muted: Bool) -> some View {

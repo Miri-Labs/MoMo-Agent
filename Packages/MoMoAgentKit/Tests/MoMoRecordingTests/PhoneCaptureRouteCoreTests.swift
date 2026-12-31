@@ -50,20 +50,20 @@ struct PhoneCaptureRouteCoreTests {
 
     @Test func routeObservationRevisionFenceRejectsStaleConfigureConfirmation() {
         let gate = EarphoneInputGate()
-        let headsetPort = [EarphoneInputGate.InputPortSnapshot(portKind: .bluetoothHFP, highQualityRecordingEnabled: false)]
-        let builtInPort = [EarphoneInputGate.InputPortSnapshot(portKind: .builtInMic, highQualityRecordingEnabled: false)]
+        let hqPort = [EarphoneInputGate.InputPortSnapshot(portKind: .bluetoothHFP, highQualityRecordingEnabled: true)]
+        let degradedPort = [EarphoneInputGate.InputPortSnapshot(portKind: .bluetoothHFP, highQualityRecordingEnabled: false)]
 
-        // configureOnce samples revision `obs` and sees headset matched.
+        // configureOnce samples revision `obs` and sees AirPods HQ matched.
         let obs = gate.beginObservation()
-        let matched = EarphoneInputGate.matches(headsetPort, expected: .headset)
+        let matched = EarphoneInputGate.matches(hqPort, expected: .phoneBuiltInOrBluetoothHQ)
         #expect(matched)
 
-        // Before configureOnce commits, AirPods disconnect and routeChangeNotification commits builtInPort.
+        // Before configureOnce commits, route drops to degraded HFP and routeChangeNotification commits it.
         let routeObs = gate.beginObservation()
-        #expect(gate.commitRouteObservation(routeObs, ports: builtInPort))
+        #expect(gate.commitRouteObservation(routeObs, ports: degradedPort))
 
         // Stale confirmExpected must be rejected by the revision fence!
-        #expect(!gate.confirmExpected(.headset, observation: obs, matched: true))
+        #expect(!gate.confirmExpected(.phoneBuiltInOrBluetoothHQ, observation: obs, matched: true))
         #expect(!gate.allowsInput())
     }
 

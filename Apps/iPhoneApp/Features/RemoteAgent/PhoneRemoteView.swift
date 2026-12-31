@@ -785,7 +785,7 @@ private struct RemoteEarphoneBadgeHost: View {
                 .frame(width: 44, height: 44).contentShape(Rectangle())
         }.buttonStyle(.plain)
             .accessibilityLabel(status.title).accessibilityValue(status.indicator.title)
-            .accessibilityHint(status.device == .phone ? String(localized: "查看 iPhone 录音状态") : String(localized: "查看耳机录音状态"))
+            .accessibilityHint(String(localized: "查看 iPhone 录音状态"))
             .accessibilityIdentifier("assistant.earphoneStatus")
             .popover(isPresented: $showingStatus, attachmentAnchor: .rect(.bounds), arrowEdge: .top) {
                 EarphoneStatusPopover(runtime: earphone) { showingStatus = false; openLibrary() }

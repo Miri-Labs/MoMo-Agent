@@ -15,10 +15,8 @@ private struct FakeTransientError: LocalizedError {
 private final class FakeCaptureRoute: CaptureRouteControlling {
     let gate = EarphoneInputGate()
     private(set) var mode: EarphoneRouteMode?
-    var supportsBluetoothHighQualityAPI = true
     var snapshot = EarphoneRouteSnapshot(routeDescription: "in[builtInMic] out[builtInSpeaker]")
     var onEvent: (@MainActor (EarphoneRouteEvent) -> Void)?
-    var onHint: (@MainActor () -> Void)?
     var onRouteChanged: (@MainActor () -> Void)?
 
     var permissionGranted = true
@@ -71,10 +69,8 @@ private final class FakeCaptureRoute: CaptureRouteControlling {
         )
         mode = next
         switch next {
-        case .phoneBuiltIn(let preferHQ):
-            gate.setExpected(preferHQ ? .phoneBuiltInOrBluetoothHQ : .phoneBuiltIn, matched: true)
-        case .headset:
-            gate.setExpected(.headset, matched: true)
+        case .phoneBuiltIn:
+            gate.setExpected(.phoneBuiltInOrBluetoothHQ, matched: true)
         case .standby:
             gate.setExpected(.none, matched: false)
         }
@@ -292,10 +288,11 @@ enum PhoneDirectCaptureRuntimeChecks {
             try await testYieldDeactivatesAndEndWhileYieldedDoesNotDeactivate()
             try await testMutualAnnihilationGuardAndLegitimateWatchTakeover()
             try await testHotPlugHQWhileBusyConsumesPendingUpgrade()
-            try await testA2DPOnlySpeakerSuppressesChurnUntilRouteChange()
+            try await testPhoneImplicitHQFallbackDoesNotLoopEvenWithRouteFlicker()
+            try await testLegacyEarphoneSettingMigratesToPhoneAndPreservesHQAcrossYield()
             try await testEngineConfigChangeTriggersImmediateRecovery()
             try await testRandomizedSwitchStopInterruptionLeaseChaos()
-            print("PASS: all 14 real EarphoneCaptureRuntime macOS stress checks succeeded")
+            print("PASS: all 15 real EarphoneCaptureRuntime macOS stress checks succeeded")
         } catch {
             fputs("FAIL: uncaught error: \(error)\n", stderr)
             exit(1)
@@ -427,7 +424,7 @@ enum PhoneDirectCaptureRuntimeChecks {
         h.runtime.tickForTesting()
         await h.settle()
         check(h.runtime.status == .recording, "Expected retry to recover to .recording, got \(h.runtime.status)")
-        check(h.route.mode == .phoneBuiltIn(preferBluetoothHighQuality: false), "Expected active phoneBuiltIn mode")
+        check(h.route.mode == .phoneBuiltIn, "Expected active phoneBuiltIn mode")
     }
 
     // 6. Axis 1 P1 #12 & Axis 2 P1 #7: Denied permission during select(.phone) must NOT stop Watch
@@ -579,12 +576,11 @@ enum PhoneDirectCaptureRuntimeChecks {
         check(h.runtime.switchNotice?.symbol == CaptureDevice.watch.symbol, "Expected Apple Watch switch notice")
     }
 
-    // 11. Axis 1 P2 #16: AirPods HQ hot-plugged while busy consumes pendingHQUpgrade once idle
+    // 11. Axis 1 P2 #16: AirPods HQ hot-plugged while busy consumes pendingHQUpgrade once idle (implicitly, no toggle)
     static func testHotPlugHQWhileBusyConsumesPendingUpgrade() async throws {
         let h = try RuntimeHarness(tag: "hq-hotplug")
         defer { h.cleanup() }
 
-        h.settings.setPreferBluetoothHighQualityRecording(true)
         var gateCont: CheckedContinuation<Void, Never>?
         var firstConfigure = true
         h.route.onConfigure = { _ in
@@ -600,7 +596,6 @@ enum PhoneDirectCaptureRuntimeChecks {
         // AirPods Pro 2 hot-plugs while first configure is still in flight (`pendingOperations == 1`)!
         h.route.simulateRouteChanged(EarphoneRouteSnapshot(
             connectedHeadsetName: "AirPods Pro",
-            hasHeadsetInputPort: true,
             isBluetoothHighQualityActive: false,
             hasSupportedBluetoothHighQualityInput: true,
             routeDescription: "in[builtInMic] available[builtInMic,AirPodsHQ]"
@@ -611,7 +606,6 @@ enum PhoneDirectCaptureRuntimeChecks {
         h.route.onConfigure = { _ in
             h.route.snapshot = EarphoneRouteSnapshot(
                 connectedHeadsetName: "AirPods Pro",
-                hasHeadsetInputPort: true,
                 isBluetoothHighQualityActive: true,
                 hasSupportedBluetoothHighQualityInput: true,
                 activeBluetoothHighQualityInputName: "AirPods Pro",
@@ -625,61 +619,151 @@ enum PhoneDirectCaptureRuntimeChecks {
         check(h.runtime.isBluetoothHighQualityActive, "Expected HQ active after consuming pendingHQUpgrade")
     }
 
-    // 12. Axis 1 P2 #17: A2DP-only speaker suppresses repeated 60s HFP probe churn until route changes
-    static func testA2DPOnlySpeakerSuppressesChurnUntilRouteChange() async throws {
-        let h = try RuntimeHarness(tag: "a2dp-speaker")
+    // 12. Phone mode: HQ negotiation failure silently falls back to built-in mic without retry loop (even with configure-time route flicker)
+    static func testPhoneImplicitHQFallbackDoesNotLoopEvenWithRouteFlicker() async throws {
+        let h = try RuntimeHarness(tag: "phone-hq-fallback-noloop")
         defer { h.cleanup() }
 
         h.route.snapshot = EarphoneRouteSnapshot(
-            connectedHeadsetName: "JBL Speaker",
-            hasHeadsetInputPort: false,
-            routeDescription: "out[bluetoothA2DP]"
+            connectedHeadsetName: "AirPods Pro",
+            isBluetoothHighQualityActive: false,
+            hasSupportedBluetoothHighQualityInput: true,
+            routeDescription: "in[builtInMic] out[bluetoothA2DP] available[builtInMic,AirPodsHQ]"
         )
-        h.route.configurePlan = [.failure(EarphoneRouteError.headsetUnavailable), .success(())]
+        // Simulate setActive(false)/setCategory flickering availableInputs for the same headset
+        // while HQ negotiation times out and silently falls back to iPhone built-in mic.
+        h.route.onConfigure = { _ in
+            h.route.simulateRouteChanged(EarphoneRouteSnapshot(
+                connectedHeadsetName: "AirPods Pro",
+                isBluetoothHighQualityActive: false,
+                hasSupportedBluetoothHighQualityInput: false,
+                routeDescription: "in[builtInMic] out[bluetoothA2DP] available[builtInMic]"
+            ))
+            h.route.simulateRouteChanged(EarphoneRouteSnapshot(
+                connectedHeadsetName: "AirPods Pro",
+                isBluetoothHighQualityActive: false,
+                hasSupportedBluetoothHighQualityInput: true,
+                routeDescription: "in[builtInMic] out[bluetoothA2DP] available[builtInMic,AirPodsHQ]"
+            ))
+        }
 
-        await h.runtime.select(.earphone)
+        await h.runtime.select(.phone)
         await h.settle()
-        check(h.runtime.status == .headsetUnavailable, "Expected .headsetUnavailable")
-        let probesBefore = h.route.configuredModes.filter {
-            if case .headset = $0 { return true }
-            return false
-        }.count
-        check(probesBefore == 1, "Initial probe should happen once")
 
-        // Simulate iOS posting categoryChange routeChangeNotification when entering .standby
-        // while the exact same A2DP-only speaker remains connected -> must NOT lift suppression!
+        check(h.runtime.status == .recording, "Expected .recording on built-in mic fallback, got \(h.runtime.status)")
+        check(!h.runtime.isBluetoothHighQualityActive, "HQ should remain inactive after fallback")
+        check(h.route.configuredModes == [.phoneBuiltIn], "Configure-time availableInputs flicker must NOT loop retries, got \(h.route.configuredModes)")
+
+        // Subsequent polls and identical routeChanges must not churn configure().
+        for _ in 0..<5 {
+            h.box.uptime += 1.0
+            h.runtime.tickForTesting()
+            await h.settle()
+        }
+        check(h.route.configuredModes == [.phoneBuiltIn], "Expected zero retry churn on built-in fallback, got \(h.route.configuredModes)")
+
+        // Switching to a different HQ headset lifts fallback and upgrades cleanly.
+        h.route.onConfigure = { _ in
+            h.route.snapshot = EarphoneRouteSnapshot(
+                connectedHeadsetName: "AirPods 4",
+                isBluetoothHighQualityActive: true,
+                hasSupportedBluetoothHighQualityInput: true,
+                activeBluetoothHighQualityInputName: "AirPods 4",
+                routeDescription: "in[AirPodsHQ] out[bluetoothA2DP] hq=1"
+            )
+        }
         h.route.simulateRouteChanged(EarphoneRouteSnapshot(
-            connectedHeadsetName: "JBL Speaker",
-            hasHeadsetInputPort: false,
-            routeDescription: "out[bluetoothA2DP]"
+            connectedHeadsetName: "AirPods 4",
+            isBluetoothHighQualityActive: false,
+            hasSupportedBluetoothHighQualityInput: true,
+            routeDescription: "in[builtInMic] out[bluetoothA2DP] available[builtInMic,AirPodsHQ]"
         ))
         await h.settle()
 
-        // Advance time by 120s and tick multiple times -> ZERO additional HFP probes!
-        h.box.uptime += 120.0
-        h.runtime.tickForTesting()
-        await h.settle()
-        h.box.uptime += 120.0
-        h.runtime.tickForTesting()
-        await h.settle()
+        check(h.runtime.isBluetoothHighQualityActive, "New headset must lift hqFallbackActive and upgrade to HQ")
+        check(h.route.configuredModes.count == 2, "Expected exactly one upgrade configure for new headset, got \(h.route.configuredModes)")
 
-        let probesAfterTicks = h.route.configuredModes.filter {
-            if case .headset = $0 { return true }
-            return false
-        }.count
-        check(probesAfterTicks == 1, "A2DP-only speaker must not churn HFP probes after standby categoryChange or timer ticks, got \(probesAfterTicks)")
-
-        // Now real AirPods connect (routeChangeNotification) -> probes headset and succeeds!
-        h.route.simulateRouteChanged(EarphoneRouteSnapshot(
-            connectedHeadsetName: "AirPods",
-            hasHeadsetInputPort: true,
-            routeDescription: "in[bluetoothHFP] available[bluetoothHFP]"
-        ))
-        await h.settle()
-        check(h.runtime.status == .recording, "Connecting real headset must clear suppression and record, got \(h.runtime.status)")
+        // Cold-start select(.phone) with AirPods ALREADY connected and a single configure-time routeChange
+        // (without an availableInputs=false flicker) must still treat the headset as pre-existing and avoid a 2nd configure.
+        let cold = try RuntimeHarness(tag: "phone-hq-cold-preconnected")
+        defer { cold.cleanup() }
+        cold.route.snapshot = EarphoneRouteSnapshot(
+            connectedHeadsetName: "AirPods Pro",
+            isBluetoothHighQualityActive: false,
+            hasSupportedBluetoothHighQualityInput: true,
+            routeDescription: "in[builtInMic] out[bluetoothA2DP] available[builtInMic,AirPodsHQ]"
+        )
+        cold.route.onConfigure = { _ in
+            cold.route.simulateRouteChanged(EarphoneRouteSnapshot(
+                connectedHeadsetName: "AirPods Pro",
+                isBluetoothHighQualityActive: false,
+                hasSupportedBluetoothHighQualityInput: true,
+                routeDescription: "in[builtInMic] out[bluetoothA2DP] available[builtInMic,AirPodsHQ]"
+            ))
+        }
+        await cold.runtime.select(.phone)
+        await cold.settle()
+        check(cold.route.configuredModes == [.phoneBuiltIn],
+              "Pre-connected AirPods at cold start must not trigger spurious 2nd configure, got \(cold.route.configuredModes)")
     }
 
-    // 13. Axis 1 P1 #13: AVAudioEngineConfigurationChange triggers immediate recovery without poll tick
+    // 13. Legacy "earphone" setting auto-migrates to .phone and preserves AirPods HQ across audio lease yield/reclaim
+    static func testLegacyEarphoneSettingMigratesToPhoneAndPreservesHQAcrossYield() async throws {
+        let suite = "com.momoagent.macchecks.migrate.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set("earphone", forKey: CaptureDeviceSettings.deviceKey)
+
+        let migrated = CaptureDeviceSettings(defaults: defaults)
+        check(migrated.device == .phone, "Legacy 'earphone' preference must migrate to .phone")
+        check(defaults.string(forKey: CaptureDeviceSettings.deviceKey) == CaptureDevice.phone.rawValue,
+              "Migrated preference must persist 'phone' in UserDefaults")
+
+        let h = try RuntimeHarness(tag: "phone-hq-yield")
+        defer { h.cleanup() }
+        h.route.onConfigure = { mode in
+            if mode == .phoneBuiltIn {
+                h.route.snapshot = EarphoneRouteSnapshot(
+                    connectedHeadsetName: "AirPods Pro",
+                    isBluetoothHighQualityActive: true,
+                    hasSupportedBluetoothHighQualityInput: true,
+                    activeBluetoothHighQualityInputName: "AirPods Pro",
+                    routeDescription: "in[AirPodsHQ] out[bluetoothA2DP] hq=1"
+                )
+            }
+        }
+        await h.runtime.select(.phone)
+        await h.settle()
+        check(h.runtime.isBluetoothHighQualityActive, "Expected HQ active on AirPods Pro")
+        check(h.runtime.activeInputDisplayName.contains("AirPods Pro"), "Expected AirPods Pro in active input display name")
+
+        // Yielding audio session drops HQ via routeChange while yielded; reclaiming must restore HQ without false fallback lock.
+        let lease = await h.runtime.acquireAudioSessionLease()
+        h.route.simulateRouteChanged(EarphoneRouteSnapshot(
+            connectedHeadsetName: "AirPods Pro",
+            isBluetoothHighQualityActive: false,
+            hasSupportedBluetoothHighQualityInput: true,
+            routeDescription: "in[builtInMic] out[bluetoothA2DP] available[builtInMic,AirPodsHQ]"
+        ))
+        h.runtime.releaseAudioSessionLease(lease)
+        await h.settle()
+        check(h.route.mode == .phoneBuiltIn && h.runtime.isBluetoothHighQualityActive,
+              "Reclaiming audio session after yield must restore AirPods HQ")
+
+        // Disconnecting AirPods cleanly falls back to iPhone built-in mic without error.
+        h.route.simulateRouteChanged(EarphoneRouteSnapshot(
+            connectedHeadsetName: nil,
+            isBluetoothHighQualityActive: false,
+            hasSupportedBluetoothHighQualityInput: false,
+            activeBluetoothHighQualityInputName: nil,
+            routeDescription: "in[builtInMic] out[builtInSpeaker]"
+        ))
+        await h.settle()
+        check(h.runtime.status == .recording, "Disconnecting AirPods must continue recording on iPhone built-in mic")
+        check(!h.runtime.isBluetoothHighQualityActive, "HQ flag must clear after AirPods disconnect")
+    }
+
+    // 14. Axis 1 P1 #13: AVAudioEngineConfigurationChange triggers immediate recovery without poll tick
     static func testEngineConfigChangeTriggersImmediateRecovery() async throws {
         let h = try RuntimeHarness(tag: "engine-config-change")
         defer { h.cleanup() }
@@ -696,16 +780,15 @@ enum PhoneDirectCaptureRuntimeChecks {
         check(h.runtime.status == .recording, "Expected .recording after config change recovery")
     }
 
-    // 14. Randomized 20-iteration switch / stop / interruption / mediaReset / lease chaos stress test
+    // 15. Randomized 20-iteration switch / stop / interruption / mediaReset / lease chaos stress test
     static func testRandomizedSwitchStopInterruptionLeaseChaos() async throws {
         let h = try RuntimeHarness(tag: "chaos")
         defer { h.cleanup() }
 
         h.route.snapshot = EarphoneRouteSnapshot(
             connectedHeadsetName: "AirPods Pro",
-            hasHeadsetInputPort: true,
             hasSupportedBluetoothHighQualityInput: true,
-            routeDescription: "in[builtInMic] available[builtInMic,bluetoothHFP]"
+            routeDescription: "in[builtInMic] available[builtInMic,AirPodsHQ]"
         )
 
         var activeLeases: [UUID] = []
@@ -722,7 +805,7 @@ enum PhoneDirectCaptureRuntimeChecks {
                 let lease = await h.runtime.acquireAudioSessionLease()
                 activeLeases.append(lease)
             case 3:
-                await h.runtime.select(.earphone)
+                await h.runtime.select(.watch)
             case 4:
                 h.route.simulateMediaServicesReset()
             case 5:
