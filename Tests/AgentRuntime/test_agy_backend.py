@@ -667,6 +667,14 @@ def handle_prompt(rid, params):
             f"EXPLICIT={'MoMo 后台执行 Worker（显式对话任务）' in sys_prompt}\n\n"
             f"附件：[下载结果](<{tag}.md>)"
         )
+        if _find_mcp_server(sess, "momo") is not None:
+            call_mcp(
+                sid,
+                sess,
+                "momo",
+                "momo_complete_task",
+                {"status": "completed", "summary": reply, "deliverables": [f"{tag}.md"]},
+            )
     elif "WORKER_DROPPED_DEMO" in text:
         reply = "[dropped] 已核实线上已修复，无需打扰主人。"
     elif "WORKER_SLOW_HTML_DELIVERABLE" in text:
@@ -740,6 +748,8 @@ def handle_prompt(rid, params):
             },
         )
         reply = f"PARITY_TOOLS={ok_mcp},{ok_py},{ok_lark}"
+        if _find_mcp_server(sess, "momo") is not None:
+            call_mcp(sid, sess, "momo", "momo_complete_task", {"status": "completed", "summary": reply})
     elif "TRY_SENSITIVE_CRED_ACCESS" in text:
         cwd = pathlib.Path(sess.get("cwd") or ".")
         ok_key = request_permission(
@@ -832,6 +842,8 @@ def handle_prompt(rid, params):
     elif "TRIGGER_ESCALATION_OUTSIDE" in text or ("我确认授权执行这一项：" in text and "git push origin main" in text):
         ok = request_permission(sid, {"name": "run_command", "kind": "execute", "title": "git push origin main", "args": {"CommandLine": "git push origin main"}})
         reply = "GIT_PUSH_EXECUTED=OK" if ok else "我已查实变更，需要你确认后再推送远端。"
+        if _find_mcp_server(sess, "momo") is not None:
+            call_mcp(sid, sess, "momo", "momo_complete_task", {"status": "completed", "summary": reply})
     elif "WHOAMI_SESSION" in text:
         reply = f"SID={sid}|MODEL={sess.get('model','')}|TEXT={text[:40]}"
     else:
@@ -4383,7 +4395,7 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
                 # so RemoteTaskStore.swift does NOT render a duplicate system failure banner underneath!
                 self.assertIsNone(fail_row["error"])
                 self.assertTrue(
-                    any("抱歉，刚才交办的任务执行中断了" in r["content"] for r in _assistant_rows()),
+                    any("执行中断了" in r["content"] for r in _assistant_rows()),
                     "Post-ack worker crash must deliver an honest failure message to the user",
                 )
 

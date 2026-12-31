@@ -395,7 +395,13 @@ public struct ConversationWork: Codable, Sendable, Identifiable, Equatable {
     public var nativeState: String? = nil, cancellable: Bool? = nil, cancelRequested: Bool? = nil, cancelState: String? = nil
     public var waitReason: String? = nil, blockingWorkID: String? = nil, reportRetryAvailable: Bool? = nil
     public var createdAt: Double? = nil, updatedAt: Double? = nil, sourceRecordedAt: Double? = nil, originKind: String? = nil, originLabel: String? = nil, summary: String? = nil
+    public var messageID: String? = nil, stepCount: Int? = nil, durationSeconds: Int? = nil, hasAttachments: Bool? = nil, worktreeHasFiles: Bool? = nil
+    public var attentionKind: String? = nil, choiceCardKey: String? = nil, choiceTitle: String? = nil, recommendedLabel: String? = nil, recommendedReply: String? = nil
     public var isPending: Bool { reportState != "reported" }
+    public var isFailureAttention: Bool {
+        attentionKind == "failure" || attentionKind == "interrupted" || attentionKind == "incomplete"
+            || state == "failed" || state == "interrupted" || state == "incomplete"
+    }
     public init(id: String, state: String, reportState: String, title: String? = nil) {
         self.id = id
         self.state = state
@@ -407,17 +413,19 @@ public struct ConversationWork: Codable, Sendable, Identifiable, Equatable {
         case executionGeneration = "execution_generation", nativeState = "native_state", cancellable, cancelRequested = "cancel_requested"
         case cancelState = "cancel_state", waitReason = "wait_reason", blockingWorkID = "blocking_work_id", reportRetryAvailable = "report_retry_available"
         case createdAt = "created_at", updatedAt = "updated_at", sourceRecordedAt = "source_recorded_at", originKind = "origin_kind", originLabel = "origin_label", summary
+        case messageID = "message_id", stepCount = "step_count", durationSeconds = "duration_s", hasAttachments = "has_attachments", worktreeHasFiles = "worktree_has_files"
+        case attentionKind = "attention_kind", choiceCardKey = "choice_card_key", choiceTitle = "choice_title", recommendedLabel = "recommended_label", recommendedReply = "recommended_reply"
     }
 }
 
 public struct ConversationWorkOverview: Codable, Sendable, Equatable {
-    public let active: [ConversationWork], recent: [ConversationWork], skipped: [ConversationWork]
-    public init(active: [ConversationWork] = [], recent: [ConversationWork] = [], skipped: [ConversationWork] = []) {
-        self.active = active; self.recent = recent; self.skipped = skipped
+    public let attention: [ConversationWork], active: [ConversationWork], recent: [ConversationWork], skipped: [ConversationWork]
+    public init(attention: [ConversationWork] = [], active: [ConversationWork] = [], recent: [ConversationWork] = [], skipped: [ConversationWork] = []) {
+        self.attention = attention; self.active = active; self.recent = recent; self.skipped = skipped
     }
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        active = try c.opt(.active, []); recent = try c.opt(.recent, []); skipped = try c.opt(.skipped, [])
+        attention = try c.opt(.attention, []); active = try c.opt(.active, []); recent = try c.opt(.recent, []); skipped = try c.opt(.skipped, [])
     }
 }
 
@@ -427,6 +435,7 @@ public struct ConversationWorkDetail: Codable, Sendable, Equatable, Identifiable
     public let id: String, ticketID: String?, title: String, status: String, statusLabel: String, originKind: String, originLabel: String
     public let createdAt: Double?, updatedAt: Double?, endedAt: Double?, sourceID: String?, sourceTitle: String?, sourceRecordedAt: Double?
     public let triggerPreview: String?, scope: String?, matchedRules: [String], summary: String?, fullReport: String?, attentionQuestion: String?, workspacePath: String?
+    public let messageID: String?, worktreeFiles: [String], canResume: Bool
     public let cancellable: Bool, turnCount: Int, stepCount: Int, todos: [TodoItem], activities: [ActivityItem], attachments: [AgentAttachment]
     public var isActive: Bool { ["queued", "running", "waiting_for_input", "finalizing"].contains(status) }
     enum CodingKeys: String, CodingKey {
@@ -434,6 +443,7 @@ public struct ConversationWorkDetail: Codable, Sendable, Equatable, Identifiable
         case originKind = "origin_kind", originLabel = "origin_label", createdAt = "created_at", updatedAt = "updated_at", endedAt = "ended_at"
         case sourceID = "source_id", sourceTitle = "source_title", sourceRecordedAt = "source_recorded_at", triggerPreview = "trigger_preview"
         case matchedRules = "matched_rules", fullReport = "full_report", attentionQuestion = "attention_question", workspacePath = "workspace_path", turnCount = "turn_count", stepCount = "step_count"
+        case messageID = "message_id", worktreeFiles = "worktree_files", canResume = "can_resume"
     }
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -447,7 +457,11 @@ public struct ConversationWorkDetail: Codable, Sendable, Equatable, Identifiable
         scope = try c.decodeIfPresent(String.self, forKey: .scope); matchedRules = try c.opt(.matchedRules, [])
         summary = try c.decodeIfPresent(String.self, forKey: .summary); fullReport = try c.decodeIfPresent(String.self, forKey: .fullReport)
         attentionQuestion = try c.decodeIfPresent(String.self, forKey: .attentionQuestion)
-        workspacePath = try c.decodeIfPresent(String.self, forKey: .workspacePath); cancellable = try c.decode(Bool.self, forKey: .cancellable)
+        workspacePath = try c.decodeIfPresent(String.self, forKey: .workspacePath)
+        messageID = try c.decodeIfPresent(String.self, forKey: .messageID)
+        worktreeFiles = try c.opt(.worktreeFiles, [])
+        canResume = try c.opt(.canResume, ["failed", "interrupted", "incomplete"].contains(status))
+        cancellable = try c.decode(Bool.self, forKey: .cancellable)
         turnCount = try c.opt(.turnCount, 0); stepCount = try c.opt(.stepCount, 0)
         todos = try c.opt(.todos, []); activities = try c.opt(.activities, []); attachments = try c.opt(.attachments, [])
     }
@@ -464,9 +478,9 @@ public struct ProviderServiceNotice: Codable, Sendable, Equatable, Identifiable 
 }
 
 public struct ConversationRuns: Decodable, Sendable {
-    public let data: [AgentRun], backgroundWork: [ConversationWork]?, nextCursor: Int?, hasMore: Bool?
+    public let data: [AgentRun], backgroundWork: [ConversationWork]?, attentionWork: [ConversationWork]?, nextCursor: Int?, hasMore: Bool?
     public var messageStates: [String: String]? = nil, providerNotice: ProviderServiceNotice? = nil
-    enum CodingKeys: String, CodingKey { case data, backgroundWork = "background_work", nextCursor = "next_cursor", hasMore = "has_more", messageStates = "message_states", providerNotice = "provider_notice" }
+    enum CodingKeys: String, CodingKey { case data, backgroundWork = "background_work", attentionWork = "attention_work", nextCursor = "next_cursor", hasMore = "has_more", messageStates = "message_states", providerNotice = "provider_notice" }
 }
 
 public struct AgentControl: Codable, Sendable, Equatable, Identifiable {
@@ -553,11 +567,19 @@ extension AgentClient {
     public func markConversationRead(through seq: Int) async throws {
         _ = try await request(path: ["momo", "v1", "conversation", "read"], method: "POST", body: try JSONSerialization.data(withJSONObject: ["through_seq": seq]))
     }
-    public func workOverview(limit: Int = 15) async throws -> ConversationWorkOverview {
-        try await decode(ConversationWorkOverview.self, path: ["momo", "v1", "conversation", "works"], query: [.init(name: "limit", value: String(max(1, min(50, limit))))])
+    public func workOverview(limit: Int = 50) async throws -> ConversationWorkOverview {
+        try await decode(ConversationWorkOverview.self, path: ["momo", "v1", "conversation", "works"], query: [.init(name: "limit", value: String(max(1, min(100, limit))))])
     }
     public func workDetail(id: String) async throws -> ConversationWorkDetail {
         try await decode(ConversationWorkDetail.self, path: ["momo", "v1", "conversation", "work", id])
+    }
+    public func retryWork(id: String, mode: String = "resume", operationID: UUID = UUID()) async throws {
+        let payload: [String: Any] = ["operation_id": operationID.uuidString.lowercased(), "mode": mode]
+        _ = try await request(path: ["momo", "v1", "conversation", "work", id, "retry"], method: "POST", body: try JSONSerialization.data(withJSONObject: payload))
+    }
+    public func dismissWorkAttention(id: String, operationID: UUID = UUID()) async throws {
+        let payload: [String: Any] = ["operation_id": operationID.uuidString.lowercased()]
+        _ = try await request(path: ["momo", "v1", "conversation", "work", id, "dismiss-attention"], method: "POST", body: try JSONSerialization.data(withJSONObject: payload))
     }
     public func setMessageFeedback(messageID: String, reaction: String?, operationID: UUID = UUID(), note: String = "") async throws -> MessageFeedbackResponse {
         guard !messageID.isEmpty else { throw AgentClientError.invalidInput }

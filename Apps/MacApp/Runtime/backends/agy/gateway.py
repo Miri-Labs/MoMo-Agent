@@ -521,12 +521,13 @@ class AgyGateway(SuperAgentGateway):
             "   - `acknowledgement` (string, 必填)：一句温暖简短的中文回执，告知主人已把新要求同步进正在跑的任务\n"
             "   - `note` (string, 可选)：对补充/纠偏要点的简明概括\n"
             "   （仅当主人明确指向正在运行的同一任务时使用；若返回该任务已结束，立刻改调 `momo_dispatch_worker` 续办。）\n"
-            "3. **`momo_manage_worker`**（查进度或停任务）：\n"
+            "3. **`momo_manage_worker`**（查进度、查今日账本或停任务）：\n"
             "   参数为 JSON 对象：\n"
-            "   - `op` (string, 必填)：`'inspect'`（查看任务实时进度/最近步骤）或 `'stop'`（应主人要求取消运行中的任务）\n"
-            "   - `ticket_id` (string, 可选)：目标任务 `id`（`op='inspect'` 时可省略以查看全部活跃任务）\n"
+            "   - `op` (string, 必填)：`'inspect'`（查实时进度/步骤）、`'digest'`（查持久化任务账本：进行中、待拍板/失败中断与近期已完成）或 `'stop'`（取消运行中的任务）\n"
+            "   - `ticket_id` (string, 可选)：目标任务 `id`（`op='inspect'` 时可省略）\n"
+            "   - `hours` (number, 可选)：`op='digest'` 的回看小时数（默认 24）\n"
             "   - `reason` (string, 可选)：停止原因\n"
-            "   调用 `momo_manage_worker` 后，请用自然温暖的话把进度或停止结果直接回复给主人。\n\n"
+            "   当主人问「今天让你干了啥 / 有啥还没拍板 / 哪些任务断了」时，直接调 `momo_manage_worker(op='digest')` 并用自然简洁的话直接回复。\n\n"
             "## 派单收尾纪律\n"
             "一旦 `momo_dispatch_worker` 或 `momo_attach_worker` 返回 `ok: true`（`acknowledgement_sent: true`），"
             "代表温暖回执已经实时送达主人聊天界面——请立刻用极短内部确认结束本轮（如“已派发。”），不要重复再写一遍回执。"
@@ -775,9 +776,20 @@ class AgyGateway(SuperAgentGateway):
                 if isinstance(loaded_t, list):
                     now_iso = _iso_now(now)
                     self._cached_tickets = [
-                        {**item, "state": "ended", "updatedAt": now_iso, "ended": {"outcome": "stopped", "at": now_iso, "reason": "gateway_restarted"}}
-                        if item.get("state") == "active" else dict(item)
-                        for item in loaded_t[:60] if isinstance(item, dict) and item.get("id")
+                        {
+                            **item,
+                            "state": "ended",
+                            "updatedAt": now_iso,
+                            "ended": {
+                                "outcome": "interrupted" if str(item.get("strength") or "") == "explicit" else "stopped",
+                                "at": now_iso,
+                                "reason": "gateway_restarted",
+                            },
+                        }
+                        if item.get("state") == "active"
+                        else dict(item)
+                        for item in loaded_t[:60]
+                        if isinstance(item, dict) and item.get("id")
                     ]
         if raw_d := self._get_meta_on_loop("agy_cached_decisions_json"):
             with suppress(ValueError, TypeError):
@@ -785,11 +797,198 @@ class AgyGateway(SuperAgentGateway):
                 if isinstance(loaded_d, list):
                     self._cached_decisions = [d for d in loaded_d[:60] if isinstance(d, dict)]
 
+        if orphan_settled:
+            self._notify_restarted_orphans(orphan_settled, now=now)
+
         for pending in pending_handoffs:
             self._handoff_queue.append(pending)
 
         if self._manage_acp:
             self._tasks.append(asyncio.create_task(self._agy_dispatch_loop()))
+
+    def _summarize_stage_progress(
+        self,
+        worktree_dir: Path | None,
+        trace: WorkerTrace | None,
+        duration_s: int,
+    ) -> tuple[list[str], str]:
+        preserved = self._list_worktree_files(worktree_dir, limit=6)
+        steps = 0
+        last_act = ""
+        if trace is not None:
+            _, steps, _, _, acts = trace.snapshot(is_active=False)
+            for act in reversed(acts):
+                t = str(act.get("title") or "").strip()
+                if t:
+                    last_act = t[:60]
+                    break
+        parts: list[str] = []
+        if steps > 0:
+            dur_txt = f"（约 {max(1, round(duration_s / 60))} 分钟）" if duration_s >= 60 else (f"（{duration_s} 秒）" if duration_s > 0 else "")
+            parts.append(f"已跑 {steps} 步{dur_txt}")
+        if last_act:
+            parts.append(f"最后停在「{last_act}」")
+        if preserved:
+            preview = "、".join(preserved[:3]) + (f" 等 {len(preserved)} 个文件" if len(preserved) > 3 else "")
+            parts.append(f"工作区保留了 {preview}")
+        return preserved, ("，".join(parts) + "。" if parts else "")
+
+    @staticmethod
+    def _build_resume_choices_card(
+        *,
+        ticket_id: str,
+        title: str,
+        has_artifacts: bool,
+        worktree_path: str | None,
+    ) -> dict[str, Any]:
+        short_title = title[:36]
+        ws_note = f"（保留工作区：{worktree_path}）" if (has_artifacts and worktree_path) else ""
+        resume_reply = f"请接着上次的进度继续完成任务「{title}」{ws_note}。"
+        fresh_reply = f"请重新从头执行任务「{title}」。"
+        resume_opt: dict[str, Any] = {
+            "id": "resume",
+            "label": "接着上次进度跑",
+            "reply": resume_reply,
+        }
+        if has_artifacts:
+            resume_opt["detail"] = "保留工作区现场继续推进"
+        return {
+            "id": f"resume-{ticket_id}",
+            "kind": "choice",
+            "topic": f"resume:{ticket_id}",
+            "title": f"接着跑「{short_title}」？",
+            "multi": False,
+            "options": [
+                resume_opt,
+                {"id": "fresh", "label": "从头重跑", "reply": fresh_reply},
+            ],
+            "submit_label": "推进",
+            "dismiss_label": "先不用",
+        }
+
+    def _notify_restarted_orphans(self, orphan_settled: list[Any], *, now: float) -> None:
+        cached_by_id = {
+            str(t.get("id") or ""): t
+            for t in self._cached_tickets
+            if isinstance(t, dict) and t.get("id")
+        }
+        items: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for row in orphan_settled:
+            run_id = str(row["run_id"] or "").strip()
+            raw_tid = str(row["ticket_id"] or "").strip()
+            tid = raw_tid or (f"agy-interrupted-{run_id[:16]}" if run_id else "")
+            if not tid or tid in seen:
+                continue
+            existing = self.bridge.get_work_record(tid)
+            if existing and str(existing.get("status") or "") in ("completed", "cancelled", "dropped"):
+                continue
+            seen.add(tid)
+            cached = cached_by_id.get(raw_tid) if raw_tid else None
+            title = (
+                str((cached or {}).get("title") or "").strip()
+                or str(row["title"] or "").strip()
+                or (str(existing.get("title") or "").strip() if existing else "")
+                or "后台任务"
+            )[:80]
+            scope = ""
+            if isinstance(cached, dict) and isinstance(cached.get("mandate"), dict):
+                scope = str(cached["mandate"].get("scope") or "").strip()
+            if not scope and existing and existing.get("scope"):
+                scope = str(existing["scope"]).strip()
+            if not scope and row["trigger_id"]:
+                if trow := self.bridge.db.execute("SELECT text FROM triggers WHERE id=? LIMIT 1", (row["trigger_id"],)).fetchone():
+                    scope = str(trow["text"] or "").strip()[:1200]
+            ws_dir = self.dsh_work_dir / raw_tid if raw_tid else None
+            preserved = self._list_worktree_files(ws_dir, limit=6) if ws_dir else []
+            summary = (
+                f"服务重启中断，工作区保留了 {'、'.join(preserved[:2])} 等现场"
+                if preserved
+                else "服务重启中断，可一键接着跑"
+            )
+            self.bridge.upsert_work_record(
+                {
+                    "ticket_id": tid,
+                    "title": title,
+                    "status": "interrupted",
+                    "origin_kind": "chat",
+                    "origin_label": "对话派发",
+                    "scope": scope or title,
+                    "summary": summary,
+                    "full_report_md": summary,
+                    "activities": (existing or {}).get("activities") or [],
+                    "todos": (existing or {}).get("todos") or [],
+                    "attachments": (existing or {}).get("attachments") or [],
+                    "step_count": int((existing or {}).get("step_count") or 0),
+                    "turn_count": int((existing or {}).get("turn_count") or 0),
+                    "workspace_path": str(ws_dir) if (ws_dir and ws_dir.is_dir()) else None,
+                    "created_at": float(row["created_at"] or now),
+                    "ended_at": now,
+                    "updated_at": now,
+                }
+            )
+            items.append({"ticket_id": tid, "title": title, "summary": summary, "has_files": bool(preserved), "ws": str(ws_dir) if (ws_dir and ws_dir.is_dir()) else ""})
+
+        if not items:
+            return
+        digest = hashlib.sha256(",".join(sorted(x["ticket_id"] for x in items)).encode("utf-8")).hexdigest()[:16]
+        out_id = f"agy-restart-{digest}"
+        if len(items) == 1:
+            it = items[0]
+            ws_note = f"（保留工作区：{it['ws']}）" if it["has_files"] and it["ws"] else ""
+            reply_cmd = f"请接着上次的进度继续完成重启中断的任务「{it['title']}」{ws_note}。"
+            card: dict[str, Any] = {
+                "id": f"restart-{digest}",
+                "kind": "decision",
+                "topic": f"restart:{digest}",
+                "title": f"接着跑「{it['title'][:36]}」？",
+                "detail": it["summary"],
+                "reply": reply_cmd,
+                "options": [{"id": "proceed", "label": "接着跑", "reply": reply_cmd}],
+                "submit_label": "接着跑",
+                "dismiss_label": "先不用",
+            }
+            text = f"刚重启回来，正在跑的「{it['title']}」被打断了，现场已保留。要接着跑吗？\n\n```momo-choices\n{json.dumps(card, ensure_ascii=False)}\n```"
+        else:
+            opts = [
+                {
+                    "id": it["ticket_id"],
+                    "label": it["title"][:44],
+                    "detail": it["summary"][:60],
+                    "reply": f"接着跑重启中断的任务「{it['title']}」" + (f"（工作区：{it['ws']}）" if it["has_files"] and it["ws"] else ""),
+                }
+                for it in items[:8]
+            ]
+            card = {
+                "id": f"restart-{digest}",
+                "kind": "choice",
+                "topic": f"restart:{digest}",
+                "title": f"恢复重启打断的 {len(items)} 项任务",
+                "multi": True,
+                "options": opts,
+                "submit_label": "接着跑",
+                "dismiss_label": "先不用",
+            }
+            text = f"刚重启回来，有 {len(items)} 项任务被顺带打断，现场都留着。勾选要接着跑的就行。\n\n```momo-choices\n{json.dumps(card, ensure_ascii=False)}\n```"
+        resp = self._deliver_outbound(
+            {
+                "id": out_id,
+                "kind": "reply",
+                "text": text,
+                "ticket_id": items[0]["ticket_id"],
+                "result_outcome": "failed",
+                "channel": {"id": f"recovery:{out_id}"},
+            }
+        )
+        msg_id = ""
+        with suppress(ValueError, TypeError, AttributeError):
+            parsed = json.loads(resp.text or "{}")
+            msg_id = str(parsed.get("message_id") or "").strip()
+        if msg_id:
+            for it in items:
+                self.bridge.update_work_record_message_id(it["ticket_id"], msg_id)
+        self._persist_proactive_state_on_loop()
+        self.publish_live_state()
 
     async def on_cleanup(self, app: web.Application) -> None:
         for ev in list(self._active_stops.values()):
@@ -1089,9 +1288,10 @@ class AgyGateway(SuperAgentGateway):
         source_id: str = "",
         extra_worker: dict[str, Any] | None = None,
         mandate_basis: dict[str, Any] | None = None,
+        worktree_dir: Path | None = None,
     ) -> Path:
-        worktree_dir = self.dsh_work_dir / ticket_id
-        worktree_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        resolved_dir = worktree_dir if worktree_dir is not None else (self.dsh_work_dir / ticket_id)
+        resolved_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         self._active_workers[ticket_id] = {
             "id": ticket_id, "kind": kind, "title": title, "thread_id": thread_id,
             "source_id": source_id, "scope": scope[:240 if kind == "chat" else 200],
@@ -1104,10 +1304,10 @@ class AgyGateway(SuperAgentGateway):
         self._upsert_ticket({
             "id": ticket_id, "title": title, "state": "active", "strength": strength,
             "threads": [f"momo:{thread_id}"], "createdAt": now_iso, "updatedAt": now_iso,
-            "directory": str(worktree_dir), "mandate": mandate,
+            "directory": str(resolved_dir), "mandate": mandate,
         })
         self._persist_proactive_state_on_loop()
-        return worktree_dir
+        return resolved_dir
 
     # ── Async Trigger Dispatch Loop (Non-Blocking Chat + Stateful Proactive) ───
 
@@ -1502,11 +1702,18 @@ class AgyGateway(SuperAgentGateway):
                 "active_workers": [self._format_active_worker_summary(tid, info, now_mono=now_mono, include_activities=4) for tid, info in list(self._active_workers.items()) if self._is_worker_live(tid)],
                 "recent_outcomes": list(self._recent_chat_worker_outcomes[:6]),
             }
+        if op == "digest":
+            raw_hours = args.get("hours")
+            try:
+                hours = float(raw_hours) if raw_hours is not None else 24.0
+            except (ValueError, TypeError):
+                hours = 24.0
+            return {"ok": True, **self.build_work_digest(hours=hours)}
         if op == "stop":
             if not ticket_id:
                 return {"ok": False, "error": "`ticket_id` is required when op='stop'."}
             return {"ok": True, "ticket_id": ticket_id, "stopped": self._stop_active_worker_on_loop(ticket_id, reason=str(args.get("reason") or "主人要求停止").strip()[:200])}
-        return {"ok": False, "error": f"Unsupported momo_manage_worker op: {op!r} (expected 'inspect' or 'stop')."}
+        return {"ok": False, "error": f"Unsupported momo_manage_worker op: {op!r} (expected 'inspect', 'stop', or 'digest')."}
 
     def _sync_contiguous_trigger_watermarks_on_loop(self) -> None:
         min_row = self.bridge.db.execute("SELECT MIN(seq) FROM triggers WHERE polled_at IS NULL").fetchone()
@@ -2254,9 +2461,11 @@ class AgyGateway(SuperAgentGateway):
         deliverables: tuple[str, ...],
         fallback_text: str,
         used_complete_tool: bool,
+        delivery_cwd: Path | None = None,
     ) -> tuple[list[dict[str, Any]], list[str]]:
         collected: list[dict[str, Any]] | None = None
         delivery_errors: list[str] = []
+        extra_cwd = str(delivery_cwd) if delivery_cwd is not None else None
         if deliverables:
             directive_text = "\n".join(f"附件：`{rel}`" for rel in deliverables)
             collected = self._collect_ticket_attachments(
@@ -2264,6 +2473,7 @@ class AgyGateway(SuperAgentGateway):
                 text=directive_text,
                 source_key=f"handoff:{ticket_id}",
                 delivery_errors=delivery_errors,
+                extra_cwd=extra_cwd,
                 allow_legacy_scan=False,
             )
         elif not used_complete_tool:
@@ -2272,6 +2482,7 @@ class AgyGateway(SuperAgentGateway):
                 text=fallback_text,
                 source_key=f"handoff:{ticket_id}",
                 delivery_errors=delivery_errors,
+                extra_cwd=extra_cwd,
                 allow_legacy_scan=True,
             )
         elif fallback_text and strip_delivery_directives(fallback_text).strip() != fallback_text.strip():
@@ -2280,6 +2491,7 @@ class AgyGateway(SuperAgentGateway):
                 text=fallback_text,
                 source_key=f"handoff:{ticket_id}",
                 delivery_errors=delivery_errors,
+                extra_cwd=extra_cwd,
                 allow_legacy_scan=False,
             )
         if not collected:
@@ -2484,6 +2696,12 @@ class AgyGateway(SuperAgentGateway):
                 preview or "交互确认卡片",
                 "提示：如果主人在刚才的对话里已经明确否决或改主意、该卡片已过时，请在回复最后单独加一行 `[suppress_choices]` 通知宿主撤下卡片；否则直接顺着卡片自然收尾即可。",
             ])
+        if status == "incomplete":
+            lines.extend([
+                "",
+                "【未完整收口提示】",
+                "Worker 在结束回合前未提交正式结案包，请如实告知主人当前只推进到上述阶段，并提示可通过下方卡片接着续跑。",
+            ])
         lines.extend([
             "",
             "【主 Agent 统一回复要求】",
@@ -2675,6 +2893,157 @@ class AgyGateway(SuperAgentGateway):
                 if self._active_stops.get(f"handoff:{ticket_id}") is stop_ev:
                     self._active_stops.pop(f"handoff:{ticket_id}", None)
 
+    async def _handle_retry_work(self, ident: str, body: dict) -> web.Response:
+        if set(body) - {"operation_id", "mode"}:
+            raise ValueError("Invalid retry fields")
+        if body.get("operation_id"):
+            str(uuid.UUID(str(body["operation_id"])))
+        mode = str(body.get("mode") or "resume").strip().lower()
+        if mode not in ("resume", "fresh"):
+            raise ValueError("mode must be 'resume' or 'fresh'")
+        if ident.startswith("choice:"):
+            raise ValueError("Decision cards cannot be retried directly")
+        old_tid = ident.removeprefix("superagent:") if ident.startswith("superagent:") else (
+            ident.removeprefix("proactive-") if ident.startswith("proactive-") else ident
+        )
+        rec = self.bridge.get_work_record(old_tid)
+        cached = next((t for t in self._cached_tickets if isinstance(t, dict) and str(t.get("id")) == old_tid), None)
+        if rec is None and cached is None:
+            raise LookupError("Work item not found")
+
+        title = (
+            (str(rec.get("title") or "").strip() if rec else "")
+            or (str(cached.get("title") or "").strip() if cached else "")
+            or old_tid
+        )[:64]
+        orig_scope = (
+            (str(rec.get("scope") or "").strip() if rec else "")
+            or (str((cached.get("mandate") or {}).get("scope") or "").strip() if isinstance(cached, dict) and isinstance(cached.get("mandate"), dict) else "")
+            or title
+        )
+        orig_summary = (str(rec.get("summary") or "").strip() if rec else "")
+        orig_ws_raw = (str(rec.get("workspace_path") or "").strip() if rec else "") or (str((cached or {}).get("directory") or "").strip())
+
+        self.bridge.dismiss_attention(self._dismiss_attention_keys_for(ident))
+        old_msg_id = (str(rec.get("message_id") or "").strip() if rec else "") or self._lookup_ticket_message_id(old_tid)
+        if old_msg_id:
+            with suppress(Exception):
+                self.store.record_choice_decision(
+                    operation_id=str(uuid.uuid4()),
+                    message_id=old_msg_id,
+                    card_key=f"resume-{old_tid}",
+                    card_id=f"resume-{old_tid}",
+                    card_kind="choice",
+                    card_topic=f"resume:{old_tid}",
+                    card_title=f"接着跑「{title[:36]}」？",
+                    disposition="proceed",
+                    selected_option_ids=["fresh" if mode == "fresh" else "resume"],
+                    selected_labels=["从头重跑" if mode == "fresh" else "接着上次进度跑"],
+                    unselected_labels=[],
+                    reason="",
+                    device_id="local",
+                    send_reply=False,
+                    update_reason=False,
+                )
+
+        now = time.time()
+        now_iso = _iso_now(now)
+        new_tid = f"agy-chat-{uuid.uuid4().hex[:10]}"
+        run_id = f"run_retry_{uuid.uuid4().hex[:12]}"
+        work_id = f"work_retry_{uuid.uuid4().hex[:12]}"
+        thread_id = f"chat:{work_id}"
+        chat_mode = self.bridge.chat_mode()
+
+        reused_ws: Path | None = None
+        if mode == "resume" and orig_ws_raw:
+            with suppress(OSError, ValueError):
+                cand = Path(orig_ws_raw).resolve()
+                root = self.dsh_work_dir.resolve()
+                if cand.is_dir() and (cand == root or root in cand.parents):
+                    reused_ws = cand
+
+        with self.bridge.db:
+            self.bridge.db.execute(
+                "INSERT INTO chat_runs(run_id, operation_id, session_id, work_id, title, status, ticket_id, intent, cancellable, created_at, updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                (run_id, None, self.store.identity["root"], work_id, title, "started", new_tid, "new", 1, now, now),
+            )
+
+        worker_stop_ev = threading.Event()
+        followup_q: queue.Queue[tuple[int | None, str]] = queue.Queue()
+        attach_lock = threading.Lock()
+        self._worker_attach_locks[new_tid] = attach_lock
+        self._worker_closing.discard(new_tid)
+        self._active_worker_queues[new_tid] = followup_q
+        self._active_stops[new_tid] = self._active_stops[run_id] = worker_stop_ev
+
+        worktree_dir = self._register_active_worker_ticket(
+            ticket_id=new_tid,
+            kind="chat",
+            title=title,
+            scope=orig_scope,
+            thread_id=thread_id,
+            strength="explicit",
+            now_iso=now_iso,
+            worktree_dir=reused_ws,
+            extra_worker={
+                "work_id": work_id,
+                "run_id": run_id,
+                "chat_mode": chat_mode,
+                "attached_runs": [{"run_id": run_id, "work_id": work_id, "thread_id": thread_id, "message_id": ""}],
+            },
+        )
+        self._record_worker_trace(new_tid, WorkerTrace(ticket_id=new_tid, worktree_path=str(worktree_dir)))
+
+        preserved = self._list_worktree_files(worktree_dir, limit=8) if mode == "resume" else []
+        ack_text = (
+            f"收到，已沿用工作区现场接着跑「{title}」，前面跑完的部分不会白费。"
+            if mode == "resume"
+            else f"好嘞，我重新拉起「{title}」从头跑一遍，有结果马上跟你说。"
+        )
+        self._deliver_outbound(
+            {
+                "id": f"agy-ack-{run_id}",
+                "kind": "acknowledgement",
+                "text": ack_text,
+                "ticket_id": new_tid,
+                "channel": {"id": thread_id},
+            },
+            direct_run_id=run_id,
+        )
+
+        context_lines = [f"[任务续跑模式：{'沿用原工作区续跑' if mode == 'resume' else '全新从头执行'}]"]
+        context_lines.append(f"原任务标题：{title}")
+        context_lines.append(f"原任务目标：\n{orig_scope}")
+        if mode == "resume":
+            if orig_summary:
+                context_lines.append(f"上次中断前进展：{orig_summary}")
+            if preserved:
+                context_lines.append("当前工作区保留文件：" + "、".join(preserved))
+            context_lines.append("请先检查工作区已有产物，跳过已完成步骤，直接从中断处继续完成，完成后调用 `momo_complete_task` 提交结案包。")
+        else:
+            context_lines.append("请从头干净执行本次任务，完成后调用 `momo_complete_task` 提交结案包。")
+
+        worker_task = self._track_task(
+            self._worker_tasks,
+            self._run_chat_worker(
+                ticket_id=new_tid,
+                title=title,
+                scope=orig_scope,
+                context_text="\n\n".join(context_lines),
+                work_id=work_id,
+                chat_mode=chat_mode,
+                worktree_dir=worktree_dir,
+                stop_ev=worker_stop_ev,
+                followup_queue=followup_q,
+                attach_lock=attach_lock,
+            ),
+        )
+        self._active_workers[new_tid]["task"] = worker_task
+        self._active_work_turns[work_id] = (run_id, worker_stop_ev, worker_task)
+        self.publish_live_state()
+        return web.json_response({"id": ident, "ticket_id": new_tid, "mode": mode, "retried": True}, status=200)
+
     async def _run_chat_worker(
         self,
         *,
@@ -2761,6 +3130,7 @@ class AgyGateway(SuperAgentGateway):
                         worker.run_task,
                         ticket_id=ticket_id, title=title, scope=scope, context_text=context_text,
                         memory_snapshot=mem_snapshot, is_explicit_chat=True, chat_mode=chat_mode,
+                        worktree_dir=worktree_dir,
                         stop=stop_ev, on_trace=_on_trace, followup_queue=followup_queue,
                         seal_followup=_seal_followup, on_closing=_mark_closing, max_followup_turns=6,
                         reply_channel=completion_channel,
@@ -2790,12 +3160,13 @@ class AgyGateway(SuperAgentGateway):
 
                 clean_summary = sanitize_message_breaks((res.summary or res.reply_text or "").strip(), replacement=" ").strip() or "任务已处理完毕，但未生成具体结论。"
                 full_report_md = (res.full_report or clean_summary).strip()
-                worker_status = "blocked" if res.status == "blocked" else "completed"
+                worker_status = "blocked" if res.status == "blocked" else ("incomplete" if res.status == "incomplete" else "completed")
                 attachments, delivery_errors = self._materialize_worker_deliverables(
                     ticket_id=ticket_id,
                     deliverables=res.deliverables,
                     fallback_text=res.reply_text or full_report_md,
                     used_complete_tool=res.used_complete_tool,
+                    delivery_cwd=worktree_dir,
                 )
                 work_ref = self._persist_worker_record(
                     ticket_id=ticket_id, title=title, status=worker_status, origin_kind="chat",
@@ -2809,8 +3180,9 @@ class AgyGateway(SuperAgentGateway):
                     res.trace.turn_count if res.trace is not None else 0,
                     work_ref["step_count"], len(attachments),
                 )
-                self._upsert_ticket_state(ticket_id, state="ended", outcome="completed", summary=clean_summary[:400])
-                self._record_chat_worker_outcome(ticket_id=ticket_id, title=title, outcome="completed", summary=clean_summary[:320], worktree_path=worktree_dir)
+                ticket_outcome = "incomplete" if worker_status == "incomplete" else ("blocked" if worker_status == "blocked" else "completed")
+                self._upsert_ticket_state(ticket_id, state="ended", outcome=ticket_outcome, summary=clean_summary[:400])
+                self._record_chat_worker_outcome(ticket_id=ticket_id, title=title, outcome=ticket_outcome, summary=clean_summary[:320], worktree_path=worktree_dir)
                 self._persist_proactive_state_on_loop()
 
                 attached = _get_attached_runs()
@@ -2821,6 +3193,15 @@ class AgyGateway(SuperAgentGateway):
                         for e in attached
                         if str(e.get("run_id") or "").strip() and str(e.get("run_id") or "").strip() != target_run_id
                     ]
+                    effective_choices = res.choices
+                    if worker_status == "incomplete" and effective_choices is None:
+                        ws_files = self._list_worktree_files(worktree_dir, limit=6)
+                        effective_choices = self._build_resume_choices_card(
+                            ticket_id=ticket_id,
+                            title=title,
+                            has_artifacts=bool(ws_files) or work_ref["step_count"] > 0,
+                            worktree_path=str(worktree_dir),
+                        )
                     handoff_payload = self._build_handoff_payload(
                         ticket_id=ticket_id,
                         origin_kind="chat",
@@ -2831,7 +3212,7 @@ class AgyGateway(SuperAgentGateway):
                         fallback_reply=(res.reply_text or clean_summary).strip(),
                         attachments=attachments,
                         delivery_errors=delivery_errors,
-                        choices=res.choices,
+                        choices=effective_choices,
                         work_ref=work_ref,
                         duration_s=duration_s,
                         out_id_prefix=f"agy-out-{target_run_id}",
@@ -2863,22 +3244,42 @@ class AgyGateway(SuperAgentGateway):
             if stop_ev.is_set():
                 self._stop_active_worker_on_loop(ticket_id, reason="已停止")
                 return
+            duration_s = int(max(0, round(time.monotonic() - t_worker)))
+            fail_trace = self._get_worker_trace(ticket_id)
+            preserved_files, progress_note = self._summarize_stage_progress(worktree_dir, fail_trace, duration_s)
+            fail_summary = f"{err_msg} · {progress_note}" if progress_note else err_msg
+            report_lines = [f"「{title}」执行中断：{err_msg}"]
+            if progress_note:
+                report_lines.append(progress_note)
+            if preserved_files:
+                report_lines.append("已保留文件：" + "、".join(preserved_files))
+            fail_report = "\n\n".join(report_lines)
             fail_work_ref = self._persist_worker_record(
                 ticket_id=ticket_id, title=title, status="failed", origin_kind="chat",
-                scope=scope, summary=err_msg, full_report_md=err_msg,
-                trace=self._get_worker_trace(ticket_id), attachments=[], worktree_dir=worktree_dir,
+                scope=scope, summary=fail_summary, full_report_md=fail_report,
+                trace=fail_trace, attachments=[], worktree_dir=worktree_dir,
                 source_id=None, created_at=created_at, ended_at=time.time(),
-                duration_s=int(max(0, round(time.monotonic() - t_worker))),
+                duration_s=duration_s,
             )
-            self._upsert_ticket_state(ticket_id, state="ended", outcome="failed", summary=err_msg)
-            self._record_chat_worker_outcome(ticket_id=ticket_id, title=title, outcome="failed", summary=err_msg, worktree_path=worktree_dir)
+            self._upsert_ticket_state(ticket_id, state="ended", outcome="failed", summary=fail_summary[:400])
+            self._record_chat_worker_outcome(ticket_id=ticket_id, title=title, outcome="failed", summary=fail_summary[:320], worktree_path=worktree_dir)
             self._persist_proactive_state_on_loop()
             if (target := self._select_active_attached_run(attached)) is not None:
                 target_run_id = str(target["run_id"])
+                resume_card = self._build_resume_choices_card(
+                    ticket_id=ticket_id,
+                    title=title,
+                    has_artifacts=bool(preserved_files) or fail_work_ref["step_count"] > 0,
+                    worktree_path=str(worktree_dir),
+                )
+                fail_text = f"「{title}」执行中断了（{err_msg}）。"
+                if progress_note:
+                    fail_text += f"{progress_note}"
+                fail_text += f"\n\n```momo-choices\n{json.dumps(resume_card, ensure_ascii=False)}\n```"
                 self._deliver_outbound(
                     {
                         "id": f"agy-fail-{target_run_id}", "kind": "reply",
-                        "text": f"抱歉，刚才交办的任务执行中断了：{err_msg}",
+                        "text": fail_text,
                         "ticket_id": ticket_id, "result_outcome": "failed",
                         "work_ref": fail_work_ref,
                         "channel": {"id": str(target["thread_id"]), "address": {"messageId": str(target["message_id"])}},
@@ -3337,15 +3738,44 @@ class AgyGateway(SuperAgentGateway):
         except Exception as exc:
             log.warning("AGY proactive worker failed (%s): %s", ticket_id, exc)
             self._record_provider_issue(exc, provider="agy")
-            err_summary = str(exc)[:200]
-            self._persist_worker_record(
+            err_summary = await self._resolve_agy_error_message(exc, run_id=ticket_id)
+            duration_s = int(max(0, round(time.monotonic() - t_worker)))
+            fail_trace = self._get_worker_trace(ticket_id)
+            fail_work_ref = self._persist_worker_record(
                 ticket_id=ticket_id, title=title, status="failed", origin_kind=origin_kind,
                 scope=scope, summary=err_summary, full_report_md=err_summary,
-                trace=self._get_worker_trace(ticket_id), attachments=[], worktree_dir=worktree_dir,
+                trace=fail_trace, attachments=[], worktree_dir=worktree_dir,
                 source_id=source_id, created_at=created_at, ended_at=time.time(),
-                duration_s=int(max(0, round(time.monotonic() - t_worker))),
+                duration_s=duration_s,
             )
             _finish("failed", err_summary)
+            if origin_kind == "scheduled" and not stop_ev.is_set():
+                retry_card = {
+                    "id": f"resume-{ticket_id}",
+                    "kind": "decision",
+                    "topic": f"resume:{ticket_id}",
+                    "title": f"重跑定时任务「{title[:32]}」？",
+                    "reply": f"请立刻重新执行刚才中断的定时任务「{title}」。",
+                    "options": [{"id": "proceed", "label": "立即重跑", "reply": f"请立刻重新执行刚才中断的定时任务「{title}」。"}],
+                    "submit_label": "立即重跑",
+                    "dismiss_label": "先不用",
+                }
+                fail_text = (
+                    f"定时任务「{title}」本次执行中断了（{err_summary}）。\n\n"
+                    f"```momo-choices\n{json.dumps(retry_card, ensure_ascii=False)}\n```"
+                )
+                with suppress(Exception):
+                    self._deliver_outbound(
+                        {
+                            "id": f"agy-sched-fail-{ticket_id}",
+                            "kind": "reply",
+                            "text": fail_text,
+                            "ticket_id": ticket_id,
+                            "result_outcome": "failed",
+                            "work_ref": fail_work_ref,
+                            "channel": {"id": channel_id or f"scheduled:{ticket_id}"},
+                        }
+                    )
             self.publish_live_state()
         finally:
             self._active_stops.pop(ticket_id, None)

@@ -412,13 +412,18 @@ class BridgeStore:
                 source_id TEXT,
                 created_at REAL,
                 ended_at REAL,
-                updated_at REAL NOT NULL
+                updated_at REAL NOT NULL,
+                message_id TEXT
             );
             CREATE INDEX IF NOT EXISTS work_records_updated ON work_records(updated_at DESC);
             CREATE TABLE IF NOT EXISTS pending_handoffs(
                 ticket_id TEXT PRIMARY KEY,
                 payload_json TEXT NOT NULL,
                 created_at REAL NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS attention_dismissals(
+                item_id TEXT PRIMARY KEY,
+                dismissed_at REAL NOT NULL
             );
             """
         )
@@ -431,6 +436,7 @@ class BridgeStore:
             ("api_runs", "provider_issue", "TEXT"),
             ("chat_runs", "cancel_stop_confirmed", "INTEGER NOT NULL DEFAULT 0"),
             ("chat_runs", "legacy_failure_ticket_id", "TEXT"),
+            ("work_records", "message_id", "TEXT"),
         ):
             cols = {row[1] for row in self.db.execute(f"PRAGMA table_info({table})")}
             if col not in cols:
@@ -457,8 +463,8 @@ class BridgeStore:
                 """INSERT INTO work_records(
                        ticket_id, title, status, origin_kind, origin_label, scope, summary, full_report_md,
                        activities_json, todos_json, attachments_json, step_count, turn_count,
-                       workspace_path, source_id, created_at, ended_at, updated_at
-                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                       workspace_path, source_id, created_at, ended_at, updated_at, message_id
+                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                    ON CONFLICT(ticket_id) DO UPDATE SET
                        title=excluded.title,
                        status=excluded.status,
@@ -476,7 +482,8 @@ class BridgeStore:
                        source_id=COALESCE(excluded.source_id, work_records.source_id),
                        created_at=COALESCE(work_records.created_at, excluded.created_at),
                        ended_at=COALESCE(excluded.ended_at, work_records.ended_at),
-                       updated_at=excluded.updated_at""",
+                       updated_at=excluded.updated_at,
+                       message_id=COALESCE(excluded.message_id, work_records.message_id)""",
                 (
                     tid,
                     str(record.get("title") or tid)[:120],
@@ -496,6 +503,7 @@ class BridgeStore:
                     record.get("created_at"),
                     record.get("ended_at"),
                     now,
+                    record.get("message_id"),
                 ),
             )
             self.db.execute(
@@ -504,13 +512,8 @@ class BridgeStore:
                    )"""
             )
 
-    def get_work_record(self, ticket_id: str) -> dict | None:
-        tid = str(ticket_id or "").strip()
-        if not tid:
-            return None
-        row = self.db.execute("SELECT * FROM work_records WHERE ticket_id=?", (tid,)).fetchone()
-        if row is None:
-            return None
+    @staticmethod
+    def _decode_work_record_row(row: sqlite3.Row) -> dict:
         item = dict(row)
         for src, dst in (("activities_json", "activities"), ("todos_json", "todos"), ("attachments_json", "attachments")):
             raw = item.pop(src, "[]")
@@ -520,6 +523,70 @@ class BridgeStore:
             except (ValueError, TypeError):
                 item[dst] = []
         return item
+
+    def get_work_record(self, ticket_id: str) -> dict | None:
+        tid = str(ticket_id or "").strip()
+        if not tid:
+            return None
+        row = self.db.execute("SELECT * FROM work_records WHERE ticket_id=?", (tid,)).fetchone()
+        return self._decode_work_record_row(row) if row is not None else None
+
+    def list_work_records(self, *, since: float | None = None, limit: int = 80) -> list[dict]:
+        lim = max(1, min(200, int(limit)))
+        if since is not None:
+            rows = self.db.execute(
+                "SELECT * FROM work_records WHERE updated_at >= ? ORDER BY updated_at DESC LIMIT ?",
+                (float(since), lim),
+            ).fetchall()
+        else:
+            rows = self.db.execute(
+                "SELECT * FROM work_records ORDER BY updated_at DESC LIMIT ?",
+                (lim,),
+            ).fetchall()
+        return [self._decode_work_record_row(r) for r in rows]
+
+    def update_work_record_message_id(self, ticket_id: str, message_id: str, *, only_if_missing: bool = False) -> None:
+        tid, mid = str(ticket_id or "").strip(), str(message_id or "").strip()
+        if not tid or not mid:
+            return
+        with self.db:
+            if only_if_missing:
+                self.db.execute(
+                    "UPDATE work_records SET message_id=COALESCE(message_id, ?) WHERE ticket_id=?",
+                    (mid, tid),
+                )
+            else:
+                self.db.execute(
+                    "UPDATE work_records SET message_id=? WHERE ticket_id=?",
+                    (mid, tid),
+                )
+
+    def dismiss_attention(self, item_ids: list[str] | tuple[str, ...], *, dismissed_at: float | None = None) -> bool:
+        keys = [str(x or "").strip() for x in item_ids if str(x or "").strip()]
+        if not keys:
+            return False
+        ts = float(dismissed_at or time.time())
+        with self.db:
+            self.db.executemany(
+                "INSERT OR REPLACE INTO attention_dismissals(item_id, dismissed_at) VALUES(?,?)",
+                [(k, ts) for k in keys],
+            )
+            self.db.execute(
+                """DELETE FROM attention_dismissals WHERE item_id IN (
+                       SELECT item_id FROM attention_dismissals ORDER BY dismissed_at DESC LIMIT -1 OFFSET 500
+                   )"""
+            )
+        return True
+
+    def clear_attention_dismissal(self, item_ids: list[str] | tuple[str, ...]) -> None:
+        keys = [str(x or "").strip() for x in item_ids if str(x or "").strip()]
+        if not keys:
+            return
+        with self.db:
+            self.db.executemany("DELETE FROM attention_dismissals WHERE item_id=?", [(k,) for k in keys])
+
+    def list_dismissed_attention_ids(self) -> set[str]:
+        return {str(r[0]) for r in self.db.execute("SELECT item_id FROM attention_dismissals").fetchall() if r[0]}
 
     def enqueue_pending_handoff(self, ticket_id: str, payload: dict) -> None:
         tid = str(ticket_id or "").strip()
@@ -5584,8 +5651,14 @@ class SuperAgentGateway:
                 mapped_state, native_state = ("completed", "proactive:deposited") if (is_proactive and is_deposited_summary(raw_summary)) else ("dropped", f"{prefix}dropped")
             elif outcome in ("stopped", "canceled", "cancelled"):
                 mapped_state, native_state = "cancelled", "stopped"
+            elif outcome == "interrupted":
+                mapped_state, native_state = "interrupted", "interrupted"
+            elif outcome == "incomplete":
+                mapped_state, native_state = "incomplete", "incomplete"
             elif outcome == "failed":
                 mapped_state, native_state = "failed", "failed"
+            elif outcome == "blocked":
+                mapped_state, native_state = "blocked", "blocked"
             else:
                 mapped_state, native_state = "completed", f"{prefix}completed"
             cancellable = False
@@ -5619,19 +5692,407 @@ class SuperAgentGateway:
             "origin_kind": origin_kind, "origin_label": origin_label, "summary": raw_summary,
         }
 
+    @staticmethod
+    def _list_worktree_files(workspace_path: str | Path | None, *, limit: int = 12) -> list[str]:
+        raw = str(workspace_path or "").strip()
+        if not raw:
+            return []
+        root = Path(raw)
+        if not root.is_dir():
+            return []
+        skip_dirs = {".git", ".system_generated", "__pycache__", "node_modules", ".venv"}
+        found: list[str] = []
+        try:
+            for entry in sorted(root.iterdir(), key=lambda p: p.name):
+                name = entry.name
+                if name.startswith(".") or name in skip_dirs:
+                    continue
+                if entry.is_file():
+                    found.append(name)
+                elif entry.is_dir():
+                    for sub in sorted(entry.iterdir(), key=lambda p: p.name):
+                        if sub.name.startswith(".") or sub.name in skip_dirs:
+                            continue
+                        if sub.is_file():
+                            found.append(f"{name}/{sub.name}")
+                        if len(found) >= limit:
+                            break
+                if len(found) >= limit:
+                    break
+        except OSError:
+            return found
+        return found[:limit]
+
+    def _lookup_ticket_message_id(self, ticket_id: str | None, *, prefer_reply: bool = True) -> str | None:
+        tid = str(ticket_id or "").strip()
+        if not tid:
+            return None
+        if prefer_reply:
+            row = self.bridge.db.execute(
+                "SELECT message_id FROM outbound_receipts WHERE ticket_id=? AND message_id IS NOT NULL "
+                "ORDER BY CASE WHEN kind='reply' THEN 0 WHEN kind='acknowledgement' THEN 1 ELSE 2 END, created_at DESC LIMIT 1",
+                (tid,),
+            ).fetchone()
+        else:
+            row = self.bridge.db.execute(
+                "SELECT message_id FROM outbound_receipts WHERE ticket_id=? AND message_id IS NOT NULL ORDER BY created_at DESC LIMIT 1",
+                (tid,),
+            ).fetchone()
+        return str(row["message_id"]) if row and row["message_id"] else None
+
+    def _project_work_record(self, rec: dict, *, attention_kind: str | None = None) -> dict:
+        tid = str(rec.get("ticket_id") or "").strip()
+        status = str(rec.get("status") or "completed")
+        created_at = rec.get("created_at")
+        updated_at = rec.get("updated_at") or rec.get("ended_at") or created_at
+        duration_s: int | None = None
+        if isinstance(created_at, (int, float)) and isinstance(rec.get("ended_at"), (int, float)):
+            duration_s = max(0, int(round(float(rec["ended_at"]) - float(created_at))))
+        msg_id = str(rec.get("message_id") or "").strip() or self._lookup_ticket_message_id(tid)
+        ws_files = self._list_worktree_files(rec.get("workspace_path"), limit=4) if status in ("failed", "interrupted", "incomplete") else []
+        attachments = rec.get("attachments") if isinstance(rec.get("attachments"), list) else []
+        item: dict = {
+            "id": f"superagent:{tid}",
+            "kind": "delegation",
+            "work_id": f"record-{tid}",
+            "origin_run_id": None,
+            "title": str(rec.get("title") or tid)[:80],
+            "execution_generation": 1,
+            "state": status,
+            "native_state": status,
+            "report_state": "reported",
+            "wait_reason": "clarify" if status == "blocked" else None,
+            "blocking_work_id": None,
+            "report_retry_available": False,
+            "cancellable": False,
+            "cancel_requested": False,
+            "cancel_state": None,
+            "created_at": created_at,
+            "updated_at": updated_at,
+            "source_recorded_at": None,
+            "origin_kind": str(rec.get("origin_kind") or "chat"),
+            "origin_label": str(rec.get("origin_label") or "对话派发"),
+            "summary": str(rec.get("summary") or "").strip() or None,
+            "message_id": msg_id,
+            "step_count": int(rec.get("step_count") or 0),
+            "duration_s": duration_s,
+            "has_attachments": bool(attachments),
+            "worktree_has_files": bool(ws_files),
+        }
+        if attention_kind:
+            item["attention_kind"] = attention_kind
+        return item
+
+    def _message_choices_all_decided(self, message_id: str | None) -> bool | None:
+        mid = str(message_id or "").strip()
+        if not mid:
+            return None
+        row = self.store.db.execute("SELECT content FROM messages WHERE id=?", (mid,)).fetchone()
+        if row is None or not row["content"]:
+            return None
+        from momo_choices_parser import extract_momo_choices_blocks
+
+        specs = extract_momo_choices_blocks(str(row["content"]))
+        if not specs:
+            return None
+        decided = {
+            str(r["card_key"])
+            for r in self.store.db.execute("SELECT card_key FROM chat_choice_states WHERE message_id=?", (mid,)).fetchall()
+        }
+        for idx, spec in enumerate(specs):
+            eid = str(spec.get("id") or spec.get("card_id") or spec.get("cardID") or "").strip()
+            ckey = eid or f"card-{idx}"
+            if ckey not in decided:
+                return False
+        return True
+
+    def _unresolved_choice_attention(
+        self,
+        *,
+        window_hours: float,
+        dismissed: set[str],
+        claimed_message_ids: set[str],
+    ) -> list[dict]:
+        from momo_choices_parser import (
+            extract_momo_choices_blocks,
+            is_action_confirm_card_key,
+            strip_momo_choices_blocks,
+            value_contains_action_confirm,
+        )
+
+        cutoff = time.time() - max(1.0, float(window_hours)) * 3600.0
+        rows = self.store.db.execute(
+            "SELECT id, content, created_at, work_ref_json FROM messages WHERE role='assistant' AND created_at >= ? ORDER BY seq DESC LIMIT 120",
+            (cutoff,),
+        ).fetchall()
+        if not rows:
+            return []
+        msg_ids = [str(r["id"]) for r in rows]
+        ph = ",".join("?" for _ in msg_ids)
+        decided_pairs: set[tuple[str, str]] = {
+            (str(r["message_id"]), str(r["card_key"]))
+            for r in self.store.db.execute(
+                f"SELECT message_id, card_key FROM chat_choice_states WHERE message_id IN ({ph})",
+                msg_ids,
+            ).fetchall()
+        }
+        seen_topics: set[str] = set()
+        items: list[dict] = []
+        for row in rows:
+            mid = str(row["id"])
+            content = str(row["content"] or "")
+            specs = extract_momo_choices_blocks(content)
+            if not specs:
+                continue
+            work_ref_title = ""
+            if raw_ref := row["work_ref_json"]:
+                with suppress(ValueError, TypeError):
+                    parsed_ref = json.loads(raw_ref)
+                    if isinstance(parsed_ref, dict):
+                        work_ref_title = str(parsed_ref.get("title") or "").strip()
+            prose_preview = " ".join(strip_momo_choices_blocks(content).split()).strip()
+            for idx, spec in enumerate(specs):
+                kind = str(spec.get("kind") or "").strip().lower()
+                eid = str(spec.get("id") or spec.get("card_id") or spec.get("cardID") or "").strip()
+                ckey = eid or f"card-{idx}"
+                if kind == "action_confirm" or is_action_confirm_card_key(ckey, eid) or value_contains_action_confirm(spec, include_redacted=True):
+                    continue
+                topic = str(spec.get("topic") or "").strip().lower()
+                is_decided = (mid, ckey) in decided_pairs
+                if topic:
+                    if topic in seen_topics:
+                        continue
+                    seen_topics.add(topic)
+                if is_decided or mid in claimed_message_ids:
+                    continue
+                item_id = f"choice:{mid}:{ckey}"
+                if item_id in dismissed:
+                    continue
+                card_title = str(spec.get("title") or spec.get("question") or "").strip()
+                card_detail = str(spec.get("detail") or "").strip()
+                rec_label = ""
+                rec_reply = ""
+                if kind == "decision":
+                    rec_label = str(spec.get("submit_label") or "推进").strip()
+                    rec_reply = str(spec.get("reply") or "").strip()
+                raw_opts = spec.get("options") if isinstance(spec.get("options"), list) else []
+                if not rec_reply and raw_opts:
+                    first = raw_opts[0]
+                    if isinstance(first, dict):
+                        rec_label = rec_label or str(first.get("label") or first.get("title") or "").strip()
+                        rec_reply = str(first.get("reply") or rec_label).strip()
+                    elif isinstance(first, str):
+                        rec_label = rec_label or first.strip()
+                        rec_reply = first.strip()
+                display_title = (work_ref_title or card_title or prose_preview or "待确认事项")[:80]
+                summary = (card_detail or (card_title if card_title != display_title else "") or prose_preview or "等待拍板")[:160]
+                created_ts = float(row["created_at"] or 0.0)
+                items.append(
+                    {
+                        "id": item_id,
+                        "kind": "decision_card",
+                        "work_id": item_id,
+                        "origin_run_id": None,
+                        "title": display_title,
+                        "execution_generation": 1,
+                        "state": "blocked",
+                        "native_state": "choice_pending",
+                        "report_state": "reported",
+                        "wait_reason": "clarify",
+                        "blocking_work_id": None,
+                        "report_retry_available": False,
+                        "cancellable": False,
+                        "cancel_requested": False,
+                        "cancel_state": None,
+                        "created_at": created_ts,
+                        "updated_at": created_ts,
+                        "source_recorded_at": None,
+                        "origin_kind": "chat",
+                        "origin_label": "待你拍板",
+                        "summary": summary,
+                        "message_id": mid,
+                        "attention_kind": "decision",
+                        "choice_card_key": ckey,
+                        "choice_title": card_title or None,
+                        "recommended_label": rec_label or None,
+                        "recommended_reply": rec_reply or None,
+                    }
+                )
+        return items
+
+    def attention_work(self, *, window_hours: float = 48.0) -> list[dict]:
+        cutoff = time.time() - max(1.0, float(window_hours)) * 3600.0
+        dismissed = self.bridge.list_dismissed_attention_ids()
+        active_tids = {
+            str(w.get("id") or "").removeprefix("superagent:")
+            for w in self.background_work()
+        }
+        items: list[dict] = []
+        seen_tids: set[str] = set()
+        claimed_message_ids: set[str] = set()
+
+        for rec in self.bridge.list_work_records(since=cutoff, limit=100):
+            tid = str(rec.get("ticket_id") or "").strip()
+            status = str(rec.get("status") or "")
+            if not tid or tid in active_tids or tid in seen_tids:
+                continue
+            if status not in ("failed", "interrupted", "incomplete", "blocked"):
+                continue
+            item_id = f"superagent:{tid}"
+            if tid in dismissed or item_id in dismissed:
+                continue
+            msg_id = str(rec.get("message_id") or "").strip() or self._lookup_ticket_message_id(tid)
+            if msg_id and self._message_choices_all_decided(msg_id) is True:
+                continue
+            seen_tids.add(tid)
+            if msg_id:
+                claimed_message_ids.add(msg_id)
+            kind = "decision" if status == "blocked" else ("interrupted" if status == "interrupted" else ("incomplete" if status == "incomplete" else "failure"))
+            items.append(self._project_work_record(rec, attention_kind=kind))
+
+        for t in self._cached_tickets:
+            if not isinstance(t, dict):
+                continue
+            tid = str(t.get("id") or "").strip()
+            if not tid or tid in active_tids or tid in seen_tids:
+                continue
+            is_ended, outcome, _ = self._ticket_ended_info(t)
+            if not is_ended or outcome not in ("failed", "interrupted", "incomplete", "blocked"):
+                continue
+            item_id = f"superagent:{tid}"
+            if tid in dismissed or item_id in dismissed:
+                continue
+            proj = self._project_ticket_work(t, allow_ended=True)
+            if proj is None or float(proj.get("updated_at") or 0.0) < cutoff:
+                continue
+            msg_id = self._lookup_ticket_message_id(tid)
+            if msg_id and self._message_choices_all_decided(msg_id) is True:
+                continue
+            seen_tids.add(tid)
+            if msg_id:
+                claimed_message_ids.add(msg_id)
+            proj["message_id"] = msg_id
+            proj["attention_kind"] = "decision" if outcome == "blocked" else ("interrupted" if outcome == "interrupted" else ("incomplete" if outcome == "incomplete" else "failure"))
+            items.append(proj)
+
+        items.extend(
+            self._unresolved_choice_attention(
+                window_hours=window_hours,
+                dismissed=dismissed,
+                claimed_message_ids=claimed_message_ids,
+            )
+        )
+        items.sort(key=lambda w: float(w.get("updated_at") or w.get("created_at") or 0.0), reverse=True)
+        return items
+
     def background_work(self) -> list[dict]:
-        return [p for t in self._cached_tickets if isinstance(t, dict) and (p := self._project_ticket_work(t, allow_ended=False)) is not None]
+        out: list[dict] = []
+        for t in self._cached_tickets:
+            if not isinstance(t, dict):
+                continue
+            p = self._project_ticket_work(t, allow_ended=False)
+            if p is None:
+                continue
+            tid = str(t.get("id") or "").strip()
+            if tid:
+                p["message_id"] = self._lookup_ticket_message_id(tid, prefer_reply=False)
+            out.append(p)
+        return out
 
     def _ended_work_items(self) -> list[dict]:
         items = [p for t in self._cached_tickets if isinstance(t, dict) and (p := self._project_ticket_work(t, allow_ended=True)) is not None]
         items.sort(key=lambda w: float(w.get("updated_at") or w.get("created_at") or 0.0), reverse=True)
         return items
 
-    def recent_work(self, limit: int = 15) -> list[dict]:
-        return [w for w in self._ended_work_items() if w.get("state") != "dropped"][: max(1, min(50, limit))]
+    def recent_work(self, limit: int = 50) -> list[dict]:
+        lim = max(1, min(100, int(limit)))
+        active_tids = {str(w.get("id") or "").removeprefix("superagent:") for w in self.background_work()}
+        by_tid: dict[str, dict] = {}
+        for rec in self.bridge.list_work_records(limit=lim * 2):
+            tid = str(rec.get("ticket_id") or "").strip()
+            if not tid or tid in active_tids or str(rec.get("status") or "") == "dropped":
+                continue
+            by_tid[tid] = self._project_work_record(rec)
+        for item in self._ended_work_items():
+            if item.get("state") == "dropped":
+                continue
+            tid = str(item.get("id") or "").removeprefix("superagent:")
+            if not tid or tid in active_tids or tid in by_tid:
+                continue
+            item["message_id"] = self._lookup_ticket_message_id(tid)
+            by_tid[tid] = item
+        merged = sorted(by_tid.values(), key=lambda w: float(w.get("updated_at") or w.get("created_at") or 0.0), reverse=True)
+        return merged[:lim]
 
-    def skipped_work(self, limit: int = 15) -> list[dict]:
-        return [w for w in self._ended_work_items() if w.get("state") == "dropped"][: max(1, min(50, limit))]
+    def skipped_work(self, limit: int = 50) -> list[dict]:
+        lim = max(1, min(100, int(limit)))
+        return [w for w in self._ended_work_items() if w.get("state") == "dropped"][:lim]
+
+    def build_work_digest(self, *, hours: float = 24.0) -> dict:
+        win_hours = max(1.0, min(168.0, float(hours)))
+        cutoff = time.time() - win_hours * 3600.0
+        active = self.background_work()
+        attention = self.attention_work(window_hours=max(win_hours, 48.0))
+        records = self.bridge.list_work_records(since=cutoff, limit=100)
+        completed: list[dict] = []
+        cancelled_count = 0
+        skipped_count = 0
+        for rec in records:
+            st = str(rec.get("status") or "")
+            if st == "completed":
+                atts = [str(a.get("name") or "") for a in (rec.get("attachments") or []) if isinstance(a, dict) and a.get("name")]
+                completed.append(
+                    {
+                        "ticket_id": rec["ticket_id"],
+                        "title": rec.get("title") or rec["ticket_id"],
+                        "origin_kind": rec.get("origin_kind") or "chat",
+                        "summary": str(rec.get("summary") or "")[:240],
+                        "deliverables": atts[:6],
+                        "updated_at": rec.get("updated_at"),
+                    }
+                )
+            elif st == "cancelled":
+                cancelled_count += 1
+            elif st == "dropped":
+                skipped_count += 1
+        skipped_count = max(
+            skipped_count,
+            sum(1 for w in self._ended_work_items() if w.get("state") == "dropped" and float(w.get("updated_at") or 0.0) >= cutoff),
+        )
+        return {
+            "window_hours": win_hours,
+            "running": [
+                {
+                    "ticket_id": str(w.get("id") or "").removeprefix("superagent:"),
+                    "title": w.get("title") or "",
+                    "state": w.get("state") or "running",
+                    "summary": str(w.get("summary") or "")[:200],
+                    "created_at": w.get("created_at"),
+                }
+                for w in active
+            ],
+            "attention": [
+                {
+                    "id": w.get("id"),
+                    "title": w.get("title") or "",
+                    "state": w.get("state") or "",
+                    "attention_kind": w.get("attention_kind") or "failure",
+                    "summary": str(w.get("summary") or "")[:240],
+                    "message_id": w.get("message_id"),
+                    "worktree_has_files": bool(w.get("worktree_has_files")),
+                    "updated_at": w.get("updated_at"),
+                }
+                for w in attention
+            ],
+            "completed": completed[:40],
+            "counts": {
+                "running": len(active),
+                "attention": len(attention),
+                "completed": len(completed),
+                "cancelled": cancelled_count,
+                "skipped": skipped_count,
+            },
+        }
 
     @staticmethod
     def _decompress_zstd_lines(raw: bytes) -> list[str]:
@@ -5810,7 +6271,9 @@ class SuperAgentGateway:
                 "completed": "静默沉淀进记忆" if deposited else "已完成",
                 "dropped": "静默沉淀进记忆" if deposited else "核查后静默跳过",
                 "cancelled": "已停止",
-                "failed": "无法完成",
+                "interrupted": "重启中断",
+                "incomplete": "未完整收口",
+                "failed": "执行中断",
             }.get(st, st)
 
         if detail_ticket is not None:
@@ -5864,6 +6327,13 @@ class SuperAgentGateway:
                 deliverables = self._collect_ticket_attachments(ticket_id=tid, ticket=detail_ticket, text=summary, extra_cwd=session_cwd, source_key=f"work-detail:{tid}", delivery_errors=delivery_errors)
                 summary = "\n\n".join(filter(None, [strip_delivery_directives(summary or ""), *delivery_errors])) or None
                 full_report = summary
+            resolved_ws = str(detail_ticket.get("directory") or session_cwd or "").strip() or None
+            resolved_msg_id = (
+                (str(work_record.get("message_id") or "").strip() if work_record else "")
+                or (str(committed["id"]) if committed and committed.get("id") else "")
+                or self._lookup_ticket_message_id(tid, prefer_reply=not is_active)
+                or None
+            )
             return {
                 "id": f"superagent:{tid}", "ticket_id": tid,
                 "title": str(detail_ticket.get("title") or (work_record.get("title") if work_record else None) or (run_row["title"] if run_row else tid))[:120],
@@ -5873,7 +6343,10 @@ class SuperAgentGateway:
                 "source_id": source_id, "source_title": source_title, "source_recorded_at": source_recorded_at,
                 "trigger_preview": trigger_preview, "scope": scope, "matched_rules": matched_rules,
                 "summary": summary, "full_report": full_report, "attention_question": attention_question,
-                "workspace_path": str(detail_ticket.get("directory") or session_cwd or "").strip() or None,
+                "workspace_path": resolved_ws,
+                "worktree_files": self._list_worktree_files(resolved_ws),
+                "message_id": resolved_msg_id,
+                "can_resume": status in ("failed", "interrupted", "incomplete"),
                 "cancellable": cancellable, "turn_count": turn_count, "step_count": step_count,
                 "todos": todos, "activities": activities, "attachments": deliverables or [],
             }
@@ -5884,6 +6357,13 @@ class SuperAgentGateway:
             deposited_done = is_deposited_summary(work_record.get("summary"))
             wr_summary = str(work_record.get("summary") or "").strip() or None
             wr_report = str(work_record.get("full_report_md") or "").strip() or wr_summary
+            resolved_ws = work_record.get("workspace_path")
+            resolved_msg_id = (
+                str(work_record.get("message_id") or "").strip()
+                or (str(committed["id"]) if committed and committed.get("id") else "")
+                or self._lookup_ticket_message_id(tid)
+                or None
+            )
             return {
                 "id": f"superagent:{tid}", "ticket_id": tid,
                 "title": str(work_record.get("title") or tid)[:120],
@@ -5896,7 +6376,10 @@ class SuperAgentGateway:
                 "source_id": work_record.get("source_id"), "source_title": None, "source_recorded_at": None,
                 "trigger_preview": None, "scope": work_record.get("scope"), "matched_rules": [],
                 "summary": wr_summary, "full_report": wr_report,
-                "attention_question": None, "workspace_path": work_record.get("workspace_path"),
+                "attention_question": None, "workspace_path": resolved_ws,
+                "worktree_files": self._list_worktree_files(resolved_ws),
+                "message_id": resolved_msg_id,
+                "can_resume": st in ("failed", "interrupted", "incomplete"),
                 "cancellable": False,
                 "turn_count": int(work_record.get("turn_count") or 0),
                 "step_count": int(work_record.get("step_count") or 0),
@@ -5935,6 +6418,7 @@ class SuperAgentGateway:
         return {
             "data": runs,
             "background_work": self.background_work() if include_work else [],
+            "attention_work": self.attention_work() if include_work else [],
             "message_states": self.store.message_states([r["operation_id"] for r in page if r["operation_id"]]) if include_work else {},
             "provider_notice": self.current_provider_notice() if include_work else None,
             "next_cursor": int(rows[min(limit, len(rows)) - 1]["seq"]) if rows else after,
@@ -5953,6 +6437,7 @@ class SuperAgentGateway:
         return {
             "runs": runs,
             "background_work": self.background_work(),
+            "attention_work": self.attention_work(),
             "message_states": self.store.message_states(),
             "provider_notice": self.current_provider_notice(),
         }
@@ -5966,6 +6451,7 @@ class SuperAgentGateway:
             "work.updated",
             {
                 "background_work": state["background_work"],
+                "attention_work": state["attention_work"],
                 "message_states": state["message_states"],
                 "provider_notice": state["provider_notice"],
             },
@@ -5992,12 +6478,14 @@ class SuperAgentGateway:
         else:
             messages = {"data": [], "next_cursor": 0, "has_more": False, "message_feedback": {}, "choice_states": {}}
         background_work = self.background_work() if initial else []
+        attention_work = self.attention_work() if initial else []
         snapshot = {
             "conversation_id": self.store.identity["id"],
             "cursor": self.store.events.cursor,
             "messages": messages,
             "runs": [],
             "background_work": background_work,
+            "attention_work": attention_work,
             "message_states": {r["id"]: r["delivery_state"] for r in messages["data"] if "delivery_state" in r},
             "message_feedback": dict(messages.get("message_feedback") or {}),
             "choice_states": dict(messages.get("choice_states") or {}),
@@ -6413,12 +6901,17 @@ class SuperAgentGateway:
                 self._record_interactive_language(request)
                 return await self._handle_choice_respond(request)
             if method == "GET" and suffix == "/works":
-                if set(request.query) - {"limit"} or not 1 <= (limit := int(request.query.get("limit", 15))) <= 50:
+                if set(request.query) - {"limit"} or not 1 <= (limit := int(request.query.get("limit", 50))) <= 100:
                     raise ValueError("Invalid works query")
                 if self.dsh_ready:
                     with suppress(Exception):
                         self._apply_dsh_projections(*(await asyncio.to_thread(self._fetch_dsh_snapshots)))
-                return web.json_response({"active": self.background_work(), "recent": self.recent_work(limit=limit), "skipped": self.skipped_work(limit=limit)})
+                return web.json_response({
+                    "attention": self.attention_work(),
+                    "active": self.background_work(),
+                    "recent": self.recent_work(limit=limit),
+                    "skipped": self.skipped_work(limit=limit),
+                })
             if method == "GET" and suffix.startswith("/work/") and "/" not in suffix[len("/work/") :]:
                 if request.query:
                     raise ValueError("Invalid work query")
@@ -6433,6 +6926,18 @@ class SuperAgentGateway:
                 if not ident or "/" in ident or ".." in ident:
                     raise ValueError("Invalid work")
                 return await self._handle_cancel_work(ident, await request.json())
+            if method == "POST" and suffix.startswith("/work/") and suffix.endswith("/retry"):
+                ident = unquote(suffix[len("/work/") : -len("/retry")])
+                if not ident or "/" in ident or ".." in ident:
+                    raise ValueError("Invalid work")
+                raw_body = await request.json() if request.can_read_body else {}
+                return await self._handle_retry_work(ident, raw_body if isinstance(raw_body, dict) else {})
+            if method == "POST" and suffix.startswith("/work/") and suffix.endswith("/dismiss-attention"):
+                ident = unquote(suffix[len("/work/") : -len("/dismiss-attention")])
+                if not ident or "/" in ident or ".." in ident:
+                    raise ValueError("Invalid work")
+                raw_body = await request.json() if request.can_read_body else {}
+                return await self._handle_dismiss_attention(ident, raw_body if isinstance(raw_body, dict) else {})
             if method == "POST" and suffix == "/adopt":
                 return web.json_response({"adopted": False})
             if method == "POST" and suffix == "/invalidate":
@@ -6569,6 +7074,7 @@ class SuperAgentGateway:
                 run_receipt = self._admit_user_message({"operation_id": rec_op, "content": rec_text, "intent": "new"})
         if result.get("changed"):
             self.store.events.publish_ephemeral("resource.changed", {"resource": "chat_feedback"})
+            self.publish_live_state()
         return self._wire_json({**result, "run": run_receipt})
 
     # ── Phase 3: Learned Preferences API ───────────────────────────────────────
@@ -6988,6 +7494,58 @@ class SuperAgentGateway:
             ]
         self.publish_live_state()
         return web.json_response({"id": ident, "cancel_requested": True, "state": "cancelled"}, status=200)
+
+    def _dismiss_attention_keys_for(self, ident: str) -> list[str]:
+        keys = [ident]
+        tid = ident.removeprefix("superagent:") if ident.startswith("superagent:") else (
+            ident.removeprefix("proactive-") if ident.startswith("proactive-") else ""
+        )
+        if tid and tid != ident:
+            keys.append(tid)
+        elif not ident.startswith("choice:"):
+            keys.append(f"superagent:{ident}")
+        if not ident.startswith("choice:"):
+            rec = self.bridge.get_work_record(tid or ident)
+            msg_id = (str(rec.get("message_id") or "").strip() if rec else "") or self._lookup_ticket_message_id(tid or ident)
+            if msg_id:
+                row = self.store.db.execute("SELECT content FROM messages WHERE id=?", (msg_id,)).fetchone()
+                if row and row["content"]:
+                    from momo_choices_parser import extract_momo_choices_blocks
+
+                    for idx, spec in enumerate(extract_momo_choices_blocks(str(row["content"]))):
+                        eid = str(spec.get("id") or spec.get("card_id") or spec.get("cardID") or "").strip()
+                        keys.append(f"choice:{msg_id}:{eid or f'card-{idx}'}")
+        return list(dict.fromkeys(k for k in keys if k))
+
+    async def _handle_dismiss_attention(self, ident: str, body: dict) -> web.Response:
+        if set(body) - {"operation_id"}:
+            raise ValueError("Invalid dismiss-attention fields")
+        if op := body.get("operation_id"):
+            str(uuid.UUID(str(op)))
+        keys = self._dismiss_attention_keys_for(ident)
+        self.bridge.dismiss_attention(keys)
+        self.publish_live_state()
+        return web.json_response({"id": ident, "dismissed": True}, status=200)
+
+    async def _handle_retry_work(self, ident: str, body: dict) -> web.Response:
+        if set(body) - {"operation_id", "mode"}:
+            raise ValueError("Invalid retry fields")
+        op_id = str(uuid.UUID(str(body["operation_id"]))) if body.get("operation_id") else str(uuid.uuid4())
+        mode = str(body.get("mode") or "resume").strip().lower()
+        if mode not in ("resume", "fresh"):
+            raise ValueError("mode must be 'resume' or 'fresh'")
+        tid = ident.removeprefix("superagent:") if ident.startswith("superagent:") else ident
+        rec = self.bridge.get_work_record(tid)
+        title = (str(rec.get("title") or "").strip() if rec else "") or tid
+        self.bridge.dismiss_attention(self._dismiss_attention_keys_for(ident))
+        if mode == "fresh":
+            prompt = f"重新从头执行刚才中断的任务「{title}」。"
+        else:
+            ws = str(rec.get("workspace_path") or "").strip() if rec else ""
+            prompt = f"请接着上次的进度继续完成任务「{title}」" + (f"（原工作区：{ws}）" if ws else "") + "。"
+        run = self._admit_user_message({"operation_id": op_id, "content": prompt, "intent": "new"})
+        self.publish_live_state()
+        return web.json_response({"id": ident, "mode": mode, "retried": True, "run": run}, status=200)
 
     # ── Internal Loopback Bridge Endpoints for dsh-superagent-momo ──────────────
 
@@ -7565,6 +8123,8 @@ class SuperAgentGateway:
         else:
             notif_kind = "result"
         msg_id = self.store.append_assistant(f"superagent:{out_id}", text, now, run_id=run_id, attachments=deliverables, confirmation=confirmation, work_ref=work_ref, notification_kind=notif_kind)
+        if ticket_id and msg_id:
+            self.bridge.update_work_record_message_id(ticket_id, msg_id, only_if_missing=is_ack)
         msg_row = self.store.db.execute("SELECT * FROM messages WHERE id=?", (msg_id,)).fetchone()
         if is_question:
             with self.bridge.db:

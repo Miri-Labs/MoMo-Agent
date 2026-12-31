@@ -292,10 +292,15 @@ CHAT_ROUTER_MCP_TOOL_SPECS: list[dict[str, Any]] = [
     ),
     _spec(
         "momo_manage_worker",
-        "Inspect live progress/steps of an active or recent Worker, or stop a running Worker on user request.",
+        "Inspect live progress/steps of active workers, query the persistent task digest (running, needs-attention, and completed tasks), or stop a running Worker on user request.",
         {
-            "op": _p("string", enum=["inspect", "stop"], description="'inspect' reads live progress/activities; 'stop' cancels a running worker."),
+            "op": _p(
+                "string",
+                enum=["inspect", "stop", "digest"],
+                description="'inspect' reads live progress/activities; 'digest' queries the persistent task ledger (running, pending decisions/failures, and completed tasks); 'stop' cancels a running worker.",
+            ),
             "ticket_id": _p("string", description="Target worker ticket ID (optional for 'inspect' to list all active workers)."),
+            "hours": _p("number", description="Optional lookback window in hours for op='digest' (default 24, max 168)."),
             "reason": _p("string", description="Optional reason when op='stop'."),
         },
         ("op",),

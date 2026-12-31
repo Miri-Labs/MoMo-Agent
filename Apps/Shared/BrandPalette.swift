@@ -69,6 +69,42 @@ enum MoMoPalette {
         #endif
     }()
 
+    /// Warm amber micro-signal dot for pending attention (#C47A1E Light / #E2A24B Dark).
+    static let amberDot: Color = {
+        #if os(macOS)
+        Color(nsColor: NSColor(name: nil) { appearance in
+            let dark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            return dark
+                ? NSColor(srgbRed: 226.0 / 255, green: 162.0 / 255, blue: 75.0 / 255, alpha: 1.0)
+                : NSColor(srgbRed: 196.0 / 255, green: 122.0 / 255, blue: 30.0 / 255, alpha: 1.0)
+        })
+        #else
+        Color(uiColor: UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? UIColor(red: 226.0 / 255, green: 162.0 / 255, blue: 75.0 / 255, alpha: 1.0)
+                : UIColor(red: 196.0 / 255, green: 122.0 / 255, blue: 30.0 / 255, alpha: 1.0)
+        })
+        #endif
+    }()
+
+    /// Warm amber section label for pending attention (#945812 Light / #E6AE5E Dark).
+    static let amberText: Color = {
+        #if os(macOS)
+        Color(nsColor: NSColor(name: nil) { appearance in
+            let dark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            return dark
+                ? NSColor(srgbRed: 230.0 / 255, green: 174.0 / 255, blue: 94.0 / 255, alpha: 1.0)
+                : NSColor(srgbRed: 148.0 / 255, green: 88.0 / 255, blue: 18.0 / 255, alpha: 1.0)
+        })
+        #else
+        Color(uiColor: UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? UIColor(red: 230.0 / 255, green: 174.0 / 255, blue: 94.0 / 255, alpha: 1.0)
+                : UIColor(red: 148.0 / 255, green: 88.0 / 255, blue: 18.0 / 255, alpha: 1.0)
+        })
+        #endif
+    }()
+
     static var tertiaryInk: Color { ink.opacity(0.42) }
     static var hoverFill: Color { ink.opacity(0.05) }
     static var activeFill: Color { ink.opacity(0.085) }

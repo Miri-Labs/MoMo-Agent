@@ -1011,6 +1011,62 @@ import XCTest
         XCTAssertEqual(detail.activities.first?.kind, "subagent")
     }
 
+    func testWorkAttentionDecodingRetryDismissAndMessageFocus() async throws {
+        let (wire, connection, client, folder) = try fixture()
+        let store = try RemoteTaskStore(file: folder.appendingPathComponent("attention.json"), connection: connection, client: client)
+
+        // Verify backward-compatible decoding when older server omits `attention`
+        let legacyJSON = #"{"active":[],"recent":[],"skipped":[]}"#.data(using: .utf8)!
+        let legacyOverview = try JSONDecoder().decode(ConversationWorkOverview.self, from: legacyJSON)
+        XCTAssertTrue(legacyOverview.attention.isEmpty)
+
+        // Verify v3 attention + detail fields decode accurately
+        let v3JSON = """
+        {
+          "attention": [{
+            "id": "superagent:t-fail",
+            "state": "failed",
+            "report_state": "reported",
+            "title": "声纹榜单评测",
+            "message_id": "assistant-msg-1",
+            "attention_kind": "failure",
+            "step_count": 79,
+            "duration_s": 3780,
+            "worktree_has_files": true
+          }],
+          "active": [],
+          "recent": [],
+          "skipped": []
+        }
+        """.data(using: .utf8)!
+        let v3Overview = try JSONDecoder().decode(ConversationWorkOverview.self, from: v3JSON)
+        XCTAssertEqual(v3Overview.attention.count, 1)
+        let att = try XCTUnwrap(v3Overview.attention.first)
+        XCTAssertTrue(att.isFailureAttention)
+        XCTAssertEqual(att.messageID, "assistant-msg-1")
+        XCTAssertEqual(att.stepCount, 79)
+        XCTAssertEqual(att.worktreeHasFiles, true)
+
+        // Verify retry and dismiss HTTP routes + optimistic attention clearing
+        try await store.refreshWorkOverview()
+        XCTAssertEqual(store.attentionWork.count, 1)
+        let dismissed = await store.dismissWorkAttention(store.attentionWork[0])
+        XCTAssertTrue(dismissed)
+        XCTAssertTrue(store.attentionWork.isEmpty)
+
+        let retryWork = ConversationWork(id: "superagent:t-fail", state: "failed", reportState: "reported", title: "声纹榜单评测")
+        let retried = await store.retryBackgroundWork(retryWork, fresh: false)
+        XCTAssertTrue(retried)
+        let requests = await wire.requests
+        XCTAssertGreaterThanOrEqual(requests, 3)
+
+        // Verify message focus request lifecycle
+        store.requestMessageFocus("assistant-msg-1")
+        XCTAssertEqual(store.pendingMessageFocus?.messageID, "assistant-msg-1")
+        store.clearMessageFocus()
+        XCTAssertNil(store.pendingMessageFocus)
+    }
+
     func testRebindConnectionPreservesIdentityDraftAndSwitchesTransport() async throws {
         let (wire1, connection1, client1, folder) = try fixture()
         let store = try RemoteTaskStore(file: folder.appendingPathComponent("rebind.json"), connection: connection1, client: client1)
@@ -1496,6 +1552,15 @@ private actor SharedWire: AgentTransport {
             return AgentByteStream(status: 200, contentType: "text/event-stream", chunks: AsyncThrowingStream { $0.yield(frame); $0.finish() })
         } else if path.hasSuffix("/conversation/works") {
             value = [
+                "attention": [[
+                    "id": "superagent:t-fail",
+                    "state": "failed",
+                    "report_state": "reported",
+                    "title": "声纹榜单评测",
+                    "message_id": "assistant-msg-1",
+                    "attention_kind": "failure",
+                    "worktree_has_files": true
+                ]],
                 "active": [[
                     "id": "superagent:t-live",
                     "state": "running",
@@ -1528,6 +1593,10 @@ private actor SharedWire: AgentTransport {
                     "origin_label": "录音主动派发"
                 ]]
             ]
+        } else if path.hasSuffix("/retry") && request.httpMethod == "POST" {
+            value = ["id": "superagent:t-fail", "mode": "resume", "retried": true]
+        } else if path.hasSuffix("/dismiss-attention") && request.httpMethod == "POST" {
+            value = ["id": "superagent:t-fail", "dismissed": true]
         } else if path.contains("/conversation/work/") && request.httpMethod == "GET" {
             value = [
                 "id": "superagent:t-live",
