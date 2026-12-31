@@ -24,7 +24,7 @@ import Testing
 
     private func readiness(_ network: Network, _ pace: VoiceLinkReadiness.Pace,
                            onCheck: @escaping @MainActor (VoiceLinkReadiness.Check) -> Void) -> VoiceLinkReadiness {
-        VoiceLinkReadiness(configuration: configuration, pace: pace, dial: { _, _ in try await network.dial() }, onCheck: onCheck)
+        VoiceLinkReadiness(configuration: configuration, pace: pace, watchesNetwork: false, dial: { _, _ in try await network.dial() }, onCheck: onCheck)
     }
 
     private func until(_ condition: () -> Bool) async throws {
@@ -34,13 +34,16 @@ import Testing
     @Test func itKeepsTryingUntilTheDeskAnswersAndHangsUpAgain() async throws {
         let network = Network([false, false, true])
         var reached: [Bool] = []
+        var reasons: [VoiceLinkReadiness.Reason] = []
         let readiness = readiness(network, .init(afterReaching: .seconds(600), afterFailing: [.milliseconds(10)])) {
             reached.append($0.reached)
+            reasons.append($0.reason)
         }
         readiness.start()
         readiness.start() // already running
         try await until { reached.count == 3 }
         #expect(reached == [false, false, true])
+        #expect(reasons == [.start, .scheduled, .scheduled])
         var byte: UInt8 = 0
         #expect(read(network.deskEnds[0], &byte, 1) == 0) // the phone hung up without a word
         close(network.deskEnds[0])
@@ -62,5 +65,24 @@ import Testing
         readiness.checkNow()
         try await Task.sleep(for: .milliseconds(50))
         #expect(network.dials == 2)
+    }
+    @Test func onlyAnotherNetworkIsCheckedAndNotRightAfterReachingTheDesk() async throws {
+        let network = Network([true])
+        var reasons: [VoiceLinkReadiness.Reason] = []
+        let readiness = readiness(network, .init(afterReaching: .seconds(600), afterNetworkChange: .milliseconds(10),
+                                                 betweenNetworkChecks: .milliseconds(300))) { reasons.append($0.reason) }
+        let home = VoiceLinkReadiness.Way(isUp: true, interface: "en0")
+        let away = VoiceLinkReadiness.Way(isUp: true, interface: "pdp_ip0")
+        readiness.start()
+        try await until { reasons.count == 1 }
+        let reached = ContinuousClock.now
+        for way in [home, home, away, home, away, away] { readiness.networkUpdated(way) }
+        try await until { reasons.count == 2 }
+        #expect(ContinuousClock.now - reached > .milliseconds(250))
+        readiness.networkUpdated(away)
+        try await Task.sleep(for: .milliseconds(400))
+        #expect(reasons == [.start, .network])
+        readiness.stop()
+        for end in network.deskEnds { close(end) }
     }
 }

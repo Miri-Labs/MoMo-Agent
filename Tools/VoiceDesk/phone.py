@@ -39,6 +39,7 @@ MAX_PAYLOAD = 1 << 20
 HELLO_TIMEOUT_S = 5.0
 SILENT_LINK_S = 10.0   # the phone sends 50 frames a second; nothing at all for this long is a lost link
 TAILNET = ipaddress.ip_network("100.64.0.0/10")
+CHECK_LOG_S = 3600.0
 LEAD_S = 0.4           # speech sent ahead of its time, to ride out the network
 
 
@@ -83,7 +84,9 @@ class PhoneSource:
         self._on_command = on_command
         self._frames: queue.Queue[np.ndarray] = queue.Queue()
         self._connection: socket.socket | None = None
-        self._lock = threading.Lock()       # guards `_connection`
+        self._checks = 0                    # connections hung up without a word, since `_checks_since`
+        self._checks_since = 0.0
+        self._lock = threading.Lock()       # guards `_connection` and the checks
         self._send_lock = threading.Lock()  # keeps messages whole
         self._server = socket.create_server((host, port))
         self.address = self._server.getsockname()
@@ -153,6 +156,9 @@ class PhoneSource:
             try:
                 connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 connection.settimeout(HELLO_TIMEOUT_S)
+                if not connection.recv(1, socket.MSG_PEEK):
+                    self._count_check()
+                    return
                 kind, payload = read_message(connection)
                 if kind != b"H" or not hmac.compare_digest(str(json.loads(payload)["token"]).encode(), self._token):
                     LOGGER.warning("a connection without the right token was refused")
@@ -186,6 +192,20 @@ class PhoneSource:
                 if self._drop(connection):
                     LOGGER.warning("phone lost: %s", exc)
 
+    def _count_check(self) -> None:
+        """Between conversations the phone connects and hangs up again, to see that this Mac is there."""
+        with self._lock:
+            if not self._checks:
+                self._checks_since = time.monotonic()
+            self._checks += 1
+
+    def _log_checks(self, now: float) -> None:
+        with self._lock:
+            if not self._checks or now - self._checks_since < CHECK_LOG_S:
+                return
+            checks, self._checks = self._checks, 0
+        LOGGER.info("%d connections in the last hour hung up without a word", checks)
+
     def _drop(self, connection: socket.socket) -> bool:
         """Forget a broken connection. True for the caller that found it broken first."""
         with self._lock:
@@ -203,6 +223,7 @@ class PhoneSource:
         while True:
             time.sleep(1.0)
             self.send(b"P")
+            self._log_checks(time.monotonic())
 
 
 class PhoneSpeaker(audio.Speaker):

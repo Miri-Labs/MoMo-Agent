@@ -312,7 +312,7 @@ final class EarphoneCaptureRuntime {
         guard let voiceLink, let dialVoiceDesk else { return }
         let readiness = deskReadiness ?? VoiceLinkReadiness(configuration: voiceLink, dial: dialVoiceDesk) { [weak self] check in
             guard let self else { return }
-            log.record("voicelink.check", ["reached": "\(check.reached)", "ms": "\(Int(check.seconds * 1_000))"])
+            log.record("voicelink.check", ["reason": check.reason.rawValue, "reached": "\(check.reached)", "ms": "\(Int(check.seconds * 1_000))"])
             if voiceCall == nil { onVoiceDeskChecked?() }
         }
         deskReadiness = readiness

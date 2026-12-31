@@ -64,6 +64,29 @@ class PhoneLinkTests(unittest.TestCase):
             self.receive(self.dial("guess"))
         self.assertTrue(self.commands.empty())
 
+    def test_checks_are_logged_once_an_hour_and_a_broken_hello_at_once(self) -> None:
+        for _ in range(3):
+            socket.create_connection(self.source.address, timeout=3).close()
+        deadline = time.monotonic() + 3
+        while self.source._checks < 3 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        with self.assertNoLogs(phone.LOGGER):
+            self.source._log_checks(time.monotonic())
+        with self.assertLogs(phone.LOGGER, "INFO") as logs:
+            self.source._log_checks(time.monotonic() + phone.CHECK_LOG_S)
+        self.assertEqual([record.getMessage() for record in logs.records],
+                         ["3 connections in the last hour hung up without a word"])
+        with self.assertNoLogs(phone.LOGGER):
+            self.source._log_checks(time.monotonic() + 2 * phone.CHECK_LOG_S)
+        with self.assertLogs(phone.LOGGER, "WARNING") as logs:
+            connection = socket.create_connection(self.source.address, timeout=3)
+            connection.sendall(b"H\x00")
+            connection.close()
+            deadline = time.monotonic() + 3
+            while not logs.records and time.monotonic() < deadline:
+                time.sleep(0.01)
+        self.assertEqual(logs.records[0].getMessage(), "phone hello failed: closed")
+
     def test_a_second_phone_is_told_the_bench_is_busy(self) -> None:
         self.talk()
         kind, payload = self.receive(self.dial())
