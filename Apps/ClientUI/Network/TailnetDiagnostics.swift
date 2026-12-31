@@ -140,6 +140,7 @@ final class TailnetDiagnostics: @unchecked Sendable {
         if p.hasPrefix("/momo/v1/scheduled-tasks/") { return "scheduled-tasks-action" }
         if p.hasPrefix("/momo/v1/briefing/reading/image/") { return "interest-reading-image" }
         if p.hasPrefix("/momo/v1/conversation/attachments/") { return "conversation-attachment" }
+        if p.hasPrefix("/momo/v1/conversation/work/") { return "work-action" }
         if p.hasPrefix("/desktop/") { let l = url?.lastPathComponent ?? ""; return ["frame", "frames", "status"].contains(l) ? "desktop-" + l : "desktop-control" }
         if p.hasPrefix("/pair/requests") { return "pairing" }
         if p.hasPrefix("/v1/runs/"), p.hasSuffix("/events") { return "events" }

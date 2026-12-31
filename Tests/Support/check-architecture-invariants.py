@@ -5839,6 +5839,209 @@ def _find_custom_notification_sound_violations(
     return violations
 
 
+_LOCAL_ONLY_CLIENT_ROUTES: frozenset[tuple[str, str]] = frozenset({
+    # Desktop-only Mac local ZIP export (`DesktopModelConnection.swift`); never exposed over remote proxy.
+    ("POST", "/momo/v1/diagnostics/export"),
+})
+_SWIFT_HTTP_CALL_RE = re.compile(
+    r"\b(decode|request|rawRequest|rawDecode|post|postJSON|makeRequest|authorizedURLRequest|readSpeechState)\s*\("
+)
+_HTTP_VERB_RE = re.compile(r'"(GET|POST|PATCH|DELETE|HEAD|PUT)"')
+
+
+def _normalize_client_route(sample_path: str) -> str | None:
+    if sample_path.startswith("/pair/"):
+        return None
+    if sample_path == "/momo/v1/conversation/subscribe":
+        return "/momo/v1/conversation/subscribe?after=0&domains=1"
+    if re.fullmatch(r"/api/sessions/[^/]+/messages", sample_path):
+        return f"{sample_path}?limit=100&offset=0&order=latest"
+    return sample_path
+
+
+def _extract_swift_client_routes(swift_client_sources: dict[str, str]) -> list[tuple[str, str, str]]:
+    """Extract `(method, sample_path, source_loc)` for remote client routes in `MoMoAgentClient`."""
+    extracted: list[tuple[str, str, str]] = []
+    for rel_name, raw_src in sorted(swift_client_sources.items()):
+        clean = _strip_c_style_comments(raw_src)
+        todo_actions = sorted(set(re.findall(r'\btodoAction\(\s*"([^"]+)"', clean)))
+        desktop_ops: list[str] = []
+        m_ops = re.search(r"guard\s+\[([^\]]+)\]\.contains\(\s*operation\s*\)", clean)
+        if m_ops:
+            desktop_ops = re.findall(r'"([^"]+)"', m_ops.group(1))
+
+        for m_call in _SWIFT_HTTP_CALL_RE.finditer(clean):
+            callee = m_call.group(1)
+            paren = _extract_balanced_parens(clean, m_call.end() - 1)
+            if paren is None:
+                continue
+            call_args = paren[0]
+            m_path = re.search(r"\bpath:\s*\[([^\]]+)\]", call_args)
+            if not m_path:
+                continue
+            raw_list = m_path.group(1).strip()
+            if raw_list == "String":
+                continue
+            elems = [e.strip() for e in raw_list.split(",") if e.strip()]
+            if any(":" in e and "?" not in e for e in elems):
+                continue
+
+            m_meth = re.search(r"\bmethod:\s*([^,\n)]+)", call_args)
+            if m_meth:
+                methods = _HTTP_VERB_RE.findall(m_meth.group(1)) or ["GET"]
+            elif callee in ("post", "postJSON"):
+                methods = ["POST"]
+            else:
+                methods = ["GET"]
+
+            variants: list[list[str]] = [[]]
+            for elem in elems:
+                if len(elem) >= 2 and elem[0] == '"' and elem[-1] == '"':
+                    variants = [v + [elem[1:-1]] for v in variants]
+                elif "?" in elem and ":" in elem:
+                    lits = re.findall(r'"([^"]+)"', elem)
+                    variants = [v + [lit] for v in variants for lit in (lits or ["sample-id-1"])]
+                elif elem == "action" and todo_actions:
+                    variants = [v + [act] for v in variants for act in todo_actions]
+                elif elem == "operation" and desktop_ops:
+                    variants = [v + [op] for v in variants for op in desktop_ops]
+                elif "sha" in elem.lower() or "hash" in elem.lower():
+                    variants = [v + ["a" * 64] for v in variants]
+                elif any(v and v[-1] == "image" for v in variants):
+                    variants = [v + ["a" * 32 + ".jpg"] for v in variants]
+                else:
+                    variants = [v + ["sample-id-1"] for v in variants]
+
+            lineno = clean.count("\n", 0, m_call.start()) + 1
+            for segs in variants:
+                if not segs:
+                    continue
+                if segs[0] == "v1" and (len(segs) < 2 or segs[1] not in ("capabilities", "runs")):
+                    segs = ["context"] + segs
+                norm = _normalize_client_route("/" + "/".join(segs))
+                if norm is not None:
+                    for method in methods:
+                        extracted.append((method, norm, f"{rel_name}:{lineno}"))
+    return extracted
+
+
+def _extract_android_client_routes(android_api_src: str) -> list[tuple[str, str, str]]:
+    """Extract `(method, sample_path, source_loc)` for remote routes in Android `AgentApi.kt`."""
+    clean = _strip_c_style_comments(android_api_src)
+    extracted: list[tuple[str, str, str]] = []
+    fun_starts = [m.start() for m in re.finditer(r"^\s*(?:(?:private|internal|public|suspend|inline)\s+)*fun\b", clean, re.M)]
+    fun_starts.append(len(clean))
+    route_re = re.compile(r'"((?:momo/v1|v1|desktop/v[12])/[^"?\n]+)')
+
+    for idx in range(len(fun_starts) - 1):
+        f_start, f_end = fun_starts[idx], fun_starts[idx + 1]
+        fn_body = clean[f_start:f_end]
+        methods = list(dict.fromkeys(
+            (["POST"] if re.search(r"\bpostOperation\s*\(", fn_body) else [])
+            + re.findall(r'\bmethod\s*=\s*"(GET|POST|PATCH|DELETE|HEAD|PUT)"', fn_body)
+            + re.findall(r'\b(?:executeJson|executeIgnoringBody|executeProbe|executeBytes|openSse)\s*(?:<[^>]*>)?\s*\(\s*"(GET|POST|PATCH|DELETE|HEAD|PUT)"', fn_body)
+        ))
+        if not methods:
+            continue
+        is_ctx = "dataURL" in fn_body or "contextBase" in fn_body
+        for m_route in route_re.finditer(fn_body):
+            raw_path = m_route.group(1)
+            candidates = [raw_path]
+            if "$suffix" in raw_path and "approval" in fn_body:
+                candidates = [raw_path.replace("$suffix", s) for s in ("approval", "clarify")]
+            elif "$operation" in raw_path:
+                candidates = [raw_path.replace("$operation", s) for s in ("request", "claim", "release", "heartbeat")]
+            lineno = clean.count("\n", 0, f_start + m_route.start()) + 1
+            for cand in candidates:
+                cand = re.sub(r"\$(?:query|suffix)\b", "", cand)
+                cand = re.sub(r"\$\{encodeSegment\([^)]*sha[^)]*\)\}|\$sha256", "a" * 64, cand, flags=re.I)
+                cand = re.sub(r"\$\{encodeSegment\([^)]*filename[^)]*\)\}", "a" * 32 + ".jpg", cand, flags=re.I)
+                cand = re.sub(r"\$\{[^}]+\}|\$[A-Za-z0-9_]+", "10", cand)
+                lead = "/context/" if (is_ctx and cand.startswith("v1/") and not cand.startswith(("v1/capabilities", "v1/runs"))) else "/"
+                norm = _normalize_client_route(lead + cand.lstrip("/"))
+                if norm is not None:
+                    for method in methods:
+                        extracted.append((method, norm, f"AgentApi.kt:{lineno}"))
+    return extracted
+
+
+def _find_remote_route_allowlist_and_prefix_observability_violations(
+    swift_client_sources: dict[str, str],
+    android_api_src: str,
+    rtc_transport_src: str,
+    access_server_src: str,
+    tailnet_diag_src: str,
+) -> list[str]:
+    """Verify every Swift/Android remote client route passes `rtc_transport.permitted_route()`
+    and dynamic prefix observability routes stay in 1:1 bijection between Mac and Swift.
+    """
+    violations: list[str] = []
+
+    # 1. Load real `permitted_route` from `rtc_transport_src` (fail-closed on SyntaxError or load error).
+    ns: dict[str, object] = {}
+    permitted_fn = None
+    try:
+        code = compile(rtc_transport_src, "Apps/MacApp/Access/rtc_transport.py", "exec")
+        exec(code, ns)  # noqa: S102 — isolated pure-stdlib route table module
+        candidate = ns.get("permitted_route")
+        if callable(candidate):
+            permitted_fn = candidate
+        else:
+            violations.append("Apps/MacApp/Access/rtc_transport.py: missing callable permitted_route(method, path)")
+    except SyntaxError as exc:
+        violations.append(f"Apps/MacApp/Access/rtc_transport.py: failed to parse Python AST ({exc.msg})")
+    except Exception as exc:
+        violations.append(f"Apps/MacApp/Access/rtc_transport.py: failed to load permitted_route ({type(exc).__name__})")
+
+    if permitted_fn is not None:
+        for label, routes, min_count in (
+            ("Swift", _extract_swift_client_routes(swift_client_sources), 130),
+            ("Android", _extract_android_client_routes(android_api_src), 90),
+        ):
+            if len(routes) < min_count:
+                violations.append(
+                    f"{label} route extractor found only {len(routes)} routes (expected >= {min_count})"
+                )
+                continue
+            for method, sample_path, loc in routes:
+                if (method, sample_path) in _LOCAL_ONLY_CLIENT_ROUTES:
+                    continue
+                if permitted_fn(method, sample_path) is None:
+                    violations.append(
+                        f"{label} client route {method} {sample_path} ({loc}) is rejected by rtc_transport.permitted_route()"
+                    )
+
+    # 2. Dynamic prefix observability bijection (`access_server.py:_LOGGED_PREFIXES` <-> `TailnetDiagnostics.category(_:)`).
+    access_prefixes: set[str] | None = None
+    try:
+        access_tree = ast.parse(access_server_src)
+    except SyntaxError as exc:
+        violations.append(f"Apps/MacApp/Access/access_server.py: failed to parse Python AST ({exc.msg})")
+        access_tree = None
+    if access_tree is not None:
+        access_prefixes = _ast_extract_module_string_sets(access_tree, {"_LOGGED_PREFIXES"}).get("_LOGGED_PREFIXES")
+        if not access_prefixes or len(access_prefixes) < 3:
+            violations.append(
+                "Apps/MacApp/Access/access_server.py: missing or dynamically reassigned _LOGGED_PREFIXES tuple (expected >= 3 prefixes)"
+            )
+
+    diag_clean = _strip_c_style_comments(tailnet_diag_src)
+    m_cat = re.search(r"\bstatic\s+func\s+category\s*\([^)]*\)[^{]*\{", diag_clean)
+    cat_block = _extract_brace_block(diag_clean, m_cat.end() - 1) if m_cat else None
+    if cat_block is None:
+        violations.append("Apps/ClientUI/Network/TailnetDiagnostics.swift: could not locate static func category(_:)")
+    elif access_prefixes is not None and len(access_prefixes) >= 3:
+        diag_prefixes = set(re.findall(r'\.hasPrefix\(\s*"(/(?:momo|context)/v1/[^"]+)"\s*\)', cat_block[0]))
+        if access_prefixes != diag_prefixes:
+            violations.append(
+                "Dynamic prefix observability mismatch between access_server.py:_LOGGED_PREFIXES and "
+                f"TailnetDiagnostics.category(_:): only_in_mac={sorted(access_prefixes - diag_prefixes)}, "
+                f"only_in_swift={sorted(diag_prefixes - access_prefixes)}"
+            )
+
+    return violations
+
+
 def main() -> int:
     # 1. HTTP/1.1 keep-alive & explicit Content-Length on 416 in context_server.py
     ctx = read("Apps/MacApp/Context/context_server.py")
@@ -8353,6 +8556,22 @@ def main() -> int:
         read("Services/NotificationGateway/cloudflare/worker.js"),
     ):
         FAILURES.append(f"Custom notification sound parity: {violation}")
+
+    # 74. Remote client route allowlist parity (Swift MoMoAgentClient + Android AgentApi <-> rtc_transport.permitted_route)
+    #     and dynamic prefix observability bijection (access_server._LOGGED_PREFIXES <-> TailnetDiagnostics.category)
+    swift_client_root = ROOT / "Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient"
+    swift_client_sources = {
+        swift_file.name: swift_file.read_text(encoding="utf-8")
+        for swift_file in sorted(swift_client_root.glob("*.swift"))
+    }
+    for violation in _find_remote_route_allowlist_and_prefix_observability_violations(
+        swift_client_sources,
+        android_agent_api,
+        rtc_transport_py,
+        access,
+        diag,
+    ):
+        FAILURES.append(f"Remote route allowlist & prefix observability parity: {violation}")
 
     if FAILURES:
         print(f"FAIL: {len(FAILURES)} architecture invariant(s) violated:", file=sys.stderr)

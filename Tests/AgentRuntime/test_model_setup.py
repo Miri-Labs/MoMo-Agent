@@ -642,6 +642,22 @@ class ModelSetupTests(unittest.TestCase):
         self.assertEqual(payload_codex['error'], '请先登录 Codex。')
         self.assertFalse(hasattr(setup, 'stop_login_child'))
 
+    def test_model_catalog_matches_hyphenated_claude_4_6_to_4_8_1m_context_window(self):
+        import model_catalog
+
+        for model_id in ('claude-opus-4-6', 'claude-opus-4-7', 'claude-opus-4-8', 'claude-sonnet-4-6', 'claude-opus-4.6'):
+            spec = model_catalog.lookup_model_spec(model_id, catalog_dirs=())
+            self.assertIsNotNone(spec, model_id)
+            assert spec is not None
+            self.assertEqual(spec.context_window, 1_000_000, model_id)
+            self.assertEqual(spec.max_tokens, 128_000, model_id)
+
+        for older_id in ('claude-opus-4-5-20251101', 'claude-sonnet-4-5-20250929', 'claude-haiku-4-5-20251001', 'claude-opus-4-20250514'):
+            older = model_catalog.lookup_model_spec(older_id, catalog_dirs=())
+            self.assertIsNotNone(older, older_id)
+            assert older is not None
+            self.assertEqual(older.context_window, 200_000, older_id)
+
 
 if __name__ == '__main__':
     unittest.main()

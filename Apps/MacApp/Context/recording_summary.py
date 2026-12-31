@@ -697,7 +697,7 @@ def prune_orphaned_auto_jobs(store):
         try:
             inp = json.loads(row['input'])
             lib = str(uuid.UUID(inp['library_id']))
-            w_start = int(inp['window_id'].rsplit('-', 1)[0])
+            w_start = int(inp['window_id'].split('-', 1)[0])
         except Exception:
             continue
         w_end = float(row['window_end_at']) if isinstance(row['window_end_at'], (int, float)) else float(w_start)

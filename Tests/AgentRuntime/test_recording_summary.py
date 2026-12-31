@@ -292,6 +292,37 @@ class RecordingSummaryTests(unittest.TestCase):
         self.assertEqual(1, summary.prune_orphaned_auto_jobs(self.store))
         self.assertEqual('superseded', summary.read(self.store, del_id)['state'])
 
+    def test_prune_orphaned_auto_jobs_handles_negative_utc_offset_window_ids(self):
+        # Western-hemisphere timezones produce `window_id` like `"1795000240--28800"` (double hyphen);
+        # pruning must parse the start timestamp with `split('-', 1)[0]` instead of `rsplit('-', 1)[0]`.
+        lib = str(uuid.uuid4())
+        session = str(uuid.uuid4())
+        device = str(uuid.uuid4())
+        base_ts = 1_795_000_000.0
+        span_early = dict(id=str(uuid.uuid4()), text='先对齐本周发版范围和主要风险。', recorded_at=base_ts, end_at=base_ts + 40.0)
+        span_late = dict(id=str(uuid.uuid4()), text='再确认美西时区下的离线重传回归验证。', recorded_at=base_ts + 240.0, end_at=base_ts + 260.0)
+        payload = dict(
+            library_id=lib, session_id=session, device_id=device, generation=1, version=1, deleted=False,
+            recorded_at=base_ts, spans=[span_early, span_late],
+            text_sha256=digest('\n'.join(s['text'] for s in (span_early, span_late))),
+        )
+        self.store.sync_source(payload)
+        orphan = summary.enqueue(
+            self.store,
+            dict(
+                library_id=lib,
+                window_id=f'{int(base_ts + 240)}--28800',
+                revision=digest(span_late['text']),
+                text=span_late['text'],
+                source_id=f'{lib}/{session}',
+            ),
+            auto_background=True,
+            window_end_at=base_ts + 260.0,
+        )
+        self.assertEqual('pending', summary.read(self.store, orphan['id'])['state'])
+        self.assertEqual(1, summary.prune_orphaned_auto_jobs(self.store))
+        self.assertEqual('superseded', summary.read(self.store, orphan['id'])['state'])
+
     def test_next_job_ignores_stale_defer_until_and_prioritizes_explicit_in_progress_then_newest_auto(self):
         now = 1_795_010_000.0
         lib = self.body['library_id']

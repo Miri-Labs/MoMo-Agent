@@ -243,7 +243,7 @@ _BUILTIN_FAMILY_SPECS: tuple[tuple[re.Pattern[str], int, int], ...] = (
     # Xiaomi MiMo
     (re.compile(r"^mimo-v2(?:\.\d+)?(?:$|[.-])"), 1_048_576, 131_072),
     # Anthropic Claude
-    (re.compile(r"^claude-(?:opus|sonnet|fable)-(?:4\.[6-9]|5)(?:$|[.-])"), 1_000_000, 128_000),
+    (re.compile(r"^claude-(?:opus|sonnet|fable)-(?:4[.-][6-9]|5)(?:$|[.-])"), 1_000_000, 128_000),
     (re.compile(r"^claude-(?:opus|sonnet|haiku)-(?:4|3\.7|3\.5|3)(?:$|[.-])"), 200_000, 64_000),
     # OpenAI GPT & reasoning models
     (re.compile(r"^gpt-5(?:\.\d+)?(?:$|[.-])"), 400_000, 128_000),

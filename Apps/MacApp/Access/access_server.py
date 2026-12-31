@@ -54,7 +54,7 @@ routes = {
     '/context/v1/transcription/status', '/context/v1/voiceprints/profiles', '/context/v1/voiceprints/guests',
     '/context/v1/voiceprints/guests/claim', '/context/v1/voiceprints/guests/dismiss',
 }
-_LOGGED_PREFIXES = ('/momo/v1/briefing/reading/image/', '/momo/v1/scheduled-tasks/', '/momo/v1/conversation/attachments/')
+_LOGGED_PREFIXES = ('/momo/v1/briefing/reading/image/', '/momo/v1/scheduled-tasks/', '/momo/v1/conversation/attachments/', '/momo/v1/conversation/work/')
 
 
 class AccessService:
@@ -578,9 +578,12 @@ def public_application(service):
     @web.middleware
     async def record_arrival(request, handler):
         attempt = request.headers.get('X-MoMo-Connection-Attempt', '')
-        if (request.path in routes or request.path.startswith(_LOGGED_PREFIXES)) and re.fullmatch(r'[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}', attempt):
+        logged_route = request.path if request.path in routes else next(
+            (p + '*' for p in _LOGGED_PREFIXES if request.path.startswith(p)), None
+        )
+        if logged_route is not None and re.fullmatch(r'[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}', attempt):
             request[attempt_key], request[arrival_mono_key] = attempt, time.monotonic()
-            log.info('%.3f %s received %s', time.time(), attempt, request.path)
+            log.info('%.3f %s received %s', time.time(), attempt, logged_route)
         response = await handler(request)
         stage = request.get(UPLOAD_STAGE)
         if request.get(attempt_key) and stage and (response.status >= 500 or (stage == 'receive-body' and response.status == 408)):
