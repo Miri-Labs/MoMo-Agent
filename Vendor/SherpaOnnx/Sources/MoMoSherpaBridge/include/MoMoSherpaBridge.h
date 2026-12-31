@@ -74,56 +74,6 @@ int MoMoTranscribeXASRCoreMLCancellable(
     MoMoXASRCoreMLResult **out_result,
     char *error, size_t error_capacity);
 void MoMoDestroyXASRCoreMLResult(MoMoXASRCoreMLResult *result);
-
-typedef struct MoMoSpeakerRuntime MoMoSpeakerRuntime;
-typedef struct {
-  int32_t start_sample, end_sample, local_speaker, embedding_dim;
-  float clean_seconds;
-  float embedding[256];
-} MoMoSpeakerTurn;
-MoMoSpeakerRuntime *MoMoCreateSpeakerRuntime(const char *segmentation,
-    const char *embedding, const char *provider, char *error, size_t capacity);
-MoMoSpeakerRuntime *MoMoCreateSpeakerRuntimeWithThreads(const char *segmentation,
-    const char *embedding, const char *provider, int32_t num_threads,
-    char *error, size_t capacity);
-void MoMoDestroySpeakerRuntime(MoMoSpeakerRuntime *runtime);
-int32_t MoMoGetSpeakerEmbeddingDim(const MoMoSpeakerRuntime *runtime);
-int32_t MoMoGetSpeakerAcceleratorMask(const MoMoSpeakerRuntime *runtime);
-// Overlapping segmentation windows with permutation stitching.
-// Returns >= 0 turn count on success, -2 if cancelled, -1 on error.
-int MoMoAnalyzeSpeakers(MoMoSpeakerRuntime *runtime, const float *samples,
-    int32_t count, MoMoCancelCallback is_cancelled, const void *cancel_context,
-    MoMoSpeakerTurn *turns, int32_t capacity,
-    char *error, size_t error_capacity);
-int MoMoAnalyzeSpeakersWithProfiles(
-    MoMoSpeakerRuntime *runtime, const float *samples, int32_t count,
-    const float *enrolled_embeddings, const int32_t *enrolled_person_ids,
-    int32_t enrolled_count,
-    MoMoCancelCallback is_cancelled, const void *cancel_context,
-    MoMoSpeakerTurn *turns, int32_t capacity,
-    char *error, size_t error_capacity);
-int MoMoAnalyzeSpeakersWithProfilesCancellable(
-    MoMoSpeakerRuntime *runtime, const float *samples, int32_t count,
-    const float *enrolled_embeddings, const int32_t *enrolled_person_ids,
-    int32_t enrolled_count,
-    MoMoCancelCallback is_cancelled, const void *cancel_context,
-    MoMoCancelToken *cancel_token,
-    MoMoSpeakerTurn *turns, int32_t capacity,
-    char *error, size_t error_capacity);
-// Extracts a verified single-speaker voiceprint from a confirmed audio slice.
-// Returns embedding_dim (> 0) if pure single-speaker speech (>= 0.80 s) is found,
-// 0 if multi-speaker / impure / too short, -2 if cancelled, -1 on error.
-int MoMoExtractCleanVoiceprint(
-    MoMoSpeakerRuntime *runtime, const float *samples, int32_t count,
-    MoMoCancelCallback is_cancelled, const void *cancel_context,
-    float *out_embedding, int32_t embedding_capacity, float *out_clean_seconds,
-    char *error, size_t error_capacity);
-int MoMoExtractCleanVoiceprintCancellable(
-    MoMoSpeakerRuntime *runtime, const float *samples, int32_t count,
-    MoMoCancelCallback is_cancelled, const void *cancel_context,
-    MoMoCancelToken *cancel_token,
-    float *out_embedding, int32_t embedding_capacity, float *out_clean_seconds,
-    char *error, size_t error_capacity);
 #ifdef __cplusplus
 }
 #endif

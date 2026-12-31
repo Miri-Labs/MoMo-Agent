@@ -5,57 +5,11 @@ extension SpeechRecognition {
     /// If ITN changed token spelling or the backend has no timestamps, preserve the full text.
     public func textOwned(by window: SpeechWindow,
                           after previous: (result: SpeechRecognition, window: SpeechWindow)? = nil) -> String {
-        // Multi-clip turn decodes without full-window token timestamps already own disjoint core slices.
-        if speakerTurns != nil, (tokens.isEmpty || tokens.count != timestamps.count) { return text }
         guard windowID == window.id, tokens.count == timestamps.count, !tokens.isEmpty,
               timestamps.allSatisfy({ $0.isFinite && $0 >= 0 }),
               zip(timestamps, timestamps.dropFirst()).allSatisfy({ $0 <= $1 }) else { return text }
         let lower = Float(window.modelCoreFrames.start - window.modelContextFrames.start) / 16_000
         let upper = Float(window.modelCoreFrames.end - window.modelContextFrames.start) / 16_000
-        if speakerTurns != nil {
-            let coreOwned = ownedTokens(lower: lower, upper: upper)
-            var coreCursor = text.startIndex
-            var coreStarts: [Int: String.Index] = [:]
-            var matchedCore = true
-            for index in coreOwned {
-                while coreCursor < text.endIndex, text[coreCursor].isWhitespace {
-                    coreCursor = text.index(after: coreCursor)
-                }
-                let spelling = tokens[index].replacingOccurrences(of: "▁", with: " ").trimmingCharacters(in: .whitespaces)
-                guard !spelling.isEmpty,
-                      let range = text.range(of: spelling, options: [.anchored, .caseInsensitive],
-                        range: coreCursor..<text.endIndex) else {
-                    matchedCore = false
-                    break
-                }
-                coreStarts[index] = range.lowerBound
-                coreCursor = range.upperBound
-            }
-            if matchedCore, text[coreCursor...].allSatisfy(\.isWhitespace) {
-                guard let previous, let first = coreOwned.first,
-                      previous.window.epochID == window.epochID,
-                      previous.window.coreFrames.end == window.coreFrames.start,
-                      previous.window.contextFrames.end > window.contextFrames.start,
-                      let through = overlappingPrefix(after: previous.result, previousWindow: previous.window,
-                                                      window: window, firstOwned: first) else {
-                    return text
-                }
-                if through > first {
-                    let kept = ownedTokens(lower: lower, upper: upper, startingAt: through)
-                    guard let keptFirst = kept.first, let startIdx = coreStarts[keptFirst] else { return "" }
-                    return String(text[startIdx..<text.endIndex]).trimmingCharacters(in: .whitespacesAndNewlines)
-                }
-                if through < first {
-                    let recovered = ownedTokens(lower: -.infinity, upper: lower, startingAt: through)
-                        .filter { $0 < first }
-                    if !recovered.isEmpty {
-                        let prefix = recovered.map { tokens[$0].replacingOccurrences(of: "▁", with: " ") }.joined()
-                        return (prefix + text).trimmingCharacters(in: .whitespacesAndNewlines)
-                    }
-                }
-                return text
-            }
-        }
         var cursor = text.startIndex
         var starts: [String.Index] = []
         for token in tokens {
@@ -106,11 +60,7 @@ extension SpeechRecognition {
         let prevTarget = previous.text.filter { !$0.isWhitespace }
         let prevFullMatches = previous.tokens.joined().replacingOccurrences(of: "▁", with: " ")
             .filter({ !$0.isWhitespace }) == prevTarget
-        let prevCoreMatches = previous.speakerTurns != nil
-            && previous.ownedTokens(lower: oldLower, upper: oldUpper)
-                .map({ previous.tokens[$0] }).joined().replacingOccurrences(of: "▁", with: " ")
-                .filter({ !$0.isWhitespace }) == prevTarget
-        guard prevFullMatches || prevCoreMatches else { return nil }
+        guard prevFullMatches else { return nil }
         guard let last = previous.timestamps.indices.last(where: {
             previous.timestamps[$0] >= oldLower && previous.timestamps[$0] < oldUpper
         }) else { return nil }

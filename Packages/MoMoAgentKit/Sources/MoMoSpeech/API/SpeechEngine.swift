@@ -20,21 +20,13 @@ public final class SpeechEngine: @unchecked Sendable {
     private let validationLock = NSLock()
     private var validated = false // Protected by validationLock; model files are immutable bundle resources.
     private var asrValidated = false // Protected by validationLock.
-    private var speakerEmbeddingValidated = false // Protected by validationLock.
-    private var validatedSegmentationModels: Set<SpeakerSegmentationModel> = [] // Protected by validationLock.
     private var runtime: SherpaRuntime?
     private var runtimeCPUThreads: Int? // Confined to queue.
-    private var speakerRuntime: SpeakerRuntime?
-    private var runtimeSegmentationModel: SpeakerSegmentationModel? // Confined to queue.
-    private var runtimeSpeakerThreads: Int? // Confined to queue.
-    private let speakerDirectory: URL?
     private var runtimeLanguage: SpeechLanguage? // Confined to queue.
     private var runtimeDownload: DownloadedSpeechModel? // Confined to queue.
     private struct Selection { var download: DownloadedSpeechModel?; var language: SpeechLanguage }
     private let selection: OSAllocatedUnfairLock<Selection>
     private let selectedVADThreshold: OSAllocatedUnfairLock<Float>
-    private let selectedSegmentationModel: OSAllocatedUnfairLock<SpeakerSegmentationModel>
-    private let enrolledSpeakers = OSAllocatedUnfairLock<[EnrolledSpeakerPrototype]>(initialState: [])
     private let foregroundPriority = OSAllocatedUnfairLock(initialState: true)
     private let backgroundCPUPacer = BackgroundCPUPacer()
     private var vadContexts: [VADContinuation] = [] // Confined to analysisQueue; at most four epochs.
@@ -47,15 +39,11 @@ public final class SpeechEngine: @unchecked Sendable {
                             continuousArchive: Bool = false,
                             recognitionBackend: SpeechRecognitionBackend = .sherpa,
                             coreMLCacheDirectory: URL? = nil,
-                            speakerDirectory: URL? = nil,
-                            speakerSegmentationModel: SpeakerSegmentationModel = .diariZenWavLMBase,
                             downloadedModel: DownloadedSpeechModel? = nil,
                             onEvent: @escaping @Sendable (SpeechExecutionEvent) -> Void = { _ in }) throws {
         try self.init(bundle: bundle, configuration: configuration, continuousArchive: continuousArchive,
                       recognitionBackend: recognitionBackend,
                       coreMLCacheDirectory: coreMLCacheDirectory,
-                      speakerDirectory: speakerDirectory,
-                      speakerSegmentationModel: speakerSegmentationModel,
                       downloadedModel: downloadedModel,
                       onDiagnostics: { _ in }, onEvent: onEvent)
     }
@@ -64,8 +52,6 @@ public final class SpeechEngine: @unchecked Sendable {
                 continuousArchive: Bool = false,
                 recognitionBackend: SpeechRecognitionBackend = .sherpa,
                 coreMLCacheDirectory: URL? = nil,
-                speakerDirectory: URL? = nil,
-                speakerSegmentationModel: SpeakerSegmentationModel = .diariZenWavLMBase,
                 downloadedModel: DownloadedSpeechModel? = nil,
                 onDiagnostics: @escaping @Sendable (SpeechDiagnostics) -> Void,
                 onEvent: @escaping @Sendable (SpeechExecutionEvent) -> Void) throws {
@@ -77,10 +63,8 @@ public final class SpeechEngine: @unchecked Sendable {
         self.bundle = bundle; self.configuration = configuration
         self.recognitionBackend = recognitionBackend
         self.coreMLCacheDirectory = coreMLCacheDirectory
-        self.speakerDirectory = speakerDirectory
         selection = OSAllocatedUnfairLock(initialState: Selection(download: downloadedModel,
             language: SpeechLanguage(rawValue: configuration.language)!))
-        selectedSegmentationModel = OSAllocatedUnfairLock(initialState: speakerSegmentationModel)
         self.onEvent = onEvent
         self.onDiagnostics = onDiagnostics
         self.continuousArchive = continuousArchive
@@ -174,11 +158,6 @@ public final class SpeechEngine: @unchecked Sendable {
         selectedVADThreshold.withLock { $0 = threshold }
     }
 
-    /// Updates enrolled voiceprint prototypes used to guide sub-window speaker change splitting.
-    public func setEnrolledSpeakers(_ prototypes: [EnrolledSpeakerPrototype]) {
-        enrolledSpeakers.withLock { $0 = prototypes }
-    }
-
     public func setForegroundPriority(_ isForeground: Bool) {
         foregroundPriority.withLock { $0 = isForeground }
     }
@@ -201,38 +180,8 @@ public final class SpeechEngine: @unchecked Sendable {
         min(4, max(configuration.threads, ProcessInfo.processInfo.processorCount - 2))
     }
 
-    public static var speakerEmbeddingRevision: String { SpeakerRuntime.revision }
-
-    public var speakerSegmentationModel: SpeakerSegmentationModel {
-        selectedSegmentationModel.withLock { $0 }
-    }
-
-    /// Applies at the next recognition window; voiceprint embeddings remain shared across segmentation models.
-    public func setSpeakerSegmentationModel(_ model: SpeakerSegmentationModel) {
-        selectedSegmentationModel.withLock { $0 = model }
-    }
-
-    /// Extracts a verified pure single-speaker voiceprint from retained audio of a user-confirmed span.
-    public func extractCleanVoiceprint(inputs: [SpeechAudioInput], frames: FrameRange,
-                                       attempt: SpeechAttempt = SpeechAttempt()) async throws -> (embedding: [Float], cleanSeconds: Double, modelRevision: String)? {
-        guard speakerDirectory != nil, frames.count > 0 else { return nil }
-        return try await perform(operation: .transcribe, attempt: attempt) { [self] recorder in
-            guard let speakerDirectory else { return nil }
-            let input = try SpeechInputSet(inputs, anchor: frames.start, through: frames.end)
-            guard input.modelFrameCount >= 12_800, input.modelFrameCount <= 20 * 16_000 else { return nil }
-            recorder.value.inputModelFrames = input.modelFrameCount
-            let pcm = try samples(for: FrameRange(start: 0, count: input.modelFrameCount),
-                                  input: input, attempt: attempt, recorder: recorder)
-            let speaker = try ensureSpeakerRuntime(directory: speakerDirectory, attempt: attempt, recorder: nil)
-            guard let extracted = try speaker.extractCleanVoiceprint(pcm, attempt: attempt) else { return nil }
-            return (extracted.embedding, extracted.cleanSeconds, SpeakerRuntime.revision)
-        }
-    }
-
     deinit {
         if let runtime { queue.async { runtime.close() } }
-        let speakers = speakerRuntime
-        queue.async { withExtendedLifetime(speakers) {} }
         let contexts = vadContexts
         let idle = idleVAD
         analysisQueue.async { withExtendedLifetime((contexts, idle)) {} }
@@ -304,7 +253,7 @@ public final class SpeechEngine: @unchecked Sendable {
 
     public func discardPreparedAudio(sessionID: UUID? = nil) { preparedAudio.discard(sessionID: sessionID) }
 
-    /// Releases cached audio buffers and idle VAD state on background transition while keeping ASR/speaker models warm.
+    /// Releases cached audio buffers and idle VAD state on background transition while keeping ASR models warm.
     public func trimBackgroundMemory() {
         preparedAudio.discard()
         analysisQueue.async { [self] in
@@ -326,9 +275,6 @@ public final class SpeechEngine: @unchecked Sendable {
             dictationVAD = nil
         }
         queue.async { [self] in
-            speakerRuntime = nil
-            runtimeSegmentationModel = nil
-            runtimeSpeakerThreads = nil
             if dropRecognizer { clearRuntime() }
         }
     }
@@ -338,10 +284,6 @@ public final class SpeechEngine: @unchecked Sendable {
         try await perform(operation: .warmUp, attempt: attempt) { [self] recorder in
             try native(attempt: attempt, recorder: recorder).warmUp(attempt: attempt, recorder: recorder)
             try attempt.checkCancellation()
-            if let speakerDirectory {
-                _ = try? ensureSpeakerRuntime(directory: speakerDirectory, attempt: attempt, recorder: recorder)
-                try attempt.checkCancellation()
-            }
         }
     }
 
@@ -543,195 +485,6 @@ public final class SpeechEngine: @unchecked Sendable {
         guard Set(inputs.map(\.windowID)).count == inputs.count,
               inputs.allSatisfy({ !$0.samples.isEmpty }) else { throw SpeechError.incompatibleWindow }
         let useCoreSlice = recognitionModel == .funASRNano
-        // FunASR-Nano emits no token timestamps (`tokens: []`), so running a 20 s full-window
-        // LLM decode first only to discard it and re-decode every speaker turn wastes >50% CPU.
-        // Run speaker diarization first when FunASR-Nano + speakerDirectory are active so multi-turn
-        // windows decode speaker turns once.
-        if useCoreSlice, let speakerDirectory {
-            var totalRecognizedFrames: Int64 = 0
-            let recognitions = try inputs.map { input -> SpeechRecognition in
-                try attempt.checkCancellation()
-                let recognitionSamples: ArraySlice<Float>
-                if let coreRange = input.coreRange,
-                   coreRange.lowerBound >= 0, coreRange.upperBound <= input.samples.count, !coreRange.isEmpty {
-                    recognitionSamples = input.samples[coreRange]
-                } else {
-                    recognitionSamples = input.samples[...]
-                }
-                let fullClip: SherpaRecognitionInput?
-                if continuousArchive {
-                    if let start = recognitionSamples.firstIndex(where: { $0 != 0 }),
-                       let end = recognitionSamples.lastIndex(where: { $0 != 0 }) {
-                        fullClip = .init(samples: Array(recognitionSamples[start...end]), windowID: input.windowID)
-                    } else {
-                        fullClip = nil
-                    }
-                } else {
-                    fullClip = .init(samples: Array(recognitionSamples), windowID: input.windowID)
-                }
-                guard let fullClip else {
-                    return SpeechRecognition(windowID: input.windowID, text: "", tokens: [], timestamps: [],
-                        rawJSON: "{\"text\":\"\",\"reason\":\"digital_silence\"}", configurationFingerprint: configurationFingerprint)
-                }
-
-                let prototypes = enrolledSpeakers.withLock { $0 }
-                var detectedSpeakers: [SpeakerEvidence]?
-                var speakerFailure: String?
-                do {
-                    let speaker = try ensureSpeakerRuntime(directory: speakerDirectory, attempt: attempt, recorder: recorder)
-                    let speakerRange: Range<Int>
-                    if let coreRange = input.coreRange, coreRange.lowerBound >= 0,
-                       coreRange.upperBound <= input.samples.count, !coreRange.isEmpty,
-                       coreRange.count < input.samples.count {
-                        let maxCollar = 4_000
-                        let budget = coreRange.count <= 256_000
-                            ? min(256_000 - coreRange.count, maxCollar * 2)
-                            : maxCollar * 2
-                        let leftAdd = min(coreRange.lowerBound, budget / 2)
-                        let rightAdd = min(input.samples.count - coreRange.upperBound, budget - leftAdd)
-                        let extraLeft = min(coreRange.lowerBound - leftAdd, max(0, budget - leftAdd - rightAdd))
-                        speakerRange = (coreRange.lowerBound - leftAdd - extraLeft)..<(coreRange.upperBound + rightAdd)
-                    } else {
-                        speakerRange = 0..<input.samples.count
-                    }
-                    let spkStart = DispatchTime.now().uptimeNanoseconds
-                    defer { recorder.value.speakerAnalyzeSeconds += SpeechDiagnosticRecorder.seconds(since: spkStart) }
-                    if speakerRange == 0..<input.samples.count {
-                        detectedSpeakers = try speaker.analyze(input.samples, prototypes: prototypes, attempt: attempt)
-                    } else {
-                        let speakerOffset = Double(speakerRange.lowerBound) / 16_000
-                        let sliced = Array(input.samples[speakerRange])
-                        detectedSpeakers = try speaker.analyze(sliced, prototypes: prototypes, attempt: attempt)
-                            .map {
-                                SpeakerEvidence(start: $0.start + speakerOffset, end: $0.end + speakerOffset,
-                                    localSpeaker: $0.localSpeaker, embedding: $0.embedding,
-                                    cleanSeconds: $0.cleanSeconds, modelRevision: $0.modelRevision)
-                            }
-                    }
-                } catch {
-                    try attempt.checkCancellation()
-                    speakerFailure = "speaker_inference_failed"
-                }
-
-                let rawTurns = detectedSpeakers.map {
-                    SpeakerTurn.plan($0, core: input.coreRange ?? input.samples.indices, sampleBounds: input.samples.indices)
-                } ?? []
-                let turns = SpeakerTurn.consolidateForTurnDecoding(rawTurns, enrolledPrototypes: prototypes)
-
-                var candidateSplit: SpeechRecognition?
-                if turns.count > 1, let detectedSpeakers {
-                    do {
-                        var decodedPieces: [(turn: SpeakerTurn, text: String, hasWords: Bool, raw: SpeechRecognition)] = []
-                        decodedPieces.reserveCapacity(turns.count)
-                        for start in stride(from: 0, to: turns.count, by: archiveBatchSize) {
-                            try attempt.checkCancellation()
-                            let batch = Array(turns[start..<min(turns.count, start + archiveBatchSize)])
-                            let clips = batch.enumerated().map { index, turn in
-                                SherpaRecognitionInput(samples: Array(input.samples[turn.audioFrames]),
-                                    windowID: "\(input.windowID):turn:\(start + index)")
-                            }
-                            let decodedTurns = try native(attempt: attempt, recorder: recorder).recognizeBatch(clips,
-                                fingerprint: configurationFingerprint, attempt: attempt, onEvent: onEvent, recorder: recorder)
-                            guard decodedTurns.count == batch.count else { throw SpeechError.nativeResult }
-                            for (clip, turn) in zip(clips, batch) {
-                                guard let decoded = decodedTurns.first(where: { $0.windowID == clip.windowID }) else {
-                                    throw SpeechError.nativeResult
-                                }
-                                let hasWords = decoded.text.contains { $0.isLetter || $0.isNumber }
-                                decodedPieces.append((turn, hasWords ? decoded.text : "", hasWords, decoded))
-                            }
-                            totalRecognizedFrames += clips.reduce(0) { $0 + Int64($1.samples.count) }
-                        }
-                        let severeCleanTurnDrop = decodedPieces.contains {
-                            !$0.hasWords && $0.turn.evidence.cleanSeconds >= 3.0 && $0.turn.frames.count >= 48_000
-                        }
-                        if let firstNonEmpty = decodedPieces.firstIndex(where: \.hasWords) {
-                            var merged: [SpeakerTurnTranscript] = []
-                            var pendingStart = Double(turns[0].frames.lowerBound) / 16_000
-                            for idx in firstNonEmpty..<decodedPieces.count {
-                                let piece = decodedPieces[idx]
-                                let pieceStart = idx == firstNonEmpty ? pendingStart : Double(piece.turn.frames.lowerBound) / 16_000
-                                let pieceEnd = Double(piece.turn.frames.upperBound) / 16_000
-                                if piece.hasWords {
-                                    if let prev = merged.last, SpeakerTurn.sameVoice(prev.evidence, piece.turn.evidence) {
-                                        merged[merged.count - 1] = SpeakerTurnTranscript(
-                                            text: prev.text + piece.text,
-                                            start: prev.start,
-                                            end: pieceEnd,
-                                            evidence: SpeakerTurn.mergeEvidence(prev.evidence, piece.turn.evidence))
-                                    } else {
-                                        merged.append(SpeakerTurnTranscript(
-                                            text: piece.text, start: pieceStart, end: pieceEnd, evidence: piece.turn.evidence))
-                                    }
-                                    pendingStart = pieceEnd
-                                } else if !merged.isEmpty {
-                                    let prev = merged[merged.count - 1]
-                                    merged[merged.count - 1] = SpeakerTurnTranscript(
-                                        text: prev.text, start: prev.start, end: pieceEnd, evidence: prev.evidence)
-                                    pendingStart = pieceEnd
-                                }
-                            }
-                            if !merged.isEmpty {
-                                let firstRaw = decodedPieces[firstNonEmpty].raw
-                                let mergedText = merged.map(\.text).joined()
-                                let encodedText = (try? JSONEncoder().encode(mergedText)).flatMap { String(data: $0, encoding: .utf8) } ?? "\"\""
-                                let combinedRawJSON = "{\"lang\":\"\",\"emotion\":\"\",\"event\":\"\",\"text\":\(encodedText),\"timestamps\":[],\"tokens\":[]}"
-                                var split = SpeechRecognition(windowID: input.windowID, text: mergedText,
-                                    tokens: [], timestamps: [], rawJSON: combinedRawJSON,
-                                    configurationFingerprint: firstRaw.configurationFingerprint)
-                                split.recognitionFingerprint = firstRaw.recognitionFingerprint
-                                split.speakers = detectedSpeakers
-                                split.speakerTurns = merged
-                                let mergedWordCount = mergedText.filter { $0.isLetter || $0.isNumber }.count
-                                let totalTurnSeconds = Double(turns.reduce(0) { $0 + $1.frames.count }) / 16_000
-                                let droppedCleanTurn = severeCleanTurnDrop
-                                    && mergedWordCount < max(3, Int(totalTurnSeconds * 0.75))
-                                if !droppedCleanTurn || !backgroundCPUPacer.sceneForeground {
-                                    return split
-                                }
-                                candidateSplit = split
-                            }
-                        }
-                    } catch {
-                        try attempt.checkCancellation()
-                        speakerFailure = "speaker_turn_redecode_failed"
-                    }
-                }
-
-                // Single-speaker window or fallback when split pieces returned empty / dropped a clean speech turn.
-                let fullDecoded = try native(attempt: attempt, recorder: recorder)
-                    .recognizeBatch([fullClip], fingerprint: configurationFingerprint, attempt: attempt,
-                        onEvent: onEvent, recorder: recorder)
-                totalRecognizedFrames += Int64(fullClip.samples.count)
-                guard let result = fullDecoded.first, result.windowID == fullClip.windowID else {
-                    throw SpeechError.nativeResult
-                }
-                if let candidateSplit {
-                    let fullWords = result.text.filter { $0.isLetter || $0.isNumber }.count
-                    let splitWords = candidateSplit.text.filter { $0.isLetter || $0.isNumber }.count
-                    if fullWords <= splitWords {
-                        return candidateSplit
-                    }
-                }
-                var aligned = SpeechRecognition(windowID: result.windowID, text: result.text, tokens: [],
-                    timestamps: [], rawJSON: result.rawJSON, configurationFingerprint: result.configurationFingerprint)
-                aligned.recognitionFingerprint = result.recognitionFingerprint
-                aligned.speakerFailure = speakerFailure
-                if !aligned.text.isEmpty, let detectedSpeakers {
-                    aligned.speakers = detectedSpeakers
-                    if turns.count == 1 {
-                        aligned.speakerTurns = [SpeakerTurnTranscript(
-                            text: aligned.text,
-                            start: Double(turns[0].frames.lowerBound) / 16_000,
-                            end: Double(turns[0].frames.upperBound) / 16_000,
-                            evidence: turns[0].evidence)]
-                    }
-                }
-                return aligned
-            }
-            recorder.value.recognitionInputModelFrames = totalRecognizedFrames
-            return recognitions
-        }
 
         // Exact digital silence has no speech. Do not turn this into an energy threshold:
         // selected quiet speech must not be removed by another amplitude gate.
@@ -769,7 +522,7 @@ public final class SpeechEngine: @unchecked Sendable {
         }
         let results = Dictionary(uniqueKeysWithValues: decoded.map { ($0.windowID, $0) })
         try attempt.checkCancellation()
-        return try inputs.map { input in
+        return inputs.map { input in
             guard let result = results[input.windowID] else {
                 return SpeechRecognition(windowID: input.windowID, text: "", tokens: [], timestamps: [],
                     rawJSON: "{\"text\":\"\",\"reason\":\"digital_silence\"}", configurationFingerprint: configurationFingerprint)
@@ -779,137 +532,6 @@ public final class SpeechEngine: @unchecked Sendable {
                 timestamps: result.timestamps.map { $0 + offset }, rawJSON: result.rawJSON,
                 configurationFingerprint: result.configurationFingerprint)
             aligned.recognitionFingerprint = result.recognitionFingerprint
-            if let speakerDirectory, !aligned.text.isEmpty {
-                let prototypes = enrolledSpeakers.withLock { $0 }
-                do {
-                    let speaker = try ensureSpeakerRuntime(directory: speakerDirectory, attempt: attempt, recorder: recorder)
-                    let speakerRange: Range<Int>
-                    if let coreRange = input.coreRange, coreRange.lowerBound >= 0,
-                       coreRange.upperBound <= input.samples.count, !coreRange.isEmpty,
-                       coreRange.count < input.samples.count {
-                        let maxCollar = 4_000
-                        let budget = coreRange.count <= 256_000
-                            ? min(256_000 - coreRange.count, maxCollar * 2)
-                            : maxCollar * 2
-                        let leftAdd = min(coreRange.lowerBound, budget / 2)
-                        let rightAdd = min(input.samples.count - coreRange.upperBound, budget - leftAdd)
-                        let extraLeft = min(coreRange.lowerBound - leftAdd, max(0, budget - leftAdd - rightAdd))
-                        speakerRange = (coreRange.lowerBound - leftAdd - extraLeft)..<(coreRange.upperBound + rightAdd)
-                    } else {
-                        speakerRange = 0..<input.samples.count
-                    }
-                    let spkStart = DispatchTime.now().uptimeNanoseconds
-                    defer { recorder.value.speakerAnalyzeSeconds += SpeechDiagnosticRecorder.seconds(since: spkStart) }
-                    if speakerRange == 0..<input.samples.count {
-                        aligned.speakers = try speaker.analyze(input.samples, prototypes: prototypes, attempt: attempt)
-                    } else {
-                        let speakerOffset = Double(speakerRange.lowerBound) / 16_000
-                        let sliced = Array(input.samples[speakerRange])
-                        aligned.speakers = try speaker.analyze(sliced, prototypes: prototypes, attempt: attempt)
-                            .map {
-                                SpeakerEvidence(start: $0.start + speakerOffset, end: $0.end + speakerOffset,
-                                    localSpeaker: $0.localSpeaker, embedding: $0.embedding,
-                                    cleanSeconds: $0.cleanSeconds, modelRevision: $0.modelRevision)
-                            }
-                    }
-                } catch {
-                    try attempt.checkCancellation()
-                    aligned.speakerFailure = "speaker_inference_failed"
-                }
-                if let detectedSpeakers = aligned.speakers {
-                    let turns = SpeakerTurn.plan(detectedSpeakers, core: input.coreRange ?? input.samples.indices,
-                        sampleBounds: input.samples.indices)
-                    if !turns.isEmpty {
-                        if let timed = aligned.alignedSpeakerTurns(turns), !timed.isEmpty {
-                            var split = SpeechRecognition(windowID: aligned.windowID, text: timed.map(\.text).joined(),
-                                tokens: aligned.tokens, timestamps: aligned.timestamps, rawJSON: aligned.rawJSON,
-                                configurationFingerprint: aligned.configurationFingerprint)
-                            split.recognitionFingerprint = aligned.recognitionFingerprint
-                            split.speakers = detectedSpeakers
-                            split.speakerTurns = timed
-                            aligned = split
-                        } else {
-                            let decodeTurns = SpeakerTurn.consolidateForTurnDecoding(turns, enrolledPrototypes: prototypes)
-                            if decodeTurns.count > 1 {
-                                do {
-                                    var decodedPieces: [(turn: SpeakerTurn, text: String, hasWords: Bool)] = []
-                                    decodedPieces.reserveCapacity(decodeTurns.count)
-                                    for start in stride(from: 0, to: decodeTurns.count, by: archiveBatchSize) {
-                                        try attempt.checkCancellation()
-                                        let batch = Array(decodeTurns[start..<min(decodeTurns.count, start + archiveBatchSize)])
-                                        let clips = batch.enumerated().map { index, turn in
-                                            SherpaRecognitionInput(samples: Array(input.samples[turn.audioFrames]),
-                                                windowID: "\(input.windowID):turn:\(start + index)")
-                                        }
-                                        let decodedTurns = try native(attempt: attempt, recorder: recorder).recognizeBatch(clips,
-                                            fingerprint: configurationFingerprint, attempt: attempt, onEvent: onEvent, recorder: recorder)
-                                        guard decodedTurns.count == batch.count else { throw SpeechError.nativeResult }
-                                        for (clip, turn) in zip(clips, batch) {
-                                            guard let decoded = decodedTurns.first(where: { $0.windowID == clip.windowID }) else {
-                                                throw SpeechError.nativeResult
-                                            }
-                                            let hasWords = decoded.text.contains { $0.isLetter || $0.isNumber }
-                                            decodedPieces.append((turn, hasWords ? decoded.text : "", hasWords))
-                                        }
-                                        recorder.value.recognitionInputModelFrames = (recorder.value.recognitionInputModelFrames ?? 0)
-                                            + clips.reduce(0) { $0 + Int64($1.samples.count) }
-                                    }
-                                    let originalWords = aligned.text.filter { $0.isLetter || $0.isNumber }.count
-                                    let coreSeconds = max(1.0, Double((input.coreRange ?? input.samples.indices).count) / 16_000)
-                                    let cappedOriginalWords = min(originalWords, max(6, Int(ceil(coreSeconds * 5.5))))
-                                    let splitWords = decodedPieces.reduce(0) { $0 + $1.text.filter { c in c.isLetter || c.isNumber }.count }
-                                    let preservesWords = cappedOriginalWords < 6 || splitWords * 10 >= cappedOriginalWords * 4
-                                    if preservesWords, let firstNonEmpty = decodedPieces.firstIndex(where: \.hasWords) {
-                                        var merged: [SpeakerTurnTranscript] = []
-                                        var pendingStart = Double(decodeTurns[0].frames.lowerBound) / 16_000
-                                        for idx in firstNonEmpty..<decodedPieces.count {
-                                            let piece = decodedPieces[idx]
-                                            let pieceStart = idx == firstNonEmpty ? pendingStart : Double(piece.turn.frames.lowerBound) / 16_000
-                                            let pieceEnd = Double(piece.turn.frames.upperBound) / 16_000
-                                            if piece.hasWords {
-                                                if let prev = merged.last, SpeakerTurn.sameVoice(prev.evidence, piece.turn.evidence) {
-                                                    merged[merged.count - 1] = SpeakerTurnTranscript(
-                                                        text: prev.text + piece.text,
-                                                        start: prev.start,
-                                                        end: pieceEnd,
-                                                        evidence: SpeakerTurn.mergeEvidence(prev.evidence, piece.turn.evidence))
-                                                } else {
-                                                    merged.append(SpeakerTurnTranscript(
-                                                        text: piece.text, start: pieceStart, end: pieceEnd, evidence: piece.turn.evidence))
-                                                }
-                                                pendingStart = pieceEnd
-                                            } else if !merged.isEmpty {
-                                                let prev = merged[merged.count - 1]
-                                                merged[merged.count - 1] = SpeakerTurnTranscript(
-                                                    text: prev.text, start: prev.start, end: pieceEnd, evidence: prev.evidence)
-                                                pendingStart = pieceEnd
-                                            }
-                                        }
-                                        if !merged.isEmpty {
-                                            var split = SpeechRecognition(windowID: aligned.windowID, text: merged.map(\.text).joined(),
-                                                tokens: [], timestamps: [], rawJSON: aligned.rawJSON,
-                                                configurationFingerprint: aligned.configurationFingerprint)
-                                            split.recognitionFingerprint = aligned.recognitionFingerprint
-                                            split.speakers = detectedSpeakers
-                                            split.speakerTurns = merged
-                                            aligned = split
-                                        }
-                                    }
-                                } catch {
-                                    try attempt.checkCancellation()
-                                    aligned.speakerFailure = "speaker_turn_redecode_failed"
-                                }
-                            } else if aligned.tokens.isEmpty, let singleTurn = decodeTurns.first {
-                                aligned.speakerTurns = [SpeakerTurnTranscript(
-                                    text: aligned.text,
-                                    start: Double(singleTurn.frames.lowerBound) / 16_000,
-                                    end: Double(singleTurn.frames.upperBound) / 16_000,
-                                    evidence: singleTurn.evidence)]
-                            }
-                        }
-                    }
-                }
-            }
             return aligned
         }
     }
@@ -1044,30 +666,6 @@ public final class SpeechEngine: @unchecked Sendable {
             backend: recognitionBackend, download: download, cacheRoot: coreMLCacheDirectory,
             attempt: attempt, recorder: recorder, effectiveThreads: effectiveCPUThreads,
             validateBundleFiles: false)
-    }
-
-    private func ensureSpeakerRuntime(directory: URL, attempt: SpeechAttempt,
-                                      recorder: SpeechDiagnosticRecorder?) throws -> SpeakerRuntime {
-        dispatchPrecondition(condition: .onQueue(queue))
-        let segModel = selectedSegmentationModel.withLock { $0 }
-        let spkThreads = effectiveCPUThreads
-        let speakerCacheRoot = recognitionBackend == .sherpaCoreML ? coreMLCacheDirectory : nil
-        if let current = speakerRuntime, runtimeSegmentationModel == segModel,
-           (current.acceleratorMask == 3 || runtimeSpeakerThreads == spkThreads) {
-            return current
-        }
-        let loadStart = DispatchTime.now().uptimeNanoseconds
-        try ensureSpeakerValidated(directory: directory, segmentationModel: segModel, attempt: attempt)
-        let created = try SpeakerRuntime(directory: directory, segmentationModel: segModel,
-            cacheRoot: speakerCacheRoot, attempt: attempt, threads: spkThreads,
-            skipValidation: true)
-        if let recorder {
-            recorder.value.modelLoadSeconds += SpeechDiagnosticRecorder.seconds(since: loadStart)
-        }
-        speakerRuntime = created
-        runtimeSegmentationModel = segModel
-        runtimeSpeakerThreads = spkThreads
-        return created
     }
 
     private func analyze(input: SpeechInputSet, boundary: AudioProcessingBoundary, replayOrigin: Int64?, attempt: SpeechAttempt,
@@ -1480,29 +1078,6 @@ public final class SpeechEngine: @unchecked Sendable {
             guard !asrValidated else { return }
             try bundle.validateASR(attempt: attempt, recorder: recorder)
             asrValidated = true
-        }
-    }
-
-    private func ensureSpeakerValidated(directory: URL, segmentationModel: SpeakerSegmentationModel,
-                                        attempt: SpeechAttempt) throws {
-        try validationLock.withLock {
-            try attempt.checkCancellation()
-            if !speakerEmbeddingValidated {
-                let file = "eres2netv2.onnx"
-                let digest = try speechFileHash(directory.appendingPathComponent(file), attempt: attempt, recorder: nil, model: true)
-                guard BundledModelDigest.matches(digest, revision: SpeakerRuntime.revision) else {
-                    throw SpeechError.modelHashMismatch(file)
-                }
-                speakerEmbeddingValidated = true
-            }
-            if !validatedSegmentationModels.contains(segmentationModel) {
-                let file = segmentationModel.filename
-                let digest = try speechFileHash(directory.appendingPathComponent(file), attempt: attempt, recorder: nil, model: true)
-                guard BundledModelDigest.matches(digest, revision: segmentationModel.sha256) else {
-                    throw SpeechError.modelHashMismatch(file)
-                }
-                validatedSegmentationModels.insert(segmentationModel)
-            }
         }
     }
 

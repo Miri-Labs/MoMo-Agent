@@ -979,8 +979,6 @@ private func expectCoreMLRepeat(_ actual: SpeechRecognition, matches expected: S
     // one 60 ms acoustic frame. Text must remain exact; timing drift is bounded.
     #expect(zip(actual.timestamps, expected.timestamps).allSatisfy { abs($0 - $1) <= 0.0601 })
     #expect(actual.timestamps == actual.timestamps.sorted() && !actual.rawJSON.isEmpty)
-    #expect(actual.speakers == expected.speakers && actual.speakerTurns == expected.speakerTurns)
-    #expect(actual.speakerFailure == expected.speakerFailure)
 }
 
 private func modelDirectory() throws -> URL {

@@ -56,7 +56,7 @@ public final class RemoteTaskStore {
         var conversation: SharedConversation? = nil, messages: [ConversationMessage]? = nil
         var lastSeenMessageSequence: Int? = nil, historyBadgeBaselineSeq: Int? = nil, messageCursor: Int? = nil, eventCursor: Int? = nil
         var olderMessagesBefore: Int? = nil, snapshotRunsBefore: Int? = nil, sharedRuns: [AgentRun]? = nil
-        var backgroundWork: [ConversationWork]? = nil, workOverview: ConversationWorkOverview? = nil, steeringTarget: AgentRun? = nil
+        var backgroundWork: [ConversationWork]? = nil, attentionWork: [ConversationWork]? = nil, workOverview: ConversationWorkOverview? = nil, steeringTarget: AgentRun? = nil
         var pendingCancellations: [String: Cancellation]? = nil, pendingReports: [String: UUID]? = nil
         var recoveredSupplements: Set<String>? = nil, messageFeedback: [String: String]? = nil
         var choiceStates: [String: ChatChoiceState]? = nil, feedbackServerTs: Double? = nil
@@ -94,7 +94,9 @@ public final class RemoteTaskStore {
     public private(set) var choiceStates: [String: ChatChoiceState] = [:]
     public private(set) var feedbackSyncEpoch: Int = 0
     public private(set) var backgroundWork: [ConversationWork] = [] { didSet { backgroundWorkRevision &+= 1 } }
+    public private(set) var attentionWork: [ConversationWork] = [] { didSet { backgroundWorkRevision &+= 1 } }
     public private(set) var workOverview: ConversationWorkOverview?
+    public private(set) var pendingMessageFocus: (requestID: String, messageID: String)?
     public private(set) var scheduledTasks: [ScheduledTask] = []
     public private(set) var scheduledTasksLoaded = false
     public private(set) var providerNotice: ProviderServiceNotice?
@@ -326,7 +328,7 @@ public final class RemoteTaskStore {
             recoveredSupplements = rRecovered; conversation = saved.conversation; messages = rMsgs; messageCursor = rMsgCursor
             lastSeenMessageSequence = saved.lastSeenMessageSequence; st.historyBadgeBaselineSeq = saved.historyBadgeBaselineSeq
             eventCursor = rEvCursor; olderMessagesBefore = rOlderBefore; st.snapshotRunsBefore = saved.snapshotRunsBefore
-            sharedRuns = rRuns; backgroundWork = rBgWork; workOverview = saved.workOverview
+            sharedRuns = rRuns; backgroundWork = rBgWork; attentionWork = saved.attentionWork ?? saved.workOverview?.attention ?? []; workOverview = saved.workOverview
             messageFeedback = saved.messageFeedback ?? [:]; choiceStates = saved.choiceStates ?? [:]; feedbackServerTs = saved.feedbackServerTs
             guard eventCursor.map({ $0 >= 0 }) ?? true else { throw StoreError.invalidJournal }
             if migratedLegacyPrefix { try persist(tasks: tasks, draft: draft) } else if compactedOnInit { scheduleCheckpointSave() }
@@ -511,6 +513,19 @@ public final class RemoteTaskStore {
 
     public func prefillDraftAndFocus(_ text: String) { setDraft(text, fromUserTyping: false); composerFocusRevision &+= 1 }
     public func requestComposerFocus() { composerFocusRevision &+= 1 }
+    public func requestMessageFocus(_ messageID: String) {
+        let trimmed = messageID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let reqID = UUID().uuidString
+        pendingMessageFocus = (requestID: reqID, messageID: trimmed)
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(2500))
+            if self?.pendingMessageFocus?.requestID == reqID {
+                self?.pendingMessageFocus = nil
+            }
+        }
+    }
+    public func clearMessageFocus() { pendingMessageFocus = nil }
 
     public func beginReply(to reference: ChatReplyReference, focusComposer: Bool = true) {
         guard reference.isValid else { return }
@@ -1329,23 +1344,23 @@ public final class RemoteTaskStore {
                 if !page.hasMore { initialMessagesSynced = true; commitUnreadState(); break }
                 commitUnreadState()
             }
-            var runs: [AgentRun] = [], cursor = 0, states: [String: String] = [:], latestWork: [ConversationWork] = [], latestNotice: ProviderServiceNotice?
+            var runs: [AgentRun] = [], cursor = 0, states: [String: String] = [:], latestWork: [ConversationWork] = [], latestAttention: [ConversationWork]? = nil, latestNotice: ProviderServiceNotice?
             while !Task.isCancelled {
                 let snap = try await request { try await client.conversationRunSnapshot(after: cursor) }
-                if cursor == 0 { latestNotice = snap.providerNotice }
+                if cursor == 0 { latestNotice = snap.providerNotice; latestAttention = snap.attentionWork }
                 runs += snap.data; latestWork = snap.backgroundWork ?? []; states.merge(snap.messageStates ?? [:]) { _, l in l }
                 if snap.hasMore != true { break }
                 guard let next = snap.nextCursor, next > cursor else { throw StoreError.invalidResponse }
                 cursor = next
             }
             try Task.checkCancellation()
-            let prevMsgs = messages, prevRuns = sharedRuns, prevReplies = sharedRunReplies, prevWork = backgroundWork, rev = displayMessagesRevision
+            let prevMsgs = messages, prevRuns = sharedRuns, prevReplies = sharedRunReplies, prevWork = backgroundWork, prevAttention = attentionWork, rev = displayMessagesRevision
             if sharedRuns != runs { sharedRuns = runs }
-            applyLiveWork(latestWork, states: states, notice: latestNotice); pruneSharedRunReplies()
-            let changed = rev != displayMessagesRevision || prevWork != backgroundWork || prevReplies != sharedRunReplies
+            applyLiveWork(latestWork, attention: latestAttention, states: states, notice: latestNotice); pruneSharedRunReplies()
+            let changed = rev != displayMessagesRevision || prevWork != backgroundWork || prevAttention != attentionWork || prevReplies != sharedRunReplies
             if changed || failures[.storage] != nil || (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) != true {
                 do { try persist(tasks: tasks, draft: draft) }
-                catch { messages = prevMsgs; sharedRuns = prevRuns; sharedRunReplies = prevReplies; backgroundWork = prevWork; return }
+                catch { messages = prevMsgs; sharedRuns = prevRuns; sharedRunReplies = prevReplies; backgroundWork = prevWork; attentionWork = prevAttention; return }
             }
             failures[.synchronization] = nil; if st.refreshConversationOnRecovery { failures[.discovery] = nil }; markConnectionReady()
         } catch {
@@ -1414,11 +1429,52 @@ public final class RemoteTaskStore {
         return out
     }
 
-    public func fetchWorkOverview(limit: Int = 15) async throws -> ConversationWorkOverview { guard canContactServer else { throw CancellationError() }; return try await client.workOverview(limit: limit) }
+    public func fetchWorkOverview(limit: Int = 50) async throws -> ConversationWorkOverview { guard canContactServer else { throw CancellationError() }; return try await client.workOverview(limit: limit) }
     public func refreshWorkOverview() async throws {
         let gen = st.lifetime, overview = try await fetchWorkOverview()
         try Task.checkCancellation(); guard gen == st.lifetime else { throw CancellationError() }
+        if attentionWork != overview.attention { attentionWork = overview.attention }
         if overview != workOverview { workOverview = overview; scheduleCheckpointSave() }
+    }
+    @discardableResult
+    public func retryBackgroundWork(_ work: ConversationWork, fresh: Bool = false) async -> Bool {
+        guard canContactServer, !controlsInFlight.contains(work.id) else { return false }
+        controlsInFlight.insert(work.id)
+        defer { controlsInFlight.remove(work.id) }
+        do {
+            try await client.retryWork(id: work.id, mode: fresh ? "fresh" : "resume")
+            attentionWork.removeAll { $0.id == work.id }
+            if let ov = workOverview {
+                workOverview = ConversationWorkOverview(
+                    attention: ov.attention.filter { $0.id != work.id },
+                    active: ov.active, recent: ov.recent, skipped: ov.skipped
+                )
+            }
+            _ = try? await refreshWorkOverview()
+            return true
+        } catch {
+            return false
+        }
+    }
+    @discardableResult
+    public func dismissWorkAttention(_ work: ConversationWork) async -> Bool {
+        guard canContactServer, !controlsInFlight.contains(work.id) else { return false }
+        controlsInFlight.insert(work.id)
+        defer { controlsInFlight.remove(work.id) }
+        do {
+            try await client.dismissWorkAttention(id: work.id)
+            attentionWork.removeAll { $0.id == work.id }
+            if let ov = workOverview {
+                workOverview = ConversationWorkOverview(
+                    attention: ov.attention.filter { $0.id != work.id },
+                    active: ov.active, recent: ov.recent, skipped: ov.skipped
+                )
+            }
+            scheduleCheckpointSave()
+            return true
+        } catch {
+            return false
+        }
     }
     public func fetchWorkDetail(id: String) async throws -> ConversationWorkDetail {
         guard canContactServer else { throw CancellationError() }
@@ -2004,8 +2060,14 @@ public final class RemoteTaskStore {
         for (op, post) in pendingMessagePosts where tasks.contains(where: { $0.id == op && $0.run != nil && $0.lastConfirmedAt != nil }) { post.cancel() }
     }
 
-    private func applyLiveWork(_ work: [ConversationWork], states: [String: String], notice: ProviderServiceNotice? = nil) {
+    private func applyLiveWork(_ work: [ConversationWork], attention: [ConversationWork]? = nil, states: [String: String], notice: ProviderServiceNotice? = nil) {
         if backgroundWork != work { backgroundWork = work }
+        if let attention {
+            if attentionWork != attention { attentionWork = attention }
+            if let ov = workOverview, ov.attention != attention {
+                workOverview = ConversationWorkOverview(attention: attention, active: ov.active, recent: ov.recent, skipped: ov.skipped)
+            }
+        }
         if providerNotice != notice { providerNotice = notice }
         for i in messages.indices { if let s = states[messages[i].id], messages[i].deliveryState != s { messages[i].deliveryState = s } }
     }
@@ -2027,12 +2089,12 @@ public final class RemoteTaskStore {
         guard value.conversationID == conversation?.conversationID, value.cursor >= 0 else { throw StoreError.invalidResponse }
         let wasInitiallySynced = initialMessagesSynced
         let oldMaxSeq = messages.map(\.seq).max() ?? 0
-        let old = (messages, sharedRuns, tasks, backgroundWork, sharedRunReplies, recoveredSupplements, eventCursor, messageCursor, olderMessagesBefore, st.snapshotRunsBefore, messageFeedback, choiceStates, feedbackServerTs, st.historyBadgeBaselineSeq, st.needsHistoryBadgeBaseline)
+        let old = (messages, sharedRuns, tasks, backgroundWork, attentionWork, sharedRunReplies, recoveredSupplements, eventCursor, messageCursor, olderMessagesBefore, st.snapshotRunsBefore, messageFeedback, choiceStates, feedbackServerTs, st.historyBadgeBaselineSeq, st.needsHistoryBadgeBaseline)
         var needsFeedbackDelta = false
         do {
             let isDelta = value.messagesAfterSeq != nil && !value.messages.hasMore
             let snapMin = value.messages.data.map(\.seq).min()
-            let localBridgesSnapshot = !old.0.isEmpty && snapMin != nil && old.7 >= snapMin! - 1
+            let localBridgesSnapshot = !old.0.isEmpty && snapMin != nil && old.8 >= snapMin! - 1
             if !isDelta, value.messages.hasMore, let snapMin, !localBridgesSnapshot {
                 let dOps = Set(old.0.compactMap(\.operationID)), dRuns = Set(old.0.compactMap(\.runID))
                 let nOps = Set(value.messages.data.compactMap(\.operationID)), nRuns = Set(value.messages.data.compactMap(\.runID))
@@ -2045,17 +2107,17 @@ public final class RemoteTaskStore {
                 messages = []; try mergeConversationMessages(value.messages.data, fromHistory: true); olderMessagesBefore = snapMin
             } else {
                 try mergeConversationMessages(value.messages.data, fromHistory: true)
-                if isDelta { olderMessagesBefore = old.8 }
+                if isDelta { olderMessagesBefore = old.9 }
                 else if value.messages.hasMore, let snapMin {
-                    if old.8 == nil && localBridgesSnapshot && (old.0.first.map { $0.seq < snapMin } ?? false) { olderMessagesBefore = nil }
-                    else if let b = old.8, localBridgesSnapshot && b < snapMin { olderMessagesBefore = b }
+                    if old.9 == nil && localBridgesSnapshot && (old.0.first.map { $0.seq < snapMin } ?? false) { olderMessagesBefore = nil }
+                    else if let b = old.9, localBridgesSnapshot && b < snapMin { olderMessagesBefore = b }
                     else { olderMessagesBefore = snapMin }
                 } else { olderMessagesBefore = nil }
             }
             guard value.runs.allSatisfy({ !$0.runID.isEmpty }) else { throw StoreError.invalidResponse }
             let runs = supportsCursorPagination ? Self.pruneSharedRuns(value.runs, messages: messages, tasks: tasks, backgroundWork: preservingReplay ? backgroundWork : value.backgroundWork, steeringTarget: steeringTarget, pendingCancellations: pendingCancellations) : value.runs
             if preservingReplay { for r in runs where Self.isSettledForInboxCatchUp(r) { try applyLiveRun(r) } }
-            else { sharedRuns.removeAll { !$0.isTerminal }; for r in runs { try applyLiveRun(r) }; applyLiveWork(value.backgroundWork, states: value.messageStates, notice: value.providerNotice) }
+            else { sharedRuns.removeAll { !$0.isTerminal }; for r in runs { try applyLiveRun(r) }; applyLiveWork(value.backgroundWork, attention: value.attentionWork, states: value.messageStates, notice: value.providerNotice) }
             for r in runs where r.status == "waiting_for_input" && messages.contains(where: { $0.runID == r.runID && $0.role == "assistant" }) {
                 sharedRunReplies.removeValue(forKey: r.runID)
                 if let i = tasks.firstIndex(where: { $0.run?.runID == r.runID }) { tasks[i].reply?.clearPartial() }
@@ -2069,7 +2131,7 @@ public final class RemoteTaskStore {
             let snapIDs = Set(value.messages.data.map(\.id))
             applySnapshotFeedback(messageFeedback: value.messageFeedback ?? value.messages.messageFeedback, choiceStates: value.choiceStates ?? value.messages.choiceStates, pageMessageIDs: snapIDs)
             if let ts = value.feedbackServerTs {
-                if let pTs = old.12, pTs >= 0, messages.contains(where: { !snapIDs.contains($0.id) }), ts > pTs { needsFeedbackDelta = true }
+                if let pTs = old.13, pTs >= 0, messages.contains(where: { !snapIDs.contains($0.id) }), ts > pTs { needsFeedbackDelta = true }
                 else { feedbackServerTs = max(feedbackServerTs ?? 0, ts) }
             }
             if !preservingReplay {
@@ -2084,7 +2146,7 @@ public final class RemoteTaskStore {
             if persistImmediately { try persist(tasks: tasks, draft: draft) }
             else { outboxCursorBlockedGeneration = max(outboxCursorBlockedGeneration, persistInBackground(tasksChanged: true)) }
         } catch {
-            (messages, sharedRuns, tasks, backgroundWork, sharedRunReplies, recoveredSupplements, eventCursor, messageCursor, olderMessagesBefore, st.snapshotRunsBefore, messageFeedback, choiceStates, feedbackServerTs, st.historyBadgeBaselineSeq, st.needsHistoryBadgeBaseline) = old
+            (messages, sharedRuns, tasks, backgroundWork, attentionWork, sharedRunReplies, recoveredSupplements, eventCursor, messageCursor, olderMessagesBefore, st.snapshotRunsBefore, messageFeedback, choiceStates, feedbackServerTs, st.historyBadgeBaselineSeq, st.needsHistoryBadgeBaseline) = old
             throw error
         }
         finishConfirmedPost(); if !preservingReplay { initialMessagesSynced = true }; commitUnreadState(); clearPendingNotificationIfSatisfied(); liveConnectionConfirmed()
@@ -2163,7 +2225,7 @@ public final class RemoteTaskStore {
         }
         guard let cursor = value.cursor, cursor > 0 else { throw StoreError.invalidResponse }
         if cursor <= (eventCursor ?? 0) { return }
-        let old = (messages, sharedRuns, tasks, backgroundWork, sharedRunReplies, eventCursor, messageCursor)
+        let old = (messages, sharedRuns, tasks, backgroundWork, attentionWork, sharedRunReplies, eventCursor, messageCursor)
         var shouldPersist = true, mutatedTaskID: UUID?, mutatedMsgIDs: [String] = [], includeRuns = false, sharedReplyStarted = false
         do {
             switch value.kind {
@@ -2179,7 +2241,7 @@ public final class RemoteTaskStore {
                 mutatedTaskID = try applyLiveRun(r); includeRuns = true; tasks = stripConfirmedAttachmentPayloads(tasks)
             case "work.updated":
                 guard let w = value.backgroundWork, let s = value.messageStates else { throw StoreError.invalidResponse }
-                applyLiveWork(w, states: s, notice: value.providerNotice); shouldPersist = false
+                applyLiveWork(w, attention: value.attentionWork, states: s, notice: value.providerNotice); shouldPersist = false
             case "run.event":
                 guard let ev = value.runEvent, ev.seq == cursor else { throw StoreError.invalidResponse }
                 if let t = tasks.first(where: { $0.run?.runID == ev.runID }) {
@@ -2224,7 +2286,7 @@ public final class RemoteTaskStore {
                 }
             }
         } catch {
-            (messages, sharedRuns, tasks, backgroundWork, sharedRunReplies, eventCursor, messageCursor) = old; throw error
+            (messages, sharedRuns, tasks, backgroundWork, attentionWork, sharedRunReplies, eventCursor, messageCursor) = old; throw error
         }
         if let head = st.replayHead, cursor >= head { initialMessagesSynced = true }
         commitUnreadState(); clearPendingNotificationIfSatisfied(); liveConnectionConfirmed()
@@ -2352,7 +2414,7 @@ public final class RemoteTaskStore {
                            draftAttachments: atts.isEmpty ? nil : atts, draftReplyTo: draftReplyTo, tasks: pTasks, conversation: conversation,
                            messages: pMsgs, lastSeenMessageSequence: lastSeenMessageSequence, historyBadgeBaselineSeq: st.historyBadgeBaselineSeq,
                            messageCursor: messageCursor, eventCursor: eventCursor, olderMessagesBefore: pOlder, snapshotRunsBefore: st.snapshotRunsBefore,
-                           sharedRuns: pRuns, backgroundWork: backgroundWork, workOverview: workOverview, steeringTarget: effSteer,
+                           sharedRuns: pRuns, backgroundWork: backgroundWork, attentionWork: attentionWork, workOverview: workOverview, steeringTarget: effSteer,
                            pendingCancellations: pendingCancellations, pendingReports: pendingReports, recoveredSupplements: pRec,
                            messageFeedback: pFb.isEmpty ? nil : pFb, choiceStates: pCh.isEmpty ? nil : pCh, feedbackServerTs: feedbackServerTs)
         return (doc, sanitized, st.persistGeneration, st.draftRevision, st.outboxRevision)

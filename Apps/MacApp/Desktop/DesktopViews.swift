@@ -8,6 +8,8 @@ struct DesktopRoot: View {
     @Bindable var model: DesktopModel
     @State private var visitedTabs: Set<String> = ["chat"]
     @State private var chatDetailOpen = false
+    @State private var tasksPopoverOpen = false
+    @State private var tasksPinned = false
     @State private var memoryDetailOpen = ProcessInfo.processInfo.environment["MOMO_UI_PREVIEW"] == "1"
         && ProcessInfo.processInfo.environment["MOMO_PREVIEW_OPEN_DETAIL"] == "1"
     @State private var sourcesDetailOpen = false
@@ -54,6 +56,9 @@ struct DesktopRoot: View {
             DesktopTopChromeBar(
                 model: model,
                 chatDetailOpen: $chatDetailOpen,
+                tasksPopoverOpen: $tasksPopoverOpen,
+                tasksPinned: $tasksPinned,
+                chatNoteID: $chatNoteID,
                 activeDetailOpen: activeDetailBinding
             )
 
@@ -152,6 +157,8 @@ struct DesktopRoot: View {
                                         inspectingWorkDetail = .resolve(workID, in: model.taskStore)
                                     },
                                     detailOpen: $chatDetailOpen,
+                                    tasksPinned: $tasksPinned,
+                                    tasksPopoverOpen: $tasksPopoverOpen,
                                     inspectorWidth: $inspectorWidth
                                 )
                             }
@@ -263,6 +270,9 @@ struct DesktopRoot: View {
             }
         }
         .background(MoMoPalette.sidebar)
+        .onChange(of: model.selection) { _, selection in
+            if selection != "chat" { tasksPopoverOpen = false }
+        }
         .background(DesktopWindowChrome())
         .ignoresSafeArea(.container)
         .environment(\.openURL, OpenURLAction { url in
@@ -306,6 +316,11 @@ struct DesktopRoot: View {
                 workID: item.id,
                 title: item.title,
                 status: item.status,
+                onJumpToMessage: { msgID in
+                    inspectingWorkDetail = nil
+                    model.selection = "chat"
+                    model.taskStore?.requestMessageFocus(msgID)
+                },
                 onDismissSheet: { inspectingWorkDetail = nil }
             )
             .frame(minWidth: 520, idealWidth: 580, minHeight: 540, idealHeight: 660)
@@ -451,6 +466,9 @@ private struct DesktopKeepAliveTabHost<Content: View>: NSViewRepresentable {
 private struct DesktopTopChromeBar: View {
     @Bindable var model: DesktopModel
     @Binding var chatDetailOpen: Bool
+    @Binding var tasksPopoverOpen: Bool
+    @Binding var tasksPinned: Bool
+    @Binding var chatNoteID: String?
     @Binding var activeDetailOpen: Bool
     @Environment(\.accessibilityReduceMotion) private var reducedMotion
 
@@ -463,12 +481,57 @@ private struct DesktopTopChromeBar: View {
             HStack(spacing: 6) {
                 if let store = chatStore {
                     DesktopChatModeCapsule(store: store)
-                    DesktopActiveTasksBadgeButton(store: store, showingActiveTasks: $chatDetailOpen)
+                    DesktopActiveTasksBadgeButton(
+                        store: store,
+                        isPanelOpen: tasksPinned ? (chatDetailOpen && chatNoteID == nil) : tasksPopoverOpen,
+                        onToggle: {
+                            if tasksPinned {
+                                if chatDetailOpen && chatNoteID != nil {
+                                    chatNoteID = nil
+                                } else {
+                                    chatNoteID = nil
+                                    chatDetailOpen.toggle()
+                                }
+                            } else {
+                                tasksPopoverOpen.toggle()
+                            }
+                        }
+                    )
+                    .popover(isPresented: $tasksPopoverOpen, arrowEdge: .bottom) {
+                        AgentActiveTasksSheet(
+                            store: store,
+                            isPopover: true,
+                            isPinned: false,
+                            onTogglePin: {
+                                tasksPopoverOpen = false
+                                tasksPinned = true
+                                chatNoteID = nil
+                                chatDetailOpen = true
+                            },
+                            onJumpToMessage: { msgID in
+                                tasksPopoverOpen = false
+                                model.selection = "chat"
+                                store.requestMessageFocus(msgID)
+                            },
+                            onPrefillChat: { prompt in
+                                tasksPopoverOpen = false
+                                store.prefillDraftAndFocus(prompt)
+                            }
+                        )
+                        .frame(width: 356)
+                        .frame(minHeight: 300, maxHeight: 540)
+                    }
                 }
 
                 if model.selection != "today" {
                     DesktopRightPanelToggleButton(isOpen: activeDetailOpen) {
-                        if model.selection == "chat" || reducedMotion {
+                        if model.selection == "chat" {
+                            if !chatDetailOpen && chatNoteID == nil {
+                                tasksPinned = true
+                                tasksPopoverOpen = false
+                            }
+                            activeDetailOpen.toggle()
+                        } else if reducedMotion {
                             activeDetailOpen.toggle()
                         } else {
                             withAnimation(DesktopRightInspectorContainer<EmptyView>.toggleAnimation) {
@@ -1518,27 +1581,6 @@ private struct DesktopSidebarRailUtilityButton: View {
     }
 }
 
-/// Grok Bot `sand-kit-working-badge` lightweight 3-dot pulse without WebKit overhead.
-struct SandWorkingDots: View {
-    @State private var pulsing = false
-
-    var body: some View {
-        HStack(spacing: 2.5) {
-            ForEach(0..<3, id: \.self) { idx in
-                Circle()
-                    .fill(MoMoPalette.ink.opacity(pulsing ? 0.85 : 0.25))
-                    .frame(width: 3.5, height: 3.5)
-                    .animation(
-                        .easeInOut(duration: 0.65).repeatForever(autoreverses: true).delay(Double(idx) * 0.16),
-                        value: pulsing
-                    )
-            }
-        }
-        .onAppear { pulsing = true }
-        .accessibilityHidden(true)
-    }
-}
-
 struct DesktopDevices: View {
     private enum RowLayout {
         static let symbolColumn: CGFloat = 22
@@ -1860,6 +1902,8 @@ struct DesktopChat: View {
     let onOpenSettings: () -> Void
     var onOpenWorkDetail: ((String) -> Void)? = nil
     @Binding var detailOpen: Bool
+    @Binding var tasksPinned: Bool
+    @Binding var tasksPopoverOpen: Bool
     @Binding var inspectorWidth: CGFloat
     @State private var composerScroll = ComposerScroll()
     @State private var composerDropBridge = MacComposerDropBridge()
@@ -2031,7 +2075,11 @@ struct DesktopChat: View {
                 if let noteID, let note = model.vaultSnapshot.byID[noteID] {
                     VStack(alignment: .leading) {
                         HStack {
-                            Button("任务") { self.noteID = nil }
+                            Button("任务") {
+                                self.noteID = nil
+                                tasksPinned = true
+                                tasksPopoverOpen = false
+                            }
                             Spacer()
                             Button("打开完整笔记本") { openNotebook(note.id) }
                             Button { detailOpen = false; self.noteID = nil } label: { Image(systemName: "xmark") }
@@ -2044,45 +2092,24 @@ struct DesktopChat: View {
                         }
                     }
                 } else {
-                    VStack(spacing: 0) {
-                        let tasksSnap = AgentActiveTasksSnapshot(store: model.taskStore)
-                        HStack(spacing: 8) {
-                            Text("任务")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(MoMoPalette.ink)
-                            Spacer(minLength: 8)
-                            if tasksSnap.count > 0 {
-                                Text("\(tasksSnap.count) 项进行中")
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(MoMoPalette.muted)
-                            }
-                            Button {
-                                detailOpen = false
-                            } label: {
-                                Image(systemName: "xmark")
-                                    .font(.system(size: 11.5, weight: .medium))
-                                    .foregroundStyle(MoMoPalette.muted)
-                                    .frame(width: 26, height: 26)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .help("收起任务栏")
-                            .accessibilityLabel("收起任务栏")
+                    AgentActiveTasksSheet(
+                        store: model.taskStore,
+                        isPopover: true,
+                        isPinned: true,
+                        onTogglePin: {
+                            detailOpen = false
+                            tasksPinned = false
+                            tasksPopoverOpen = true
+                        },
+                        onJumpToMessage: { msgID in
+                            model.selection = "chat"
+                            model.taskStore?.requestMessageFocus(msgID)
+                        },
+                        onPrefillChat: { prompt in
+                            model.taskStore?.prefillDraftAndFocus(prompt)
                         }
-                        .padding(.leading, 16)
-                        .padding(.trailing, 10)
-                        .padding(.top, 10)
-                        .frame(height: 38)
-
-                        AgentActiveTasksSheet(
-                            store: model.taskStore,
-                            isPopover: true,
-                            onPrefillChat: { prompt in
-                                model.taskStore?.prefillDraftAndFocus(prompt)
-                            }
-                        )
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    }
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
         }
@@ -2567,47 +2594,55 @@ private struct DesktopComposerHost: View {
 
 private struct DesktopActiveTasksBadgeButton: View {
     let store: RemoteTaskStore?
-    @Binding var showingActiveTasks: Bool
+    let isPanelOpen: Bool
+    let onToggle: () -> Void
     @State private var hovered = false
+    @Environment(\.accessibilityReduceMotion) private var reducedMotion
 
     var body: some View {
         let tasksSnap = AgentActiveTasksSnapshot(store: store)
-        Button {
-            showingActiveTasks.toggle()
-        } label: {
+        Button(action: onToggle) {
             HStack(spacing: 6) {
-                if tasksSnap.count > 0 {
-                    SandWorkingDots()
-                } else {
-                    Image(systemName: "list.bullet")
-                        .font(.system(size: 14.5, weight: .regular))
-                        .accessibilityHidden(true)
-                }
+                Image(systemName: "list.bullet")
+                    .font(.system(size: 14.5, weight: .regular))
+                    .accessibilityHidden(true)
                 Text("任务")
                     .font(.system(size: 13, weight: .medium))
                 if let badge = tasksSnap.badgeText {
-                    Text(badge)
-                        .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
-                        .foregroundStyle(MoMoPalette.ink)
-                        .padding(.horizontal, 5)
-                        .frame(minWidth: 16, minHeight: 16)
-                        .background(MoMoPalette.ink.opacity(0.10), in: Capsule())
-                        .accessibilityHidden(true)
+                    HStack(spacing: 4) {
+                        Text(badge)
+                            .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(MoMoPalette.ink)
+                            .contentTransition(.numericText(value: Double(tasksSnap.count)))
+                            .animation(
+                                reducedMotion ? nil : .timingCurve(0.22, 1, 0.36, 1, duration: 0.22),
+                                value: tasksSnap.count
+                            )
+                        if tasksSnap.hasAttention {
+                            Circle()
+                                .fill(MoMoPalette.amberDot)
+                                .frame(width: 5.5, height: 5.5)
+                        }
+                    }
+                    .padding(.horizontal, 5.5)
+                    .frame(minWidth: 17, minHeight: 17)
+                    .background(MoMoPalette.ink.opacity(0.10), in: Capsule())
+                    .accessibilityHidden(true)
                 }
             }
-            .foregroundStyle(showingActiveTasks || hovered ? MoMoPalette.ink : MoMoPalette.ink.opacity(0.62))
+            .foregroundStyle(isPanelOpen || hovered || tasksSnap.count > 0 ? MoMoPalette.ink : MoMoPalette.ink.opacity(0.62))
             .padding(.horizontal, 10)
             .frame(height: 30)
             .background(
-                showingActiveTasks ? MoMoPalette.activeFill : (hovered ? MoMoPalette.hoverFill : Color.clear),
+                isPanelOpen ? MoMoPalette.activeFill : (hovered ? MoMoPalette.hoverFill : Color.clear),
                 in: RoundedRectangle(cornerRadius: 9, style: .continuous)
             )
             .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
         }
-        .buttonStyle(MoMoPressableButtonStyle(scale: 0.96))
+        .buttonStyle(MoMoPressableButtonStyle(scale: 0.97))
         .onHover { hovered = $0 }
-        .help(showingActiveTasks ? "收起任务详情栏" : "展开正在进行的任务")
-        .accessibilityLabel(tasksSnap.count > 0 ? LocalizedStringKey("正在进行的任务，\(tasksSnap.count) 项") : LocalizedStringKey("正在进行的任务"))
+        .help(tasksSnap.tooltipText)
+        .accessibilityLabel(tasksSnap.tooltipText)
         .accessibilityIdentifier("desktop.activeTasks")
     }
 }

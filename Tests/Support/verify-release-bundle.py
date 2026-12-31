@@ -13,6 +13,7 @@ import subprocess
 
 ROOT = Path(__file__).resolve().parents[2]
 VERSION_CONFIG = ROOT / "Config/App.xcconfig"
+# Reject both active ONNX ASR/VAD weights and retired legacy speaker/diarization ONNX weights from iOS bundles.
 MAC_SPEECH_WEIGHTS = {"model.int8.onnx", "silero_vad.onnx", "eres2netv2.onnx",
                       "diarizen-wavlm-base-s80-md.onnx", "segmentation-community-1.onnx"}
 MARKERS = (

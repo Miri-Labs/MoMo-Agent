@@ -33,26 +33,6 @@ The rebuild script and provenance identify these changes.
 The model manifests contain the fixed SHA-256 values used by MoMoAgent.
 The model weights have separate terms from the runtime source code.
 
-3D-Speaker ERes2NetV2 (speech_eres2netv2_sv_zh-cn_16k-common) — Alibaba DAMO Academy / ModelScope.
-Model weights: Apache License 2.0. See sherpa-onnx-APACHE-2.0.txt.
-Original model: https://modelscope.cn/models/iic/speech_eres2netv2_sv_zh-cn_16k-common
-Published ONNX: https://github.com/k2-fsa/sherpa-onnx/releases/tag/speaker-recongition-models
-Unchanged upstream FP32 ONNX weights verified against speaker-manifest.json.
-
-DiariZen WavLM-Base-s80-md — BUT Speech@FIT / DiariZen contributors.
-Model weights: Creative Commons Attribution-NonCommercial 4.0 International.
-See CC-BY-NC-4.0.txt.
-Original model: https://huggingface.co/BUT-FIT/diarizen-wavlm-base-s80-md
-ONNX export: https://huggingface.co/simLeipzig/ultrawhisper-diarizen-onnx
-Unchanged FP32 ONNX weights verified against speaker-manifest.json. No endorsement implied.
-
-pyannote speaker-diarization-community-1 segmentation — pyannote.audio / CNRS / pyannoteAI.
-Model weights: Creative Commons Attribution 4.0 International.
-See CC-BY-4.0.txt.
-Original model: https://huggingface.co/pyannote/speaker-diarization-community-1
-ONNX export: https://huggingface.co/altunenes/speaker-diarization-community-1-onnx
-Unchanged FP32 ONNX weights verified against speaker-manifest.json. No endorsement implied.
-
 MOSS-Transcribe-Diarize 0.9B — OpenMOSS Team. Apache License 2.0.
 Original model: https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize
 Published CoreML ANE bundle: https://huggingface.co/xilanhua12138/MoMo-Agent-Mac-Speech-CoreML

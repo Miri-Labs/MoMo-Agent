@@ -8,11 +8,8 @@ SenseVoice、FunASR Nano 和 X-ASR 共用 sherpa-onnx 1.13.8、ONNX Runtime 1.28
 | FunASR Nano | `Fun-ASR-Nano-2512` 完整 Core ML MLProgram（INT8 权重），设置中下载，约 1.01 GB | `FunASREncoderAdaptor.mlmodelc` + 多函数有状态 `FunASRLlm.mlmodelc`（`MLState` KV cache）原生运行于 Core ML ANE，`embedding.int8.bin` 由 `mmap` 按行反量化 |
 | X-ASR-zh-en（离线 Zipformer2 transducer，带标点与英文大小写） | `Gilgamesh-J/X-ASR` 完整 Core ML MLProgram（INT8 权重），设置中下载，约 159 MB | `XASREncoder.mlmodelc` 原生运行于 Core ML ANE + Accelerate 贪心 Transducer 解码（`decoder_joiner.bin`）；支持普通话、英文及中英混说 |
 | Silero VAD 6.2.3 | Silero 官方原版 ONNX，固定 tag 与 SHA256 | ORT CPU，使用 sherpa 已有的 v5/v6 状态接口 |
-| DiariZen WavLM-Base-s80-md | 随 App 提供的 FP32 ONNX（默认分段模型） | ORT CPU，16 秒 / 8 秒滑窗 11 类 4 说话人 powerset 解码 |
-| PyAnnote Community-1 | 随 App 提供的 FP32 ONNX（设置中可切换） | ORT CPU，10 秒 / 5 秒滑窗 7 类 3 说话人 powerset 解码 |
-| 3D-Speaker ERes2NetV2 | sherpa 官方中文 16k FP32 ONNX（192 维） | sherpa 动态时长特征提取 + ORT CPU |
 
-ASR、VAD、声纹与分段权重均按上游发布的文件和固定 SHA256 使用，不重新量化，来源见 `manifest.json` 与 `speaker-manifest.json`。Core ML EP 允许不支持的算子留在 ORT，不能据此声称整个模型都在 ANE 上运行。Nano 的发布编码器固定 batch=1；其归档队列复用同一组模型逐窗识别，不宣称张量批处理。输入框语音始终逐段处理，不等待凑批。
+ASR 与 VAD 权重均按上游发布的文件和固定 SHA256 使用，不重新量化，来源见 `manifest.json`。说话人分段与声纹统一由 Mac 原生 Core ML 引擎（`MOSS-Transcribe-Diarize` + `ReDimNet2+`）承担，不再维护旧 sherpa/ORT 声纹兜底。Core ML EP 允许不支持的算子留在 ORT，不能据此声称整个模型都在 ANE 上运行。Nano 的发布编码器固定 batch=1；其归档队列复用同一组模型逐窗识别，不宣称张量批处理。输入框语音始终逐段处理，不等待凑批。
 
 归档处理由 Silero v6 选择语音范围，不对未检出的声音额外补做 ASR。连续长句保留句首句尾与跨片段上下文；正文按时间戳及相邻窗口对齐。升级继承此前已完成历史，不补跑旧录音。取舍和验证范围见 [常规语音选择策略](../../docs/implementation/normal-speech-selection-20261023.md)。
 
@@ -24,7 +21,7 @@ SenseVoice 与 VAD 的固定哈希见 [manifest.json](manifest.json)。FunASR Na
 uv run Native/SpeechVendor/prepare-models.py Models/Speech --scratch-directory tmp_agent_output/speech-model-download
 ```
 
-App 的 `Speech/` 包含 `model.int8.onnx`、`tokens.txt`、`silero_vad.onnx`、`manifest.json` 和 `Speakers/` 下的三份声纹/分段模型（`eres2netv2.onnx`、`diarizen-wavlm-base-s80-md.onnx`、`segmentation-community-1.onnx`），由 `prepare-models.py` 统一校验与准备到 `Models/Speech/`。许可放在 `SpeechLicenses/`。生产资源检查器拒绝清单外模型、旧 Core ML 资源和测试音频。公开音频由 `Tests/Support/prepare-fixtures.py` 单独准备。
+App 的 `Speech/` 包含 `model.int8.onnx`、`tokens.txt`、`silero_vad.onnx`、`manifest.json`，由 `prepare-models.py` 统一校验与准备到 `Models/Speech/`。许可放在 `SpeechLicenses/`。生产资源检查器拒绝清单外模型、旧 Core ML 资源和测试音频。公开音频由 `Tests/Support/prepare-fixtures.py` 单独准备。
 
 说话人归属、声纹反馈和验证边界见 [说话人与声纹](../../docs/implementation/speaker-voiceprints-20261029.md)。
 

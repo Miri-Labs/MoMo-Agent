@@ -70,7 +70,7 @@ struct LongAudioWindowTests {
         #expect(try FrameRange.union(normal.map(\.coreFrames)) == [FrameRange(start: 0, count: 640_000)])
     }
 
-    @Test func breathValleyUnderSixteenSecondsKeepsDiariZenSinglePass() throws {
+    @Test func breathValleyUnderSixteenSecondsKeepsSinglePassWindow() throws {
         let input = try longAudioInput(frames: 640_000)
         let planner = WindowPlanner(configuration: try SpeechConfiguration(), fingerprint: "test")
         let energy = stride(from: Int64(0), to: 640_000, by: 512).map { frame in
@@ -137,7 +137,7 @@ struct LongAudioWindowTests {
 
 @Suite(.serialized, .enabled(if: ProcessInfo.processInfo.environment["MOMO_LONG_AUDIO_WAV"] != nil))
 struct LongAudioRecordingTests {
-    @Test func priorRecordingUsesProductionAnalysisRecognitionAndSpeakerTurns() async throws {
+    @Test func priorRecordingUsesProductionAnalysisAndRecognition() async throws {
         let env = ProcessInfo.processInfo.environment
         let root = URL(fileURLWithPath: try #require(env["MOMO_LONG_AUDIO_OUTPUT"]))
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -156,15 +156,14 @@ struct LongAudioRecordingTests {
         let bundle = try SpeechModelBundle.load(from: URL(fileURLWithPath: #require(env["MOMO_LONG_AUDIO_MODELS"])))
         let config = try SpeechConfiguration()
         let engine = try SpeechEngine(bundle: bundle, configuration: config, continuousArchive: true,
-            recognitionBackend: .sherpaCoreML, coreMLCacheDirectory: root.appendingPathComponent("cache"),
-            speakerDirectory: URL(fileURLWithPath: #require(env["MOMO_LONG_AUDIO_SPEAKERS"])))
+            recognitionBackend: .sherpaCoreML, coreMLCacheDirectory: root.appendingPathComponent("cache"))
         let batch = try await engine.prepare(inputs: inputs, boundary: .captureEnd(Int64(pcm.count)))
         #expect(batch.analyzedCoverage == [try FrameRange(start: 0, count: Int64(pcm.count))])
         #expect(batch.windows.allSatisfy { $0.modelCoreFrames.count <= 320_000 })
         for (a, b) in zip(batch.windows, batch.windows.dropFirst()) { #expect(a.coreFrames.end <= b.coreFrames.start) }
 
         // Reproduce the previous VAD/window policy, then use the exact same
-        // production recognizer and speaker decoder for a controlled comparison.
+        // production recognizer for a controlled comparison.
         let oldVAD = try SherpaVAD(model: bundle.directory.appendingPathComponent("silero_vad.onnx"),
             configuration: config.withVADThreshold(0.5, minimumSilenceSeconds: 2))
         let old = VADContinuation(input: input, origin: 0, threshold: 0.5, detector: oldVAD)
@@ -190,7 +189,6 @@ struct LongAudioRecordingTests {
             var outputs: [Output] = [], previous: (result: SpeechRecognition, window: SpeechWindow)?
             for window in windows {
                 let result = try await engine.transcribe(window: window, inputs: inputs)
-                #expect(result.speakerFailure == nil)
                 let text = engine.archiveText(result, window: window, after: previous)
                 outputs.append(Output(window: window, text: text, result: result))
                 previous = (result, window)

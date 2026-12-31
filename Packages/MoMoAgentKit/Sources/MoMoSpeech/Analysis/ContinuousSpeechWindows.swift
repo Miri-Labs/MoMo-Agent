@@ -91,7 +91,7 @@ extension WindowPlanner {
             let middle = a.upperBound + gap / 2
             return gap >= 1_920 && middle >= lower && middle <= limit ? (middle, gap) : nil
         }
-        // Prefer a complete utterance around 13s within DiariZen's 16s single-pass
+        // Prefer a complete utterance around 13s within the 16s single-pass window
         // ceiling when a >=300ms pause exists <=16s; otherwise consider up to 20s.
         let target = start + configuration.maximumCoreFrames * 13 / 20
         let singlePassPauses = pauses.filter { $0.0 <= singlePassLimit && $0.1 >= 4_800 }
@@ -103,8 +103,8 @@ extension WindowPlanner {
         }) { return best.0 }
         // Uninterrupted speech still needs a bounded window. Use a relative 160 ms
         // energy valley when available; absolute amplitude would reject quiet Watch speech.
-        // Prefer a natural breath/syllable valley <= 16.0s (256,000 frames) so DiariZen
-        // executes one 16s WavLM pass instead of two overlapping passes.
+        // Prefer a natural breath/syllable valley <= 16.0s (256,000 frames) to keep
+        // archive windows compact instead of stretching to the 20s hard cap.
         let candidates = energy.filter { $0.start >= lower && $0.start + 512 <= limit }
         guard candidates.count >= 5 else { return limit }
         let mean = candidates.reduce(Float(0)) { $0 + $1.rms * $1.rms } / Float(candidates.count)
