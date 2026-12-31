@@ -267,6 +267,9 @@ struct CaptureView: View {
                     VStack(spacing: layout.pillCaptionSpacing) {
                         if !runtime.captureReady && runtime.failure != nil {
                             MoMoCaptionText(text: microCaption, color: microCaptionColor, size: captionSize)
+                        } else if let notice = runtime.remoteStopNotice {
+                            MoMoCaptionText(text: notice, color: MoMoPeekColors.amberInk, size: captionSize)
+                                .accessibilityIdentifier("capture.remoteStopNotice")
                         }
                         startPillControl(layout: layout)
                     }
@@ -587,7 +590,7 @@ struct CaptureView: View {
                         Text("后台\(runtime.archiveState.description)，不影响当前录音。")
                             .font(.footnote).foregroundStyle(.secondary)
                     }
-                    if let failure = runtime.failure ?? runtime.archiveFailure ?? runtime.syncFailure {
+                    if let failure = runtime.failure ?? runtime.archiveFailure ?? runtime.syncFailure ?? runtime.remoteStopNotice {
                         Text(failure).font(.footnote).foregroundStyle(.orange)
                             .accessibilityIdentifier("capture.failure")
                         Button("关闭提示") { runtime.dismissFailure() }

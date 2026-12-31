@@ -218,11 +218,22 @@ final class PhoneRuntime {
         if let earphone {
             playbackEarphoneLeaseBridge.bind(playback: playback, earphone: earphone)
         }
-        // Earphone audio is archived in-process and then follows the same Mac upload path as Watch audio.
+        // Phone-side capture (iPhone built-in mic or Bluetooth earphone) is archived in-process
+        // and follows the same Mac upload path as Watch audio.
         earphone?.onDelivered = { [weak self] chunkIDs in
             guard let self else { return }
             for chunkID in chunkIDs { self.audioReceived(chunkID) }
             await self.archiveChanged()
+        }
+        earphone?.onRequestWatchStop = { [weak receiver] takeoverDevice in
+            guard let receiver else { return WatchStopRequestResult(outcome: .notNeeded, targetSessionID: nil) }
+            return await receiver.requestWatchStopCapture(takeoverDevice: takeoverDevice)
+        }
+        earphone?.onCancelPendingWatchStop = { [weak receiver] in
+            receiver?.cancelPendingWatchStop()
+        }
+        earphone?.currentPreexistingWatchSessionID = { [weak receiver] in
+            receiver?.currentWatchSessionID
         }
         receiver.onStatusFailure = { [weak self] message in self?.setStatusFailure(message) }
         receiver.onStatusChanged = { [weak self] in
@@ -233,6 +244,7 @@ final class PhoneRuntime {
             guard let self else { return }
             self.library.updateCurrentWatchStatus(observation)
             self.remoteAgent.updateWatchStatus(observation)
+            self.earphone?.handleWatchStatusObservation(observation)
         }
         remoteAgent.watchPeerStateLabel = { [weak receiver] in
             switch receiver?.peerState ?? .notPaired {
@@ -530,6 +542,14 @@ final class PhoneRuntime {
         audioMaintenanceFollowUp = nil
         uploader.background()
         remoteAgent.leavingForeground()
+        if earphone?.isActive == true, earphone?.isAudioSessionYielded == true {
+            // Hand audio session back to continuous capture while still leaving foreground
+            // so reclaiming the microphone does not hit background inactive-session restrictions.
+            Task { @MainActor [weak self] in
+                guard let self, !self.isForeground else { return }
+                await self.playback.stop(deactivateImmediately: true)
+            }
+        }
     }
 
     func background() async {

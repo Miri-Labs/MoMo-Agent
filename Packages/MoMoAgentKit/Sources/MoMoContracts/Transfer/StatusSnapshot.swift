@@ -20,6 +20,8 @@ public struct WatchCaptureStatus: Codable, Equatable, Sendable {
     public let lastSampleAge: TimeInterval?
     /// Capability for explicit viewing requests; absent in older Watch builds.
     public let audioBatchVersion: Int?
+    /// Capability for Phone-to-Watch remote capture stop; absent in older Watch builds.
+    public let supportsRemoteStop: Bool?
     public let batteryLevel: Double?
     public let batteryState: String?
     public let lowPowerMode: Bool?
@@ -36,7 +38,7 @@ public struct WatchCaptureStatus: Codable, Equatable, Sendable {
     public init(receiverLibraryInstanceID: UUID?, sessionID: UUID?, epochID: UUID?, activity: WatchCaptureActivity,
                 capturedDuration: TimeInterval, sealedDuration: TimeInterval, pendingChunkCount: Int, pendingBytes: Int64,
                 lastSampleFrame: Int64? = nil, timebaseHz: Double? = nil, lastSampleAge: TimeInterval? = nil,
-                audioBatchVersion: Int? = nil, batteryLevel: Double? = nil, batteryState: String? = nil,
+                audioBatchVersion: Int? = nil, supportsRemoteStop: Bool? = nil, batteryLevel: Double? = nil, batteryState: String? = nil,
                 lowPowerMode: Bool? = nil, thermalState: Int? = nil, freeStorageBytes: Int64? = nil,
                 locationLatitude: Double? = nil, locationLongitude: Double? = nil,
                 locationAccuracy: Double? = nil, locationSampledAt: TimeInterval? = nil) throws {
@@ -45,6 +47,7 @@ public struct WatchCaptureStatus: Codable, Equatable, Sendable {
         self.pendingChunkCount = pendingChunkCount; self.pendingBytes = pendingBytes
         self.lastSampleFrame = lastSampleFrame; self.timebaseHz = timebaseHz; self.lastSampleAge = lastSampleAge
         self.audioBatchVersion = audioBatchVersion
+        self.supportsRemoteStop = supportsRemoteStop
         self.batteryLevel = batteryLevel; self.batteryState = batteryState
         self.lowPowerMode = lowPowerMode; self.thermalState = thermalState
         self.freeStorageBytes = freeStorageBytes
@@ -96,7 +99,7 @@ public struct WatchCaptureStatus: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case receiverLibraryInstanceID, sessionID, epochID, activity, capturedDuration, sealedDuration
-        case pendingChunkCount, pendingBytes, lastSampleFrame, timebaseHz, lastSampleAge, audioBatchVersion
+        case pendingChunkCount, pendingBytes, lastSampleFrame, timebaseHz, lastSampleAge, audioBatchVersion, supportsRemoteStop
         case batteryLevel, batteryState, lowPowerMode, thermalState, freeStorageBytes
         case locationLatitude, locationLongitude, locationAccuracy, locationSampledAt
     }
@@ -109,6 +112,7 @@ public struct WatchCaptureStatus: Codable, Equatable, Sendable {
                       pendingBytes: c.decode(Int64.self, forKey: .pendingBytes), lastSampleFrame: c.decodeIfPresent(Int64.self, forKey: .lastSampleFrame),
                       timebaseHz: c.decodeIfPresent(Double.self, forKey: .timebaseHz), lastSampleAge: c.decodeIfPresent(Double.self, forKey: .lastSampleAge),
                       audioBatchVersion: c.decodeIfPresent(Int.self, forKey: .audioBatchVersion),
+                      supportsRemoteStop: c.decodeIfPresent(Bool.self, forKey: .supportsRemoteStop),
                       batteryLevel: c.decodeIfPresent(Double.self, forKey: .batteryLevel),
                       batteryState: c.decodeIfPresent(String.self, forKey: .batteryState),
                       lowPowerMode: c.decodeIfPresent(Bool.self, forKey: .lowPowerMode),

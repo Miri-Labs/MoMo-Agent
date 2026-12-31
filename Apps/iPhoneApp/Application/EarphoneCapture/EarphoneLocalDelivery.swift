@@ -18,6 +18,15 @@ struct EarphoneLocalDelivery: Sendable {
     let archive: ArchiveStore
     let deviceID: UUID
     let stagingURL: URL
+    let encoderDirectory: URL?
+
+    init(store: RecordingStore, archive: ArchiveStore, deviceID: UUID, stagingURL: URL, encoderDirectory: URL? = nil) {
+        self.store = store
+        self.archive = archive
+        self.deviceID = deviceID
+        self.stagingURL = stagingURL
+        self.encoderDirectory = encoderDirectory
+    }
 
     func bindReceiver() async throws {
         try await store.bindReceiver(deviceID: deviceID, libraryInstanceID: archive.libraryInstanceID)
@@ -85,6 +94,9 @@ struct EarphoneLocalDelivery: Sendable {
                 continue
             }
             let applied = try await store.completeDeletionAfterCaptureStopped(deletionID: deletion.deletionID)
+            if let encoderDirectory {
+                try? CaptureSpool.removeConfirmedRepairFiles(sessionID: deletion.sessionID, directory: encoderDirectory)
+            }
             try await archive.applyDeletionAcknowledgement(applied)
         }
         return awaitingStop

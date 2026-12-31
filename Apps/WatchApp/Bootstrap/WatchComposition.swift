@@ -77,6 +77,10 @@ enum WatchComposition {
             statusReplyProvider: { viewing in
                 guard let runtime = await events.runtime else { throw WatchCompositionError.runtimeUnavailable }
                 return try await runtime.requestedStatusSnapshot(viewing: viewing)
+            },
+            stopCaptureHandler: { command in
+                guard let runtime = await events.runtime else { return (.rejected, nil) }
+                return await runtime.handleInteractiveRemoteStopCapture(command)
             }
         )
         let runtime = WatchRuntime(store: store,

@@ -99,21 +99,27 @@ public struct LinkControlSubmissionState: Sendable {
         outstanding = current
     }
 
-    public mutating func reserve(_ message: ControlMessage, now: TimeInterval = ProcessInfo.processInfo.systemUptime) throws -> ControlSubmissionResult {
+    public mutating func reserve(
+        _ message: ControlMessage,
+        now: TimeInterval = ProcessInfo.processInfo.systemUptime,
+        bypassChannelCooldownAndBudget: Bool = false
+    ) throws -> ControlSubmissionResult {
         let data = try WireJSON.encode(message)
         guard data.count <= LinkWireFormat.maximumControlBytes else { throw LinkError.controlMessageTooLarge }
         let hash = ContentHash.sha256(data)
         if delivered.contains(hash) || submitted.contains(hash) || outstanding[hash] != nil { return .alreadySubmitted }
-        // A broken channel must not drain a large outbox by failing a different message each time.
-        if let retryAt = channelRetryNotBefore, now < retryAt { return .deferred }
-        if channelRetryNotBefore != nil, let probe = channelProbeHash, probe != hash { return .deferred }
-        if let retryAt = retryNotBefore[hash], now < retryAt { return .retryLater }
-        guard outstanding.values.reduce(0, { $0 + $1.count }) < maximumOutstandingCount,
-              outstanding.values.reduce(0, { $0 + $1.bytes * $1.count }) + data.count <= LinkWireFormat.maximumControlBytes else { return .deferred }
+        if !bypassChannelCooldownAndBudget {
+            // A broken channel must not drain a large outbox by failing a different message each time.
+            if let retryAt = channelRetryNotBefore, now < retryAt { return .deferred }
+            if channelRetryNotBefore != nil, let probe = channelProbeHash, probe != hash { return .deferred }
+            if let retryAt = retryNotBefore[hash], now < retryAt { return .retryLater }
+            guard outstanding.values.reduce(0, { $0 + $1.count }) < maximumOutstandingCount,
+                  outstanding.values.reduce(0, { $0 + $1.bytes * $1.count }) + data.count <= LinkWireFormat.maximumControlBytes else { return .deferred }
+        }
         submitted.insert(hash)
         delivered.remove(hash)
         outstanding[hash] = (data.count, 1)
-        if channelRetryNotBefore != nil { channelProbeHash = hash }
+        if !bypassChannelCooldownAndBudget, channelRetryNotBefore != nil { channelProbeHash = hash }
         retryNotBefore.removeValue(forKey: hash)
         return .submitted
     }

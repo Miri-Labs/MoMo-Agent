@@ -757,7 +757,7 @@ private struct RemoteAvatar: View {
             .watchStatusRefresh(requestWatchStatus, active: active, initialViewing: false, continuousViewing: false, intervalSeconds: 6)
             .frame(height: size * (72.0 / 84.0), alignment: .top)
             .overlay(alignment: .bottomTrailing) {
-                if let earphone, earphone.settings.device == .earphone {
+                if let earphone, earphone.settings.device.capturesOnPhone {
                     RemoteEarphoneBadgeHost(earphone: earphone, openLibrary: openLibrary)
                 } else {
                     RemoteWatchBadgeHost(active: active, library: library, fallbackWatchStatus: watchStatus,
@@ -777,7 +777,7 @@ private struct RemoteEarphoneBadgeHost: View {
         let status = EarphoneStatusPresentation(earphone)
         Button { showingStatus.toggle() } label: {
             HStack(spacing: 2) {
-                Image(systemName: CaptureDevice.earphone.symbol).font(.system(size: 11, weight: .medium))
+                Image(systemName: status.device.symbol).font(.system(size: 11, weight: .medium))
                 Circle().fill(status.indicatorColor).frame(width: 5, height: 5)
             }.foregroundStyle(MoMoPalette.ink).padding(4)
                 .background(MoMoPalette.paper, in: Capsule())
@@ -785,7 +785,8 @@ private struct RemoteEarphoneBadgeHost: View {
                 .frame(width: 44, height: 44).contentShape(Rectangle())
         }.buttonStyle(.plain)
             .accessibilityLabel(status.title).accessibilityValue(status.indicator.title)
-            .accessibilityHint("查看耳机录音状态").accessibilityIdentifier("assistant.earphoneStatus")
+            .accessibilityHint(status.device == .phone ? String(localized: "查看 iPhone 录音状态") : String(localized: "查看耳机录音状态"))
+            .accessibilityIdentifier("assistant.earphoneStatus")
             .popover(isPresented: $showingStatus, attachmentAnchor: .rect(.bounds), arrowEdge: .top) {
                 EarphoneStatusPopover(runtime: earphone) { showingStatus = false; openLibrary() }
                     .presentationCompactAdaptation(.popover)

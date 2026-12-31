@@ -55,16 +55,16 @@ final class VoiceprintSamplePlaybackCoordinator {
 
     @ObservationIgnored var onBeforeActivate: (() async -> Void)?
     @ObservationIgnored var acquireLease: (() async -> UUID?)?
-    @ObservationIgnored var releaseLease: ((UUID) -> Void)?
+    @ObservationIgnored var releaseLease: (@MainActor (UUID) -> Void)?
     @ObservationIgnored private let activateSession: () async throws -> Void
-    @ObservationIgnored private let deactivateSession: () -> Void
+    @ObservationIgnored private let deactivateSession: (@escaping @Sendable () -> Void) -> Void
     @ObservationIgnored private let makePlayer: (Data) async throws -> AVAudioPlayer
     @ObservationIgnored private let startPlayer: (AVAudioPlayer) -> Bool
 
     init(
         onBeforeActivate: (() async -> Void)? = nil,
         acquireLease: (() async -> UUID?)? = nil,
-        releaseLease: ((UUID) -> Void)? = nil,
+        releaseLease: (@MainActor (UUID) -> Void)? = nil,
         activateSession: @escaping () async throws -> Void = {
             try await withCheckedThrowingContinuation { continuation in
                 VoiceprintSamplePlaybackCoordinator.audioSessionQueue.async {
@@ -79,11 +79,13 @@ final class VoiceprintSamplePlaybackCoordinator {
                 }
             }
         },
-        deactivateSession: @escaping () -> Void = {
+        deactivateSession: @escaping (@escaping @Sendable () -> Void) -> Void = { completion in
             VoiceprintSamplePlaybackCoordinator.audioSessionQueue.async {
                 let session = AVAudioSession.sharedInstance()
-                guard session.category == .playback else { return }
-                try? session.setActive(false, options: .notifyOthersOnDeactivation)
+                if session.category == .playback {
+                    try? session.setActive(false, options: .notifyOthersOnDeactivation)
+                }
+                completion()
             }
         },
         makePlayer: @escaping (Data) async throws -> AVAudioPlayer = {
@@ -196,22 +198,32 @@ final class VoiceprintSamplePlaybackCoordinator {
         player?.delegate = nil
         player?.stop()
         player = nil
-        if hadPlayer {
-            deactivateSession()
-        }
-        if let lease = activeLeaseID {
-            activeLeaseID = nil
-            releaseLease?(lease)
-        }
+        let lease = activeLeaseID
+        activeLeaseID = nil
+        finishAudioAndReleaseLease(lease, deactivateAudio: hadPlayer)
     }
 
     private func releaseOwnedResources(lease: UUID?, deactivateAudio: Bool) {
+        let shouldRelease = (lease != nil && activeLeaseID == lease)
+        if shouldRelease { activeLeaseID = nil }
+        finishAudioAndReleaseLease(shouldRelease ? lease : nil, deactivateAudio: deactivateAudio)
+    }
+
+    /// Captures `releaseLease` directly (not `[weak self]`) so dismissing the hosting SwiftUI view
+    /// while `deactivateSession` is still running on `audioSessionQueue` never leaks `activeLeaseID`.
+    private func finishAudioAndReleaseLease(_ lease: UUID?, deactivateAudio: Bool) {
+        let release = releaseLease
         if deactivateAudio {
-            deactivateSession()
-        }
-        if let lease, activeLeaseID == lease {
-            activeLeaseID = nil
-            releaseLease?(lease)
+            deactivateSession {
+                guard let lease, let release else { return }
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated { release(lease) }
+                } else {
+                    Task { @MainActor in release(lease) }
+                }
+            }
+        } else if let lease {
+            release?(lease)
         }
     }
 
@@ -247,7 +259,7 @@ struct SpeakerProfilesView: View {
     var onSpeakersChanged: (() async -> Void)? = nil
     var onBeforePreviewPlayback: (() async -> Void)? = nil
     var acquireAudioSessionLease: (() async -> UUID?)? = nil
-    var releaseAudioSessionLease: ((UUID) -> Void)? = nil
+    var releaseAudioSessionLease: (@MainActor (UUID) -> Void)? = nil
 
     @Environment(\.scenePhase) private var scenePhase
     @State private var macProfiles: [VoiceprintProfile] = []
@@ -341,6 +353,8 @@ struct SpeakerProfilesView: View {
                 NavigationStack {
                     VoiceprintOnboardingView(
                         remoteAgent: remoteAgent,
+                        acquireAudioSessionLease: acquireAudioSessionLease,
+                        releaseAudioSessionLease: releaseAudioSessionLease,
                         onFinish: {
                             showingOnboarding = false
                             Task {
@@ -818,7 +832,7 @@ private struct MacVoiceprintPersonDetailSheet: View {
     @State var profile: VoiceprintProfile
     var onBeforePreviewPlayback: (() async -> Void)? = nil
     var acquireAudioSessionLease: (() async -> UUID?)? = nil
-    var releaseAudioSessionLease: ((UUID) -> Void)? = nil
+    var releaseAudioSessionLease: (@MainActor (UUID) -> Void)? = nil
     let onChanged: () async -> Void
 
     @Environment(\.dismiss) private var dismiss
@@ -950,6 +964,8 @@ private struct MacVoiceprintPersonDetailSheet: View {
                     VoiceprintOnboardingView(
                         remoteAgent: remoteAgent,
                         targetProfile: profile,
+                        acquireAudioSessionLease: acquireAudioSessionLease,
+                        releaseAudioSessionLease: releaseAudioSessionLease,
                         onFinish: {
                             showingRecorder = false
                             Task {

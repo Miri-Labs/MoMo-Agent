@@ -601,7 +601,7 @@ final class AudioPlaybackIntegrationTests: XCTestCase {
             acquireLease: { await earphone.acquireAudioSessionLease() },
             releaseLease: { earphone.releaseAudioSessionLease($0) },
             activateSession: {},
-            deactivateSession: {},
+            deactivateSession: { $0() },
             makePlayer: { data in try AVAudioPlayer(data: data, fileTypeHint: AVFileType.wav.rawValue) },
             startPlayer: { _ in true }
         )
@@ -666,7 +666,7 @@ final class AudioPlaybackIntegrationTests: XCTestCase {
             acquireLease: { await earphone.acquireAudioSessionLease() },
             releaseLease: { earphone.releaseAudioSessionLease($0) },
             activateSession: {},
-            deactivateSession: {},
+            deactivateSession: { $0() },
             makePlayer: { data in try AVAudioPlayer(data: data, fileTypeHint: AVFileType.wav.rawValue) },
             startPlayer: { _ in true }
         )
@@ -713,7 +713,7 @@ final class AudioPlaybackIntegrationTests: XCTestCase {
             acquireLease: { await earphone.acquireAudioSessionLease() },
             releaseLease: { earphone.releaseAudioSessionLease($0) },
             activateSession: {},
-            deactivateSession: {},
+            deactivateSession: { $0() },
             makePlayer: { data in try AVAudioPlayer(data: data, fileTypeHint: AVFileType.wav.rawValue) },
             startPlayer: { _ in true }
         )
@@ -816,6 +816,31 @@ final class AudioPlaybackIntegrationTests: XCTestCase {
             XCTAssertFalse(earphone.isAudioSessionYielded, "Notification \(name.rawValue) must release earphone lease")
             XCTAssertEqual(earphone.activeAudioSessionLeaseCount, 0)
         }
+
+        // 5. Deallocating coordinator before async deactivateSession finishes must still release earphone lease.
+        var deferredDeactivate: (@Sendable () -> Void)?
+        var ephemeral: VoiceprintSamplePlaybackCoordinator? = VoiceprintSamplePlaybackCoordinator(
+            acquireLease: { await earphone.acquireAudioSessionLease() },
+            releaseLease: { earphone.releaseAudioSessionLease($0) },
+            activateSession: {},
+            deactivateSession: { completion in
+                MainActor.assumeIsolated { deferredDeactivate = completion }
+            },
+            makePlayer: { data in try AVAudioPlayer(data: data, fileTypeHint: AVFileType.wav.rawValue) },
+            startPlayer: { _ in true }
+        )
+        ephemeral?.toggle(id: "E", fetchAudio: { wavData }, onFailure: { XCTFail($0) })
+        let eDeadline = ContinuousClock.now.advanced(by: .seconds(1))
+        while ephemeral?.playingID != "E" && ContinuousClock.now < eDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(earphone.activeAudioSessionLeaseCount, 1)
+        ephemeral?.stop()
+        ephemeral = nil
+        XCTAssertEqual(earphone.activeAudioSessionLeaseCount, 1, "Lease stays held until deactivateSession completes")
+        deferredDeactivate?()
+        XCTAssertFalse(earphone.isAudioSessionYielded, "Deallocated coordinator must still release lease on deactivateSession completion")
+        XCTAssertEqual(earphone.activeAudioSessionLeaseCount, 0)
     }
 
     func testPlaybackAudioSessionEnhancedWAVCacheHitEvictionAndEnhancementOffFallback() async throws {

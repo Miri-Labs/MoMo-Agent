@@ -24,6 +24,7 @@ struct PhoneRootView: View {
                 })
             } else { mainTabs }
         }
+        .environment(runtime.earphone)
         .onChange(of: runtime.remoteAgent.notifications.navigationRevision) { _, _ in
             showingSettings = false; selectedTab = .chat
         }
@@ -145,7 +146,6 @@ struct PhoneRootView: View {
         }
         .tint(MoMoPalette.ink)
         .phonePageSurface()
-        .environment(runtime.earphone)
         .environment(runtime.remoteAgent)
         .environment(runtime.uploader)
         .sheet(isPresented: $showingSettings) {
@@ -162,6 +162,7 @@ struct PhoneRootView: View {
         .safeAreaInset(edge: .top, spacing: 0) {
             VStack(spacing: 0) {
                 PhoneRuntimeFailureBanner(runtime: runtime)
+                PhoneCaptureSwitchNoticeBanner(earphone: runtime.earphone, suppressed: showingSettings)
                 PhoneUpdateBanner(updater: runtime.updater)
             }
         }
@@ -211,6 +212,26 @@ private struct PhoneRuntimeFailureBanner: View {
                 Text(failure).font(.footnote).accessibilityIdentifier("app.failure")
                 Button("关闭", action: runtime.dismissFailure).accessibilityIdentifier("app.failure.dismiss")
             }.padding(12).background(.regularMaterial)
+        }
+    }
+}
+
+/// Leaf banner isolating capture-device switch notices (including Watch-takeover mutual exclusion)
+/// from `PhoneRootView`'s 4-tab hierarchy. Suppressed while Settings is open since `CaptureDeviceSettingsView`
+/// displays the inline card directly.
+private struct PhoneCaptureSwitchNoticeBanner: View {
+    let earphone: EarphoneCaptureRuntime?
+    let suppressed: Bool
+
+    var body: some View {
+        if !suppressed, let earphone, let notice = earphone.switchNotice {
+            CaptureSwitchNoticeView(
+                notice: notice,
+                style: .bar,
+                identifier: "app.captureSwitchNotice",
+                dismissIdentifier: "app.captureSwitchNotice.dismiss",
+                onDismiss: { earphone.dismissSwitchNotice() }
+            )
         }
     }
 }

@@ -3457,6 +3457,38 @@ def nested_def_ok(conn, key, lock):
             violations = INV._find_superagent_upstream_manifest_violations(bad_json)
             self.assertTrue(any(expected in v for v in violations), (bad_json, violations))
 
+    def test_direct_capture_safety_guard_is_falsifiable(self) -> None:
+        route_src = (ROOT / "Apps/iPhoneApp/Platform/EarphoneAudioRoute.swift").read_text(encoding="utf-8")
+        runtime_src = (ROOT / "Apps/iPhoneApp/Application/EarphoneCapture/EarphoneCaptureRuntime.swift").read_text(encoding="utf-8")
+        inbox_src = (ROOT / "Apps/Shared/ControlInbox.swift").read_text(encoding="utf-8")
+        self.assertEqual(INV._find_direct_capture_safety_violations(route_src, runtime_src, inbox_src), [])
+
+        # Mutation 1: dropping mediaServicesReset() sync gate call fails.
+        m1 = route_src.replace("gate.mediaServicesReset()", "gate.setExpected(.none, matched: false)", 1)
+        self.assertTrue(
+            any("EarphoneInputGate" in v for v in INV._find_direct_capture_safety_violations(m1, runtime_src, inbox_src))
+        )
+
+        # Mutation 2: moving CaptureSpool.recover after recoverInterruptedEpochs fails.
+        m2 = runtime_src.replace(
+            "_ = try await CaptureSpool.recover(directory: encoderDirectory, store: store)\n            _ = try await store.recoverInterruptedEpochs()",
+            "_ = try await store.recoverInterruptedEpochs()\n            _ = try await CaptureSpool.recover(directory: encoderDirectory, store: store)",
+            1,
+        )
+        self.assertTrue(
+            any("CaptureSpool.recover" in v for v in INV._find_direct_capture_safety_violations(route_src, m2, inbox_src))
+        )
+
+        # Mutation 3: ranking .stopCapture ahead of .receiverIdentity fails.
+        m3 = inbox_src.replace(
+            "case .receiverIdentity:\n            return 0\n        case .deleteSession, .deleteApplied, .stopCapture:\n            return 1",
+            "case .deleteSession, .deleteApplied, .stopCapture:\n            return 0\n        case .receiverIdentity:\n            return 1",
+            1,
+        )
+        self.assertTrue(
+            any("ControlInbox.priorityRank" in v for v in INV._find_direct_capture_safety_violations(route_src, runtime_src, m3))
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

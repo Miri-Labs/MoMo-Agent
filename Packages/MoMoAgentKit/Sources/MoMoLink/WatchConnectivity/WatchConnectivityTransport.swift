@@ -65,6 +65,7 @@ private struct FileQueueDiagnostic: Encodable {
     nonisolated let receiveAudioBlock: (@Sendable (AudioBlock) async throws -> AudioBlockReply)?
     private nonisolated let statusReplyProvider: (@Sendable (Bool) async throws -> StatusSnapshot)?
     private nonisolated let controlReplyProvider: (@Sendable (ControlMessage) async throws -> ControlMessage?)?
+    private nonisolated let stopCaptureHandler: (@Sendable (StopCapture) async -> (StopCaptureAcknowledgement, UUID?))?
     nonisolated let receiverIdentity: ReceiverIdentity?
     var audioBlockTask: Task<Void, Never>?
     var activeAudioBlockGate: AudioBlockReplyGate?
@@ -87,6 +88,7 @@ private struct FileQueueDiagnostic: Encodable {
                 receiveAudioBlock: (@Sendable (AudioBlock) async throws -> AudioBlockReply)? = nil,
                 statusReplyProvider: (@Sendable (Bool) async throws -> StatusSnapshot)? = nil,
                 controlReplyProvider: (@Sendable (ControlMessage) async throws -> ControlMessage?)? = nil,
+                stopCaptureHandler: (@Sendable (StopCapture) async -> (StopCaptureAcknowledgement, UUID?))? = nil,
                 controlScopeID: UUID? = nil,
                 receiverIdentity: ReceiverIdentity? = nil) throws {
         guard WCSession.isSupported() else { throw LinkError.unsupported }
@@ -97,6 +99,7 @@ private struct FileQueueDiagnostic: Encodable {
         self.receiveAudioBlock = receiveAudioBlock
         self.statusReplyProvider = statusReplyProvider
         self.controlReplyProvider = controlReplyProvider
+        self.stopCaptureHandler = stopCaptureHandler
         self.diagnosticsURL = diagnosticsURL
         self.controlDiagnosticsURL = diagnosticsURL?.deletingLastPathComponent().appendingPathComponent("control-transfer-diagnostic.json")
         self.attemptsURL = diagnosticsURL?.deletingLastPathComponent().appendingPathComponent("file-transfer-attempts.json")
@@ -424,7 +427,6 @@ private struct FileQueueDiagnostic: Encodable {
         if routes.background == .submitted { session.transferUserInfo(metadata) }
         if routes.interactive == .submitted {
             // The foreground route can recover even while the background queue is full or cooling down.
-            let gate = LinkReplyGate<ControlTransferReply>()
             Task { @MainActor [weak self] in
                 guard let self, self.controlGeneration == generation else { return }
                 // Guard against reachability dropping between synchronous reservation and async Task execution
@@ -440,57 +442,110 @@ private struct FileQueueDiagnostic: Encodable {
                     return
                 }
                 do {
-                    let result = try await withCheckedThrowingContinuation { continuation in
-                        guard gate.install(continuation) else { return }
-                        gate.startDeadline(failure: ControlTransferReplyFailure.localDeadline)
-                        self.session.sendMessage(metadata, replyHandler: { @Sendable [weak self, session = self.session] reply in
-                            let preserved = self?.ingestInteractiveControlReply(reply) ?? (reply["control_preserved"] as? Bool == true)
-                            let observation = Self.controlObservation(session)
-                            if !gate.finish(.success(ControlTransferReply(preserved: preserved, observation: observation))), preserved {
-                                // A late persisted-Inbox reply still proves custody without finishing a newer attempt.
-                                Task { @MainActor in
-                                    guard let self else { return }
-                                    self.recordControlDiagnostic(message, generation: generation, route: .interactive,
-                                        outcome: .lateInboxPreserved, observation: observation)
-                                    guard self.controlGeneration == generation else { return }
-                                    do { try self.confirmControlDelivery(message); self.event(.controlTransportFinished(message: message, failure: nil)) }
-                                    catch { self.event(.failed(TransportFailure(error))) }
-                                }
-                            }
-                        }, errorHandler: { @Sendable [weak self, session = self.session] error in
-                            let failure = TransportFailure(error), observation = Self.controlObservation(session)
-                            if !gate.finish(.failure(ControlTransferReplyFailure.sdk(failure, observation))) {
-                                Task { @MainActor in
-                                    self?.recordControlDiagnostic(message, generation: generation, route: .interactive,
-                                        outcome: .lateSDKError, observation: observation, failure: failure)
-                                }
-                            }
-                        })
-                    }
-                    self.recordControlDiagnostic(message, generation: generation, route: .interactive,
-                        outcome: result.preserved ? .inboxPreserved : .inboxRejected, observation: result.observation)
+                    let result = try await self.sendInteractiveControl(
+                        message,
+                        metadata: metadata,
+                        generation: generation,
+                        timeout: nil,
+                        notifyOnLatePreserved: true
+                    )
                     guard self.controlGeneration == generation else { return }
                     self.completeInteractive(message, failed: !result.preserved)
                 } catch {
-                    let failure: TransportFailure, observation: ControlTransferDiagnostic.Observation
-                    let outcome: ControlTransferDiagnostic.Outcome
-                    switch error {
-                    case ControlTransferReplyFailure.sdk(let value, let captured):
-                        failure = value; observation = captured; outcome = .sdkError
-                    case ControlTransferReplyFailure.localDeadline:
-                        failure = TransportFailure(NSError(domain: WCErrorDomain, code: WCError.Code.messageReplyTimedOut.rawValue))
-                        observation = Self.controlObservation(self.session); outcome = .localDeadline
-                    default:
-                        failure = TransportFailure(error); observation = Self.controlObservation(self.session); outcome = .localError
-                    }
-                    self.recordControlDiagnostic(message, generation: generation, route: .interactive,
-                        outcome: outcome, observation: observation, failure: failure)
+                    let failure = self.recordInteractiveControlError(error, message: message, generation: generation)
                     guard self.controlGeneration == generation else { return }
                     self.completeInteractive(message, failed: true, failure: failure)
                 }
             }
         }
         return routes
+    }
+
+    private func sendInteractiveControl(
+        _ message: ControlMessage,
+        metadata: [String: Any],
+        generation: UUID,
+        timeout: Duration?,
+        notifyOnLatePreserved: Bool
+    ) async throws -> ControlTransferReply {
+        let gate = LinkReplyGate<ControlTransferReply>()
+        let result = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                guard gate.install(continuation) else { return }
+                if let timeout {
+                    gate.startDeadline(after: timeout, failure: ControlTransferReplyFailure.localDeadline)
+                } else {
+                    gate.startDeadline(failure: ControlTransferReplyFailure.localDeadline)
+                }
+                self.session.sendMessage(metadata, replyHandler: { @Sendable [weak self, session = self.session] reply in
+                    let preserved = self?.ingestInteractiveControlReply(reply) ?? (reply["control_preserved"] as? Bool == true)
+                    let stopReply = LinkWireFormat.stopCaptureReply(reply)
+                    let observation = Self.controlObservation(session)
+                    let transferReply = ControlTransferReply(
+                        preserved: preserved,
+                        observation: observation,
+                        stopAcknowledgement: stopReply?.acknowledgement,
+                        stoppedSessionID: stopReply?.stoppedSessionID
+                    )
+                    if !gate.finish(.success(transferReply)), preserved {
+                        // A late persisted-Inbox reply still proves custody without finishing a newer attempt.
+                        Task { @MainActor in
+                            guard let self else { return }
+                            self.recordControlDiagnostic(message, generation: generation, route: .interactive,
+                                outcome: .lateInboxPreserved, observation: observation)
+                            guard self.controlGeneration == generation else { return }
+                            do {
+                                try self.confirmControlDelivery(message)
+                                if notifyOnLatePreserved {
+                                    self.event(.controlTransportFinished(message: message, failure: nil))
+                                }
+                            } catch {
+                                if notifyOnLatePreserved { self.event(.failed(TransportFailure(error))) }
+                            }
+                        }
+                    }
+                }, errorHandler: { @Sendable [weak self, session = self.session] error in
+                    let failure = TransportFailure(error), observation = Self.controlObservation(session)
+                    if !gate.finish(.failure(ControlTransferReplyFailure.sdk(failure, observation))) {
+                        Task { @MainActor in
+                            self?.recordControlDiagnostic(message, generation: generation, route: .interactive,
+                                outcome: .lateSDKError, observation: observation, failure: failure)
+                        }
+                    }
+                })
+            }
+        } onCancel: {
+            _ = gate.finish(.failure(CancellationError()))
+        }
+        recordControlDiagnostic(
+            message,
+            generation: generation,
+            route: .interactive,
+            outcome: result.preserved ? .inboxPreserved : .inboxRejected,
+            observation: result.observation
+        )
+        return result
+    }
+
+    private func recordInteractiveControlError(
+        _ error: any Error,
+        message: ControlMessage,
+        generation: UUID
+    ) -> TransportFailure {
+        let failure: TransportFailure, observation: ControlTransferDiagnostic.Observation
+        let outcome: ControlTransferDiagnostic.Outcome
+        switch error {
+        case ControlTransferReplyFailure.sdk(let value, let captured):
+            failure = value; observation = captured; outcome = .sdkError
+        case ControlTransferReplyFailure.localDeadline:
+            failure = TransportFailure(NSError(domain: WCErrorDomain, code: WCError.Code.messageReplyTimedOut.rawValue))
+            observation = Self.controlObservation(self.session); outcome = .localDeadline
+        default:
+            failure = TransportFailure(error); observation = Self.controlObservation(self.session); outcome = .localError
+        }
+        recordControlDiagnostic(message, generation: generation, route: .interactive,
+            outcome: outcome, observation: observation, failure: failure)
+        return failure
     }
 
     func reserveControlRoutes(_ message: ControlMessage, outstanding: [ControlMessage]?, isReachable: Bool,
@@ -546,6 +601,67 @@ private struct FileQueueDiagnostic: Encodable {
                 event(.controlTransportFinished(message: message, failure: failure))
             } else { event(.controlSubmissionChanged) }
         } catch { event(.failed(TransportFailure(error))) }
+    }
+
+    /// Sends a time-sensitive control (such as remote capture stop) interactively when the peer
+    /// is reachable, awaiting its reply up to `timeout`. Falls back to background `transferUserInfo`
+    /// only when requested and the peer did not explicitly reject the message (e.g. older build).
+    public func sendUrgentControl(
+        _ message: ControlMessage,
+        fallbackToBackground: Bool,
+        timeout: Duration = .seconds(4.5)
+    ) async throws -> WatchStopControlDelivery {
+        guard session.activationState == .activated, canSendToPeer else {
+            return .peerUnavailable
+        }
+        try recoverAttemptsIfNeeded()
+        if attemptJournalNeedsSave {
+            try saveAttempts(fileAttempts, immediate: true)
+        }
+        var metadata = try LinkWireFormat.controlMetadata(message)
+        let generation = controlGeneration
+        metadata["control_generation"] = generation.uuidString
+        if canSendInteractive, session.isReachable {
+            do {
+                let result = try await sendInteractiveControl(
+                    message,
+                    metadata: metadata,
+                    generation: generation,
+                    timeout: timeout,
+                    notifyOnLatePreserved: true
+                )
+                guard controlGeneration == generation else { return .peerUnavailable }
+                return result.preserved
+                    ? .delivered(
+                        stopAcknowledgement: result.stopAcknowledgement,
+                        stoppedSessionID: result.stoppedSessionID
+                    )
+                    : .rejected
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                _ = recordInteractiveControlError(error, message: message, generation: generation)
+            }
+        }
+        guard controlGeneration == generation, fallbackToBackground, canSendBackground else {
+            return .peerUnavailable
+        }
+        if (try? controlSubmissions.deliveryIsConfirmed(message)) == true {
+            return .delivered(stopAcknowledgement: nil, stoppedSessionID: nil)
+        }
+        try? refreshControlQueue()
+        let reserved = try controlSubmissions.reserve(message, bypassChannelCooldownAndBudget: true)
+        if reserved == .submitted {
+            session.transferUserInfo(metadata)
+            return .queuedForBackground
+        }
+        return reserved == .alreadySubmitted ? .queuedForBackground : .peerUnavailable
+    }
+
+    /// Cancels an outstanding background `transferUserInfo` for a superseded urgent control.
+    public func cancelPendingControl(_ message: ControlMessage) {
+        try? confirmControlDelivery(message)
+        try? stopRetryingControl(message)
     }
 
     public func cancelTransfers(sessionID: UUID) throws {
@@ -947,6 +1063,24 @@ private struct FileQueueDiagnostic: Encodable {
         }
         if let data = message["audio_block"] as? Data {
             receiveAudioBlockData(data, replyHandler: replyHandler)
+            return
+        }
+        if message["control"] != nil, let stopCaptureHandler,
+           let incoming = try? LinkWireFormat.controlMessage(message),
+           case .stopCapture(let command) = incoming {
+            let reply = LinkReplyHandler(replyHandler)
+            Task {
+                let (ack, stoppedID) = await stopCaptureHandler(command)
+                do {
+                    reply.send(try LinkWireFormat.controlReplyMetadata(
+                        preserved: true,
+                        stopAcknowledgement: ack,
+                        stoppedSessionID: stoppedID
+                    ))
+                } catch {
+                    reply.send(["control_preserved": true])
+                }
+            }
             return
         }
         if message["control"] != nil, let controlReplyProvider {

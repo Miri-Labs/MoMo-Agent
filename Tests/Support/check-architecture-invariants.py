@@ -5644,6 +5644,42 @@ def _find_voiceprint_async_rematch_and_per_source_txn_violations(
     return violations
 
 
+def _find_direct_capture_safety_violations(
+    earphone_route_swift: str,
+    earphone_runtime_swift: str,
+    control_inbox_swift: str,
+) -> list[str]:
+    violations: list[str] = []
+    route_code = _strip_swift_comments_and_strings(earphone_route_swift)
+    runtime_code = _strip_swift_comments_and_strings(earphone_runtime_swift)
+    inbox_code = _strip_swift_comments_and_strings(control_inbox_swift)
+
+    if not (
+        "gate.interruptionBegan()" in route_code
+        and "gate.interruptionEnded(" in route_code
+        and "gate.mediaServicesReset()" in route_code
+    ):
+        violations.append(
+            "EarphoneAudioRoute.swift must commit interruptionBegan, interruptionEnded, and mediaServicesReset synchronously on EarphoneInputGate"
+        )
+
+    spool_pos = runtime_code.find("CaptureSpool.recover(")
+    interrupted_pos = runtime_code.find("store.recoverInterruptedEpochs()")
+    if not (spool_pos != -1 and interrupted_pos != -1 and spool_pos < interrupted_pos):
+        violations.append(
+            "EarphoneCaptureRuntime.prepare() must run CaptureSpool.recover before store.recoverInterruptedEpochs()"
+        )
+
+    recv_pos = inbox_code.find("case .receiverIdentity:")
+    stop_pos = inbox_code.find(".stopCapture:")
+    if not (recv_pos != -1 and stop_pos != -1 and recv_pos < stop_pos):
+        violations.append(
+            "ControlInbox.priorityRank must rank .receiverIdentity ahead of .stopCapture"
+        )
+
+    return violations
+
+
 def main() -> int:
     # 1. HTTP/1.1 keep-alive & explicit Content-Length on 416 in context_server.py
     ctx = read("Apps/MacApp/Context/context_server.py")
@@ -8141,6 +8177,17 @@ def main() -> int:
         iphone_speaker_profiles_swift,
     ):
         FAILURES.append(f"Voiceprint async rematch & per-source transaction hygiene: {violation}")
+
+    # Direct-capture audio safety & Phone<->Watch mutex invariants
+    earphone_route_swift = read("Apps/iPhoneApp/Platform/EarphoneAudioRoute.swift")
+    earphone_runtime_swift = read("Apps/iPhoneApp/Application/EarphoneCapture/EarphoneCaptureRuntime.swift")
+    control_inbox_swift = read("Apps/Shared/ControlInbox.swift")
+    for violation in _find_direct_capture_safety_violations(
+        earphone_route_swift,
+        earphone_runtime_swift,
+        control_inbox_swift,
+    ):
+        FAILURES.append(f"Direct-capture audio & mutex safety: {violation}")
 
     if FAILURES:
         print(f"FAIL: {len(FAILURES)} architecture invariant(s) violated:", file=sys.stderr)
