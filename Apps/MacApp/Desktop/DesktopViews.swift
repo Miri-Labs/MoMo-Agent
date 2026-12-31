@@ -2102,57 +2102,21 @@ struct DesktopChat: View {
     }
 }
 
-/// Compact centered floating MoMo identity badge overlaid above the desktop chat transcript.
-/// Occupies only the center island (avatar disc + docked frosted nameplate) so scrolled messages
-/// remain visible and interactive across both sides without full-width top occlusion.
+/// Borderless centered floating MoMo identity badge overlaid above the desktop chat transcript.
+/// Renders only the live mascot, status dot, and MoMo wordmark over a soft pane-colored feather
+/// halo (no borders, no cards, no status text rows) so scrolled messages remain visible and
+/// interactive across both sides without heavy framing.
 private struct DesktopChatFloatingIdentity: View {
     let model: DesktopModel
     let store: RemoteTaskStore
     let isActive: Bool
     let onOpenSettings: () -> Void
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @Environment(\.accessibilityReduceMotion) private var reducedMotion
 
     private var online: Bool { model.isAgentOnline }
     private var busy: Bool { store.hasActiveTask }
 
-    private var surfaceColor: Color {
-        colorScheme == .dark
-            ? Color(.sRGB, red: 34.0 / 255, green: 34.0 / 255, blue: 38.0 / 255)
-            : MoMoPalette.pane
-    }
-
-    private var borderColor: Color {
-        colorScheme == .dark ? Color.white.opacity(0.11) : Color.black.opacity(0.08)
-    }
-
-    private var shadowColor: Color {
-        colorScheme == .dark ? Color.black.opacity(0.32) : Color.black.opacity(0.07)
-    }
-
-    @ViewBuilder
-    private func frostedSurface<S: InsettableShape>(_ shape: S, shadowRadius: CGFloat) -> some View {
-        Group {
-            if reduceTransparency {
-                shape
-                    .fill(surfaceColor)
-                    .shadow(color: shadowColor, radius: shadowRadius, x: 0, y: 2)
-            } else {
-                shape
-                    .fill(.regularMaterial)
-                    .shadow(color: shadowColor, radius: shadowRadius, x: 0, y: 2)
-                    .overlay { shape.fill(surfaceColor.opacity(0.82)) }
-            }
-        }
-        .overlay { shape.strokeBorder(borderColor, lineWidth: 0.5) }
-        .allowsHitTesting(false)
-    }
-
     var body: some View {
-        let nameplateShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
-
-        VStack(spacing: -DesktopChatFloatingHeaderLayout.nameplateOverlap) {
+        VStack(spacing: DesktopChatFloatingHeaderLayout.wordmarkSpacing) {
             ZStack(alignment: .bottomTrailing) {
                 PersonalAgentSlot(
                     size: DesktopChatFloatingHeaderLayout.avatarSize,
@@ -2160,65 +2124,25 @@ private struct DesktopChatFloatingIdentity: View {
                     playful: false,
                     expression: !online ? .concerned : (busy ? .thinking : .present)
                 )
-                .frame(
-                    width: DesktopChatFloatingHeaderLayout.avatarDiscSize,
-                    height: DesktopChatFloatingHeaderLayout.avatarDiscSize
-                )
-                .background { frostedSurface(Circle(), shadowRadius: 8) }
 
                 DesktopMascotStatusAnchor(
                     model: model,
                     online: online,
                     busy: busy,
                     style: .floatingBadge,
-                    ringColor: surfaceColor,
                     onOpenSettings: {
                         model.managingConnection = true
                         onOpenSettings()
                     }
                 )
-                .offset(x: 2, y: 1)
+                .offset(x: -2, y: -4)
             }
-            .zIndex(2)
 
-            VStack(spacing: 2) {
-                PhoneBrandWordmark(.momo, size: 11)
-
-                if !online {
-                    HStack(spacing: 3) {
-                        Circle()
-                            .fill(MoMoPalette.failure)
-                            .frame(width: 4.5, height: 4.5)
-                        Text("未连接", bundle: AppLanguage.resourceBundle)
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(MoMoPalette.failure)
-                            .lineLimit(1)
-                    }
-                    .transition(.opacity)
-                } else if busy {
-                    HStack(spacing: 3) {
-                        Image(systemName: "sparkles")
-                            .font(.system(size: 8.5, weight: .semibold))
-                            .foregroundStyle(MoMoPalette.muted)
-                        Text("正在思考", bundle: AppLanguage.resourceBundle)
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(MoMoPalette.muted)
-                            .lineLimit(1)
-                    }
-                    .transition(.opacity)
-                }
-            }
-            .padding(.top, DesktopChatFloatingHeaderLayout.nameplateOverlap + 2)
-            .padding(.bottom, 5)
-            .padding(.horizontal, 11)
-            .frame(minWidth: DesktopChatFloatingHeaderLayout.nameplateMinWidth)
-            .background { frostedSurface(nameplateShape, shadowRadius: 7) }
-            .allowsHitTesting(false)
-            .zIndex(1)
+            PhoneBrandWordmark(.momo, size: DesktopChatFloatingHeaderLayout.wordmarkSize)
+                .allowsHitTesting(false)
         }
         .fixedSize()
-        .animation(reducedMotion ? nil : .easeOut(duration: 0.18), value: busy)
-        .animation(reducedMotion ? nil : .easeOut(duration: 0.18), value: online)
+        .background { DesktopChatFloatingHeaderLayout.featherHalo }
         .accessibilityIdentifier("desktop.chatFloatingIdentity")
     }
 }
@@ -2228,8 +2152,8 @@ private struct DesktopChatFloatingIdentity: View {
 private struct DesktopMascotStatusAnchor: View {
     enum Style {
         case large, floatingBadge
-        var dotSize: CGFloat { self == .large ? 16 : 10 }
-        var ringWidth: CGFloat { self == .large ? 3 : 2.0 }
+        var dotSize: CGFloat { self == .large ? 16 : 11 }
+        var ringWidth: CGFloat { self == .large ? 3 : 2.2 }
         var hitPadding: CGFloat { self == .large ? 5 : 4 }
     }
 
@@ -2237,7 +2161,6 @@ private struct DesktopMascotStatusAnchor: View {
     let online: Bool
     let busy: Bool
     let style: Style
-    var ringColor: Color = MoMoPalette.pane
     let onOpenSettings: () -> Void
     @State private var dotHovered = false
     @State private var popoverHovered = false
@@ -2299,7 +2222,7 @@ private struct DesktopMascotStatusAnchor: View {
                     }
                 }
                 .overlay {
-                    Circle().stroke(ringColor, lineWidth: ringWidth)
+                    Circle().stroke(MoMoPalette.pane, lineWidth: ringWidth)
                 }
                 .shadow(color: Color.black.opacity(0.14), radius: 2, x: 0, y: 1)
                 .scaleEffect(dotHovered ? 1.15 : 1.0)
