@@ -413,7 +413,8 @@ class BridgeStore:
                 created_at REAL,
                 ended_at REAL,
                 updated_at REAL NOT NULL,
-                message_id TEXT
+                message_id TEXT,
+                thread_messages_json TEXT NOT NULL DEFAULT '[]'
             );
             CREATE INDEX IF NOT EXISTS work_records_updated ON work_records(updated_at DESC);
             CREATE TABLE IF NOT EXISTS pending_handoffs(
@@ -437,6 +438,7 @@ class BridgeStore:
             ("chat_runs", "cancel_stop_confirmed", "INTEGER NOT NULL DEFAULT 0"),
             ("chat_runs", "legacy_failure_ticket_id", "TEXT"),
             ("work_records", "message_id", "TEXT"),
+            ("work_records", "thread_messages_json", "TEXT NOT NULL DEFAULT '[]'"),
         ):
             cols = {row[1] for row in self.db.execute(f"PRAGMA table_info({table})")}
             if col not in cols:
@@ -458,13 +460,14 @@ class BridgeStore:
         activities = record.get("activities") if isinstance(record.get("activities"), list) else []
         todos = record.get("todos") if isinstance(record.get("todos"), list) else []
         attachments = record.get("attachments") if isinstance(record.get("attachments"), list) else []
+        thread_messages = record.get("thread_messages") if isinstance(record.get("thread_messages"), list) else None
         with self.db:
             self.db.execute(
                 """INSERT INTO work_records(
                        ticket_id, title, status, origin_kind, origin_label, scope, summary, full_report_md,
                        activities_json, todos_json, attachments_json, step_count, turn_count,
-                       workspace_path, source_id, created_at, ended_at, updated_at, message_id
-                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                       workspace_path, source_id, created_at, ended_at, updated_at, message_id, thread_messages_json
+                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                    ON CONFLICT(ticket_id) DO UPDATE SET
                        title=excluded.title,
                        status=excluded.status,
@@ -475,7 +478,7 @@ class BridgeStore:
                        full_report_md=COALESCE(excluded.full_report_md, work_records.full_report_md),
                        activities_json=excluded.activities_json,
                        todos_json=excluded.todos_json,
-                       attachments_json=excluded.attachments_json,
+                       attachments_json=CASE WHEN excluded.attachments_json != '[]' THEN excluded.attachments_json ELSE work_records.attachments_json END,
                        step_count=excluded.step_count,
                        turn_count=excluded.turn_count,
                        workspace_path=COALESCE(excluded.workspace_path, work_records.workspace_path),
@@ -483,7 +486,8 @@ class BridgeStore:
                        created_at=COALESCE(work_records.created_at, excluded.created_at),
                        ended_at=COALESCE(excluded.ended_at, work_records.ended_at),
                        updated_at=excluded.updated_at,
-                       message_id=COALESCE(excluded.message_id, work_records.message_id)""",
+                       message_id=COALESCE(excluded.message_id, work_records.message_id),
+                       thread_messages_json=CASE WHEN excluded.thread_messages_json != '[]' THEN excluded.thread_messages_json ELSE work_records.thread_messages_json END""",
                 (
                     tid,
                     str(record.get("title") or tid)[:120],
@@ -504,6 +508,7 @@ class BridgeStore:
                     record.get("ended_at"),
                     now,
                     record.get("message_id"),
+                    json.dumps((thread_messages or [])[-80:], ensure_ascii=False),
                 ),
             )
             self.db.execute(
@@ -515,7 +520,12 @@ class BridgeStore:
     @staticmethod
     def _decode_work_record_row(row: sqlite3.Row) -> dict:
         item = dict(row)
-        for src, dst in (("activities_json", "activities"), ("todos_json", "todos"), ("attachments_json", "attachments")):
+        for src, dst in (
+            ("activities_json", "activities"),
+            ("todos_json", "todos"),
+            ("attachments_json", "attachments"),
+            ("thread_messages_json", "thread_messages"),
+        ):
             raw = item.pop(src, "[]")
             try:
                 parsed = json.loads(raw) if raw else []
@@ -6145,7 +6155,7 @@ class SuperAgentGateway:
             pos += consumed
         return out.decode("utf-8", errors="replace").splitlines()
 
-    def _parse_worker_session(self, ticket_id: str, *, is_active: bool) -> tuple[int, int, str | None, list[dict], list[dict]]:
+    def _parse_worker_session(self, ticket_id: str, *, is_active: bool, stopped: bool = False) -> tuple[int, int, str | None, list[dict], list[dict]]:
         if not ticket_id or "/" in ticket_id or ".." in ticket_id or not (sessions_root := self.data / "superagent/dsh-home/sessions").is_dir():
             return 0, 0, None, [], []
         candidates, is_compressed = sorted(sessions_root.glob(f"**/worker-{ticket_id}/session.v4.jsonl.zstd")), True
@@ -6210,39 +6220,59 @@ class SuperAgentGateway:
                             todos = parsed
                     continue
                 kind, title, detail = "tool", f"调用工具 {name}", None
+                icon, verb, target, target_mono, meta, command = "terminal", "执行", f"调用工具 {name}", False, None, None
                 if name == "bash":
                     cmd = _ws(args.get("command")).replace(f'"{cli_path}"', "momo-cli").replace(cli_path, "momo-cli").replace('"$DSH_SUPERAGENT_MOMO_CLI"', "momo-cli")
-                    title, detail = _ws(args.get("description")) or (f"运行命令：{cmd[:48]}" if cmd else "执行终端命令"), cmd[:180] or None
+                    desc = _ws(args.get("description"))
+                    title, detail = desc or (f"运行命令：{cmd[:48]}" if cmd else "执行终端命令"), cmd[:180] or None
+                    icon, verb, target, target_mono, command = "terminal", "运行", desc or (cmd[:80] if cmd else "执行终端命令"), not bool(desc) and bool(cmd), cmd[:600] or None
                 elif name in ("read", "write", "edit", "multi_edit"):
                     fp = str(args.get("file_path") or args.get("path") or "").strip()
-                    verb = "读取文件" if name == "read" else ("写入文件" if name == "write" else "修改文件")
-                    title, detail = (f"{verb} {Path(fp).name}" if fp else verb), (fp[-160:] if fp else None)
+                    verb_long = "读取文件" if name == "read" else ("写入文件" if name == "write" else "修改文件")
+                    title, detail = (f"{verb_long} {Path(fp).name}" if fp else verb_long), (fp[-160:] if fp else None)
+                    icon = "eye" if name == "read" else "pencil"
+                    verb = "读取" if name == "read" else ("写入" if name == "write" else "修改")
+                    target, target_mono = (Path(fp).name if fp else verb_long), bool(fp)
                 elif name in ("glob", "grep"):
-                    pat, verb = str(args.get("pattern") or "").strip(), ("查找文件" if name == "glob" else "检索内容")
-                    title, detail = (f"{verb} {pat[:56]}" if pat else verb), (str(args.get("path") or "").strip()[-140:] or None)
+                    pat, verb_long = str(args.get("pattern") or "").strip(), ("查找文件" if name == "glob" else "检索内容")
+                    title, detail = (f"{verb_long} {pat[:56]}" if pat else verb_long), (str(args.get("path") or "").strip()[-140:] or None)
+                    icon, verb, target, target_mono = "search", "搜索", pat[:80] or verb_long, bool(pat)
+                    meta = Path(detail).name if detail else None
                 elif name in ("subagent", "task", "delegate"):
                     kind = "subagent"
                     role = str(args.get("role") or args.get("agent") or args.get("subagent_type") or args.get("description") or "子智能体").strip()
                     title, detail = f"派发子任务：{role[:52]}", (_ws(args.get("prompt") or args.get("task"))[:200] or None)
+                    icon, verb, target = "bot", "派发", role[:80]
                 elif name == "orchestrator_read":
                     res = str(args.get("resource") or "").strip()
                     title = f"读取上下文 {res[:48]}" if res else "读取上下文"
+                    icon, verb, target = "eye", "读取", res[:80] or "上下文"
                 elif name == "orchestrator_reply":
                     kind = "report"
-                    title = "向你发起确认提问" if str(args.get("purpose") or "result") == "attention" else "向对话发送回复"
+                    title = "向对话发送回复"
                     detail = _ws(args.get("message") or args.get("text"))[:220] or None
+                    icon, verb, target = "bot", "回复", title
                 elif name == "orchestrator_report":
                     from life_pulse import is_deposited_summary
                     kind, rep_state, rep_sum = "report", str(args.get("state") or ""), _ws(args.get("summary"))
-                    title = {"ready": "提交任务完成结论", "dropped": "静默沉淀进记忆" if is_deposited_summary(rep_sum) else "核查后静默跳过", "waiting": "阶段性汇报并等待", "blocked": "汇报任务受阻", "failed": "汇报执行失败"}.get(rep_state, f"汇报任务状态 ({rep_state})")
+                    title = {"ready": "提交任务完成结论", "dropped": "静默沉淀进记忆" if is_deposited_summary(rep_sum) else "核查后静默跳过", "waiting": "阶段性汇报并等待", "blocked": "汇报任务暂停", "failed": "汇报执行失败"}.get(rep_state, f"汇报任务状态 ({rep_state})")
                     detail = rep_sum[:240] or None
+                    icon, verb, target = "bot", "结案", title
                 elif name in ("orchestrator_trigger_handback", "orchestrator_thread_unrelated"):
                     kind, title, detail = "report", "退回无关触发片段", (_ws(args.get("reason"))[:180] or None)
+                    icon, verb, target = "bot", "处理", title
                 elif name in ("job_output", "job_kill"):
                     title, detail = ("查看后台命令输出" if name == "job_output" else "终止后台命令"), (str(args.get("job_id") or "") or None)
+                    icon, verb, target = "terminal", "检查" if name == "job_output" else "终止", title
                 elif args:
                     detail = json.dumps(args, ensure_ascii=False)[:160]
-                item = {"id": call_id, "kind": kind, "title": title, "detail": detail, "status": "running", "timestamp": ts_sec}
+                item = {
+                    "id": call_id, "kind": kind, "title": title, "detail": detail,
+                    "icon": icon, "verb": verb, "target": target, "target_mono": target_mono,
+                    "meta": meta, "command": command, "output": None,
+                    "status": "running", "turn": max(1, turn_count),
+                    "started_at": ts_sec, "ended_at": None, "timestamp": ts_sec,
+                }
                 activities.append(item)
                 by_call_id[call_id] = item
             elif ev_type == "tool/result":
@@ -6250,12 +6280,24 @@ class SuperAgentGateway:
                 src = msg.get("source") if isinstance(msg.get("source"), dict) else {}
                 if (target_item := by_call_id.get(str(msg.get("toolCallId") or src.get("callId") or ""))) is not None:
                     target_item["status"] = "failed" if bool(msg.get("isError")) else "completed"
+                    target_item["ended_at"] = ts_sec
+                    content_blocks = msg.get("content")
+                    if isinstance(content_blocks, list):
+                        out_parts = [str(b.get("text") or "") for b in content_blocks if isinstance(b, dict) and b.get("text")]
+                        if out_text := "\n".join(out_parts).strip():
+                            target_item["output"] = out_text[:2400]
+                    elif isinstance(content_blocks, str) and content_blocks.strip():
+                        target_item["output"] = content_blocks.strip()[:2400]
 
         if not is_active:
+            terminal = "interrupted" if stopped else "completed"
             for act in activities:
                 if act["status"] == "running":
-                    act["status"] = "completed"
+                    act["status"] = terminal
         return turn_count, step_count, cwd_path, todos, activities[-40:]
+
+    def _get_worker_thread_messages(self, ticket_id: str) -> list[dict]:
+        return []
 
     def _build_work_detail(self, ident: str) -> dict | None:
         ticket_id = ident.removeprefix("superagent:") if ident.startswith("superagent:") else (ident.removeprefix("proactive-") if ident.startswith("proactive-") else None)
@@ -6296,13 +6338,13 @@ class SuperAgentGateway:
 
         from life_pulse import is_deposited_summary
 
-        def _work_status_label(st: str, *, deposited: bool, attention_q: str | None = None) -> str:
+        def _work_status_label(st: str, *, deposited: bool) -> str:
             return {
                 "queued": "排队等待执行",
-                "running": "正在等待你的确认" if attention_q else "正在执行",
-                "waiting_for_input": "等待你的确认",
+                "running": "正在执行",
+                "waiting_for_input": "已暂停",
                 "finalizing": "正在整理交付结果",
-                "blocked": "等待你的确认",
+                "blocked": "已暂停",
                 "completed": "静默沉淀进记忆" if deposited else "已完成",
                 "dropped": "静默沉淀进记忆" if deposited else "核查后静默跳过",
                 "cancelled": "已停止",
@@ -6310,6 +6352,8 @@ class SuperAgentGateway:
                 "incomplete": "未完整收口",
                 "failed": "执行中断",
             }.get(st, st)
+
+        exec_gen = int(run_row["execution_generation"] or 1) if run_row is not None else 1
 
         if detail_ticket is not None:
             tid = str(detail_ticket.get("id") or ticket_id or "")
@@ -6332,7 +6376,11 @@ class SuperAgentGateway:
             summary = self._ticket_summary_text(detail_ticket) or None
             attention = detail_ticket.get("attention")
             attention_question = (str(attention.get("question") or "").strip() or None) if isinstance(attention, dict) else None
-            turn_count, step_count, session_cwd, todos, activities = self._parse_worker_session(tid, is_active=is_active)
+            turn_count, step_count, session_cwd, todos, activities = self._parse_worker_session(
+                tid,
+                is_active=is_active,
+                stopped=status in ("cancelled", "failed", "interrupted"),
+            )
             if work_record is not None:
                 if not activities and work_record.get("activities"):
                     activities = work_record["activities"]
@@ -6369,21 +6417,25 @@ class SuperAgentGateway:
                 or self._lookup_ticket_message_id(tid, prefer_reply=not is_active)
                 or None
             )
+            live_thread_msgs = self._get_worker_thread_messages(tid)
+            persisted_thread_msgs = (work_record.get("thread_messages") if work_record else None) or []
+            thread_messages = live_thread_msgs or persisted_thread_msgs
             return {
                 "id": f"superagent:{tid}", "ticket_id": tid,
                 "title": str(detail_ticket.get("title") or (work_record.get("title") if work_record else None) or (run_row["title"] if run_row else tid))[:120],
-                "status": status, "status_label": _work_status_label(status, deposited=deposited_done, attention_q=attention_question),
+                "status": status, "status_label": _work_status_label(status, deposited=deposited_done),
                 "origin_kind": origin_kind, "origin_label": origin_label,
                 "created_at": created_at, "updated_at": updated_at, "ended_at": ended_at,
                 "source_id": source_id, "source_title": source_title, "source_recorded_at": source_recorded_at,
                 "trigger_preview": trigger_preview, "scope": scope, "matched_rules": matched_rules,
-                "summary": summary, "full_report": full_report, "attention_question": attention_question,
+                "summary": summary, "full_report": full_report, "attention_question": None,
                 "workspace_path": resolved_ws,
                 "worktree_files": self._list_worktree_files(resolved_ws),
                 "message_id": resolved_msg_id,
+                "execution_generation": exec_gen,
                 "can_resume": status in ("failed", "interrupted", "incomplete"),
                 "cancellable": cancellable, "turn_count": turn_count, "step_count": step_count,
-                "todos": todos, "activities": activities, "attachments": deliverables or [],
+                "todos": todos, "activities": activities, "thread_messages": thread_messages, "attachments": deliverables or [],
             }
 
         if work_record is not None:
@@ -6414,12 +6466,14 @@ class SuperAgentGateway:
                 "attention_question": None, "workspace_path": resolved_ws,
                 "worktree_files": self._list_worktree_files(resolved_ws),
                 "message_id": resolved_msg_id,
+                "execution_generation": exec_gen,
                 "can_resume": st in ("failed", "interrupted", "incomplete"),
                 "cancellable": False,
                 "turn_count": int(work_record.get("turn_count") or 0),
                 "step_count": int(work_record.get("step_count") or 0),
                 "todos": work_record.get("todos") or [],
                 "activities": work_record.get("activities") or [],
+                "thread_messages": work_record.get("thread_messages") or [],
                 "attachments": work_record.get("attachments") or (committed.get("attachments", []) if committed else []),
             }
 
@@ -6439,8 +6493,8 @@ class SuperAgentGateway:
             "trigger_preview": trig_preview, "scope": None, "matched_rules": [],
             "summary": str(msg_row["content"])[:400] if msg_row else None,
             "full_report": str(msg_row["content"]) if msg_row else None,
-            "attention_question": None, "workspace_path": None, "cancellable": bool(proj["cancellable"]),
-            "turn_count": 0, "step_count": 0, "todos": [], "activities": [], "attachments": committed.get("attachments", []) if committed else [],
+            "attention_question": None, "workspace_path": None, "execution_generation": exec_gen, "cancellable": bool(proj["cancellable"]),
+            "turn_count": 0, "step_count": 0, "todos": [], "activities": [], "thread_messages": [], "attachments": committed.get("attachments", []) if committed else [],
         }
 
     def run_page(self, after: int = 0, limit: int = 100, *, include_work: bool = True) -> dict:
@@ -6970,6 +7024,12 @@ class SuperAgentGateway:
                 if not ident or "/" in ident or ".." in ident:
                     raise ValueError("Invalid work")
                 return await self._handle_cancel_work(ident, await request.json())
+            if method == "POST" and suffix.startswith("/work/") and suffix.endswith("/message"):
+                ident = unquote(suffix[len("/work/") : -len("/message")])
+                if not ident or "/" in ident or ".." in ident:
+                    raise ValueError("Invalid work")
+                raw_body = await request.json() if request.can_read_body else {}
+                return await self._handle_work_message(ident, raw_body if isinstance(raw_body, dict) else {})
             if method == "POST" and suffix.startswith("/work/") and suffix.endswith("/retry"):
                 ident = unquote(suffix[len("/work/") : -len("/retry")])
                 if not ident or "/" in ident or ".." in ident:
@@ -7572,6 +7632,25 @@ class SuperAgentGateway:
         self.bridge.dismiss_attention(keys)
         self.publish_live_state()
         return web.json_response({"id": ident, "dismissed": True}, status=200)
+
+    async def _handle_work_message(self, ident: str, body: dict) -> web.Response:
+        if set(body) - {"operation_id", "content"}:
+            raise ValueError("Invalid work message fields")
+        if ident.startswith("choice:"):
+            raise ValueError("Decision cards do not accept subthread messages")
+        content = str(body.get("content") or "").strip()
+        if not content or len(content) > 12000:
+            raise ValueError("Message content must be 1..12000 characters")
+        op_id = str(uuid.UUID(str(body["operation_id"]))) if body.get("operation_id") else str(uuid.uuid4())
+        tid = self._strip_work_prefix(ident)
+        if not tid:
+            raise ValueError("Invalid work")
+        rec = self.bridge.get_work_record(tid)
+        title = (str(rec.get("title") or "").strip() if rec else "") or tid
+        prompt = f"关于后台任务「{title}」的补充指令：{content}"
+        run = self._admit_user_message({"operation_id": op_id, "content": prompt, "intent": "new"})
+        self.publish_live_state()
+        return web.json_response({"id": ident, "ticket_id": tid, "mode": "fallback", "accepted": True, "run": run}, status=200)
 
     async def _handle_retry_work(self, ident: str, body: dict) -> web.Response:
         if set(body) - {"operation_id", "mode"}:

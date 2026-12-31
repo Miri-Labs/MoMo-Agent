@@ -1482,6 +1482,13 @@ public final class RemoteTaskStore {
         detail.attachments.forEach { st.cachedWorkAttachments[$0.id] = $0 }
         return detail
     }
+    @discardableResult
+    public func sendWorkMessage(id: String, content: String, operationID: UUID = UUID()) async throws -> WorkMessageResponse {
+        guard canContactServer else { throw CancellationError() }
+        let response = try await client.sendWorkMessage(id: id, content: content, operationID: operationID)
+        _ = try? await refreshWorkOverview()
+        return response
+    }
 
     @discardableResult
     public func setMessageFeedback(messageID: String, reaction: String?, operationID: UUID = UUID()) async -> Bool {

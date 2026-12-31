@@ -1067,6 +1067,40 @@ import XCTest
         XCTAssertNil(store.pendingMessageFocus)
     }
 
+    func testSendWorkMessageHTTPContractAndInputValidation() async throws {
+        let (wire, connection, client, folder) = try fixture()
+        let store = try RemoteTaskStore(file: folder.appendingPathComponent("work-msg.json"), connection: connection, client: client)
+
+        // Rejects empty / whitespace / over-length content locally without hitting wire.
+        do {
+            _ = try await client.sendWorkMessage(id: "superagent:t-live", content: "   \n ")
+            XCTFail("Expected invalidInput for whitespace content")
+        } catch AgentClientError.invalidInput {}
+
+        do {
+            _ = try await client.sendWorkMessage(id: "superagent:t-live", content: String(repeating: "a", count: 12_001))
+            XCTFail("Expected invalidInput for over-length content")
+        } catch AgentClientError.invalidInput {}
+
+        let opID = UUID()
+        let resp = try await store.sendWorkMessage(id: "superagent:t-live", content: "  补充检查下状态码  ", operationID: opID)
+        XCTAssertEqual(resp.id, "superagent:t-live")
+        XCTAssertEqual(resp.ticketID, "t-live")
+        XCTAssertEqual(resp.mode, "attached")
+        XCTAssertTrue(resp.accepted)
+        XCTAssertFalse(resp.duplicate)
+
+        let captured = await wire.workMessagePayloads
+        XCTAssertEqual(captured.count, 1)
+        XCTAssertEqual(captured[0]["operation_id"], opID.uuidString.lowercased())
+        XCTAssertEqual(captured[0]["content"], "补充检查下状态码")
+        XCTAssertEqual(captured[0]["idempotency_key"], opID.uuidString.lowercased())
+
+        // Duplicate replay decodes duplicate=true cleanly.
+        let dupResp = try await store.sendWorkMessage(id: "superagent:t-live", content: "补充检查下状态码", operationID: opID)
+        XCTAssertTrue(dupResp.duplicate)
+    }
+
     func testRebindConnectionPreservesIdentityDraftAndSwitchesTransport() async throws {
         let (wire1, connection1, client1, folder) = try fixture()
         let store = try RemoteTaskStore(file: folder.appendingPathComponent("rebind.json"), connection: connection1, client: client1)
@@ -1378,6 +1412,8 @@ private actor SharedWire: AgentTransport {
     var sends = 0, approvals = 0, generation = 1
     var unappliedSteering = false
     var cancellationBodies: [Data] = []
+    var workMessagePayloads: [[String: String]] = []
+    private var seenWorkMessageOpIDs: Set<String> = []
     var cancellationFailure: Int? = nil
     var failCancellation = false
     func rejectSteeringAfterReceipt() { unappliedSteering = true }
@@ -1592,6 +1628,23 @@ private actor SharedWire: AgentTransport {
                     "origin_kind": "proactive_transcript",
                     "origin_label": "录音主动派发"
                 ]]
+            ]
+        } else if path.hasSuffix("/message") && path.contains("/conversation/work/") && request.httpMethod == "POST" {
+            let raw = (try JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as? [String: Any]) ?? [:]
+            let op = (raw["operation_id"] as? String) ?? ""
+            let content = (raw["content"] as? String) ?? ""
+            workMessagePayloads.append([
+                "operation_id": op,
+                "content": content,
+                "idempotency_key": request.value(forHTTPHeaderField: "Idempotency-Key") ?? "",
+            ])
+            let isDup = !op.isEmpty && !seenWorkMessageOpIDs.insert(op).inserted
+            value = [
+                "id": "superagent:t-live",
+                "ticket_id": "t-live",
+                "mode": "attached",
+                "accepted": true,
+                "duplicate": isDup,
             ]
         } else if path.hasSuffix("/retry") && request.httpMethod == "POST" {
             value = ["id": "superagent:t-fail", "mode": "resume", "retried": true]

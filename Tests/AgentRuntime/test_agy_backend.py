@@ -6715,6 +6715,398 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await gw2.on_cleanup(app2)
 
+    async def test_orca_worker_trace_and_subthread_message_attach_continue_and_quiet_post_completion(self):
+        """Verify Orca WorkerTrace semantics, live attach, same-ticket continuation, and main-chat closure hygiene."""
+        import queue
+        from aiohttp import web
+        from backends.agy.acp_client import AcpTurnResult
+        from backends.agy.triage import WorkerTrace
+
+        # 1. WorkerTrace captures agent_thought_chunk, semantic tool fields, output, and interrupted state.
+        trace = WorkerTrace(ticket_id="agy-chat-orca1", worktree_path="/tmp/wt")
+        trace.bump_turn(1)
+        trace.record_user_message("查一下追问规则", message_id="u-seed", turn=1)
+        self.assertTrue(trace.record_acp_update({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "先读 Prompt 文件"}}))
+        self.assertTrue(trace.record_acp_update({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "再跑校验脚本"}}))
+        self.assertTrue(
+            trace.record_acp_update(
+                {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc-read",
+                    "name": "read_file",
+                    "title": "读取 Prompt",
+                    "rawInput": {"Path": "/repo/Personality/prompts/beauty.yaml", "StartLine": 10, "EndLine": 40},
+                    "status": "in_progress",
+                }
+            )
+        )
+        self.assertTrue(
+            trace.record_acp_update(
+                {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "tc-read",
+                    "name": "read_file",
+                    "status": "completed",
+                    "rawOutput": {"text": "examples:\n  - positive only"},
+                }
+            )
+        )
+        self.assertTrue(
+            trace.record_acp_update(
+                {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc-cmd",
+                    "name": "run_command",
+                    "title": "跑只读脚本",
+                    "rawInput": {"CommandLine": "uv run python inspect.py", "toolSummary": "拉取试访记录"},
+                    "status": "in_progress",
+                }
+            )
+        )
+        # Stopping marks the in-flight tool step as interrupted.
+        trace.mark_interrupted()
+        _, steps, _, _, acts = trace.snapshot(is_active=False, stopped=True)
+        self.assertEqual(steps, 2)
+        thought_act = next(a for a in acts if a["kind"] == "thought")
+        self.assertEqual(thought_act["icon"], "brain")
+        self.assertEqual(thought_act["status"], "completed")
+        self.assertIn("先读 Prompt 文件再跑校验脚本", thought_act["output"])
+        read_act = next(a for a in acts if a["id"] == "tc-read")
+        self.assertEqual(read_act["icon"], "eye")
+        self.assertEqual(read_act["verb"], "读取")
+        self.assertEqual(read_act["target"], "beauty.yaml")
+        self.assertEqual(read_act["meta"], "L10–40")
+        self.assertIn("positive only", read_act["output"])
+        cmd_act = next(a for a in acts if a["id"] == "tc-cmd")
+        self.assertEqual(cmd_act["icon"], "terminal")
+        self.assertEqual(cmd_act["command"], "uv run python inspect.py")
+        self.assertEqual(cmd_act["status"], "interrupted")
+
+        # Assistant message strips momo-choices blocks cleanly.
+        trace.record_assistant_message(
+            "结论在这里。\n\n```momo-choices\n{\"kind\":\"decision\",\"title\":\"修吗\",\"reply\":\"修\"}\n```",
+            message_id="a-1",
+            turn=1,
+        )
+        msgs = trace.snapshot_messages()
+        self.assertEqual(len(msgs), 2)
+        self.assertEqual(msgs[1]["text"], "结论在这里。")
+        self.assertNotIn("momo-choices", msgs[1]["text"])
+
+        # 2. Gateway _handle_work_message: live attach + same-ticket continuation + quiet post-completion Q&A.
+        gw = AgyGateway(
+            self.data,
+            self.connection,
+            python_executable=Path(sys.executable),
+            base_env={},
+            client_factory=self._client_factory,
+            manage_acp=False,
+        )
+        self.addCleanup(gw.bridge.close)
+        self.addCleanup(gw.store.db.close)
+        app = web.Application()
+        await gw.on_startup(app)
+        try:
+            # 2a. Reject invalid / choice IDs cleanly.
+            with self.assertRaises(ValueError):
+                await gw._handle_work_message("choice:msg-1:card-0", {"content": "hi"})
+            with self.assertRaises(ValueError):
+                await gw._handle_work_message("superagent:tk-x", {"content": "   "})
+
+            # 2b. Live attach pushes into followup_queue and records user bubble immediately with zero main-chat noise.
+            live_tid = "agy-chat-liveattach"
+            live_wt = gw.dsh_work_dir / live_tid
+            live_wt.mkdir(parents=True, exist_ok=True)
+            fq_live: queue.Queue[tuple[int | None, str]] = queue.Queue()
+            lock_live = threading.Lock()
+            stop_live = threading.Event()
+            gw._worker_attach_locks[live_tid] = lock_live
+            gw._active_worker_queues[live_tid] = fq_live
+            gw._active_stops[live_tid] = stop_live
+            gw._register_active_worker_ticket(
+                ticket_id=live_tid, kind="chat", title="实时任务", scope="排查问题",
+                thread_id="chat:live", strength="explicit", now_iso="2027-01-01T00:00:00Z", worktree_dir=live_wt,
+            )
+            live_trace = WorkerTrace(ticket_id=live_tid, worktree_path=str(live_wt), turn_count=1)
+            live_trace.record_user_message("排查问题", message_id="seed-live", turn=1)
+            gw._record_worker_trace(live_tid, live_trace)
+
+            main_count_before = len(gw.store.page(after=0, limit=50)["data"])
+            op_attach = str(uuid.uuid4())
+            resp_attach = await gw._handle_work_message(
+                f"superagent:{live_tid}",
+                {"operation_id": op_attach, "content": "顺便把原话也贴出来"},
+            )
+            attach_body = json.loads(resp_attach.text)
+            self.assertEqual(attach_body["mode"], "attached")
+            self.assertTrue(attach_body["accepted"])
+            self.assertEqual(len(gw.store.page(after=0, limit=50)["data"]), main_count_before, "Live attach must not pollute main chat")
+            queued_item = fq_live.get_nowait()
+            self.assertIn("顺便把原话也贴出来", queued_item[1])
+
+            # Duplicate operation_id is idempotent.
+            resp_dup = await gw._handle_work_message(
+                f"superagent:{live_tid}",
+                {"operation_id": op_attach, "content": "顺便把原话也贴出来"},
+            )
+            self.assertTrue(json.loads(resp_dup.text).get("duplicate"))
+            self.assertTrue(fq_live.empty())
+
+            # _build_work_detail immediately exposes the new user message in thread_messages.
+            live_detail = gw._build_work_detail(f"superagent:{live_tid}")
+            assert live_detail is not None
+            self.assertEqual(len(live_detail["thread_messages"]), 2)
+            self.assertEqual(live_detail["thread_messages"][1]["text"], "顺便把原话也贴出来")
+
+            # Clean up live dummy entry before testing ended continuation.
+            gw._active_workers.pop(live_tid, None)
+            gw._active_worker_queues.pop(live_tid, None)
+            gw._worker_attach_locks.pop(live_tid, None)
+
+            # 2c. Post-completion continuation reuses SAME ticket_id & worktree and does NOT spam main chat.
+            done_tid = "agy-chat-done-cont"
+            done_wt = gw.dsh_work_dir / done_tid
+            done_wt.mkdir(parents=True, exist_ok=True)
+            now_d = time.time()
+            gw.bridge.upsert_work_record(
+                {
+                    "ticket_id": done_tid,
+                    "title": "已完成任务",
+                    "status": "completed",
+                    "origin_kind": "chat",
+                    "origin_label": "对话派发",
+                    "scope": "查一下接口",
+                    "summary": "初版结论完成。",
+                    "full_report_md": "初版结论完成。",
+                    "activities": [{"id": "old-1", "kind": "tool", "title": "读取文件 a.py", "status": "completed", "turn": 1}],
+                    "thread_messages": [
+                        {"id": "u-orig", "role": "user", "text": "查一下接口", "turn": 1, "timestamp": now_d - 60},
+                        {"id": "a-orig", "role": "assistant", "text": "初版结论完成。", "turn": 1, "timestamp": now_d - 30},
+                    ],
+                    "step_count": 1,
+                    "turn_count": 1,
+                    "workspace_path": str(done_wt),
+                    "created_at": now_d - 60,
+                    "ended_at": now_d - 30,
+                    "updated_at": now_d - 30,
+                }
+            )
+
+            prompts_received: list[str] = []
+
+            class _FakeContinueWorkerClient:
+                alive = True
+
+                def start(self, **kw):
+                    pass
+
+                def new_session(self, **kw):
+                    return "cont-sid"
+
+                def set_model(self, sid, model_id, **kw):
+                    pass
+
+                def prompt(self, sid, content, **kw):
+                    prompts_received.append(str(content))
+                    on_update = kw.get("on_update")
+                    if on_update:
+                        on_update(
+                            {
+                                "sessionUpdate": "tool_call",
+                                "toolCallId": "tc-cont",
+                                "name": "grep_search",
+                                "title": "搜索补充信息",
+                                "rawInput": {"Query": "detail"},
+                                "status": "completed",
+                            }
+                        )
+                    ch = gw._worker_reply_channels.get(done_tid)
+                    if ch is not None:
+                        ch.submit(status="completed", summary="补充核对完毕：接口返回 200。")
+                    return AcpTurnResult(text="补充核对完毕：接口返回 200。")
+
+                def close_session(self, sid, **kw):
+                    pass
+
+                def close(self):
+                    self.alive = False
+
+            orig_factory = gw._client_factory
+            gw._client_factory = lambda _cwd: _FakeContinueWorkerClient()
+            try:
+                main_count_before_cont = len(gw.store.page(after=0, limit=50)["data"])
+                op_cont = str(uuid.uuid4())
+                resp_cont = await gw._handle_work_message(
+                    f"superagent:{done_tid}",
+                    {"operation_id": op_cont, "content": "再帮我核一下状态码"},
+                )
+                cont_body = json.loads(resp_cont.text)
+                self.assertEqual(cont_body["mode"], "continued")
+                self.assertEqual(cont_body["ticket_id"], done_tid)
+
+                # Wait for background continuation worker task to finish.
+                for t in list(gw._worker_tasks):
+                    await t
+
+                self.assertEqual(len(prompts_received), 1)
+                self.assertIn("再帮我核一下状态码", prompts_received[0])
+                self.assertEqual(
+                    len(gw.store.page(after=0, limit=50)["data"]),
+                    main_count_before_cont,
+                    "Post-completion subthread Q&A must stay inside subthread without spamming main chat",
+                )
+
+                final_detail = gw._build_work_detail(f"superagent:{done_tid}")
+                assert final_detail is not None
+                self.assertEqual(final_detail["status"], "completed")
+                self.assertEqual(len(final_detail["thread_messages"]), 4)
+                self.assertEqual(final_detail["thread_messages"][2]["text"], "再帮我核一下状态码")
+                self.assertEqual(final_detail["thread_messages"][3]["text"], "补充核对完毕：接口返回 200。")
+                self.assertGreaterEqual(len(final_detail["activities"]), 2)
+
+                # 2d. Path-A attached message retry AFTER worker ended must still be idempotent via thread_messages.
+                op_attach_hist = str(uuid.uuid4())
+                gw.bridge.upsert_work_record(
+                    {
+                        "ticket_id": done_tid,
+                        "title": "已完成任务",
+                        "status": "completed",
+                        "origin_kind": "chat",
+                        "origin_label": "对话派发",
+                        "scope": "查一下接口",
+                        "summary": "补充核对完毕：接口返回 200。",
+                        "full_report_md": "补充核对完毕：接口返回 200。",
+                        "activities": final_detail["activities"],
+                        "attachments": [{"id": "att-orig", "name": "report.md", "kind": "document", "media_type": "text/markdown", "byte_count": 42}],
+                        "thread_messages": [
+                            *final_detail["thread_messages"],
+                            {"id": op_attach_hist, "role": "user", "text": "旧的 Path-A 附着消息", "turn": 2, "timestamp": now_d},
+                        ],
+                        "step_count": 2,
+                        "turn_count": 2,
+                        "workspace_path": str(done_wt),
+                        "created_at": now_d - 60,
+                        "ended_at": now_d,
+                        "updated_at": now_d,
+                    }
+                )
+                dup_after_end = await gw._handle_work_message(
+                    f"superagent:{done_tid}",
+                    {"operation_id": op_attach_hist, "content": "旧的 Path-A 附着消息"},
+                )
+                self.assertTrue(json.loads(dup_after_end.text).get("duplicate"))
+
+                # Follow-up upsert with empty attachments preserves prior deliverables.
+                gw.bridge.upsert_work_record(
+                    {
+                        "ticket_id": done_tid,
+                        "title": "已完成任务",
+                        "status": "completed",
+                        "origin_kind": "chat",
+                        "origin_label": "对话派发",
+                        "scope": "查一下接口",
+                        "summary": "再次追问结论。",
+                        "full_report_md": "再次追问结论。",
+                        "activities": final_detail["activities"],
+                        "attachments": [],
+                        "thread_messages": final_detail["thread_messages"],
+                        "step_count": 2,
+                        "turn_count": 2,
+                        "workspace_path": str(done_wt),
+                        "created_at": now_d - 60,
+                        "ended_at": now_d,
+                        "updated_at": now_d,
+                    }
+                )
+                preserved_rec = gw.bridge.get_work_record(done_tid)
+                assert preserved_rec is not None
+                self.assertEqual(len(preserved_rec["attachments"]), 1)
+                self.assertEqual(preserved_rec["attachments"][0]["id"], "att-orig")
+
+                # 3. Stopped task -> same-ticket continuation MUST deliver final closure back to main chat.
+                stop_tid = "agy-chat-stopped1"
+                stop_wt = gw.dsh_work_dir / stop_tid
+                stop_wt.mkdir(parents=True, exist_ok=True)
+                gw.bridge.upsert_work_record(
+                    {
+                        "ticket_id": stop_tid,
+                        "title": "已停止任务续跑",
+                        "status": "cancelled",
+                        "origin_kind": "chat",
+                        "origin_label": "对话派发",
+                        "scope": "排查日志并输出结论",
+                        "summary": "已停止",
+                        "full_report_md": "已停止",
+                        "activities": [
+                            {"id": "st-1", "kind": "tool", "title": "读取日志", "status": "completed", "turn": 1},
+                            {"id": "st-2", "kind": "tool", "title": "跑脚本", "status": "interrupted", "turn": 1},
+                        ],
+                        "thread_messages": [
+                            {"id": "u-stop-1", "role": "user", "text": "排查日志并输出结论", "turn": 1, "timestamp": now_d - 30},
+                        ],
+                        "step_count": 2,
+                        "turn_count": 1,
+                        "workspace_path": str(stop_wt),
+                        "created_at": now_d - 30,
+                        "ended_at": now_d - 10,
+                        "updated_at": now_d - 10,
+                    }
+                )
+
+                class _FakeStoppedContinueClient:
+                    alive = True
+
+                    def start(self, **kw):
+                        pass
+
+                    def new_session(self, **kw):
+                        return "stop-cont-sid"
+
+                    def set_model(self, sid, model_id, **kw):
+                        pass
+
+                    def prompt(self, sid, content, **kw):
+                        ch = gw._worker_reply_channels.get(stop_tid)
+                        if ch is not None:
+                            ch.submit(status="completed", summary="续跑完成：已定位根因并验证通过。")
+                        return AcpTurnResult(text="续跑完成：已定位根因并验证通过。")
+
+                    def close_session(self, sid, **kw):
+                        pass
+
+                    def close(self):
+                        self.alive = False
+
+                gw._client_factory = lambda _cwd: _FakeStoppedContinueClient()
+                main_before_stop_cont = len(gw.store.page(after=0, limit=50)["data"])
+                resp_stop_cont = await gw._handle_work_message(
+                    f"superagent:{stop_tid}",
+                    {"operation_id": str(uuid.uuid4()), "content": "继续把结论查完"},
+                )
+                stop_cont_body = json.loads(resp_stop_cont.text)
+                self.assertEqual(stop_cont_body["mode"], "continued")
+                self.assertEqual(stop_cont_body["ticket_id"], stop_tid)
+                for t in list(gw._worker_tasks):
+                    await t
+
+                main_after_stop_cont = gw.store.page(after=0, limit=50)["data"]
+                self.assertGreater(
+                    len(main_after_stop_cont),
+                    main_before_stop_cont,
+                    "Continuing a stopped/unfinished task in the same ticket_id must deliver final closure to main chat",
+                )
+                self.assertIn("续跑完成", main_after_stop_cont[-1]["content"])
+                resumed_detail = gw._build_work_detail(f"superagent:{stop_tid}")
+                assert resumed_detail is not None
+                self.assertEqual(resumed_detail["status"], "completed")
+                self.assertEqual(len(resumed_detail["thread_messages"]), 3)
+                self.assertEqual(resumed_detail["thread_messages"][1]["text"], "继续把结论查完")
+                self.assertEqual(resumed_detail["thread_messages"][2]["text"], "续跑完成：已定位根因并验证通过。")
+            finally:
+                gw._client_factory = orig_factory
+        finally:
+            await gw.on_cleanup(app)
+
 
 if __name__ == "__main__":
     unittest.main()

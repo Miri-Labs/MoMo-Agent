@@ -453,48 +453,27 @@ private struct RemoteControlCard: View {
 }
 
 struct AgentActiveTasksSnapshot: Equatable {
-    enum Backing: Equatable {
-        case work(ConversationWork)
-    }
-
     struct Item: Identifiable, Equatable {
         let id: String
         let work: ConversationWork
         let title: String
         let statusLabel: String
-        let originLabel: String?
         let dateBadge: String?
-        let isCrossDaySource: Bool
         let summaryPreview: String?
-        let isUrgent: Bool
-        let isStopping: Bool
         let isHistorical: Bool
-        let isAttention: Bool
-        let isFailureAttention: Bool
-        let messageID: String?
-        let stepCount: Int
-        let canStop: Bool
-        var backing: Backing { .work(work) }
+        let isStoppedOrFailed: Bool
     }
 
     let items: [Item]
-    let attentionItems: [Item]
     var runningCount: Int { items.count }
-    var attentionCount: Int { attentionItems.count }
-    var count: Int { attentionCount + runningCount }
-    var hasAttention: Bool { attentionCount > 0 }
+    var count: Int { runningCount }
+    var hasAttention: Bool { false }
     var badgeText: String? {
         guard count > 0 else { return nil }
         return count > 9 ? "9+" : "\(count)"
     }
 
     var tooltipText: String {
-        if attentionCount > 0 && runningCount > 0 {
-            return String(localized: "\(attentionCount) 项等你点一下 · \(runningCount) 项进行中")
-        }
-        if attentionCount > 0 {
-            return String(localized: "\(attentionCount) 项等你点一下")
-        }
         if runningCount > 0 {
             return String(localized: "\(runningCount) 项进行中")
         }
@@ -502,7 +481,7 @@ struct AgentActiveTasksSnapshot: Equatable {
     }
 
     @MainActor
-    static func makeItem(from work: ConversationWork, store: RemoteTaskStore?, isRecent: Bool, isAttention: Bool = false) -> Item {
+    static func makeItem(from work: ConversationWork, store: RemoteTaskStore?, isRecent: Bool) -> Item {
         let parent = store?.sharedRuns.first {
             (work.workID != nil && $0.workID == work.workID) || $0.runID == work.originRunID
         }
@@ -511,16 +490,11 @@ struct AgentActiveTasksSnapshot: Equatable {
         let resolvedTitle = !rawTitle.isEmpty ? rawTitle : (!fallbackTitle.isEmpty ? fallbackTitle : String(localized: "后台任务"))
 
         let terminalStates: Set<String> = ["completed", "dropped", "failed", "interrupted", "incomplete", "cancelled", "blocked", "unknown"]
-        let terminalWork = isRecent || isAttention || terminalStates.contains(work.state)
+        let stoppedStates: Set<String> = ["cancelled", "failed", "interrupted", "incomplete", "blocked"]
+        let terminalWork = isRecent || terminalStates.contains(work.state)
         let stopping = (store?.isControlInFlight(work.id) == true) || (work.cancelRequested == true && !terminalWork)
-        let failureAttention = isAttention && work.isFailureAttention
-        let urgent = isAttention || (!isRecent && (
-            work.waitReason == "computer_human"
-            || work.waitReason == "clarify"
-            || work.state == "failed"
-            || work.reportState == "failed"
-        ))
-        let isWaitingExternal = !isRecent && !isAttention && (
+        let stoppedOrFailed = stoppedStates.contains(work.state)
+        let isWaitingExternal = !isRecent && (
             work.waitReason == "external"
             || work.nativeState == "idle"
             || work.nativeState == "proactive:idle"
@@ -528,16 +502,6 @@ struct AgentActiveTasksSnapshot: Equatable {
         let statusLabel: String
         if stopping {
             statusLabel = String(localized: "正在停止")
-        } else if isAttention {
-            if work.attentionKind == "interrupted" || work.state == "interrupted" {
-                statusLabel = String(localized: "重启中断")
-            } else if work.attentionKind == "incomplete" || work.state == "incomplete" {
-                statusLabel = String(localized: "未完整收口")
-            } else if failureAttention {
-                statusLabel = String(localized: "执行中断")
-            } else {
-                statusLabel = String(localized: "等你拍板")
-            }
         } else if isRecent {
             switch work.state {
             case "dropped":
@@ -551,14 +515,12 @@ struct AgentActiveTasksSnapshot: Equatable {
             case "failed":
                 statusLabel = String(localized: "执行中断")
             case "blocked":
-                statusLabel = String(localized: "等你拍板")
+                statusLabel = String(localized: "已暂停")
             default:
                 statusLabel = String(localized: "已完成")
             }
         } else if work.waitReason == "computer_human" {
             statusLabel = String(localized: "等待交还电脑")
-        } else if work.waitReason == "clarify" {
-            statusLabel = String(localized: "等待确认")
         } else if work.state == "queued" || work.waitReason == "computer_task" {
             statusLabel = String(localized: "排队中")
         } else if work.state == "finalizing" {
@@ -576,12 +538,10 @@ struct AgentActiveTasksSnapshot: Equatable {
         let cal = Calendar.current
         let refTime = work.updatedAt ?? work.createdAt ?? Date().timeIntervalSince1970
         let refDate = Date(timeIntervalSince1970: refTime)
-        var isCrossDay = false
         let dateBadge: String?
         if let recTs = work.sourceRecordedAt, recTs > 0 {
             let recDate = Date(timeIntervalSince1970: recTs)
-            isCrossDay = !cal.isDate(recDate, inSameDayAs: refDate)
-            dateBadge = isCrossDay
+            dateBadge = !cal.isDate(recDate, inSameDayAs: refDate)
                 ? String(localized: "源录音 \(AgentTaskDateFormatter.monthDay(recDate))")
                 : AgentTaskDateFormatter.shortTimestamp(refDate)
         } else if let ts = work.updatedAt ?? work.createdAt, ts > 0 {
@@ -590,25 +550,16 @@ struct AgentActiveTasksSnapshot: Equatable {
             dateBadge = nil
         }
 
-        let cleanSummary = (work.summary ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let canStop = !isRecent && !isAttention && work.cancellable == true && !stopping && !terminalWork
+        let cleanSummary = OrcaTimelineBuilder.stripChoiceBlocks(work.summary ?? "")
         return Item(
-            id: isAttention ? "att:\(work.id)" : "work:\(work.id)",
+            id: "work:\(work.id)",
             work: work,
             title: resolvedTitle,
             statusLabel: statusLabel,
-            originLabel: work.originLabel,
             dateBadge: dateBadge,
-            isCrossDaySource: isCrossDay,
             summaryPreview: cleanSummary.isEmpty ? nil : cleanSummary,
-            isUrgent: urgent,
-            isStopping: stopping,
             isHistorical: isRecent,
-            isAttention: isAttention,
-            isFailureAttention: failureAttention,
-            messageID: work.messageID,
-            stepCount: work.stepCount ?? 0,
-            canStop: canStop
+            isStoppedOrFailed: stoppedOrFailed
         )
     }
 
@@ -616,17 +567,12 @@ struct AgentActiveTasksSnapshot: Equatable {
     init(store: RemoteTaskStore?) {
         guard let store else {
             self.items = []
-            self.attentionItems = []
             return
         }
         let activeWorks = store.backgroundWork.filter { work in
             work.isPending && !(work.state == "cancelled" && work.reportState == "cancelled")
         }
-        let activeIDs = Set(activeWorks.map(\.id))
         self.items = activeWorks.map { Self.makeItem(from: $0, store: store, isRecent: false) }
-        self.attentionItems = store.attentionWork
-            .filter { !activeIDs.contains($0.id) }
-            .map { Self.makeItem(from: $0, store: store, isRecent: false, isAttention: true) }
     }
 }
 
@@ -790,7 +736,6 @@ struct AgentActiveTasksSheet: View {
     @State private var activeTab: PanelTab = .live
     @State private var selectedWork: ConversationWork?
     @State private var selectedScheduledTaskID: String?
-    @State private var expandedRowID: String?
     @State private var isEarlierExpanded = false
     @State private var isSkippedExpanded = false
     @State private var isFinishedOnceExpanded = false
@@ -827,23 +772,27 @@ struct AgentActiveTasksSheet: View {
         }
     }
 
-    private var attentionItems: [AgentActiveTasksSnapshot.Item] {
+    private var recentItems: [AgentActiveTasksSnapshot.Item] {
         let activeIDs = Set(activeItems.map { $0.work.id })
-        return (store?.attentionWork ?? [])
-            .filter { !activeIDs.contains($0.id) }
-            .map { AgentActiveTasksSnapshot.makeItem(from: $0, store: store, isRecent: false, isAttention: true) }
+        return (store?.workOverview?.recent ?? [])
+            .filter { !activeIDs.contains($0.id) && !$0.id.hasPrefix("choice:") && $0.state != "dropped" }
+            .map { AgentActiveTasksSnapshot.makeItem(from: $0, store: store, isRecent: true) }
     }
 
-    private var recentItems: [AgentActiveTasksSnapshot.Item] {
-        let excludedIDs = Set(activeItems.map { $0.work.id }).union(attentionItems.map { $0.work.id })
-        return (store?.workOverview?.recent ?? [])
-            .filter { !excludedIDs.contains($0.id) && $0.state != "dropped" }
-            .map { AgentActiveTasksSnapshot.makeItem(from: $0, store: store, isRecent: true) }
+    private var inProgressItems: [AgentActiveTasksSnapshot.Item] {
+        let cal = Calendar.current
+        let todayStopped = recentItems.filter { item in
+            guard item.isStoppedOrFailed else { return false }
+            guard let ts = item.work.updatedAt ?? item.work.createdAt, ts > 0 else { return true }
+            return cal.isDateInToday(Date(timeIntervalSince1970: ts))
+        }
+        return activeItems + todayStopped
     }
 
     private var todayDoneItems: [AgentActiveTasksSnapshot.Item] {
         let cal = Calendar.current
         return recentItems.filter { item in
+            guard !item.isStoppedOrFailed else { return false }
             guard let ts = item.work.updatedAt ?? item.work.createdAt, ts > 0 else { return true }
             return cal.isDateInToday(Date(timeIntervalSince1970: ts))
         }
@@ -863,7 +812,7 @@ struct AgentActiveTasksSheet: View {
         var combined: [ConversationWork] = []
         let overview = store?.workOverview
         for work in (overview?.skipped ?? []) + (overview?.recent ?? []).filter({ $0.state == "dropped" }) {
-            guard !activeIDs.contains(work.id), seen.insert(work.id).inserted else { continue }
+            guard !activeIDs.contains(work.id), !work.id.hasPrefix("choice:"), seen.insert(work.id).inserted else { continue }
             combined.append(work)
         }
         return combined.map { AgentActiveTasksSnapshot.makeItem(from: $0, store: store, isRecent: true) }
@@ -901,7 +850,7 @@ struct AgentActiveTasksSheet: View {
     }
 
     private var liveBadgeCount: Int {
-        attentionItems.count + activeItems.count
+        activeItems.count
     }
 
     var body: some View {
@@ -993,156 +942,152 @@ struct AgentActiveTasksSheet: View {
 
     @ViewBuilder
     private var liveTabContent: some View {
-        let attention = self.attentionItems
-        let running = self.activeItems
+        let inProgress = self.inProgressItems
         let todayDone = self.todayDoneItems
         let earlierDone = self.earlierDoneItems
         let skipped = self.skippedItems
 
-        if attention.isEmpty && running.isEmpty && todayDone.isEmpty && earlierDone.isEmpty && skipped.isEmpty {
+        if inProgress.isEmpty && todayDone.isEmpty && earlierDone.isEmpty && skipped.isEmpty {
             emptyState
         } else {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
-                    if !attention.isEmpty {
-                        VStack(alignment: .leading, spacing: 0) {
-                            sectionTitle("等你点一下 · \(attention.count)", isAttention: true)
-                            ForEach(Array(attention.enumerated()), id: \.element.id) { idx, item in
-                                if idx > 0 { insetHairline }
-                                AttentionTaskRow(
-                                    store: store,
+                    if !inProgress.isEmpty {
+                        liveSectionHeader(title: "进行中", count: inProgress.count, isFirst: true)
+                        ScheduledGroupedCard(isPopover: isPopover) {
+                            ForEach(Array(inProgress.enumerated()), id: \.element.id) { idx, item in
+                                if idx > 0 { cardDivider }
+                                LiveTaskCardRow(
                                     item: item,
-                                    expanded: expandedRowID == item.id,
-                                    onToggleExpand: {
-                                        withAnimation(.easeOut(duration: 0.16)) {
-                                            expandedRowID = expandedRowID == item.id ? nil : item.id
-                                        }
-                                    },
-                                    onJumpToMessage: { msgID in
-                                        onJumpToMessage?(msgID)
-                                    },
-                                    onSelectDetail: { selectedWork = item.work }
-                                )
-                            }
-                        }
-                        .padding(.top, 8)
-                        .padding(.bottom, 4)
-
-                        Rectangle().fill(MoMoPalette.line).frame(height: 0.5)
-                            .padding(.vertical, 6)
-                    }
-
-                    VStack(alignment: .leading, spacing: 0) {
-                        sectionTitle("今日脉络", isAttention: false)
-                        let stream = running + todayDone
-                        if stream.isEmpty {
-                            Text("今天还没有进行中或已完成的记录")
-                                .font(.system(size: 12.5))
-                                .foregroundStyle(MoMoPalette.tertiaryInk)
-                                .padding(.horizontal, 16)
-                                .padding(.vertical, 14)
-                        } else {
-                            ForEach(Array(stream.enumerated()), id: \.element.id) { idx, item in
-                                if idx > 0 { insetHairline }
-                                StreamTaskRow(
-                                    store: store,
-                                    item: item,
+                                    isPopover: isPopover,
                                     onSelect: { selectedWork = item.work }
                                 )
                             }
                         }
+                        .padding(.horizontal, isPopover ? 12 : 14)
                     }
-                    .padding(.top, attention.isEmpty ? 8 : 2)
 
-                    if !earlierDone.isEmpty || !skipped.isEmpty {
-                        Rectangle().fill(MoMoPalette.line).frame(height: 0.5)
-                            .padding(.top, 10)
-                            .padding(.bottom, 4)
+                    if !todayDone.isEmpty {
+                        liveSectionHeader(title: "今天已完成", count: todayDone.count, isFirst: inProgress.isEmpty)
+                        ScheduledGroupedCard(isPopover: isPopover) {
+                            ForEach(Array(todayDone.enumerated()), id: \.element.id) { idx, item in
+                                if idx > 0 { cardDivider }
+                                LiveTaskCardRow(
+                                    item: item,
+                                    isPopover: isPopover,
+                                    onSelect: { selectedWork = item.work }
+                                )
+                            }
+                        }
+                        .padding(.horizontal, isPopover ? 12 : 14)
+                    }
 
-                        if !earlierDone.isEmpty {
-                            quietDisclosureHeader(
-                                title: "更早 · \(earlierDone.count) 项已完成",
-                                isExpanded: $isEarlierExpanded,
-                                id: "activeTasks.earlier"
-                            )
-                            if isEarlierExpanded {
+                    if !earlierDone.isEmpty {
+                        quietDisclosureHeader(
+                            title: "更早 · \(earlierDone.count) 项已完成",
+                            isExpanded: $isEarlierExpanded,
+                            id: "activeTasks.earlier"
+                        )
+                        if isEarlierExpanded {
+                            ScheduledGroupedCard(isPopover: isPopover) {
                                 ForEach(Array(earlierDone.enumerated()), id: \.element.id) { idx, item in
-                                    if idx > 0 { insetHairline }
-                                    StreamTaskRow(
-                                        store: store,
+                                    if idx > 0 { cardDivider }
+                                    LiveTaskCardRow(
                                         item: item,
+                                        isPopover: isPopover,
                                         onSelect: { selectedWork = item.work }
                                     )
                                 }
                             }
+                            .padding(.horizontal, isPopover ? 12 : 14)
+                            .transition(.opacity)
                         }
+                    }
 
-                        if !skipped.isEmpty {
-                            quietDisclosureHeader(
-                                title: "核查跳过 · \(skipped.count)",
-                                isExpanded: $isSkippedExpanded,
-                                id: "activeTasks.skippedCategory"
-                            )
-                            if isSkippedExpanded {
-                                ForEach(skipped) { item in
+                    if !skipped.isEmpty {
+                        quietDisclosureHeader(
+                            title: "核查跳过 · \(skipped.count)",
+                            isExpanded: $isSkippedExpanded,
+                            id: "activeTasks.skippedCategory"
+                        )
+                        if isSkippedExpanded {
+                            ScheduledGroupedCard(isPopover: isPopover) {
+                                ForEach(Array(skipped.enumerated()), id: \.element.id) { idx, item in
+                                    if idx > 0 { cardDivider }
                                     Button {
                                         selectedWork = item.work
                                     } label: {
                                         HStack(alignment: .firstTextBaseline, spacing: 10) {
                                             Text(item.summaryPreview.map { "\(item.title) · \($0)" } ?? item.title)
-                                                .font(.system(size: 12))
-                                                .foregroundStyle(MoMoPalette.tertiaryInk)
+                                                .font(.system(size: isPopover ? 12 : 12.5))
+                                                .foregroundStyle(MoMoPalette.muted)
                                                 .lineLimit(1)
                                             Spacer(minLength: 8)
                                             if let time = item.dateBadge {
                                                 Text(time)
-                                                    .font(.system(size: 11).monospacedDigit())
+                                                    .font(.system(size: isPopover ? 11 : 11.5).monospacedDigit())
                                                     .foregroundStyle(MoMoPalette.tertiaryInk)
                                             }
                                         }
-                                        .padding(.leading, 36)
-                                        .padding(.trailing, 16)
-                                        .padding(.vertical, 6)
+                                        .padding(.horizontal, isPopover ? 13 : 14)
+                                        .padding(.vertical, isPopover ? 8.5 : 9.5)
                                         .contentShape(Rectangle())
                                     }
                                     .buttonStyle(.plain)
                                 }
                             }
+                            .padding(.horizontal, isPopover ? 12 : 14)
+                            .transition(.opacity)
                         }
                     }
                 }
-                .padding(.bottom, 14)
+                .padding(.bottom, 18)
             }
             .scrollBounceBehavior(.basedOnSize)
         }
     }
 
-    private var insetHairline: some View {
+    private var cardDivider: some View {
         Rectangle()
-            .fill(MoMoPalette.line)
+            .fill(MoMoPalette.borderSubtle)
             .frame(height: 0.5)
-            .padding(.leading, 40)
-            .padding(.trailing, 16)
+            .padding(.horizontal, isPopover ? 13 : 14)
     }
 
-    private func quietDisclosureHeader(title: String, isExpanded: Binding<Bool>, id: String) -> some View {
+    private func liveSectionHeader(title: LocalizedStringKey, count: Int, isFirst: Bool) -> some View {
+        HStack(alignment: .firstTextBaseline) {
+            Text(title)
+                .font(.system(size: isPopover ? 11.5 : 12, weight: .semibold))
+                .foregroundStyle(MoMoPalette.tertiaryInk)
+            Spacer(minLength: 8)
+            Text("\(count)")
+                .font(.system(size: isPopover ? 11.5 : 12, weight: .medium).monospacedDigit())
+                .foregroundStyle(MoMoPalette.tertiaryInk)
+        }
+        .padding(.horizontal, isPopover ? 18 : 20)
+        .padding(.top, isFirst ? 12 : 15)
+        .padding(.bottom, 7)
+    }
+
+    private func quietDisclosureHeader(title: LocalizedStringKey, isExpanded: Binding<Bool>, id: String) -> some View {
         Button {
             withAnimation(.easeOut(duration: 0.16)) {
                 isExpanded.wrappedValue.toggle()
             }
         } label: {
-            HStack {
+            HStack(spacing: 6) {
                 Text(title)
-                    .font(.system(size: 12))
+                    .font(.system(size: isPopover ? 12 : 12.5, weight: .medium).monospacedDigit())
                     .foregroundStyle(MoMoPalette.tertiaryInk)
                 Spacer()
                 Image(systemName: "chevron.right")
-                    .font(.system(size: 10, weight: .semibold))
+                    .font(.system(size: 10.5, weight: .semibold))
                     .foregroundStyle(MoMoPalette.tertiaryInk)
                     .rotationEffect(.degrees(isExpanded.wrappedValue ? 90 : 0))
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 8)
+            .padding(.horizontal, isPopover ? 18 : 20)
+            .padding(.top, 14)
+            .padding(.bottom, 8)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -1197,12 +1142,7 @@ struct AgentActiveTasksSheet: View {
 
                         ScheduledGroupedCard(isPopover: isPopover) {
                             ForEach(Array(activeTasks.enumerated()), id: \.element.id) { idx, task in
-                                if idx > 0 {
-                                    Rectangle()
-                                        .fill(MoMoPalette.borderSubtle)
-                                        .frame(height: 0.5)
-                                        .padding(.horizontal, 14)
-                                }
+                                if idx > 0 { cardDivider }
                                 ScheduledTaskItemRow(
                                     task: task,
                                     busy: togglingTaskIDs.contains(task.id),
@@ -1236,38 +1176,16 @@ struct AgentActiveTasksSheet: View {
                     }
 
                     if !finishedOnce.isEmpty {
-                        Button {
-                            withAnimation(.easeOut(duration: 0.16)) {
-                                isFinishedOnceExpanded.toggle()
-                            }
-                        } label: {
-                            HStack(spacing: 6) {
-                                Text("已结束单次 · \(finishedOnce.count)")
-                                    .font(.system(size: isPopover ? 12 : 12.5, weight: .medium).monospacedDigit())
-                                    .foregroundStyle(MoMoPalette.tertiaryInk)
-                                Spacer()
-                                Image(systemName: "chevron.right")
-                                    .font(.system(size: 10.5, weight: .semibold))
-                                    .foregroundStyle(MoMoPalette.tertiaryInk)
-                                    .rotationEffect(.degrees(isFinishedOnceExpanded ? 90 : 0))
-                            }
-                            .padding(.horizontal, 20)
-                            .padding(.top, 16)
-                            .padding(.bottom, 8)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("activeTasks.scheduled.finishedOnceToggle")
+                        quietDisclosureHeader(
+                            title: "已结束单次 · \(finishedOnce.count)",
+                            isExpanded: $isFinishedOnceExpanded,
+                            id: "activeTasks.scheduled.finishedOnceToggle"
+                        )
 
                         if isFinishedOnceExpanded {
                             ScheduledGroupedCard(isPopover: isPopover) {
                                 ForEach(Array(finishedOnce.enumerated()), id: \.element.id) { idx, task in
-                                    if idx > 0 {
-                                        Rectangle()
-                                            .fill(MoMoPalette.borderSubtle)
-                                            .frame(height: 0.5)
-                                            .padding(.horizontal, 14)
-                                    }
+                                    if idx > 0 { cardDivider }
                                     FinishedOnceScheduledTaskRow(
                                         task: task,
                                         deleting: deletingTaskIDs.contains(task.id),
@@ -1374,15 +1292,6 @@ struct AgentActiveTasksSheet: View {
         .padding(28)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("activeTasks.scheduled.empty")
-    }
-
-    private func sectionTitle(_ title: String, isAttention: Bool) -> some View {
-        Text(title)
-            .font(.system(size: 11.5, weight: .semibold))
-            .foregroundStyle(isAttention ? MoMoPalette.amberText : MoMoPalette.tertiaryInk)
-            .padding(.horizontal, 16)
-            .padding(.top, 4)
-            .padding(.bottom, 6)
     }
 
     private var headerBar: some View {
@@ -1523,199 +1432,78 @@ struct AgentActiveTasksSheet: View {
     }
 }
 
-private struct AttentionTaskRow: View {
-    let store: RemoteTaskStore?
+private struct LiveTaskCardRow: View {
     let item: AgentActiveTasksSnapshot.Item
-    let expanded: Bool
-    let onToggleExpand: () -> Void
-    let onJumpToMessage: (String) -> Void
-    let onSelectDetail: () -> Void
-    @State private var hovered = false
-
-    private var busy: Bool {
-        store?.isControlInFlight(item.work.id) == true
-    }
-
-    private var showSecondary: Bool {
-        hovered || expanded
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(alignment: .top, spacing: 10) {
-                Circle()
-                    .fill(item.isFailureAttention ? MoMoPalette.failure : MoMoPalette.amberDot)
-                    .frame(width: 6, height: 6)
-                    .padding(.top, 6)
-                    .frame(width: 14)
-                    .accessibilityHidden(true)
-
-                Button(action: onToggleExpand) {
-                    VStack(alignment: .leading, spacing: 2.5) {
-                        Text(item.title)
-                            .font(.system(size: 13.5, weight: .medium))
-                            .foregroundStyle(MoMoPalette.ink)
-                            .lineLimit(1)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        Text(item.summaryPreview ?? item.statusLabel)
-                            .font(.system(size: 12))
-                            .foregroundStyle(MoMoPalette.muted)
-                            .lineLimit(1)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-
-                if item.isFailureAttention {
-                    Button {
-                        guard let store else { return }
-                        Task { await store.retryBackgroundWork(item.work, fresh: false) }
-                    } label: {
-                        Text("接着跑")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(MoMoPalette.canvas)
-                            .padding(.horizontal, 11)
-                            .frame(height: 25)
-                            .background(MoMoPalette.ink, in: Capsule())
-                            .contentShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(busy || store?.canContactServer != true)
-                    .accessibilityIdentifier("activeTasks.resume.\(item.id)")
-                } else {
-                    Button {
-                        if let msgID = item.messageID, !msgID.isEmpty {
-                            onJumpToMessage(msgID)
-                        } else {
-                            onSelectDetail()
-                        }
-                    } label: {
-                        Text("去拍板")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(MoMoPalette.canvas)
-                            .padding(.horizontal, 11)
-                            .frame(height: 25)
-                            .background(MoMoPalette.ink, in: Capsule())
-                            .contentShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("activeTasks.decide.\(item.id)")
-                }
-            }
-
-            if showSecondary {
-                HStack(spacing: 14) {
-                    if item.isFailureAttention, let msgID = item.messageID, !msgID.isEmpty {
-                        secondaryLink("回原消息") { onJumpToMessage(msgID) }
-                    }
-                    if item.isFailureAttention {
-                        secondaryLink("从头重跑") {
-                            guard let store else { return }
-                            Task { await store.retryBackgroundWork(item.work, fresh: true) }
-                        }
-                    }
-                    secondaryLink("先搁置") {
-                        guard let store else { return }
-                        Task { await store.dismissWorkAttention(item.work) }
-                    }
-                    if !item.work.id.hasPrefix("choice:") {
-                        secondaryLink("详情", action: onSelectDetail)
-                    }
-                }
-                .padding(.leading, 24)
-                .padding(.top, 7)
-                .transition(.opacity)
-            }
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .background(hovered ? MoMoPalette.hoverFill : Color.clear)
-        #if os(macOS)
-        .onHover { isHovering in
-            withAnimation(.easeOut(duration: 0.14)) { hovered = isHovering }
-        }
-        #endif
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("activeTasks.attention.\(item.id)")
-    }
-
-    private func secondaryLink(_ label: LocalizedStringKey, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(label)
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(MoMoPalette.muted)
-        }
-        .buttonStyle(.plain)
-        .disabled(busy)
-    }
-}
-
-private struct StreamTaskRow: View {
-    let store: RemoteTaskStore?
-    let item: AgentActiveTasksSnapshot.Item
+    let isPopover: Bool
     let onSelect: () -> Void
     @State private var hovered = false
 
-    var body: some View {
-        HStack(alignment: .top, spacing: 10) {
-            Group {
-                if !item.isHistorical {
-                    CalmRunningDot()
-                        .padding(.top, 6)
-                } else {
-                    Image(systemName: item.work.state == "cancelled" ? "minus" : "checkmark")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(MoMoPalette.tertiaryInk)
-                        .padding(.top, 4)
-                }
+    private var subtitleText: String {
+        if item.isStoppedOrFailed {
+            if let summary = item.summaryPreview, !summary.isEmpty, summary != "已停止" {
+                return summary
             }
-            .frame(width: 14)
-            .accessibilityHidden(true)
+            return item.work.state == "cancelled"
+                ? String(localized: "已停止 · 发消息就能继续")
+                : "\(item.statusLabel) · " + String(localized: "发消息就能继续")
+        }
+        return item.summaryPreview ?? item.statusLabel
+    }
 
-            Button(action: onSelect) {
-                VStack(alignment: .leading, spacing: 2.5) {
+    var body: some View {
+        Button(action: onSelect) {
+            HStack(alignment: .top, spacing: 11) {
+                Group {
+                    if !item.isHistorical {
+                        CalmRunningDot()
+                            .padding(.top, isPopover ? 6 : 7)
+                    } else if item.isStoppedOrFailed {
+                        RoundedRectangle(cornerRadius: 2, style: .continuous)
+                            .fill(MoMoPalette.failure)
+                            .frame(width: 7, height: 7)
+                            .padding(.top, isPopover ? 6 : 7)
+                    } else {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(MoMoPalette.tertiaryInk)
+                            .padding(.top, isPopover ? 4.5 : 5.5)
+                    }
+                }
+                .frame(width: 16, alignment: .center)
+                .accessibilityHidden(true)
+
+                VStack(alignment: .leading, spacing: 3) {
                     Text(item.title)
-                        .font(.system(size: 13.5, weight: .medium))
+                        .font(.system(size: isPopover ? 13.5 : 15, weight: .medium))
                         .foregroundStyle(MoMoPalette.ink)
                         .lineLimit(1)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                    Text(item.summaryPreview ?? item.statusLabel)
-                        .font(.system(size: 12))
+                    Text(subtitleText)
+                        .font(.system(size: isPopover ? 12 : 13))
                         .foregroundStyle(MoMoPalette.muted)
                         .lineLimit(1)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("\(item.title)，\(item.statusLabel)")
 
-            if item.canStop, let store, hovered {
-                Button {
-                    Task { await store.cancelBackgroundWork(item.work) }
-                } label: {
-                    Text("停止")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(MoMoPalette.ink)
-                        .padding(.horizontal, 9)
-                        .frame(height: 24)
-                        .background(MoMoPalette.activeFill, in: Capsule())
-                        .contentShape(Capsule())
+                HStack(spacing: 5) {
+                    if let time = item.dateBadge {
+                        Text(time)
+                            .font(.system(size: isPopover ? 11.5 : 12).monospacedDigit())
+                            .foregroundStyle(MoMoPalette.tertiaryInk)
+                    }
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(MoMoPalette.tertiaryInk.opacity(0.75))
                 }
-                .buttonStyle(.plain)
-                .disabled(!store.canContactServer || item.isStopping)
-                .accessibilityIdentifier("activeTasks.stop.\(item.id)")
-            } else if let time = item.dateBadge {
-                Text(time)
-                    .font(.system(size: 11).monospacedDigit())
-                    .foregroundStyle(MoMoPalette.tertiaryInk)
-                    .padding(.top, 2)
+                .padding(.top, 2)
             }
+            .padding(.horizontal, isPopover ? 13 : 14)
+            .padding(.vertical, isPopover ? 10.5 : 12.5)
+            .background(hovered ? MoMoPalette.hoverFill : Color.clear)
+            .contentShape(Rectangle())
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .background(hovered ? MoMoPalette.hoverFill : Color.clear)
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(item.title)，\(item.statusLabel)")
         #if os(macOS)
         .onHover { isHovering in
             withAnimation(.easeOut(duration: 0.12)) { hovered = isHovering }
@@ -1764,34 +1552,379 @@ struct PresentedWorkDetail: Identifiable, Equatable {
     }
 }
 
+private extension OrcaToolIcon {
+    var sfSymbolName: String {
+        switch self {
+        case .eye: "eye"
+        case .search: "magnifyingglass"
+        case .terminal: "terminal"
+        case .pencil: "pencil"
+        case .globe: "globe"
+        case .bot: "cpu"
+        case .brain: "brain"
+        }
+    }
+}
+
+private struct OrcaShimmerText: View {
+    let text: String
+    let font: Font
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var sweepPhase: CGFloat = -0.8
+
+    var body: some View {
+        let base = Text(text).font(font)
+        if reduceMotion {
+            base.foregroundStyle(MoMoPalette.muted)
+        } else {
+            base
+                .foregroundStyle(MoMoPalette.ink.opacity(0.46))
+                .overlay {
+                    GeometryReader { geo in
+                        let width = max(geo.size.width, 60)
+                        LinearGradient(
+                            stops: [
+                                .init(color: .clear, location: 0.0),
+                                .init(color: MoMoPalette.ink.opacity(0.95), location: 0.5),
+                                .init(color: .clear, location: 1.0),
+                            ],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                        .frame(width: width * 0.55)
+                        .offset(x: sweepPhase * width)
+                        .onAppear {
+                            sweepPhase = -0.6
+                            withAnimation(.linear(duration: 2.1).repeatForever(autoreverses: false)) {
+                                sweepPhase = 1.15
+                            }
+                        }
+                    }
+                    .mask(base)
+                    .allowsHitTesting(false)
+                }
+        }
+    }
+}
+
+private struct OrcaElapsedClock: View {
+    let startedAt: Double?
+    @State private var fallbackAnchor = Date().timeIntervalSince1970
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 1.0)) { context in
+            let anchor = startedAt ?? fallbackAnchor
+            let elapsed = max(1, Int(context.date.timeIntervalSince1970 - anchor))
+            Text("\(elapsed)s")
+                .font(.system(size: 12).monospacedDigit())
+                .foregroundStyle(MoMoPalette.tertiaryInk)
+        }
+    }
+}
+
+private struct OrcaReasoningRow: View {
+    let block: OrcaReasoningBlock
+    let isOpen: Bool
+    let onToggle: () -> Void
+    @State private var hovered = false
+
+    private var labelText: String {
+        if block.isLive {
+            return String(localized: "正在思考")
+        }
+        if let sec = block.durationSeconds, sec > 0 {
+            return String(localized: "已思考 \(sec) 秒")
+        }
+        return String(localized: "思考过程")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Button(action: onToggle) {
+                HStack(spacing: 6) {
+                    Image(systemName: OrcaToolIcon.brain.sfSymbolName)
+                        .font(.system(size: 12, weight: .regular))
+                        .foregroundStyle(MoMoPalette.ink.opacity(0.50))
+                        .frame(width: 14, height: 14)
+
+                    if block.isLive {
+                        OrcaShimmerText(text: labelText, font: .system(size: 13))
+                        OrcaElapsedClock(startedAt: block.startedAt)
+                    } else {
+                        Text(labelText)
+                            .font(.system(size: 13))
+                            .foregroundStyle(hovered ? MoMoPalette.ink.opacity(0.84) : MoMoPalette.ink.opacity(0.52))
+                    }
+
+                    if !block.body.isEmpty {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(MoMoPalette.tertiaryInk)
+                            .rotationEffect(.degrees(isOpen ? 90 : 0))
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.vertical, 2)
+                .padding(.horizontal, 4)
+                .background(hovered ? MoMoPalette.hoverFill : Color.clear, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(block.body.isEmpty)
+            #if os(macOS)
+            .onHover { hovered = $0 }
+            #endif
+
+            if isOpen && !block.body.isEmpty {
+                Text(block.body)
+                    .font(.system(size: 12.5))
+                    .lineSpacing(3)
+                    .foregroundStyle(MoMoPalette.ink.opacity(0.52))
+                    .textSelection(.enabled)
+                    .padding(.leading, 20)
+                    .padding(.bottom, 4)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .padding(.leading, -4)
+    }
+}
+
+private struct OrcaToolLineRow: View {
+    let step: OrcaToolStep
+    let isOpen: Bool
+    let onToggle: () -> Void
+    @State private var hovered = false
+
+    private var isErrorOrInterrupted: Bool {
+        step.state == .interrupted || step.state == .failed
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Button {
+                guard step.hasDetail else { return }
+                onToggle()
+            } label: {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: isErrorOrInterrupted ? "xmark" : step.icon.sfSymbolName)
+                        .font(.system(size: isErrorOrInterrupted ? 11 : 12, weight: isErrorOrInterrupted ? .semibold : .regular))
+                        .foregroundStyle(isErrorOrInterrupted ? MoMoPalette.failure : MoMoPalette.ink.opacity(0.50))
+                        .frame(width: 14, height: 18)
+
+                    if step.state == .running {
+                        OrcaShimmerText(
+                            text: String(localized: "正在\(step.verb) \(step.target)"),
+                            font: .system(size: 13)
+                        )
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    } else {
+                        let targetText = step.state == .interrupted && !step.target.contains("已中断")
+                            ? "\(step.target)（" + String(localized: "已中断") + "）"
+                            : step.target
+                        (
+                            Text(step.verb)
+                                .font(.system(size: 13))
+                                .foregroundColor(hovered ? MoMoPalette.muted : MoMoPalette.ink.opacity(0.50))
+                            + Text(" ")
+                            + Text(targetText)
+                                .font(step.targetMono ? .system(size: 12, design: .monospaced) : .system(size: 13))
+                                .foregroundColor(
+                                    isErrorOrInterrupted
+                                        ? MoMoPalette.tertiaryInk
+                                        : (hovered ? MoMoPalette.ink : MoMoPalette.ink.opacity(0.84))
+                                )
+                            + (step.meta.map {
+                                Text(" \($0)")
+                                    .font(.system(size: 11.5, design: .monospaced))
+                                    .foregroundColor(MoMoPalette.tertiaryInk)
+                            } ?? Text(""))
+                        )
+                        .multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+
+                    if step.hasDetail {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(MoMoPalette.tertiaryInk)
+                            .rotationEffect(.degrees(isOpen ? 90 : 0))
+                            .frame(width: 14, height: 18)
+                    }
+                }
+                .padding(.vertical, 2.5)
+                .padding(.horizontal, 4)
+                .background(hovered && step.hasDetail ? MoMoPalette.hoverFill : Color.clear, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(!step.hasDetail)
+            #if os(macOS)
+            .onHover { hovered = $0 }
+            #endif
+
+            if isOpen && step.hasDetail {
+                VStack(alignment: .leading, spacing: 5) {
+                    if let cmd = step.command, !cmd.isEmpty {
+                        orcaCodeBox(text: "$ \(cmd)", isProse: false, isCommand: true)
+                    }
+                    if let out = step.output, !out.isEmpty {
+                        orcaCodeBox(text: out, isProse: step.outputIsProse, isCommand: false)
+                    }
+                }
+                .padding(.leading, 20)
+                .padding(.bottom, 4)
+            }
+        }
+        .padding(.leading, -4)
+    }
+
+    private func orcaCodeBox(text: String, isProse: Bool, isCommand: Bool) -> some View {
+        ScrollView {
+            Text(text)
+                .font(isProse ? .system(size: 12) : .system(size: 11.5, design: .monospaced))
+                .lineSpacing(2.5)
+                .foregroundStyle(isCommand || isProse ? MoMoPalette.muted : MoMoPalette.ink.opacity(0.84))
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 9)
+                .padding(.vertical, isCommand ? 5.5 : 7)
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .frame(maxHeight: isCommand ? 76 : 164)
+        .background(MoMoPalette.codeSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(MoMoPalette.borderDefault, lineWidth: 0.5)
+        }
+    }
+}
+
+private struct OrcaToolRunRow: View {
+    let run: OrcaToolRun
+    let isStopped: Bool
+    let isOpen: Bool
+    let openStepIDs: Set<String>
+    let onToggleRun: () -> Void
+    let onToggleStep: (String) -> Void
+    @State private var hovered = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Button(action: onToggleRun) {
+                HStack(alignment: .top, spacing: 6) {
+                    headGlyph
+                    headTitle
+                    Spacer(minLength: 4)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(MoMoPalette.tertiaryInk)
+                        .rotationEffect(.degrees(isOpen ? 90 : 0))
+                        .frame(width: 14, height: 20)
+                }
+                .padding(.vertical, 2)
+                .padding(.horizontal, 4)
+                .background(hovered ? MoMoPalette.hoverFill : Color.clear, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            #if os(macOS)
+            .onHover { hovered = $0 }
+            #endif
+
+            if isOpen {
+                VStack(alignment: .leading, spacing: 3) {
+                    ForEach(run.steps) { step in
+                        OrcaToolLineRow(
+                            step: step,
+                            isOpen: openStepIDs.contains(step.id),
+                            onToggle: { onToggleStep(step.id) }
+                        )
+                    }
+                }
+                .padding(.leading, 13)
+                .overlay(alignment: .leading) {
+                    Rectangle()
+                        .fill(MoMoPalette.line)
+                        .frame(width: 1)
+                }
+                .padding(.leading, 6)
+                .padding(.vertical, 2)
+            }
+        }
+        .padding(.leading, -4)
+    }
+
+    @ViewBuilder
+    private var headGlyph: some View {
+        let showErr = !run.isLive && (isStopped || run.hasInterruptedStep)
+        let activeIcon = run.activeStep?.icon ?? run.icon
+        Image(systemName: showErr ? "xmark" : activeIcon.sfSymbolName)
+            .font(.system(size: showErr ? 11 : 12.5, weight: showErr ? .semibold : .regular))
+            .foregroundStyle(showErr ? MoMoPalette.failure : MoMoPalette.ink.opacity(0.50))
+            .frame(width: 14, height: 20)
+    }
+
+    @ViewBuilder
+    private var headTitle: some View {
+        if run.isLive {
+            let label = run.activeStep.map { String(localized: "正在\($0.verb) \($0.target)") } ?? run.sentence
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                OrcaShimmerText(text: label, font: .system(size: 13.5))
+                OrcaElapsedClock(startedAt: run.activeStep?.startedAt ?? run.startedAt)
+            }
+        } else if isStopped || run.hasInterruptedStep {
+            Text("已执行 \(run.completedCount) 步（已停止）")
+                .font(.system(size: 13.5))
+                .foregroundStyle(hovered ? MoMoPalette.ink : MoMoPalette.ink.opacity(0.52))
+                .multilineTextAlignment(.leading)
+        } else {
+            HStack(alignment: .firstTextBaseline, spacing: 5) {
+                Text(run.sentence)
+                    .font(.system(size: 13.5))
+                    .foregroundStyle(hovered ? MoMoPalette.ink : MoMoPalette.ink.opacity(0.52))
+                    .multilineTextAlignment(.leading)
+                Image(systemName: "checkmark")
+                    .font(.system(size: 10.5, weight: .bold))
+                    .foregroundStyle(MoMoPalette.ink.opacity(0.48))
+            }
+        }
+    }
+}
+
 struct AgentTaskDetailView: View {
     let store: RemoteTaskStore?
     let initialWork: ConversationWork
     let isPopover: Bool
-    let onJumpToMessage: ((String) -> Void)?
     let onBack: (() -> Void)?
     let onDismissSheet: () -> Void
 
     @State private var detail: ConversationWorkDetail?
     @State private var loading = true
-    @State private var loadError: String?
     @State private var stopping = false
-    @State private var retrying = false
+    @State private var inFlightSendCount = 0
+    @State private var actionError: String?
     @State private var previewAttachment: AgentAttachment?
-    @State private var isActivitiesExpanded = false
+    @State private var subInput = ""
+    @State private var optimisticMessages: [ConversationWorkDetail.ThreadMessage] = []
+    @State private var openReasoningIDs: Set<String> = []
+    @State private var openSettledRunIDs: Set<String> = []
+    @State private var liveRunOpen = true
+    @State private var openStepIDs: Set<String> = []
+    @State private var pollNonce: UInt64 = 0
+    @State private var liveActivityAnchor: Double = Date().timeIntervalSince1970
 
     init(
         store: RemoteTaskStore?,
         initialWork: ConversationWork,
         isPopover: Bool = false,
-        onJumpToMessage: ((String) -> Void)? = nil,
+        onJumpToMessage _: ((String) -> Void)? = nil,
         onBack: (() -> Void)? = nil,
         onDismissSheet: @escaping () -> Void
     ) {
         self.store = store
         self.initialWork = initialWork
         self.isPopover = isPopover
-        self.onJumpToMessage = onJumpToMessage
         self.onBack = onBack
         self.onDismissSheet = onDismissSheet
     }
@@ -1802,7 +1935,7 @@ struct AgentTaskDetailView: View {
         title: String? = nil,
         status: String? = nil,
         isPopover: Bool = false,
-        onJumpToMessage: ((String) -> Void)? = nil,
+        onJumpToMessage _: ((String) -> Void)? = nil,
         onDismissSheet: @escaping () -> Void
     ) {
         var placeholder = ConversationWork(
@@ -1815,144 +1948,427 @@ struct AgentTaskDetailView: View {
             store: store,
             initialWork: placeholder,
             isPopover: isPopover,
-            onJumpToMessage: onJumpToMessage,
             onBack: nil,
             onDismissSheet: onDismissSheet
         )
     }
+
+    private var sending: Bool { inFlightSendCount > 0 }
 
     private var effectiveTitle: String {
         detail?.title ?? initialWork.title ?? String(localized: "后台任务")
     }
 
     private var effectiveStatus: String {
-        detail?.status ?? initialWork.state
-    }
-
-    private var effectiveStatusLabel: String {
-        if stopping || store?.isControlInFlight(initialWork.id) == true {
-            return String(localized: "正在停止")
-        }
-        if let detail { return detail.statusLabel }
-        switch initialWork.state {
-        case "interrupted": return String(localized: "重启中断")
-        case "incomplete": return String(localized: "未完整收口")
-        case "failed": return String(localized: "执行中断")
-        case "blocked": return String(localized: "等你拍板")
-        default: return initialWork.isPending ? String(localized: "进行中") : String(localized: "已结束")
-        }
-    }
-
-    private var canResume: Bool {
-        detail?.canResume ?? initialWork.isFailureAttention
-    }
-
-    private var effectiveMessageID: String? {
-        let raw = (detail?.messageID ?? initialWork.messageID)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return raw.isEmpty ? nil : raw
+        (detail?.status ?? initialWork.state).lowercased()
     }
 
     private var isActive: Bool {
-        detail?.isActive ?? initialWork.isPending
+        if stopping { return false }
+        if sending { return true }
+        return detail?.isActive ?? initialWork.isPending
     }
 
-    private var canStop: Bool {
-        guard let store, store.canContactServer, !stopping, !store.isControlInFlight(initialWork.id) else { return false }
-        if let detail { return detail.cancellable && detail.isActive }
-        return initialWork.cancellable == true && initialWork.isPending
+    private var isStopped: Bool {
+        !isActive && ["cancelled", "failed", "interrupted", "incomplete"].contains(effectiveStatus)
     }
 
-    private var currentRunningActivity: ConversationWorkDetail.ActivityItem? {
-        detail?.activities.last(where: { $0.status == "running" })
+    private var threadSurface: Color {
+        isPopover ? MoMoPalette.pane : MoMoPalette.canvas
     }
 
-    private var resolvedDetailedReport: String? {
-        let full = detail?.fullReport?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if !full.isEmpty { return full }
-        let summary = (detail?.summary ?? initialWork.summary)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return summary.isEmpty ? nil : summary
+    private var snapshot: OrcaThreadSnapshot {
+        OrcaTimelineBuilder.build(
+            from: detail,
+            fallbackWork: initialWork,
+            optimisticUserMessages: optimisticMessages
+        )
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                overviewSection
+        let snap = snapshot
+        VStack(spacing: 0) {
+            threadTopBar
+            Rectangle().fill(MoMoPalette.borderSubtle).frame(height: 0.5)
 
-                if let question = detail?.attentionQuestion, !question.isEmpty {
-                    detailSection(title: "等待确认") {
-                        Text(question)
-                            .font(.system(size: 13))
-                            .foregroundStyle(MoMoPalette.ink)
-                            .textSelection(.enabled)
-                    }
-                }
-
-                if isActive {
-                    liveStepBanner
-                }
-
-                if let reportMarkdown = resolvedDetailedReport, !reportMarkdown.isEmpty {
-                    detailSection(title: "现场与结果") {
-                        MarkdownReadingView(
-                            markdown: reportMarkdown,
-                            accessibilityID: "activeTasks.detail.report"
-                        )
-                    }
-                }
-
-                if let files = detail?.worktreeFiles, !files.isEmpty {
-                    detailSection(title: "关联产物与工作区") {
-                        ScrollView(.horizontal, showsIndicators: false) {
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        if loading && detail == nil && snap.turns.isEmpty {
                             HStack(spacing: 6) {
-                                ForEach(files, id: \.self) { file in
-                                    Text(file)
-                                        .font(.system(size: 11, design: .monospaced))
-                                        .foregroundStyle(MoMoPalette.muted)
-                                        .padding(.horizontal, 8)
-                                        .padding(.vertical, 3.5)
-                                        .background(MoMoPalette.hoverFill, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                                }
+                                Image(systemName: OrcaToolIcon.brain.sfSymbolName)
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(MoMoPalette.ink.opacity(0.48))
+                                    .frame(width: 14)
+                                OrcaShimmerText(text: String(localized: "加载中…"), font: .system(size: 13))
+                            }
+                            .padding(.top, 4)
+                        }
+
+                        ForEach(snap.turns) { turn in
+                            if turn.role == .user {
+                                userTurnBubble(turn.text)
+                            } else {
+                                assistantTurnView(turn)
                             }
                         }
+
+                        if !snap.attachments.isEmpty {
+                            deliverablesRow(snap.attachments)
+                        }
+
+                        if let liveReason = snap.liveReasoning {
+                            OrcaReasoningRow(
+                                block: liveReason,
+                                isOpen: openReasoningIDs.contains(liveReason.id),
+                                onToggle: { toggleSet(&openReasoningIDs, id: liveReason.id) }
+                            )
+                        }
+
+                        if let liveRun = snap.liveRun {
+                            OrcaToolRunRow(
+                                run: liveRun,
+                                isStopped: snap.isStopped && !isActive,
+                                isOpen: liveRunOpen,
+                                openStepIDs: openStepIDs,
+                                onToggleRun: {
+                                    withAnimation(.easeOut(duration: 0.16)) { liveRunOpen.toggle() }
+                                },
+                                onToggleStep: { toggleSet(&openStepIDs, id: $0) }
+                            )
+                        } else if isActive && snap.liveReasoning == nil {
+                            HStack(spacing: 6) {
+                                Image(systemName: OrcaToolIcon.brain.sfSymbolName)
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(MoMoPalette.ink.opacity(0.50))
+                                    .frame(width: 14, height: 18)
+                                OrcaShimmerText(text: String(localized: "正在思考"), font: .system(size: 13))
+                                OrcaElapsedClock(startedAt: detail?.updatedAt ?? liveActivityAnchor)
+                                Spacer(minLength: 0)
+                            }
+                        }
+
+                        if isStopped {
+                            Text(effectiveStatus == "cancelled"
+                                 ? LocalizedStringKey("已停止，发消息就能继续")
+                                 : LocalizedStringKey("执行中断，发消息就能继续"))
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(MoMoPalette.tertiaryInk)
+                                .padding(.top, 2)
+                        }
+
+                        if let err = actionError, !err.isEmpty {
+                            HStack(spacing: 8) {
+                                Text(err)
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(MoMoPalette.failure)
+                                Spacer(minLength: 4)
+                                Button("知道了") { actionError = nil }
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .buttonStyle(.plain)
+                                    .foregroundStyle(MoMoPalette.muted)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 8)
+                            .background(MoMoPalette.failureBackground, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        }
+
+                        Color.clear
+                            .frame(height: 1)
+                            .id("orca.thread.bottom")
+                    }
+                    .padding(.horizontal, isPopover ? 14 : 16)
+                    .padding(.vertical, isPopover ? 14 : 16)
+                }
+                .scrollBounceBehavior(.basedOnSize)
+                .onChange(of: snap.turns.count) { _, _ in
+                    withAnimation(.easeOut(duration: 0.18)) {
+                        proxy.scrollTo("orca.thread.bottom", anchor: .bottom)
                     }
                 }
-
-                if let attachments = detail?.attachments, !attachments.isEmpty {
-                    deliverablesCard(attachments)
+                .onChange(of: snap.liveRun?.steps.count ?? 0) { _, _ in
+                    withAnimation(.easeOut(duration: 0.18)) {
+                        proxy.scrollTo("orca.thread.bottom", anchor: .bottom)
+                    }
                 }
-
-                if detail?.scope != nil || detail?.triggerPreview != nil {
-                    dispatchMandateCard
-                }
-
-                if let todos = detail?.todos, !todos.isEmpty {
-                    todosCard(todos)
-                }
-
-                activitiesCard
             }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 16)
+
+            Rectangle().fill(MoMoPalette.borderSubtle).frame(height: 0.5)
+            subthreadComposerBar
         }
-        .scrollBounceBehavior(.basedOnSize)
-        .phoneScrollHeader {
-            VStack(spacing: 0) {
-                detailHeaderBar
-                Rectangle().fill(MoMoPalette.line).frame(height: 0.5)
-            }
-        }
-        .phonePageSurface(background: isPopover ? MoMoPalette.pane : MoMoPalette.paper)
+        .background(threadSurface.ignoresSafeArea())
         .clientAttachmentPreviewPresenter($previewAttachment, store: store)
-        .task(id: initialWork.id) {
-            isActivitiesExpanded = false
+        .task(id: "\(initialWork.id)-\(pollNonce)") {
             await fetchDetail()
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(2))
+                try? await Task.sleep(for: .milliseconds(1600))
                 if Task.isCancelled { break }
-                if let detail, !detail.isActive && !stopping {
+                if let detail, !detail.isActive && !stopping && !sending {
                     break
                 }
                 await fetchDetail()
+            }
+        }
+    }
+
+    private var threadTopBar: some View {
+        HStack(spacing: 8) {
+            if let onBack {
+                Button(action: onBack) {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(MoMoPalette.muted)
+                        .frame(width: 30, height: 30)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("返回")
+                .accessibilityIdentifier("activeTasks.detail.back")
+            }
+
+            HStack(spacing: 7) {
+                if isActive {
+                    CalmRunningDot()
+                } else if isStopped {
+                    RoundedRectangle(cornerRadius: 2, style: .continuous)
+                        .fill(MoMoPalette.failure)
+                        .frame(width: 6.5, height: 6.5)
+                        .accessibilityHidden(true)
+                }
+
+                Text(effectiveTitle)
+                    .font(.system(size: isPopover ? 14 : 15, weight: .semibold))
+                    .foregroundStyle(MoMoPalette.ink)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            if !isPopover {
+                Button(action: onDismissSheet) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(MoMoPalette.muted)
+                        .frame(width: 29, height: 29)
+                        .background(MoMoPalette.sheetPill, in: Circle())
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("关闭")
+            }
+        }
+        .padding(.horizontal, 12)
+        .frame(height: isPopover ? 46 : 48)
+        .background(threadSurface)
+    }
+
+    private func userTurnBubble(_ text: String) -> some View {
+        HStack {
+            Spacer(minLength: 36)
+            Text(text)
+                .font(.system(size: isPopover ? 14 : 15.5))
+                .lineSpacing(3)
+                .foregroundStyle(MoMoPalette.userBubbleInk)
+                .textSelection(.enabled)
+                .padding(.horizontal, isPopover ? 14 : 15)
+                .padding(.vertical, isPopover ? 9.5 : 10.5)
+                .background(
+                    MoMoPalette.userBubbleFill,
+                    in: UnevenRoundedRectangle(
+                        topLeadingRadius: 21,
+                        bottomLeadingRadius: 21,
+                        bottomTrailingRadius: 7,
+                        topTrailingRadius: 21,
+                        style: .continuous
+                    )
+                )
+                .overlay {
+                    UnevenRoundedRectangle(
+                        topLeadingRadius: 21,
+                        bottomLeadingRadius: 21,
+                        bottomTrailingRadius: 7,
+                        topTrailingRadius: 21,
+                        style: .continuous
+                    )
+                    .strokeBorder(MoMoPalette.borderDefault, lineWidth: 0.5)
+                }
+        }
+    }
+
+    private func assistantTurnView(_ turn: OrcaThreadTurn) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if let reasoning = turn.reasoning {
+                OrcaReasoningRow(
+                    block: reasoning,
+                    isOpen: openReasoningIDs.contains(reasoning.id),
+                    onToggle: { toggleSet(&openReasoningIDs, id: reasoning.id) }
+                )
+            }
+
+            if let toolRun = turn.toolRun {
+                OrcaToolRunRow(
+                    run: toolRun,
+                    isStopped: toolRun.hasInterruptedStep,
+                    isOpen: openSettledRunIDs.contains(toolRun.id),
+                    openStepIDs: openStepIDs,
+                    onToggleRun: { toggleSet(&openSettledRunIDs, id: toolRun.id) },
+                    onToggleStep: { toggleSet(&openStepIDs, id: $0) }
+                )
+            }
+
+            if !turn.text.isEmpty {
+                HStack {
+                    MarkdownReadingView(
+                        markdown: turn.text,
+                        accessibilityID: "activeTasks.detail.turn.\(turn.id)"
+                    )
+                    .padding(.horizontal, isPopover ? 14 : 15)
+                    .padding(.vertical, isPopover ? 9.5 : 10.5)
+                    .background(
+                        MoMoPalette.assistantBubbleFill,
+                        in: UnevenRoundedRectangle(
+                            topLeadingRadius: 21,
+                            bottomLeadingRadius: 7,
+                            bottomTrailingRadius: 21,
+                            topTrailingRadius: 21,
+                            style: .continuous
+                        )
+                    )
+                    .overlay {
+                        UnevenRoundedRectangle(
+                            topLeadingRadius: 21,
+                            bottomLeadingRadius: 7,
+                            bottomTrailingRadius: 21,
+                            topTrailingRadius: 21,
+                            style: .continuous
+                        )
+                        .strokeBorder(MoMoPalette.borderSubtle, lineWidth: 0.5)
+                    }
+                    Spacer(minLength: 28)
+                }
+            }
+        }
+    }
+
+    private func deliverablesRow(_ attachments: [AgentAttachment]) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            ForEach(attachments) { item in
+                Button {
+                    previewAttachment = item
+                } label: {
+                    HStack(spacing: 10) {
+                        Text(item.displayFormat)
+                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(MoMoPalette.ink)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 4)
+                            .background(MoMoPalette.hoverFill, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+
+                        VStack(alignment: .leading, spacing: 1.5) {
+                            Text(item.name)
+                                .font(.system(size: isPopover ? 12.5 : 13, weight: .medium))
+                                .foregroundStyle(MoMoPalette.ink)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Text(item.displaySize)
+                                .font(.system(size: 11))
+                                .foregroundStyle(MoMoPalette.muted)
+                        }
+                        Spacer(minLength: 4)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(MoMoPalette.tertiaryInk)
+                    }
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 9)
+                    .background(MoMoPalette.sheetCard, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(MoMoPalette.borderDefault, lineWidth: 0.5)
+                    }
+                    .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("预览附件：\(item.name)")
+                .accessibilityIdentifier("activeTasks.detail.attachment.\(item.id)")
+            }
+        }
+    }
+
+    private var subthreadComposerBar: some View {
+        let hasText = !subInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let showStop = !hasText && isActive
+        let actionReady = (hasText || showStop) && store?.canContactServer == true && !stopping
+
+        return HStack(alignment: .bottom, spacing: 4) {
+            composerTextField
+                .padding(.leading, 14)
+                .padding(.vertical, isPopover ? 9 : 10)
+
+            Button {
+                if hasText {
+                    sendSubthreadMessage()
+                } else if showStop {
+                    stopSubthread()
+                }
+            } label: {
+                ZStack {
+                    Circle()
+                        .fill(actionReady ? MoMoPalette.ink : MoMoPalette.hoverFill)
+                        .frame(width: 31, height: 31)
+                    if showStop {
+                        RoundedRectangle(cornerRadius: 2.2, style: .continuous)
+                            .fill(actionReady ? MoMoPalette.canvas : MoMoPalette.tertiaryInk)
+                            .frame(width: 10.5, height: 10.5)
+                    } else {
+                        Image(systemName: "arrow.up")
+                            .font(.system(size: 13.5, weight: .bold))
+                            .foregroundStyle(actionReady ? MoMoPalette.canvas : MoMoPalette.tertiaryInk)
+                    }
+                }
+                .frame(width: 38, height: 38)
+                .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .disabled(!actionReady)
+            .accessibilityLabel(showStop ? "停止" : "发送")
+            .accessibilityIdentifier(showStop ? "activeTasks.detail.stop" : "activeTasks.detail.send")
+        }
+        .padding(4)
+        .frame(minHeight: 46)
+        .background(MoMoPalette.sheetCard, in: RoundedRectangle(cornerRadius: 23, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 23, style: .continuous)
+                .strokeBorder(MoMoPalette.borderDefault, lineWidth: 0.5)
+        }
+        .padding(.horizontal, isPopover ? 12 : 13)
+        .padding(.top, 8)
+        .padding(.bottom, isPopover ? 12 : 14)
+        .background(threadSurface)
+    }
+
+    @ViewBuilder
+    private var composerTextField: some View {
+        let field = TextField("发消息…", text: $subInput, axis: .vertical)
+            .textFieldStyle(.plain)
+            .font(.system(size: isPopover ? 14 : 15))
+            .foregroundStyle(MoMoPalette.ink)
+            .lineLimit(1...4)
+            .accessibilityIdentifier("activeTasks.detail.input")
+        #if os(macOS)
+        ComposerReturnKeyHandler(send: sendSubthreadMessage) {
+            field
+        }
+        #else
+        field
+        #endif
+    }
+
+    private func toggleSet(_ set: inout Set<String>, id: String) {
+        withAnimation(.easeOut(duration: 0.16)) {
+            if set.contains(id) {
+                set.remove(id)
+            } else {
+                set.insert(id)
             }
         }
     }
@@ -1965,386 +2381,86 @@ struct AgentTaskDetailView: View {
         do {
             let loaded = try await store.fetchWorkDetail(id: initialWork.id)
             detail = loaded
-            loadError = nil
-        } catch {
-            if detail == nil {
-                loadError = error.localizedDescription
+            let serverIDs = Set(loaded.threadMessages.map(\.id))
+            optimisticMessages.removeAll { opt in
+                let cleanOpt = opt.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                return serverIDs.contains(opt.id)
+                    || loaded.threadMessages.contains {
+                        $0.role == "user"
+                            && $0.text.trimmingCharacters(in: .whitespacesAndNewlines) == cleanOpt
+                            && abs(($0.timestamp ?? 0) - (opt.timestamp ?? 0)) < 30
+                    }
             }
+        } catch {
+            // Keep existing detail on transient poll hiccup.
         }
         loading = false
     }
 
-    private var detailHeaderBar: some View {
-        HStack(spacing: 10) {
-            if let onBack {
-                Button(action: onBack) {
-                    HStack(spacing: 4) {
-                        Image(systemName: "chevron.left")
-                            .font(.system(size: 12.5, weight: .semibold))
-                        Text("返回")
-                            .font(.system(size: 13.5, weight: .medium))
-                    }
-                    .foregroundStyle(MoMoPalette.ink)
-                    .padding(.vertical, 4)
-                    .contentShape(Rectangle())
+    private func sendSubthreadMessage() {
+        let trimmed = subInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let store, store.canContactServer else { return }
+        let opID = UUID()
+        let nowTs = Date().timeIntervalSince1970
+        let nextTurn = max(1, (detail?.turnCount ?? 1) + 1)
+        let optimistic = ConversationWorkDetail.ThreadMessage(
+            id: opID.uuidString.lowercased(),
+            role: "user",
+            text: trimmed,
+            turn: nextTurn,
+            timestamp: nowTs
+        )
+        subInput = ""
+        actionError = nil
+        inFlightSendCount += 1
+        stopping = false
+        liveRunOpen = true
+        liveActivityAnchor = nowTs
+        optimisticMessages.append(optimistic)
+
+        Task {
+            defer { inFlightSendCount = max(0, inFlightSendCount - 1) }
+            do {
+                _ = try await store.sendWorkMessage(id: initialWork.id, content: trimmed, operationID: opID)
+                pollNonce &+= 1
+                await fetchDetail()
+            } catch {
+                optimisticMessages.removeAll { $0.id == optimistic.id }
+                if subInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    subInput = trimmed
                 }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("activeTasks.detail.back")
-            } else {
-                Text("任务详情")
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundStyle(MoMoPalette.ink)
-            }
-
-            Spacer()
-
-            if !isPopover {
-                Button(action: onDismissSheet) {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(MoMoPalette.tertiaryInk)
-                        .frame(width: 28, height: 28)
-                        .contentShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("关闭")
-            }
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-    }
-
-    private var overviewSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(effectiveTitle)
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(MoMoPalette.ink)
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-            HStack(spacing: 6) {
-                Text(effectiveStatusLabel)
-                    .foregroundStyle(canResume ? MoMoPalette.failure : (effectiveStatus == "blocked" ? MoMoPalette.amberText : MoMoPalette.muted))
-                if let ts = detail?.updatedAt ?? detail?.createdAt ?? initialWork.updatedAt ?? initialWork.createdAt, ts > 0 {
-                    Text("·")
-                    Text(AgentTaskDateFormatter.shortTimestamp(Date(timeIntervalSince1970: ts)))
-                }
-                if let detail, detail.stepCount > 0 {
-                    Text("·")
-                    Text("\(detail.stepCount) 步")
-                }
-                if let origin = detail?.originLabel ?? initialWork.originLabel, !origin.isEmpty {
-                    Text("·")
-                    Text(origin)
-                }
-            }
-            .font(.system(size: 12).monospacedDigit())
-            .foregroundStyle(MoMoPalette.muted)
-
-            detailActionBar
-        }
-    }
-
-    @ViewBuilder
-    private var detailActionBar: some View {
-        let msgID = effectiveMessageID
-        if canResume || effectiveStatus == "blocked" || canStop || (msgID != nil && onJumpToMessage != nil) {
-            HStack(spacing: 10) {
-                if canResume, let store {
-                    Button {
-                        retrying = true
-                        Task {
-                            defer { retrying = false }
-                            if await store.retryBackgroundWork(initialWork, fresh: false) {
-                                if let onBack { onBack() } else { onDismissSheet() }
-                            }
-                        }
-                    } label: {
-                        Text(retrying ? "续跑中…" : "接着上次进度跑")
-                            .font(.system(size: 12.5, weight: .medium))
-                            .foregroundStyle(MoMoPalette.canvas)
-                            .padding(.horizontal, 13)
-                            .frame(height: 28)
-                            .background(MoMoPalette.ink, in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(retrying || !store.canContactServer)
-                    .accessibilityIdentifier("activeTasks.detail.resume")
-
-                    Button {
-                        retrying = true
-                        Task {
-                            defer { retrying = false }
-                            if await store.retryBackgroundWork(initialWork, fresh: true) {
-                                if let onBack { onBack() } else { onDismissSheet() }
-                            }
-                        }
-                    } label: {
-                        Text("从头重跑")
-                            .font(.system(size: 12.5, weight: .medium))
-                            .foregroundStyle(MoMoPalette.muted)
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(retrying || !store.canContactServer)
-                    .accessibilityIdentifier("activeTasks.detail.retryFresh")
-                } else if effectiveStatus == "blocked", let msgID, let onJumpToMessage {
-                    Button {
-                        onJumpToMessage(msgID)
-                    } label: {
-                        Text("去原消息拍板")
-                            .font(.system(size: 12.5, weight: .medium))
-                            .foregroundStyle(MoMoPalette.canvas)
-                            .padding(.horizontal, 13)
-                            .frame(height: 28)
-                            .background(MoMoPalette.ink, in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("activeTasks.detail.jump")
-                }
-
-                if effectiveStatus != "blocked", let msgID, let onJumpToMessage {
-                    Button {
-                        onJumpToMessage(msgID)
-                    } label: {
-                        Text(canResume ? "回原消息" : "定位原对话")
-                            .font(.system(size: 12.5, weight: .medium))
-                            .foregroundStyle(MoMoPalette.muted)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("activeTasks.detail.jump")
-                }
-
-                if canStop, let store {
-                    Button {
-                        stopping = true
-                        Task {
-                            await store.cancelBackgroundWorkByID(
-                                initialWork.id,
-                                generation: initialWork.executionGeneration ?? 1
-                            )
-                            await fetchDetail()
-                            stopping = false
-                        }
-                    } label: {
-                        Text("停止")
-                            .font(.system(size: 12.5, weight: .medium))
-                            .foregroundStyle(MoMoPalette.failure)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("activeTasks.detail.stop")
-                }
-            }
-            .padding(.top, 4)
-        }
-    }
-
-    private var liveStepBanner: some View {
-        detailSection(title: "当前步骤") {
-            HStack(alignment: .top, spacing: 10) {
-                CalmRunningDot()
-                    .padding(.top, 5)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(currentRunningActivity?.title ?? String(localized: "推进中…"))
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(MoMoPalette.ink)
-                    if let cmd = currentRunningActivity?.detail, !cmd.isEmpty {
-                        Text(cmd)
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundStyle(MoMoPalette.muted)
-                            .lineLimit(2)
-                    }
-                }
-                Spacer(minLength: 0)
+                actionError = ScheduledTaskPromptBuilder.userFacingError(error)
             }
         }
     }
 
-    private var dispatchMandateCard: some View {
-        detailSection(title: "派发目标") {
-            if let scope = detail?.scope, !scope.isEmpty {
-                Text(scope)
-                    .font(.system(size: 13))
-                    .foregroundStyle(MoMoPalette.ink)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            if let preview = detail?.triggerPreview, !preview.isEmpty {
-                Text(preview)
-                    .font(.system(size: 12))
-                    .foregroundStyle(MoMoPalette.muted)
-                    .lineLimit(5)
-                    .textSelection(.enabled)
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(MoMoPalette.hoverFill, in: RoundedRectangle(cornerRadius: 8))
-            }
-        }
-    }
-
-    private func deliverablesCard(_ attachments: [AgentAttachment]) -> some View {
-        detailSection(title: "交付附件（\(attachments.count)）") {
-            VStack(alignment: .leading, spacing: 8) {
-                ForEach(attachments) { item in
-                    Button {
-                        previewAttachment = item
-                    } label: {
-                        HStack(spacing: 10) {
-                            Text(item.displayFormat)
-                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(MoMoPalette.ink)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 5)
-                                .background(MoMoPalette.hoverFill, in: RoundedRectangle(cornerRadius: 7))
-
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(item.name)
-                                    .font(.system(size: 13, weight: .medium))
-                                    .foregroundStyle(MoMoPalette.ink)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                                Text(item.displaySize)
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(MoMoPalette.muted)
-                            }
-                            Spacer(minLength: 4)
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 11.5, weight: .semibold))
-                                .foregroundStyle(MoMoPalette.tertiaryInk)
-                        }
-                        .padding(10)
-                        .background(MoMoPalette.hoverFill, in: RoundedRectangle(cornerRadius: 10))
-                        .contentShape(RoundedRectangle(cornerRadius: 10))
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("预览附件：\(item.name)")
-                    .accessibilityIdentifier("activeTasks.detail.attachment.\(item.id)")
-                }
-            }
-        }
-    }
-
-    private func todosCard(_ todos: [ConversationWorkDetail.TodoItem]) -> some View {
-        detailSection(title: "检查项") {
-            VStack(alignment: .leading, spacing: 7) {
-                ForEach(todos) { todo in
-                    HStack(alignment: .top, spacing: 8) {
-                        Group {
-                            switch todo.status {
-                            case "completed":
-                                Image(systemName: "checkmark.circle.fill")
-                                    .foregroundStyle(MoMoPalette.success)
-                            case "in_progress":
-                                CalmRunningDot().padding(.top, 3)
-                            default:
-                                Image(systemName: "circle")
-                                    .foregroundStyle(MoMoPalette.muted)
-                            }
-                        }
-                        .font(.system(size: 12.5))
-                        .padding(.top, 1)
-
-                        Text(todo.content)
-                            .font(.system(size: 12))
-                            .foregroundStyle(todo.status == "completed" ? MoMoPalette.muted : MoMoPalette.ink)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                }
-            }
-        }
-    }
-
-    private var activitiesCard: some View {
-        let activities = detail?.activities ?? []
-        let totalSteps = max(detail?.stepCount ?? 0, activities.count)
-        let expanded = isActive || isActivitiesExpanded
-        return detailSection(title: activities.isEmpty ? "关键脉络" : "关键脉络（\(activities.count)）") {
-            if loading && detail == nil {
-                Text("加载中…")
-                    .font(.system(size: 12))
-                    .foregroundStyle(MoMoPalette.muted)
-            } else if activities.isEmpty {
-                Text(loadError != nil ? "暂时无法读取步骤" : "暂无步骤记录")
-                    .font(.system(size: 12))
-                    .foregroundStyle(MoMoPalette.muted)
-            } else {
-                if !isActive {
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.16)) {
-                            isActivitiesExpanded.toggle()
-                        }
-                    } label: {
-                        HStack(spacing: 8) {
-                            Text(expanded ? "收起 \(totalSteps) 步" : "展开 \(totalSteps) 步")
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(MoMoPalette.muted)
-                            Spacer(minLength: 4)
-                            Image(systemName: expanded ? "chevron.up" : "chevron.down")
-                                .font(.system(size: 10.5, weight: .semibold))
-                                .foregroundStyle(MoMoPalette.tertiaryInk)
-                        }
-                        .padding(.vertical, 2)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("activeTasks.detail.activitiesToggle")
-                }
-                if expanded {
-                    VStack(alignment: .leading, spacing: 9) {
-                        ForEach(Array(activities.enumerated().reversed()), id: \.element.id) { index, act in
-                            activityRow(index: index + 1, item: act)
-                        }
-                    }
-                    .padding(.top, isActive ? 0 : 4)
-                }
-            }
-        }
-    }
-
-    private func activityRow(index: Int, item: ConversationWorkDetail.ActivityItem) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 9) {
-            Text(String(format: "%02d", index))
-                .font(.system(size: 10.5, design: .monospaced))
-                .foregroundStyle(MoMoPalette.tertiaryInk)
-                .frame(width: 20, alignment: .leading)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(item.title)
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(MoMoPalette.ink)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                if let detailText = item.detail, !detailText.isEmpty {
-                    Text(detailText)
-                        .font(.system(size: 11, design: item.kind == "tool" ? .monospaced : .default))
-                        .foregroundStyle(MoMoPalette.muted)
-                        .lineLimit(3)
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-            }
-        }
-    }
-
-    private func detailSection<Content: View>(
-        title: LocalizedStringKey,
-        @ViewBuilder content: () -> Content
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Rectangle().fill(MoMoPalette.line).frame(height: 0.5)
-            Text(title)
-                .font(.system(size: 11.5, weight: .semibold))
-                .foregroundStyle(MoMoPalette.tertiaryInk)
-                .padding(.top, 4)
-            content()
+    private func stopSubthread() {
+        guard let store, store.canContactServer, !stopping else { return }
+        stopping = true
+        actionError = nil
+        Task {
+            await store.cancelBackgroundWorkByID(
+                initialWork.id,
+                generation: detail?.executionGeneration ?? initialWork.executionGeneration ?? 1
+            )
+            await fetchDetail()
+            stopping = false
         }
     }
 }
 
 private struct ScheduledGroupedCard<Content: View>: View {
     let isPopover: Bool
-    @ViewBuilder var content: () -> Content
+    let content: Content
+
+    init(isPopover: Bool, @ViewBuilder content: () -> Content) {
+        self.isPopover = isPopover
+        self.content = content()
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            content()
+            content
         }
         .sandInsetStage(cornerRadius: isPopover ? 13 : 15, fill: MoMoPalette.sheetCard)
     }
