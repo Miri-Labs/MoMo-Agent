@@ -363,6 +363,8 @@ enum PhoneDirectCaptureRuntimeChecks {
         check(!h.route.gate.interruptionActive, "begin() must reset stale pre-start interruption")
         check(h.runtime.isActive, "Runtime should be active")
         check(h.runtime.status == .recording, "Expected .recording, got \(h.runtime.status)")
+        check(h.runtime.switchNotice?.symbol == CaptureDevice.phone.symbol && h.runtime.switchNotice?.detail == nil,
+              "Normal iPhone switch notice should not include verbose explanatory detail")
     }
 
     // 3. Axis 1 P0 #2: mediaServicesWereReset during active interruption clears deadlock & recovers immediately

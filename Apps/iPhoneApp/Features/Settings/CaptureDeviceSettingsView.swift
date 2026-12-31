@@ -90,8 +90,6 @@ struct CaptureDeviceSettingsView: View {
                                 .monospacedDigit()
                         }
                     }
-                } footer: {
-                    Text("使用 iPhone 麦克风持续录音并自动同步至 Mac 转录。听歌、刷视频或导航时蓝牙耳机保持高音质不中断；通话或微信语音期间自动暂停并在结束后尝试恢复。")
                 }
             }
         }

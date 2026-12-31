@@ -4,7 +4,6 @@ struct EarphoneStatusPresentation {
     let device: CaptureDevice
     let title: String
     let subtitle: String
-    let footerNote: String
     let indicator: WatchStatusPresentation.Indicator
     let isRunning: Bool
 
@@ -20,7 +19,6 @@ struct EarphoneStatusPresentation {
         device = runtime.settings.device
         isRunning = runtime.isActive
         let inputLabel = runtime.activeInputDisplayName
-        footerNote = String(localized: "使用 iPhone 麦克风持续录音；听歌或看视频时蓝牙耳机保持高音质。")
         switch runtime.status {
         case .off:
             title = String(localized: "iPhone 录音已停止"); indicator = .yellow
@@ -63,9 +61,6 @@ struct EarphoneStatusPopover: View {
                     .accessibilityLabel(status.indicator.title)
             }
             Text(status.subtitle).phoneText(.metadata).foregroundStyle(MoMoPalette.muted)
-                .fixedSize(horizontal: false, vertical: true)
-            Text(status.footerNote)
-                .phoneText(.metadata).foregroundStyle(MoMoPalette.muted)
                 .fixedSize(horizontal: false, vertical: true)
             if let warning = runtime.watchActiveWarning {
                 Text(warning).phoneText(.metadata).foregroundStyle(.orange)
@@ -121,7 +116,8 @@ struct CaptureSwitchNoticeView: View {
         let isCard = style == .card
         let isWarning = notice.tone == .warning
         let borderColor = isWarning ? Color.orange.opacity(0.35) : MoMoPalette.line
-        HStack(alignment: isCard ? .top : .center, spacing: 10) {
+        let alignTop = isCard && (notice.detail != nil || isWarning)
+        HStack(alignment: alignTop ? .top : .center, spacing: 10) {
             Image(systemName: notice.symbol)
                 .font(.system(size: isCard ? 16 : 15, weight: .semibold))
                 .foregroundStyle(isWarning ? Color.orange : MoMoPalette.ink)
