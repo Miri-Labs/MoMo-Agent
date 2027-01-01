@@ -3610,26 +3610,28 @@ def nested_def_ok(conn, key, lock):
 
         self.assertEqual(run(), [])
 
-        # Mutation 1: adding an unpermitted Swift route (exact PR #546 /work/{id}/message bug) fails immediately.
+        # Mutation 1: adding an unpermitted Swift route fails immediately.
         mut_swift = dict(swift_sources)
         mut_swift["SharedConversation.swift"] = swift_sources["SharedConversation.swift"].replace(
             'path: ["momo", "v1", "conversation", "work", id, "cancel"], method: "POST"',
-            'path: ["momo", "v1", "conversation", "work", id, "message"], method: "POST"',
+            'path: ["momo", "v1", "conversation", "work", id, "unlisted-action"], method: "POST"',
             1,
         )
-        self.assertTrue(any("/momo/v1/conversation/work/sample-id-1/message" in v for v in run(swift=mut_swift)))
+        self.assertTrue(any("/momo/v1/conversation/work/sample-id-1/unlisted-action" in v for v in run(swift=mut_swift)))
 
         # Mutation 2: adding an unpermitted Android route in AgentApi.kt fails immediately.
         mut_android = android_api_src.replace(
             'fullUrl = join(connection.baseURL, "momo/v1/conversation/work/${encodeSegment(workID)}/cancel")',
-            'fullUrl = join(connection.baseURL, "momo/v1/conversation/work/${encodeSegment(workID)}/message")',
+            'fullUrl = join(connection.baseURL, "momo/v1/conversation/work/${encodeSegment(workID)}/unlisted-action")',
             1,
         )
-        self.assertTrue(any("Android client route POST /momo/v1/conversation/work/10/message" in v for v in run(android=mut_android)))
+        self.assertTrue(any("Android client route POST /momo/v1/conversation/work/10/unlisted-action" in v for v in run(android=mut_android)))
 
-        # Mutation 3: removing `retry` from rtc_transport.py fails on existing Swift `retryWork` caller.
-        mut_rtc = rtc_src.replace("cancel|report-retry|retry|dismiss-attention", "cancel|report-retry", 1)
-        self.assertTrue(any("/momo/v1/conversation/work/sample-id-1/retry" in v for v in run(rtc=mut_rtc)))
+        # Mutation 3: removing `retry` or `message` from rtc_transport.py fails on existing Swift callers.
+        mut_rtc = rtc_src.replace("cancel|report-retry|retry|dismiss-attention|message", "cancel|report-retry", 1)
+        rtc_violations = run(rtc=mut_rtc)
+        self.assertTrue(any("/momo/v1/conversation/work/sample-id-1/retry" in v for v in rtc_violations))
+        self.assertTrue(any("/momo/v1/conversation/work/sample-id-1/message" in v for v in rtc_violations))
 
         # Mutation 4: SyntaxError in rtc_transport.py or access_server.py fails closed.
         self.assertTrue(any("failed to parse Python AST" in v for v in run(rtc="def broken(:\n")))

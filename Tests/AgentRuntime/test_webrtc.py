@@ -54,6 +54,7 @@ class RouteTests(unittest.TestCase):
         for method, path in [('GET','/momo/v1/conversation'),('GET','/momo/v1/conversation/runs'),
             ('POST','/momo/v1/conversation/work/process:example/report-retry'),('POST','/momo/v1/conversation/work/work-example/cancel'),
             ('POST','/momo/v1/conversation/work/work-example/retry'),('POST','/momo/v1/conversation/work/work-example/dismiss-attention'),
+            ('POST','/momo/v1/conversation/work/superagent:tk-1/message'),('POST','/momo/v1/conversation/work/superagent%3Atk-1/message'),
             ('GET','/momo/v1/conversation/messages?after=10&limit=100'),('POST','/momo/v1/conversation/messages'),
             ('GET','/momo/v1/conversation/push'),('POST','/momo/v1/conversation/push'),
             ('POST','/momo/v1/conversation/push/revoke'),('POST','/momo/v1/conversation/push/visible'),('POST','/momo/v1/conversation/adopt'),('POST','/momo/v1/conversation/read'),
@@ -63,6 +64,8 @@ class RouteTests(unittest.TestCase):
             ('GET','/momo/v1/conversation/work/process:example/report-retry'),('POST','/momo/v1/conversation/work/process:example/report-retry?owner=spoof'),
             ('GET','/momo/v1/conversation/work/work-example/retry'),('POST','/momo/v1/conversation/work/work-example/retry?owner=spoof'),
             ('GET','/momo/v1/conversation/work/work-example/dismiss-attention'),('POST','/momo/v1/conversation/work/../cancel'),
+            ('GET','/momo/v1/conversation/work/superagent:tk-1/message'),('POST','/momo/v1/conversation/work/superagent:tk-1/message?owner=spoof'),
+            ('POST','/momo/v1/conversation/work/../message'),
             ('POST','/momo/v1/conversation/push/other'),('POST','/momo/v1/conversation/complete'),('POST','/v1/runs/run-safe/steer'),
             ('GET','/momo/v1/conversation/messages?after=1&before=4'),('GET','/momo/v1/conversation/messages?after=1&after=2'),
             ('GET','/momo/v1/conversation/messages?owner=other')]:

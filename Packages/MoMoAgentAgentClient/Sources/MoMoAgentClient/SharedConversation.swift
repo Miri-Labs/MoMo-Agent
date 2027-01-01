@@ -111,24 +111,29 @@ public struct ChatReplyReference: Codable, Sendable, Equatable {
             .contains { momoChoicesFence(String($0)) != nil }
     }
 
-    public static func compactExcerpt(_ raw: String, maxCharacters: Int = 200) -> String {
-        var text = raw.replacingOccurrences(of: "\r\n", with: "\n")
-        if text.contains("momo") && text.contains("choices") {
-            let lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
-            var kept: [String] = [], i = 0
-            while i < lines.count {
-                if let (fc, fl) = momoChoicesFence(lines[i]) {
-                    i += 1
-                    while i < lines.count {
-                        let end = stripContainerPrefixes(lines[i]).trimmingCharacters(in: .whitespaces); i += 1
-                        if end.count >= fl, end.allSatisfy({ $0 == fc }) { break }
-                    }
-                    continue
-                }
-                kept.append(lines[i]); i += 1
-            }
-            text = kept.joined(separator: "\n")
+    public static func stripMomoChoicesBlocks(_ raw: String) -> String {
+        let text = raw.replacingOccurrences(of: "\r\n", with: "\n")
+        guard text.lowercased().contains("momo") && text.lowercased().contains("choices") else {
+            return text.trimmingCharacters(in: .whitespacesAndNewlines)
         }
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        var kept: [String] = [], i = 0
+        while i < lines.count {
+            if let (fc, fl) = momoChoicesFence(lines[i]) {
+                i += 1
+                while i < lines.count {
+                    let end = stripContainerPrefixes(lines[i]).trimmingCharacters(in: .whitespaces); i += 1
+                    if end.count >= fl, end.allSatisfy({ $0 == fc }) { break }
+                }
+                continue
+            }
+            kept.append(lines[i]); i += 1
+        }
+        return kept.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    public static func compactExcerpt(_ raw: String, maxCharacters: Int = 200) -> String {
+        var text = stripMomoChoicesBlocks(raw)
         if let re = markdownLinkRegex, text.contains("](") { text = re.stringByReplacingMatches(in: text, range: NSRange(location: 0, length: (text as NSString).length), withTemplate: "$1") }
         if let re = sourceURLRegex, text.range(of: "momoagent://source/", options: .caseInsensitive) != nil {
             text = re.stringByReplacingMatches(in: text, range: NSRange(location: 0, length: (text as NSString).length), withTemplate: "")
@@ -429,14 +434,137 @@ public struct ConversationWorkOverview: Codable, Sendable, Equatable {
     }
 }
 
+public struct WorkMessageResponse: Codable, Sendable, Equatable {
+    public let id: String
+    public let ticketID: String
+    public let mode: String
+    public let accepted: Bool
+    public let duplicate: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case id, mode, accepted, duplicate
+        case ticketID = "ticket_id"
+    }
+
+    public init(id: String, ticketID: String = "", mode: String = "attached", accepted: Bool = true, duplicate: Bool = false) {
+        self.id = id; self.ticketID = ticketID; self.mode = mode; self.accepted = accepted; self.duplicate = duplicate
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.opt(.id, "")
+        ticketID = try c.opt(.ticketID, "")
+        mode = try c.opt(.mode, "attached")
+        accepted = try c.opt(.accepted, true)
+        duplicate = try c.opt(.duplicate, false)
+    }
+}
+
 public struct ConversationWorkDetail: Codable, Sendable, Equatable, Identifiable {
-    public struct TodoItem: Codable, Sendable, Equatable, Identifiable { public let id: String, content: String, status: String }
-    public struct ActivityItem: Codable, Sendable, Equatable, Identifiable { public let id: String, kind: String, title: String, detail: String?, status: String, timestamp: Double? }
+    public struct TodoItem: Codable, Sendable, Equatable, Identifiable {
+        public let id: String, content: String, status: String
+        public init(id: String, content: String, status: String) {
+            self.id = id; self.content = content; self.status = status
+        }
+    }
+
+    public struct ThreadMessage: Codable, Sendable, Equatable, Identifiable {
+        public let id: String
+        public let role: String
+        public let text: String
+        public let turn: Int
+        public let timestamp: Double?
+
+        public init(id: String, role: String, text: String, turn: Int = 1, timestamp: Double? = nil) {
+            self.id = id; self.role = role; self.text = text; self.turn = turn; self.timestamp = timestamp
+        }
+
+        public init(from decoder: any Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            id = try c.decode(String.self, forKey: .id)
+            role = try c.opt(.role, "assistant")
+            text = try c.opt(.text, "")
+            turn = try c.opt(.turn, 1)
+            timestamp = try c.decodeIfPresent(Double.self, forKey: .timestamp)
+        }
+    }
+
+    public struct ActivityItem: Codable, Sendable, Equatable, Identifiable {
+        public let id: String
+        public let kind: String
+        public let title: String
+        public let detail: String?
+        public let status: String
+        public let timestamp: Double?
+        public let icon: String?
+        public let verb: String?
+        public let target: String?
+        public let targetMono: Bool
+        public let meta: String?
+        public let command: String?
+        public let output: String?
+        public let startedAt: Double?
+        public let endedAt: Double?
+        public let turn: Int?
+
+        enum CodingKeys: String, CodingKey {
+            case id, kind, title, detail, status, timestamp, icon, verb, target, meta, command, output, turn
+            case targetMono = "target_mono"
+            case startedAt = "started_at"
+            case endedAt = "ended_at"
+        }
+
+        public init(
+            id: String,
+            kind: String,
+            title: String,
+            detail: String? = nil,
+            status: String = "completed",
+            timestamp: Double? = nil,
+            icon: String? = nil,
+            verb: String? = nil,
+            target: String? = nil,
+            targetMono: Bool = false,
+            meta: String? = nil,
+            command: String? = nil,
+            output: String? = nil,
+            startedAt: Double? = nil,
+            endedAt: Double? = nil,
+            turn: Int? = nil
+        ) {
+            self.id = id; self.kind = kind; self.title = title; self.detail = detail
+            self.status = status; self.timestamp = timestamp; self.icon = icon; self.verb = verb
+            self.target = target; self.targetMono = targetMono; self.meta = meta
+            self.command = command; self.output = output
+            self.startedAt = startedAt; self.endedAt = endedAt; self.turn = turn
+        }
+
+        public init(from decoder: any Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            id = try c.decode(String.self, forKey: .id)
+            kind = try c.opt(.kind, "tool")
+            title = try c.opt(.title, "")
+            detail = try c.decodeIfPresent(String.self, forKey: .detail)
+            status = try c.opt(.status, "completed")
+            timestamp = try c.decodeIfPresent(Double.self, forKey: .timestamp)
+            icon = try c.decodeIfPresent(String.self, forKey: .icon)
+            verb = try c.decodeIfPresent(String.self, forKey: .verb)
+            target = try c.decodeIfPresent(String.self, forKey: .target)
+            targetMono = try c.opt(.targetMono, false)
+            meta = try c.decodeIfPresent(String.self, forKey: .meta)
+            command = try c.decodeIfPresent(String.self, forKey: .command)
+            output = try c.decodeIfPresent(String.self, forKey: .output)
+            startedAt = try c.decodeIfPresent(Double.self, forKey: .startedAt)
+            endedAt = try c.decodeIfPresent(Double.self, forKey: .endedAt)
+            turn = try c.decodeIfPresent(Int.self, forKey: .turn)
+        }
+    }
+
     public let id: String, ticketID: String?, title: String, status: String, statusLabel: String, originKind: String, originLabel: String
     public let createdAt: Double?, updatedAt: Double?, endedAt: Double?, sourceID: String?, sourceTitle: String?, sourceRecordedAt: Double?
     public let triggerPreview: String?, scope: String?, matchedRules: [String], summary: String?, fullReport: String?, attentionQuestion: String?, workspacePath: String?
-    public let messageID: String?, worktreeFiles: [String], canResume: Bool
-    public let cancellable: Bool, turnCount: Int, stepCount: Int, todos: [TodoItem], activities: [ActivityItem], attachments: [AgentAttachment]
+    public let messageID: String?, worktreeFiles: [String], canResume: Bool, executionGeneration: Int
+    public let cancellable: Bool, turnCount: Int, stepCount: Int, todos: [TodoItem], activities: [ActivityItem], threadMessages: [ThreadMessage], attachments: [AgentAttachment]
     public var isActive: Bool { ["queued", "running", "waiting_for_input", "finalizing"].contains(status) }
     enum CodingKeys: String, CodingKey {
         case id, title, status, scope, summary, cancellable, todos, activities, attachments, ticketID = "ticket_id", statusLabel = "status_label"
@@ -444,6 +572,50 @@ public struct ConversationWorkDetail: Codable, Sendable, Equatable, Identifiable
         case sourceID = "source_id", sourceTitle = "source_title", sourceRecordedAt = "source_recorded_at", triggerPreview = "trigger_preview"
         case matchedRules = "matched_rules", fullReport = "full_report", attentionQuestion = "attention_question", workspacePath = "workspace_path", turnCount = "turn_count", stepCount = "step_count"
         case messageID = "message_id", worktreeFiles = "worktree_files", canResume = "can_resume"
+        case executionGeneration = "execution_generation", threadMessages = "thread_messages"
+    }
+    public init(
+        id: String,
+        ticketID: String? = nil,
+        title: String,
+        status: String,
+        statusLabel: String = "",
+        originKind: String = "chat",
+        originLabel: String = "对话派发",
+        createdAt: Double? = nil,
+        updatedAt: Double? = nil,
+        endedAt: Double? = nil,
+        sourceID: String? = nil,
+        sourceTitle: String? = nil,
+        sourceRecordedAt: Double? = nil,
+        triggerPreview: String? = nil,
+        scope: String? = nil,
+        matchedRules: [String] = [],
+        summary: String? = nil,
+        fullReport: String? = nil,
+        attentionQuestion: String? = nil,
+        workspacePath: String? = nil,
+        messageID: String? = nil,
+        worktreeFiles: [String] = [],
+        canResume: Bool = false,
+        executionGeneration: Int = 1,
+        cancellable: Bool = false,
+        turnCount: Int = 0,
+        stepCount: Int = 0,
+        todos: [TodoItem] = [],
+        activities: [ActivityItem] = [],
+        threadMessages: [ThreadMessage] = [],
+        attachments: [AgentAttachment] = []
+    ) {
+        self.id = id; self.ticketID = ticketID; self.title = title; self.status = status; self.statusLabel = statusLabel
+        self.originKind = originKind; self.originLabel = originLabel; self.createdAt = createdAt; self.updatedAt = updatedAt
+        self.endedAt = endedAt; self.sourceID = sourceID; self.sourceTitle = sourceTitle; self.sourceRecordedAt = sourceRecordedAt
+        self.triggerPreview = triggerPreview; self.scope = scope; self.matchedRules = matchedRules; self.summary = summary
+        self.fullReport = fullReport; self.attentionQuestion = attentionQuestion; self.workspacePath = workspacePath
+        self.messageID = messageID; self.worktreeFiles = worktreeFiles; self.canResume = canResume
+        self.executionGeneration = executionGeneration; self.cancellable = cancellable
+        self.turnCount = turnCount; self.stepCount = stepCount; self.todos = todos
+        self.activities = activities; self.threadMessages = threadMessages; self.attachments = attachments
     }
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -461,9 +633,11 @@ public struct ConversationWorkDetail: Codable, Sendable, Equatable, Identifiable
         messageID = try c.decodeIfPresent(String.self, forKey: .messageID)
         worktreeFiles = try c.opt(.worktreeFiles, [])
         canResume = try c.opt(.canResume, ["failed", "interrupted", "incomplete"].contains(status))
+        executionGeneration = try c.opt(.executionGeneration, 1)
         cancellable = try c.decode(Bool.self, forKey: .cancellable)
         turnCount = try c.opt(.turnCount, 0); stepCount = try c.opt(.stepCount, 0)
-        todos = try c.opt(.todos, []); activities = try c.opt(.activities, []); attachments = try c.opt(.attachments, [])
+        todos = try c.opt(.todos, []); activities = try c.opt(.activities, [])
+        threadMessages = try c.opt(.threadMessages, []); attachments = try c.opt(.attachments, [])
     }
 }
 
@@ -572,6 +746,16 @@ extension AgentClient {
     }
     public func workDetail(id: String) async throws -> ConversationWorkDetail {
         try await decode(ConversationWorkDetail.self, path: ["momo", "v1", "conversation", "work", id])
+    }
+    public func sendWorkMessage(id: String, content: String, operationID: UUID = UUID()) async throws -> WorkMessageResponse {
+        let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !id.isEmpty, !trimmed.isEmpty, trimmed.count <= 12_000 else { throw AgentClientError.invalidInput }
+        return try await postJSON(
+            WorkMessageResponse.self,
+            path: ["momo", "v1", "conversation", "work", id, "message"],
+            json: ["operation_id": operationID.uuidString.lowercased(), "content": trimmed],
+            operationID: operationID
+        )
     }
     public func retryWork(id: String, mode: String = "resume", operationID: UUID = UUID()) async throws {
         let payload: [String: Any] = ["operation_id": operationID.uuidString.lowercased(), "mode": mode]

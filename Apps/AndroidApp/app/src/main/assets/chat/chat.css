@@ -1642,13 +1642,6 @@ input[type=checkbox] { accent-color: var(--ink); }
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.work-ref-meta {
-  flex: none;
-  color: inherit;
-  opacity: 0.72;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-}
 .work-ref-chevron {
   flex: none;
   font-size: 1.05em;

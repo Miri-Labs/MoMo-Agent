@@ -6680,6 +6680,95 @@ class ResumableAttachmentUploadTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(b2["asset_sha256"], conc_sha)
             self.assertEqual((gateway.attachment_assets / conc_sha).read_bytes(), conc_bytes)
 
+    async def test_work_message_validates_existence_title_and_idempotency_key_parity(self):
+        import os
+        from aiohttp.test_utils import TestClient, TestServer
+        import momo_agent as runtime
+        import superagent_gateway as sg
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "agent"
+            conn = runtime.initialize(data, 8797)
+            gateway = sg.SuperAgentGateway(
+                data,
+                conn,
+                python_executable=Path(sys.executable),
+                base_env=dict(os.environ),
+                manage_dsh=False,
+            )
+            self.addCleanup(gateway.bridge.close)
+            self.addCleanup(gateway.store.db.close)
+            app = gateway.create_app()
+            auth = {"Authorization": f"Bearer {gateway.api_key}"}
+
+            async with TestClient(TestServer(app)) as client:
+                # 1. Nonexistent work ID MUST return 404 and leave main chat untouched.
+                before_msgs = len(gateway.store.page(after=0, limit=50)["data"])
+                async with client.post(
+                    "/momo/v1/conversation/work/superagent:nonexistent-999/message",
+                    headers=auth,
+                    json={"operation_id": str(uuid.uuid4()), "content": "查一下状态"},
+                ) as r_missing:
+                    self.assertEqual(r_missing.status, 404)
+                self.assertEqual(len(gateway.store.page(after=0, limit=50)["data"]), before_msgs)
+
+                # 2. Mismatched Idempotency-Key vs operation_id MUST return 400.
+                gateway._cached_tickets = [{"id": "tk-live-1", "title": "排查缓存穿透", "state": "active"}]
+                async with client.post(
+                    "/momo/v1/conversation/work/superagent:tk-live-1/message",
+                    headers={**auth, "Idempotency-Key": str(uuid.uuid4())},
+                    json={"operation_id": str(uuid.uuid4()), "content": "补充检查下指标"},
+                ) as r_mismatch:
+                    self.assertEqual(r_mismatch.status, 400)
+
+                # 3. Existing live cached ticket resolves human title (no raw ticket_id leak) and returns fallback mode.
+                op_id = str(uuid.uuid4())
+                async with client.post(
+                    "/momo/v1/conversation/work/superagent:tk-live-1/message",
+                    headers={**auth, "Idempotency-Key": op_id},
+                    json={"operation_id": op_id, "content": "补充检查下指标"},
+                ) as r_ok:
+                    self.assertEqual(r_ok.status, 200)
+                    body = await r_ok.json()
+                    self.assertEqual(body["mode"], "fallback")
+                    self.assertEqual(body["ticket_id"], "tk-live-1")
+                    self.assertTrue(body["accepted"])
+                after_msgs = gateway.store.page(after=0, limit=50)["data"]
+                self.assertEqual(len(after_msgs), before_msgs + 1)
+                self.assertIn("排查缓存穿透", after_msgs[-1]["content"])
+                self.assertNotIn("tk-live-1", after_msgs[-1]["content"])
+
+                # 4. proactive- prefix and chat_runs-only work IDs also resolve cleanly without 404.
+                op_pro = str(uuid.uuid4())
+                async with client.post(
+                    "/momo/v1/conversation/work/proactive-tk-live-1/message",
+                    headers={**auth, "Idempotency-Key": op_pro},
+                    json={"operation_id": op_pro, "content": "再看下长尾延迟"},
+                ) as r_pro:
+                    self.assertEqual(r_pro.status, 200)
+                    b_pro = await r_pro.json()
+                    self.assertEqual(b_pro["mode"], "fallback")
+                    self.assertEqual(b_pro["ticket_id"], "tk-live-1")
+
+                now_ts = time.time()
+                with gateway.bridge.db:
+                    gateway.bridge.db.execute(
+                        "INSERT INTO chat_runs(run_id, operation_id, session_id, work_id, title, status, ticket_id, intent, cancellable, created_at, updated_at) "
+                        "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                        ("run_only_1", None, gateway.store.identity["root"], "work_only_1", "整理会议纪要", "started", None, "new", 1, now_ts, now_ts),
+                    )
+                op_run = str(uuid.uuid4())
+                async with client.post(
+                    "/momo/v1/conversation/work/work_only_1/message",
+                    headers={**auth, "Idempotency-Key": op_run},
+                    json={"operation_id": op_run, "content": "重点标出行动项"},
+                ) as r_run:
+                    self.assertEqual(r_run.status, 200)
+                    b_run = await r_run.json()
+                    self.assertEqual(b_run["mode"], "fallback")
+                latest_msg = gateway.store.page(after=0, limit=50)["data"][-1]["content"]
+                self.assertIn("整理会议纪要", latest_msg)
+
 
 if __name__ == "__main__":
     unittest.main()

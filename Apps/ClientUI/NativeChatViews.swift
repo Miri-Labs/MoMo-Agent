@@ -975,16 +975,8 @@ private struct NativeWorkRefRowView: View {
         return t.isEmpty ? VL("子任务详情") : t
     }
 
-    private var stepsText: String? {
-        guard ref.stepCount > 0 else { return nil }
-        return VL("{0} 步").replacingOccurrences(of: "{0}", with: "\(ref.stepCount)")
-    }
-
     private var accessibilityLabelText: String {
-        if let stepsText {
-            return "\(displayTitle)，\(stepsText)，\(VL("查看详情"))"
-        }
-        return "\(displayTitle)，\(VL("查看详情"))"
+        "\(displayTitle)，\(VL("查看详情"))"
     }
 
     var body: some View {
@@ -998,15 +990,6 @@ private struct NativeWorkRefRowView: View {
                     .foregroundStyle(MoMoPalette.muted)
                     .lineLimit(1)
                     .truncationMode(.tail)
-                if let stepsText {
-                    Text("·")
-                        .font(.system(size: 12 * scale))
-                        .foregroundStyle(MoMoPalette.muted.opacity(0.48))
-                    Text(stepsText)
-                        .font(.system(size: 12 * scale).monospacedDigit())
-                        .foregroundStyle(MoMoPalette.muted.opacity(0.78))
-                        .fixedSize(horizontal: true, vertical: false)
-                }
                 Image(systemName: "chevron.right")
                     .font(.system(size: 9.5 * scale, weight: .semibold))
                     .foregroundStyle(MoMoPalette.muted.opacity(0.6))

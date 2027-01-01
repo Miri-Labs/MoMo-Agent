@@ -88,6 +88,12 @@ enum MoMoPalette {
     static let switchTrackOff = dynamicColor(light: (216, 214, 208), dark: (52, 52, 50))
     static let switchKnobOff = Color.white
 
+    /// Cross-platform MoMo chat bubble & code box monochrome surfaces (exact NativeChatColors parity).
+    static let userBubbleFill = dynamicColor(light: (28, 28, 28), dark: (46, 46, 51))
+    static let userBubbleInk = dynamicColor(light: (252, 252, 252), dark: (247, 247, 248))
+    static let assistantBubbleFill = dynamicColor(light: (241, 241, 239), dark: (30, 30, 33))
+    static let codeSurface = dynamicColor(light: (245, 245, 244), dark: (22, 22, 24))
+
     static var tertiaryInk: Color { ink.opacity(0.42) }
     static var hoverFill: Color { ink.opacity(0.05) }
     static var activeFill: Color { ink.opacity(0.085) }

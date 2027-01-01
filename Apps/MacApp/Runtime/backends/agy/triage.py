@@ -130,6 +130,132 @@ def _clip_preserving_trailing_markers(text: str, max_chars: int) -> str:
     return f"{head}\n…\n\n{tail}" if head else tail
 
 
+def _extract_acp_output_text(update: dict[str, Any], *, cli_path: str = "", limit: int = 2400) -> str | None:
+    """Extract readable output text from an ACP `tool_call_update` payload."""
+    for key in ("rawOutput", "output", "result", "content"):
+        raw = update.get(key)
+        if raw is None:
+            continue
+        text = ""
+        if isinstance(raw, str):
+            text = raw
+        elif isinstance(raw, dict):
+            if isinstance(raw.get("text"), str):
+                text = raw["text"]
+            elif isinstance(raw.get("stdout"), str) or isinstance(raw.get("stderr"), str):
+                text = "\n".join(p for p in (str(raw.get("stdout") or "").strip(), str(raw.get("stderr") or "").strip()) if p)
+            elif isinstance(raw.get("content"), list):
+                parts = [
+                    str(item.get("text") or "")
+                    for item in raw["content"]
+                    if isinstance(item, dict) and item.get("text")
+                ]
+                text = "\n".join(parts)
+            else:
+                text = json.dumps(raw, ensure_ascii=False)
+        elif isinstance(raw, list):
+            parts = []
+            for item in raw:
+                if isinstance(item, str):
+                    parts.append(item)
+                elif isinstance(item, dict):
+                    inner = item.get("content") if isinstance(item.get("content"), dict) else item
+                    if isinstance(inner.get("text"), str):
+                        parts.append(inner["text"])
+            text = "\n".join(parts) if parts else json.dumps(raw, ensure_ascii=False)
+        text = text.strip()
+        if text:
+            if cli_path:
+                text = text.replace(f'"{cli_path}"', "momo-cli").replace(cli_path, "momo-cli")
+            return text[:limit]
+    return None
+
+
+def _classify_orca_tool_step(
+    name: str,
+    title: str,
+    merged: dict[str, Any],
+    *,
+    cli_path: str = "",
+) -> dict[str, Any]:
+    """Map an ACP tool call to Orca semantic presentation fields (icon/verb/target/meta/command)."""
+    tool_name = str(merged.get("ToolName") or name or "").strip()
+    low = tool_name.lower()
+
+    def _clean(val: Any) -> str:
+        s = str(val or "").strip()
+        if cli_path and s:
+            s = s.replace(f'"{cli_path}"', "momo-cli").replace(cli_path, "momo-cli")
+        return s
+
+    cmd = _clean(merged.get("CommandLine") or merged.get("command") or merged.get("cmd"))
+    file_path = _clean(merged.get("TargetFile") or merged.get("FilePath") or merged.get("file_path") or merged.get("Path") or merged.get("path"))
+    pattern = _clean(merged.get("Query") or merged.get("Pattern") or merged.get("pattern") or merged.get("query"))
+    url = _clean(merged.get("Uri") or merged.get("Url") or merged.get("url"))
+
+    icon = "terminal"
+    verb = "执行"
+    target = title
+    target_mono = False
+    meta: str | None = None
+    command: str | None = None
+
+    if any(k in low for k in ("run_command", "bash", "shell", "terminal", "command_status", "exec")):
+        icon, verb = "terminal", "运行"
+        command = cmd[:600] if cmd else None
+        desc = _clean(merged.get("toolSummary") or merged.get("description"))
+        target = desc or (cmd[:80] if cmd else title)
+        target_mono = not bool(desc) and bool(cmd)
+    elif any(k in low for k in ("read_file", "view_file", "read_notebook", "read_recording", "read_memory", "view_code", "read_resource", "list_")) or low in ("read", "cat"):
+        icon, verb = "eye", "读取"
+        if file_path:
+            target, target_mono = Path(file_path).name or file_path, True
+            start_line = merged.get("StartLine") or merged.get("start_line")
+            end_line = merged.get("EndLine") or merged.get("end_line")
+            if start_line and end_line:
+                meta = f"L{start_line}–{end_line}"
+        else:
+            target = title
+    elif any(k in low for k in ("grep", "glob", "find", "search", "situation", "phone_context", "connector")):
+        icon, verb = "search", "搜索"
+        if pattern:
+            target, target_mono = pattern[:80], True
+            search_dir = _clean(merged.get("SearchPath") or merged.get("SearchDirectory") or merged.get("path"))
+            if search_dir:
+                meta = Path(search_dir).name or search_dir[-40:]
+        else:
+            target = title
+    elif any(k in low for k in ("write", "edit", "replace", "patch", "manage_today_todo", "manage_scheduled", "pim_write", "update_core_memory", "relabel", "move_notebook", "remove_notebook")):
+        icon = "pencil"
+        verb = "写入" if "write" in low else "修改"
+        if file_path:
+            target, target_mono = Path(file_path).name or file_path, True
+        else:
+            target = title
+    elif any(k in low for k in ("web_", "fetch", "browser", "http", "search_web")):
+        icon, verb = "globe", "查证"
+        if url:
+            target, target_mono = url.removeprefix("https://").removeprefix("http://")[:80], True
+        elif pattern:
+            target = pattern[:80]
+        else:
+            target = title
+    elif any(k in low for k in ("subagent", "delegate", "task", "complete_task")):
+        icon = "bot"
+        verb = "结案" if "complete_task" in low else "派发"
+        role = _clean(merged.get("Role") or merged.get("role") or merged.get("agent") or merged.get("Description"))
+        target = role[:80] if role else title
+
+    return {
+        "icon": icon,
+        "verb": verb,
+        "target": target[:120],
+        "target_mono": target_mono,
+        "meta": meta[:60] if meta else None,
+        "command": command,
+    }
+
+
 @dataclass
 class WorkerTrace:
     """Thread-safe, bounded live activity trace surfaced to `/momo/v1/conversation/work/{id}`."""
@@ -140,20 +266,99 @@ class WorkerTrace:
     step_count: int = 0
     todos: list[dict[str, Any]] = field(default_factory=list)
     activities: list[dict[str, Any]] = field(default_factory=list)
+    thread_messages: list[dict[str, Any]] = field(default_factory=list)
     _activity_index: dict[str, int] = field(default_factory=dict, repr=False)
+    _active_thought_id: str | None = field(default=None, repr=False)
+    _thought_seq: int = field(default=0, repr=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+
+    def __post_init__(self) -> None:
+        self._activity_index = {
+            str(a.get("id") or ""): i
+            for i, a in enumerate(self.activities)
+            if isinstance(a, dict) and a.get("id")
+        }
 
     def bump_turn(self, count: int | None = None) -> None:
         with self._lock:
+            self._finalize_thought_locked(time.time())
             self.turn_count = (self.turn_count + 1) if count is None else int(count)
 
-    def snapshot(self, *, is_active: bool = True) -> tuple[int, int, str, list[dict[str, Any]], list[dict[str, Any]]]:
+    def _finalize_thought_locked(self, now: float) -> None:
+        tid = self._active_thought_id
+        if not tid:
+            return
+        self._active_thought_id = None
+        idx = self._activity_index.get(tid)
+        if idx is not None and 0 <= idx < len(self.activities):
+            act = self.activities[idx]
+            if act.get("status") == "running":
+                act["status"] = "completed"
+                act["ended_at"] = now
+                act["timestamp"] = now
+
+    def finalize_thought(self) -> None:
+        with self._lock:
+            self._finalize_thought_locked(time.time())
+
+    def mark_interrupted(self) -> None:
+        now = time.time()
+        with self._lock:
+            self._active_thought_id = None
+            for act in self.activities:
+                if act.get("status") in ("running", "in_progress"):
+                    act["status"] = "interrupted"
+                    act["ended_at"] = now
+
+    def record_user_message(self, text: str, *, message_id: str | None = None, timestamp: float | None = None, turn: int | None = None) -> None:
+        clean = str(text or "").strip()
+        if not clean:
+            return
+        mid = str(message_id or f"user-{uuid.uuid4().hex[:10]}")
+        ts = float(timestamp) if timestamp is not None else time.time()
+        with self._lock:
+            if any(m.get("id") == mid for m in self.thread_messages):
+                return
+            self.thread_messages.append({
+                "id": mid,
+                "role": "user",
+                "text": clean[:8000],
+                "turn": int(turn) if turn is not None else max(1, self.turn_count),
+                "timestamp": ts,
+            })
+            if len(self.thread_messages) > 80:
+                self.thread_messages = self.thread_messages[-80:]
+
+    def record_assistant_message(self, text: str, *, message_id: str | None = None, timestamp: float | None = None, turn: int | None = None) -> None:
+        from momo_choices_parser import strip_momo_choices_blocks
+
+        clean = strip_momo_choices_blocks(str(text or "")).strip()
+        if not clean:
+            return
+        mid = str(message_id or f"asst-{uuid.uuid4().hex[:10]}")
+        ts = float(timestamp) if timestamp is not None else time.time()
+        with self._lock:
+            self._finalize_thought_locked(ts)
+            if any(m.get("id") == mid for m in self.thread_messages):
+                return
+            self.thread_messages.append({
+                "id": mid,
+                "role": "assistant",
+                "text": clean[:16000],
+                "turn": int(turn) if turn is not None else max(1, self.turn_count),
+                "timestamp": ts,
+            })
+            if len(self.thread_messages) > 80:
+                self.thread_messages = self.thread_messages[-80:]
+
+    def snapshot(self, *, is_active: bool = True, stopped: bool = False) -> tuple[int, int, str, list[dict[str, Any]], list[dict[str, Any]]]:
         with self._lock:
             acts = [dict(a) for a in self.activities[-MAX_TRACE_ACTIVITIES:]]
             if not is_active:
+                terminal = "interrupted" if stopped else "completed"
                 for act in acts:
                     if act.get("status") in ("running", "in_progress"):
-                        act["status"] = "completed"
+                        act["status"] = terminal
             return (
                 self.turn_count,
                 self.step_count,
@@ -162,16 +367,63 @@ class WorkerTrace:
                 acts,
             )
 
+    def snapshot_messages(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [dict(m) for m in self.thread_messages[-80:]]
+
     def recent_activities(self, limit: int = 4) -> list[dict[str, Any]]:
         with self._lock:
             return [dict(a) for a in self.activities[-max(1, int(limit)) :]]
 
     def record_acp_update(self, update: dict[str, Any], *, cli_path: str = "") -> bool:
         utype = str(update.get("sessionUpdate") or "")
+        now = time.time()
+        if utype == "agent_thought_chunk":
+            body = update.get("content")
+            piece = body.get("text") if isinstance(body, dict) else (body if isinstance(body, str) else "")
+            if not isinstance(piece, str) or not piece:
+                return False
+            with self._lock:
+                cur_turn = max(1, self.turn_count)
+                tid = self._active_thought_id
+                idx = self._activity_index.get(tid) if tid else None
+                if idx is not None and 0 <= idx < len(self.activities) and self.activities[idx].get("turn") == cur_turn:
+                    act = self.activities[idx]
+                    prev_text = str(act.get("output") or "")
+                    merged_text = (prev_text + piece)[:4000]
+                    act["output"] = merged_text
+                    act["detail"] = merged_text[:260]
+                    act["timestamp"] = now
+                    return True
+                self._thought_seq += 1
+                tid = f"thought-{cur_turn}-{self._thought_seq}"
+                self._active_thought_id = tid
+                entry = {
+                    "id": tid,
+                    "kind": "thought",
+                    "icon": "brain",
+                    "verb": "思考",
+                    "target": "正在思考",
+                    "target_mono": False,
+                    "title": "思考过程",
+                    "detail": piece[:260],
+                    "output": piece[:4000],
+                    "status": "running",
+                    "turn": cur_turn,
+                    "started_at": now,
+                    "timestamp": now,
+                }
+                self._activity_index[tid] = len(self.activities)
+                self.activities.append(entry)
+                if len(self.activities) > MAX_TRACE_ACTIVITIES:
+                    self.activities = self.activities[-MAX_TRACE_ACTIVITIES:]
+                    self._activity_index = {str(a.get("id") or ""): i for i, a in enumerate(self.activities)}
+                return True
+
         if utype not in ("tool_call", "tool_call_update"):
             return False
-        now = time.time()
         with self._lock:
+            self._finalize_thought_locked(now)
             call_id = str(update.get("toolCallId") or f"call-{self.step_count}-{len(self.activities)}")
             name = str(update.get("name") or update.get("title") or "tool")
             raw_status = str(update.get("status") or "in_progress").lower()
@@ -212,12 +464,29 @@ class WorkerTrace:
             detail = str(detail_raw)[:180] if detail_raw else None
             if detail and cli_path:
                 detail = detail.replace(f'"{cli_path}"', "momo-cli").replace(cli_path, "momo-cli")
-            entry = {
+
+            output_text = _extract_acp_output_text(update, cli_path=cli_path)
+            semantic = _classify_orca_tool_step(name, title, merged, cli_path=cli_path)
+            existing = self.activities[self._activity_index[call_id]] if call_id in self._activity_index else None
+            started_at = float(existing["started_at"]) if existing and existing.get("started_at") else now
+            cur_turn = int(existing["turn"]) if existing and existing.get("turn") else max(1, self.turn_count)
+
+            entry: dict[str, Any] = {
                 "id": call_id,
                 "kind": "tool",
-                "title": title[:80],
-                "detail": detail,
+                "title": title[:80] if title else (existing.get("title") if existing else "调用工具"),
+                "detail": detail or (existing.get("detail") if existing else None),
+                "icon": semantic["icon"] if (merged or not existing) else existing.get("icon", semantic["icon"]),
+                "verb": semantic["verb"] if (merged or not existing) else existing.get("verb", semantic["verb"]),
+                "target": semantic["target"] if (merged or not existing) else existing.get("target", semantic["target"]),
+                "target_mono": semantic["target_mono"] if (merged or not existing) else existing.get("target_mono", False),
+                "meta": semantic["meta"] or (existing.get("meta") if existing else None),
+                "command": semantic["command"] or (existing.get("command") if existing else None),
+                "output": output_text or (existing.get("output") if existing else None),
                 "status": status,
+                "turn": cur_turn,
+                "started_at": started_at,
+                "ended_at": now if status in ("completed", "failed") else None,
                 "timestamp": now,
             }
             if call_id in self._activity_index:
@@ -844,6 +1113,8 @@ class AgyWorkerRunner:
         on_closing: Callable[[], None] | None = None,
         max_followup_turns: int = 3,
         reply_channel: WorkerCompletionChannel | None = None,
+        existing_trace: WorkerTrace | None = None,
+        initial_user_text: str | None = None,
     ) -> WorkerResult:
         from momo_choices_parser import extract_momo_choices_blocks, strip_momo_choices_blocks
         from superagent_runtime import MOMO_PROMPT_CONFIG
@@ -852,7 +1123,11 @@ class AgyWorkerRunner:
         self._worktrees_root.mkdir(parents=True, exist_ok=True, mode=0o700)
         worktree_root = Path(worktree_dir) if worktree_dir is not None else (self._worktrees_root / tid)
         worktree_root.mkdir(parents=True, exist_ok=True, mode=0o700)
-        trace = WorkerTrace(ticket_id=tid, worktree_path=str(worktree_root))
+        if existing_trace is not None:
+            trace = existing_trace
+            trace.worktree_path = str(worktree_root)
+        else:
+            trace = WorkerTrace(ticket_id=tid, worktree_path=str(worktree_root))
         has_complete_tool = bool(reply_channel is not None and self._mcp_servers)
 
         cli_str = str(self.momo_cli_path) if self.momo_cli_path else ""
@@ -1021,7 +1296,11 @@ class AgyWorkerRunner:
         deadline = (time.monotonic() + float(self._timeout)) if self._timeout is not None else None
         try:
             policy = AllowAllPolicy()
-            trace.bump_turn(1)
+            trace.bump_turn()
+            if existing_trace is None or not trace.snapshot_messages():
+                seed_user = (initial_user_text or "").strip() or scope.strip() or title.strip()
+                if seed_user:
+                    trace.record_user_message(seed_user, message_id=f"seed-{tid}", turn=trace.turn_count)
             if on_trace is not None:
                 on_trace(trace)
 
@@ -1099,7 +1378,7 @@ class AgyWorkerRunner:
                         return False
                     nudge_timeout = rem
                 nudged_for_completion = True
-                trace.bump_turn()
+                trace.finalize_thought()
                 if on_trace is not None:
                     on_trace(trace)
                 log.info("agy.worker_completion_nudge ticket_id=%s", tid)
@@ -1127,6 +1406,19 @@ class AgyWorkerRunner:
                     turn, settled_by_recovery = nudge_turn, nudge_recovered
                 return False
 
+            def _record_turn_assistant(turn_obj: AcpTurnResult, pkt_obj: WorkerCompletionPacket | None) -> None:
+                reply_body = ""
+                if pkt_obj is not None:
+                    reply_body = (pkt_obj.full_report or pkt_obj.summary or "").strip()
+                if not reply_body:
+                    reply_body = (turn_obj.text or "").strip()
+                if reply_body:
+                    trace.record_assistant_message(
+                        reply_body,
+                        message_id=f"asst-{tid}-t{trace.turn_count}",
+                        turn=trace.turn_count,
+                    )
+
             try:
                 turn, latest_packet, settled_by_recovery = _prompt_turn(prompt, turn_timeout=self._timeout)
                 followup_turns = 0
@@ -1136,8 +1428,6 @@ class AgyWorkerRunner:
                     and turn.stop_reason != "cancelled"
                     and (stop is None or not stop.is_set())
                 ):
-                    if settled_by_recovery and not is_explicit_chat:
-                        break
                     remaining: float | None = None
                     if deadline is not None:
                         remaining = deadline - time.monotonic()
@@ -1162,6 +1452,10 @@ class AgyWorkerRunner:
                         chunks = [c.strip() for c in (seal_followup() or []) if c and c.strip()]
                     if not chunks:
                         break
+                    has_subthread_user_msg = any(c.startswith("[subthread_msg_id:") for c in chunks)
+                    if settled_by_recovery and not is_explicit_chat and not has_subthread_user_msg:
+                        break
+                    _record_turn_assistant(turn, latest_packet)
                     prior_recovered_summary = ""
                     if settled_by_recovery:
                         prior_recovered_summary = (latest_packet.summary if latest_packet is not None else "").strip()
@@ -1176,10 +1470,31 @@ class AgyWorkerRunner:
                             raise
                         settled_by_recovery = False
                     followup_turns += 1
+                    if followup_turns >= max(0, int(max_followup_turns)) and on_closing is not None:
+                        with contextlib.suppress(Exception):
+                            on_closing()
                     trace.bump_turn()
+                    cleaned_chunks: list[str] = []
+                    for raw_chunk in chunks:
+                        explicit_mid: str | None = None
+                        body_chunk = raw_chunk
+                        if body_chunk.startswith("[subthread_msg_id:"):
+                            nl = body_chunk.find("\n")
+                            header = body_chunk[:nl] if nl >= 0 else body_chunk
+                            if header.endswith("]"):
+                                explicit_mid = header[len("[subthread_msg_id:") : -1].strip() or None
+                                body_chunk = body_chunk[nl + 1 :].strip() if nl >= 0 else ""
+                        if body_chunk:
+                            cleaned_chunks.append(body_chunk)
+                            if is_explicit_chat or explicit_mid is not None:
+                                trace.record_user_message(
+                                    body_chunk,
+                                    message_id=explicit_mid or f"user-{tid}-t{trace.turn_count}-{len(cleaned_chunks)}",
+                                    turn=trace.turn_count,
+                                )
                     if on_trace is not None:
                         on_trace(trace)
-                    merged_chunks = _clip_preserving_trailing_markers("\n\n---\n\n".join(chunks), 8000)
+                    merged_chunks = _clip_preserving_trailing_markers("\n\n---\n\n".join(cleaned_chunks or chunks), 8000)
                     followup_ego = ""
                     try:
                         from memory_graph import format_entity_ego_context_with_ids
@@ -1202,7 +1517,7 @@ class AgyWorkerRunner:
                         if prior_recovered_summary
                         else ""
                     )
-                    if is_explicit_chat:
+                    if is_explicit_chat or has_subthread_user_msg:
                         followup_prompt = (
                             f"{recovered_prefix}[主人刚刚补充/纠偏的新消息]\n{merged_chunks}{ego_suffix}\n\n"
                             f"请结合刚才已核实的进展与主人的最新补充/修正继续完善处理，{followup_submit}。"
@@ -1232,6 +1547,9 @@ class AgyWorkerRunner:
                         latest_packet = None
                         turn = followup_turn
                     settled_by_recovery = followup_recovered
+                if on_closing is not None:
+                    with contextlib.suppress(Exception):
+                        on_closing()
                 _run_single_nudge()
             finally:
                 if on_closing is not None:
@@ -1242,6 +1560,7 @@ class AgyWorkerRunner:
                         client.close_session(sid, timeout=3.0)
 
             if turn.stop_reason == "cancelled" or (stop is not None and stop.is_set()):
+                trace.mark_interrupted()
                 return WorkerResult(
                     ticket_id=tid,
                     status="cancelled",
@@ -1250,6 +1569,8 @@ class AgyWorkerRunner:
                     worktree_path=worktree_root,
                     trace=trace,
                 )
+
+            _record_turn_assistant(turn, latest_packet)
 
             if (
                 latest_packet is not None

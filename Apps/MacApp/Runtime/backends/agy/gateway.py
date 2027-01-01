@@ -819,19 +819,19 @@ class AgyGateway(SuperAgentGateway):
         duration_s: int,
     ) -> tuple[list[str], str]:
         preserved = self._list_worktree_files(worktree_dir, limit=6)
-        steps = 0
         last_act = ""
         if trace is not None:
-            _, steps, _, _, acts = trace.snapshot(is_active=False)
+            _, _, _, _, acts = trace.snapshot(is_active=False)
             for act in reversed(acts):
                 t = str(act.get("title") or "").strip()
                 if t:
                     last_act = t[:60]
                     break
         parts: list[str] = []
-        if steps > 0:
-            dur_txt = f"（约 {max(1, round(duration_s / 60))} 分钟）" if duration_s >= 60 else (f"（{duration_s} 秒）" if duration_s > 0 else "")
-            parts.append(f"已跑 {steps} 步{dur_txt}")
+        if duration_s >= 60:
+            parts.append(f"已运行约 {max(1, round(duration_s / 60))} 分钟")
+        elif duration_s > 0:
+            parts.append(f"已运行 {duration_s} 秒")
         if last_act:
             parts.append(f"最后停在「{last_act}」")
         if preserved:
@@ -1197,7 +1197,13 @@ class AgyGateway(SuperAgentGateway):
         existing_ticket = next((t for t in self._cached_tickets if t.get("id") == tid), None)
         if existing_ticket is not None and existing_ticket.get("state") != "ended":
             stopped_any = True
-            self._upsert_ticket_state(tid, state="ended", outcome="stopped", summary=reason[:200])
+            preserved = info.get("preserved_completed") if isinstance(info, dict) else None
+            if isinstance(preserved, dict):
+                self._upsert_ticket_state(tid, state="ended", outcome="completed", summary=str(preserved.get("summary") or "")[:400])
+            else:
+                self._upsert_ticket_state(tid, state="ended", outcome="stopped", summary=reason[:200])
+        if (trace := self._get_worker_trace(tid)) is not None:
+            trace.mark_interrupted()
         self._persist_proactive_state_on_loop()
         self.publish_live_state()
         return stopped_any
@@ -1267,9 +1273,13 @@ class AgyGateway(SuperAgentGateway):
         with self._worker_traces_lock:
             return self._worker_traces.get(ticket_id)
 
-    def _parse_worker_session(self, ticket_id: str, *, is_active: bool = False) -> tuple[int, int, str | None, list[dict], list[dict]]:
+    def _parse_worker_session(self, ticket_id: str, *, is_active: bool = False, stopped: bool = False) -> tuple[int, int, str | None, list[dict], list[dict]]:
         trace = self._get_worker_trace(ticket_id)
-        return trace.snapshot(is_active=is_active) if trace is not None else (0, 0, None, [], [])
+        return trace.snapshot(is_active=is_active, stopped=stopped) if trace is not None else (0, 0, None, [], [])
+
+    def _get_worker_thread_messages(self, ticket_id: str) -> list[dict]:
+        trace = self._get_worker_trace(ticket_id)
+        return trace.snapshot_messages() if trace is not None else []
 
     def _upsert_ticket(self, ticket: dict[str, Any]) -> None:
         tid = str(ticket.get("id") or "")
@@ -1590,13 +1600,7 @@ class AgyGateway(SuperAgentGateway):
         if (latest_row := self.bridge.db.execute("SELECT * FROM chat_runs WHERE run_id=?", (run_id,)).fetchone()) is not None:
             self._settle_steer(latest_row, "applied")
 
-        worker_stop_ev = threading.Event()
-        followup_q: queue.Queue[tuple[int | None, str]] = queue.Queue()
-        attach_lock = threading.Lock()
-        self._worker_attach_locks[ticket_id] = attach_lock
-        self._worker_closing.discard(ticket_id)
-        self._active_worker_queues[ticket_id] = followup_q
-        self._active_stops[ticket_id] = self._active_stops[run_id] = worker_stop_ev
+        worker_stop_ev, followup_q, attach_lock = self._init_worker_channels(ticket_id, extra_stop_key=run_id)
         worktree_dir = self._register_active_worker_ticket(
             ticket_id=ticket_id, kind="chat", title=title, scope=scope, thread_id=thread_id,
             strength="explicit", now_iso=now_iso,
@@ -1605,7 +1609,7 @@ class AgyGateway(SuperAgentGateway):
                 "attached_runs": [{"run_id": run_id, "work_id": work_id, "thread_id": thread_id, "message_id": message_id}],
             },
         )
-        self._record_worker_trace(ticket_id, WorkerTrace(ticket_id=ticket_id, worktree_path=str(worktree_dir)))
+        initial_trace = self._seed_worker_trace(ticket_id, worktree_dir, raw_prompt)
 
         self._deliver_outbound(
             {
@@ -1626,6 +1630,8 @@ class AgyGateway(SuperAgentGateway):
                 ticket_id=ticket_id, title=title, scope=scope, context_text=worker_context,
                 work_id=work_id, chat_mode=chat_mode, worktree_dir=worktree_dir,
                 stop_ev=worker_stop_ev, followup_queue=followup_q, attach_lock=attach_lock,
+                existing_trace=initial_trace,
+                initial_user_text=raw_prompt,
             ),
         )
         self._active_workers[ticket_id]["task"] = worker_task
@@ -2520,6 +2526,117 @@ class AgyGateway(SuperAgentGateway):
         prepared = self.store._prepare_message_attachments(collected)
         return [dict(a) for a in (prepared or []) if isinstance(a, dict)], delivery_errors
 
+    def _init_worker_channels(self, ticket_id: str, *, extra_stop_key: str | None = None) -> tuple[threading.Event, queue.Queue[tuple[int | None, str]], threading.Lock]:
+        stop_ev, followup_q, attach_lock = threading.Event(), queue.Queue(), threading.Lock()
+        self._worker_attach_locks[ticket_id] = attach_lock
+        self._worker_closing.discard(ticket_id)
+        self._active_worker_queues[ticket_id] = followup_q
+        self._active_stops[ticket_id] = stop_ev
+        if extra_stop_key:
+            self._active_stops[extra_stop_key] = stop_ev
+        return stop_ev, followup_q, attach_lock
+
+    def _seed_worker_trace(self, ticket_id: str, worktree_dir: Path, seed_text: str) -> WorkerTrace:
+        trace = WorkerTrace(ticket_id=ticket_id, worktree_path=str(worktree_dir))
+        if clean := str(seed_text or "").strip():
+            trace.record_user_message(clean, message_id=f"seed-{ticket_id}", turn=1)
+        self._record_worker_trace(ticket_id, trace)
+        return trace
+
+    def _mark_worker_closing(self, ticket_id: str, attach_lock: threading.Lock) -> None:
+        with attach_lock:
+            if self._worker_attach_locks.get(ticket_id) is attach_lock:
+                self._worker_closing.add(ticket_id)
+
+    def _seal_worker_followup(self, ticket_id: str, attach_lock: threading.Lock, followup_queue: queue.Queue[tuple[int | None, str]]) -> list[str]:
+        with attach_lock:
+            extra: list[str] = []
+            while True:
+                try:
+                    _, txt = followup_queue.get_nowait()
+                except queue.Empty:
+                    break
+                if txt and txt.strip():
+                    extra.append(txt.strip())
+            if extra:
+                return extra
+            if self._worker_attach_locks.get(ticket_id) is attach_lock:
+                self._worker_closing.add(ticket_id)
+            return []
+
+    def _make_trace_publisher(self, ticket_id: str, *, stop_ev: threading.Event, loop: asyncio.AbstractEventLoop) -> Callable[[WorkerTrace], None]:
+        last_publish = [0.0]
+
+        def _publish_if_running() -> None:
+            if not self._stopping:
+                with suppress(Exception):
+                    self.publish_live_state()
+
+        def _on_trace(tr: WorkerTrace) -> None:
+            if self._active_stops.get(ticket_id) is not stop_ev:
+                return
+            self._record_worker_trace(ticket_id, tr)
+            if not self._stopping and (now_m := time.monotonic()) - last_publish[0] >= 0.8:
+                last_publish[0] = now_m
+                with suppress(RuntimeError):
+                    loop.call_soon_threadsafe(_publish_if_running)
+
+        return _on_trace
+
+    def _record_worker_failure_trace(self, *, ticket_id: str, worktree_dir: Path, existing_trace: WorkerTrace | None, seed_text: str, fail_report: str) -> WorkerTrace:
+        fail_trace = self._get_worker_trace(ticket_id) or existing_trace
+        if fail_trace is None:
+            fail_trace = WorkerTrace(ticket_id=ticket_id, worktree_path=str(worktree_dir))
+            if clean := str(seed_text or "").strip():
+                fail_trace.record_user_message(clean, message_id=f"seed-{ticket_id}", turn=1)
+        fail_trace.mark_interrupted()
+        fail_trace.record_assistant_message(fail_report, message_id=f"fail-{ticket_id}-{uuid.uuid4().hex[:8]}", turn=max(1, fail_trace.turn_count))
+        self._record_worker_trace(ticket_id, fail_trace)
+        return fail_trace
+
+    def _release_worker_registration(self, *, ticket_id: str, worker_entry: dict[str, Any] | None, attach_lock: threading.Lock, followup_queue: queue.Queue[tuple[int | None, str]], stop_ev: threading.Event) -> tuple[list[dict[str, str]], queue.Queue[tuple[int | None, str]] | None]:
+        popped_fq: queue.Queue[tuple[int | None, str]] | None = None
+        with attach_lock:
+            if self._worker_attach_locks.get(ticket_id) is attach_lock:
+                self._worker_closing.add(ticket_id)
+            cur_entry = self._active_workers.get(ticket_id)
+            attached_final = list((worker_entry or cur_entry or {}).get("attached_runs") or ())
+            if cur_entry is worker_entry:
+                self._active_workers.pop(ticket_id, None)
+            if self._active_worker_queues.get(ticket_id) is followup_queue:
+                popped_fq = self._active_worker_queues.pop(ticket_id, None)
+        if self._worker_attach_locks.get(ticket_id) is attach_lock:
+            self._worker_attach_locks.pop(ticket_id, None)
+            self._worker_closing.discard(ticket_id)
+        if self._active_stops.get(ticket_id) is stop_ev:
+            self._active_stops.pop(ticket_id, None)
+        return attached_final, popped_fq
+
+    def _make_scheduled_settled_callback(self, task_id: str) -> Callable[[str, str], None]:
+        def _on_settled(outcome: str, summary: str) -> None:
+            status = {"completed": "completed", "dropped": "skipped", "stopped": "cancelled"}.get(outcome, "failed")
+            with suppress(Exception):
+                self.scheduled_tasks.record_outcome(task_id, status=status, summary=summary)
+            self._notify_scheduled_tasks_changed()
+        return _on_settled
+
+    @staticmethod
+    def _merge_attachments(existing: list[dict[str, Any]], incoming: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if not incoming or not existing:
+            return list(existing or incoming)
+        merged = list(existing)
+        seen = {str(a.get("id") or a.get("asset_sha256") or a.get("name") or "") for a in existing if isinstance(a, dict)}
+        for att in incoming:
+            if not isinstance(att, dict):
+                continue
+            key = str(att.get("id") or att.get("asset_sha256") or att.get("name") or "")
+            if key and key in seen:
+                continue
+            if key:
+                seen.add(key)
+            merged.append(att)
+        return merged
+
     def _persist_worker_record(
         self,
         *,
@@ -2537,11 +2654,15 @@ class AgyGateway(SuperAgentGateway):
         created_at: float,
         ended_at: float,
         duration_s: int,
+        main_delivered: bool = False,
+        updated_at: float | None = None,
     ) -> dict[str, Any]:
         origin_labels = {"chat": "对话派发", "scheduled": "定时任务", "proactive": "主动跟进"}
+        stopped = status in ("cancelled", "failed", "interrupted")
         turns, steps, trace_cwd, todos, activities = (
-            trace.snapshot(is_active=False) if trace is not None else (0, 0, str(worktree_dir), [], [])
+            trace.snapshot(is_active=False, stopped=stopped) if trace is not None else (0, 0, str(worktree_dir), [], [])
         )
+        thread_messages = trace.snapshot_messages() if trace is not None else []
         self.bridge.upsert_work_record(
             {
                 "ticket_id": ticket_id,
@@ -2555,13 +2676,15 @@ class AgyGateway(SuperAgentGateway):
                 "activities": activities,
                 "todos": todos,
                 "attachments": attachments,
+                "thread_messages": thread_messages,
                 "step_count": steps,
                 "turn_count": turns,
                 "workspace_path": str(trace_cwd or worktree_dir),
                 "source_id": source_id,
                 "created_at": created_at,
                 "ended_at": ended_at,
-                "updated_at": ended_at,
+                "updated_at": ended_at if updated_at is None else updated_at,
+                "main_delivered": 1 if main_delivered else 0,
             }
         )
         return {
@@ -2683,7 +2806,6 @@ class AgyGateway(SuperAgentGateway):
         origin_desc = origin_names.get(str(item.get("origin_kind") or "chat"), "后台任务")
         title = str(item.get("title") or "后台任务").strip()
         status = str(item.get("status") or "completed").strip()
-        steps = int(item.get("step_count") or 0)
         duration_s = int(item.get("duration_s") or 0)
         summary = str(item.get("summary") or "").strip()[:1200]
         deliverable_names = [str(n).strip() for n in (item.get("deliverable_names") or []) if str(n).strip()]
@@ -2692,7 +2814,7 @@ class AgyGateway(SuperAgentGateway):
         lines = [
             f"[后台子线程结案交接 · {origin_desc}]",
             f"任务标题：{title}",
-            f"执行状态：{status}（{steps} 步，耗时 {duration_s} 秒）",
+            f"执行状态：{status}（耗时 {duration_s} 秒）",
             "",
             "【Worker 结构化结案摘要】",
             summary or f"已完成：{title}",
@@ -2914,6 +3036,311 @@ class AgyGateway(SuperAgentGateway):
                 if self._active_stops.get(f"handoff:{ticket_id}") is stop_ev:
                     self._active_stops.pop(f"handoff:{ticket_id}", None)
 
+    def _resolve_resumable_work(self, tid: str, *, reuse_workspace: bool = True) -> dict[str, Any]:
+        """Load persisted/cached work metadata and safely validate optional worktree reuse."""
+        rec = self.bridge.get_work_record(tid)
+        cached = next((t for t in self._cached_tickets if isinstance(t, dict) and str(t.get("id")) == tid), None)
+        if rec is None and cached is None:
+            raise LookupError("Work item not found")
+
+        prior_status = (
+            (str(rec.get("status") or "").strip().lower() if rec else "")
+            or (str((cached.get("ended") or {}).get("outcome") or "").strip().lower() if isinstance(cached, dict) else "")
+        )
+        title = (
+            (str(rec.get("title") or "").strip() if rec else "")
+            or (str(cached.get("title") or "").strip() if cached else "")
+            or tid
+        )[:64]
+        orig_scope = (
+            (str(rec.get("scope") or "").strip() if rec else "")
+            or (str((cached.get("mandate") or {}).get("scope") or "").strip() if isinstance(cached, dict) and isinstance(cached.get("mandate"), dict) else "")
+            or title
+        )
+        orig_summary = (str(rec.get("summary") or "").strip() if rec else "") or (str((cached or {}).get("summary") or "").strip())
+        orig_report = (str(rec.get("full_report_md") or "").strip() if rec else "")
+        orig_ws_raw = (str(rec.get("workspace_path") or "").strip() if rec else "") or (str((cached or {}).get("directory") or "").strip())
+        threads = cached.get("threads") if isinstance(cached, dict) and isinstance(cached.get("threads"), list) else []
+        inferred_origin = "chat"
+        scheduled_task_id: str | None = None
+        for th in threads:
+            th_s = str(th or "")
+            if th_s.startswith("momo:scheduled:"):
+                inferred_origin = "scheduled"
+                parts = th_s.split(":")
+                if len(parts) >= 3 and parts[2]:
+                    scheduled_task_id = parts[2]
+                break
+            if th_s.startswith(("momo:proactive:", "momo:transcript:", "momo:pulse:")):
+                inferred_origin = "proactive"
+                break
+        origin_kind = (str(rec.get("origin_kind") or "").strip() if rec else "") or inferred_origin
+        if origin_kind == "scheduled" and not scheduled_task_id:
+            with suppress(Exception):
+                scheduled_task_id = self.scheduled_tasks.task_id_for_work(tid)
+        source_id = (str(rec.get("source_id") or "").strip() if rec else "") or None
+        if not source_id and isinstance(cached, dict):
+            basis = (cached.get("mandate") or {}).get("basis") if isinstance(cached.get("mandate"), dict) else None
+            if isinstance(basis, dict) and isinstance(basis.get("scope"), dict):
+                source_id = str(basis["scope"].get("sourceId") or "").strip() or None
+        main_delivered = bool(rec.get("main_delivered")) if rec else False
+        if prior_status == "completed":
+            main_delivered = True
+        ended_at = (
+            (rec.get("ended_at") if rec else None)
+            or (self._iso_to_epoch((cached.get("ended") or {}).get("at")) if isinstance(cached, dict) and isinstance(cached.get("ended"), dict) else None)
+        )
+        attachments = list(rec.get("attachments") or []) if rec else []
+
+        reused_ws: Path | None = None
+        if reuse_workspace and orig_ws_raw:
+            with suppress(OSError, ValueError):
+                cand = Path(orig_ws_raw).resolve()
+                root = self.dsh_work_dir.resolve()
+                if cand.is_dir() and (cand == root or root in cand.parents):
+                    reused_ws = cand
+        if reused_ws is not None:
+            for active_info in list(self._active_workers.values()):
+                active_ws = str(active_info.get("worktree_dir") or "").strip()
+                if active_ws:
+                    with suppress(OSError, ValueError):
+                        if Path(active_ws).resolve() == reused_ws:
+                            raise ConversationConflictError("work_already_running")
+        return {
+            "rec": rec,
+            "cached": cached,
+            "prior_status": prior_status,
+            "title": title,
+            "scope": orig_scope,
+            "summary": orig_summary,
+            "report": orig_report,
+            "reused_ws": reused_ws,
+            "origin_kind": origin_kind,
+            "source_id": source_id,
+            "main_delivered": main_delivered,
+            "ended_at": ended_at,
+            "attachments": attachments,
+            "scheduled_task_id": scheduled_task_id,
+        }
+
+    async def _handle_work_message(self, ident: str, body: dict, *, header_operation_id: str | None = None) -> web.Response:
+        if set(body) - {"operation_id", "content"}:
+            raise ValueError("Invalid work message fields")
+        if ident.startswith("choice:"):
+            raise ValueError("Decision cards do not accept subthread messages")
+        content = str(body.get("content") or "").strip()
+        if not content or len(content) > 12000:
+            raise ValueError("Message content must be 1..12000 characters")
+        op_id = self._resolve_optional_operation_id(body, header_operation_id)
+        tid = self._strip_work_prefix(ident)
+        if not tid:
+            raise ValueError("Invalid work")
+
+        # Idempotency check against prior persisted continuation run.
+        run_id = f"run_sub_{hashlib.sha256(op_id.encode('utf-8')).hexdigest()[:16]}"
+        existing_run = self.bridge.db.execute(
+            "SELECT run_id, ticket_id FROM chat_runs WHERE run_id=? LIMIT 1",
+            (run_id,),
+        ).fetchone()
+        if existing_run is not None:
+            return web.json_response(
+                {"id": f"superagent:{tid}", "ticket_id": tid, "mode": "continued", "accepted": True, "duplicate": True},
+                status=200,
+            )
+
+        # Path A: live worker -> attach directly into active followup_queue (zero main-chat pollution).
+        attach_lock = self._worker_attach_locks.get(tid)
+        if attach_lock is not None:
+            with attach_lock:
+                worker_info = self._active_workers.get(tid)
+                fq = self._active_worker_queues.get(tid)
+                worker_stop_ev = self._active_stops.get(tid)
+                if (
+                    worker_info is not None
+                    and fq is not None
+                    and tid not in self._worker_closing
+                    and (worker_stop_ev is None or not worker_stop_ev.is_set())
+                ):
+                    live_trace = self._get_worker_trace(tid)
+                    if live_trace is not None:
+                        if any(m.get("id") == op_id for m in live_trace.snapshot_messages()):
+                            return web.json_response(
+                                {"id": f"superagent:{tid}", "ticket_id": tid, "mode": "attached", "accepted": True, "duplicate": True},
+                                status=200,
+                            )
+                        live_trace.record_user_message(content, message_id=op_id, turn=max(1, live_trace.turn_count) + 1)
+                    fq.put((None, f"[subthread_msg_id:{op_id}]\n{content}"))
+                    self._upsert_ticket_state(tid, state="active")
+                    self.publish_live_state()
+                    log.info("agy.work_message_attached ticket_id=%s chars=%d", tid, len(content))
+                    return web.json_response(
+                        {"id": f"superagent:{tid}", "ticket_id": tid, "mode": "attached", "accepted": True},
+                        status=200,
+                    )
+
+        # Path B: ended / stopped / failed / completed work -> seamlessly continue in the SAME ticket_id.
+        # If an immediately-stopped worker is still unwinding its ACP session, wait briefly for cleanup.
+        if tid in self._active_workers:
+            old_info = self._active_workers.get(tid) or {}
+            old_task = old_info.get("task")
+            if not self._is_worker_live(tid) and isinstance(old_task, asyncio.Task) and not old_task.done():
+                with suppress(Exception):
+                    await asyncio.wait_for(asyncio.shield(old_task), timeout=3.0)
+            if tid in self._active_workers:
+                raise ConversationConflictError("work_already_running")
+
+        resolved = self._resolve_resumable_work(tid, reuse_workspace=True)
+        rec = resolved["rec"]
+        if rec and any(m.get("id") == op_id for m in (rec.get("thread_messages") or [])):
+            return web.json_response(
+                {"id": f"superagent:{tid}", "ticket_id": tid, "mode": "attached", "accepted": True, "duplicate": True},
+                status=200,
+            )
+
+        prior_status = resolved["prior_status"]
+        title = resolved["title"]
+        orig_scope = resolved["scope"]
+        orig_summary = resolved["summary"]
+        orig_report = resolved["report"]
+        reused_ws = resolved["reused_ws"]
+        origin_kind = resolved["origin_kind"]
+        source_id = resolved["source_id"]
+        deliver_to_main = not resolved["main_delivered"]
+        preserved_completed: dict[str, Any] | None = None
+        if not deliver_to_main:
+            preserved_completed = {
+                "scope": orig_scope,
+                "summary": orig_summary or title,
+                "full_report_md": orig_report or orig_summary or title,
+                "ended_at": resolved["ended_at"],
+                "attachments": resolved["attachments"],
+            }
+        on_scheduled_settled = (
+            self._make_scheduled_settled_callback(sched_tid)
+            if deliver_to_main and origin_kind == "scheduled" and (sched_tid := resolved["scheduled_task_id"])
+            else None
+        )
+
+        self.bridge.dismiss_attention(self._dismiss_attention_keys_for(ident))
+
+        now = time.time()
+        now_iso = _iso_now(now)
+        work_id = f"work_sub_{uuid.uuid4().hex[:12]}"
+        thread_id = f"chat:{work_id}"
+        chat_mode = self.bridge.chat_mode()
+
+        with self.bridge.db:
+            self.bridge.db.execute(
+                "INSERT INTO chat_runs(run_id, operation_id, session_id, work_id, title, status, ticket_id, intent, cancellable, created_at, updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                (run_id, None, self.store.identity["root"], work_id, title, "started", tid, "new", 1, now, now),
+            )
+
+        worker_stop_ev, followup_q, new_attach_lock = self._init_worker_channels(tid, extra_stop_key=run_id)
+
+        extra_worker: dict[str, Any] = {
+            "work_id": work_id,
+            "run_id": run_id,
+            "chat_mode": chat_mode,
+            "attached_runs": [{"run_id": run_id, "work_id": work_id, "thread_id": thread_id, "message_id": ""}],
+        }
+        if preserved_completed is not None:
+            extra_worker["preserved_completed"] = preserved_completed
+        worktree_dir = self._register_active_worker_ticket(
+            ticket_id=tid,
+            kind="chat",
+            title=title,
+            scope=orig_scope,
+            thread_id=thread_id,
+            strength="explicit",
+            now_iso=now_iso,
+            source_id=source_id or "",
+            worktree_dir=reused_ws,
+            extra_worker=extra_worker,
+        )
+
+        # Reconstruct prior thread state so the subthread stays one continuous chronological timeline.
+        prior_acts = list(rec.get("activities") or []) if rec else []
+        prior_todos = list(rec.get("todos") or []) if rec else []
+        prior_msgs = list(rec.get("thread_messages") or []) if rec else []
+        prior_turns = int(rec.get("turn_count") or 0) if rec else 0
+        prior_steps = int(rec.get("step_count") or len(prior_acts)) if rec else 0
+        if not prior_msgs:
+            seed_t = max(1, prior_turns)
+            if orig_scope:
+                prior_msgs.append({"id": f"seed-{tid}", "role": "user", "text": orig_scope[:4000], "turn": 1, "timestamp": rec.get("created_at") if rec else now})
+            if orig_report or orig_summary:
+                prior_msgs.append({
+                    "id": f"asst-{tid}-prev",
+                    "role": "assistant",
+                    "text": strip_momo_choices_blocks(orig_report or orig_summary)[:16000],
+                    "turn": seed_t,
+                    "timestamp": rec.get("ended_at") or rec.get("updated_at") if rec else now,
+                })
+        existing_trace = WorkerTrace(
+            ticket_id=tid,
+            worktree_path=str(worktree_dir),
+            turn_count=max(1, prior_turns),
+            step_count=prior_steps,
+            todos=prior_todos,
+            activities=prior_acts,
+            thread_messages=prior_msgs,
+        )
+        existing_trace.record_user_message(content, message_id=op_id, timestamp=now, turn=existing_trace.turn_count + 1)
+        self._record_worker_trace(tid, existing_trace)
+
+        transcript_lines = [
+            f"[{'主人' if m.get('role') == 'user' else 'Momo'}] {str(m.get('text') or '')[:800]}"
+            for m in prior_msgs[-6:]
+            if str(m.get("text") or "").strip()
+        ]
+        ws_files = self._list_worktree_files(worktree_dir, limit=12)
+        context_parts = [
+            f"[子线程续聊 · 原任务状态：{prior_status or 'ended'}]",
+            f"原任务标题：{title}",
+            f"原执行范围：{orig_scope}",
+        ]
+        if transcript_lines:
+            context_parts.append("[子线程历史对话]\n" + "\n".join(transcript_lines))
+        elif orig_summary:
+            context_parts.append(f"上次结果摘要：{orig_summary[:600]}")
+        if ws_files:
+            context_parts.append("当前工作区已有文件：" + "、".join(ws_files))
+        context_parts.append(f"[主人刚刚在子线程中发来的新消息]\n{content}")
+        context_parts.append("请直接承接子线程上下文处理主人的最新指示；全部完成后调用 `momo_complete_task` 提交更新后的结案包。")
+
+        # Post-completion follow-up Q&A stays inside the subthread; unfinished tasks still sync final closure to main chat.
+        worker_task = self._track_task(
+            self._worker_tasks,
+            self._run_chat_worker(
+                ticket_id=tid,
+                title=title,
+                scope=f"{orig_scope}\n\n[子线程补充指示] {content[:800]}",
+                context_text="\n\n".join(context_parts),
+                work_id=work_id,
+                chat_mode=chat_mode,
+                worktree_dir=worktree_dir,
+                stop_ev=worker_stop_ev,
+                followup_queue=followup_q,
+                attach_lock=new_attach_lock,
+                existing_trace=existing_trace,
+                initial_user_text=content,
+                deliver_to_main_chat=deliver_to_main,
+                origin_kind=origin_kind,
+                source_id=source_id,
+                preserved_completed=preserved_completed,
+                on_scheduled_settled=on_scheduled_settled,
+            ),
+        )
+        self._active_workers[tid]["task"] = worker_task
+        self._active_work_turns[work_id] = (run_id, worker_stop_ev, worker_task)
+        self.publish_live_state()
+        log.info("agy.work_message_continued ticket_id=%s prior_status=%s deliver_to_main=%s", tid, prior_status, deliver_to_main)
+        return web.json_response(
+            {"id": f"superagent:{tid}", "ticket_id": tid, "mode": "continued", "accepted": True},
+            status=200,
+        )
+
     async def _handle_retry_work(self, ident: str, body: dict) -> web.Response:
         if set(body) - {"operation_id", "mode"}:
             raise ValueError("Invalid retry fields")
@@ -2948,42 +3375,14 @@ class AgyGateway(SuperAgentGateway):
                 )
 
         old_tid = self._strip_work_prefix(ident)
-        if self._is_worker_live(old_tid):
+        if old_tid in self._active_workers:
             raise ConversationConflictError("work_already_running")
-        rec = self.bridge.get_work_record(old_tid)
-        cached = next((t for t in self._cached_tickets if isinstance(t, dict) and str(t.get("id")) == old_tid), None)
-        if rec is None and cached is None:
-            raise LookupError("Work item not found")
-
-        title = (
-            (str(rec.get("title") or "").strip() if rec else "")
-            or (str(cached.get("title") or "").strip() if cached else "")
-            or old_tid
-        )[:64]
-        orig_scope = (
-            (str(rec.get("scope") or "").strip() if rec else "")
-            or (str((cached.get("mandate") or {}).get("scope") or "").strip() if isinstance(cached, dict) and isinstance(cached.get("mandate"), dict) else "")
-            or title
-        )
-        orig_summary = (str(rec.get("summary") or "").strip() if rec else "")
-        orig_ws_raw = (str(rec.get("workspace_path") or "").strip() if rec else "") or (str((cached or {}).get("directory") or "").strip())
-
-        reused_ws: Path | None = None
-        if mode == "resume" and orig_ws_raw:
-            with suppress(OSError, ValueError):
-                cand = Path(orig_ws_raw).resolve()
-                root = self.dsh_work_dir.resolve()
-                if cand.is_dir() and (cand == root or root in cand.parents):
-                    reused_ws = cand
-        if reused_ws is not None:
-            for active_tid, active_info in list(self._active_workers.items()):
-                if not self._is_worker_live(active_tid):
-                    continue
-                active_ws = str(active_info.get("worktree_dir") or "").strip()
-                if active_ws:
-                    with suppress(OSError, ValueError):
-                        if Path(active_ws).resolve() == reused_ws:
-                            raise ConversationConflictError("work_already_running")
+        resolved = self._resolve_resumable_work(old_tid, reuse_workspace=(mode == "resume"))
+        rec = resolved["rec"]
+        title = resolved["title"]
+        orig_scope = resolved["scope"]
+        orig_summary = resolved["summary"]
+        reused_ws = resolved["reused_ws"]
 
         self.bridge.dismiss_attention(self._dismiss_attention_keys_for(ident))
         old_msg_id = (str(rec.get("message_id") or "").strip() if rec else "") or self._lookup_ticket_message_id(old_tid)
@@ -3033,13 +3432,7 @@ class AgyGateway(SuperAgentGateway):
                 (run_id, None, self.store.identity["root"], work_id, title, "started", new_tid, "new", 1, now, now),
             )
 
-        worker_stop_ev = threading.Event()
-        followup_q: queue.Queue[tuple[int | None, str]] = queue.Queue()
-        attach_lock = threading.Lock()
-        self._worker_attach_locks[new_tid] = attach_lock
-        self._worker_closing.discard(new_tid)
-        self._active_worker_queues[new_tid] = followup_q
-        self._active_stops[new_tid] = self._active_stops[run_id] = worker_stop_ev
+        worker_stop_ev, followup_q, attach_lock = self._init_worker_channels(new_tid, extra_stop_key=run_id)
 
         worktree_dir = self._register_active_worker_ticket(
             ticket_id=new_tid,
@@ -3122,15 +3515,26 @@ class AgyGateway(SuperAgentGateway):
         stop_ev: threading.Event,
         followup_queue: queue.Queue[tuple[int | None, str]],
         attach_lock: threading.Lock,
+        existing_trace: WorkerTrace | None = None,
+        initial_user_text: str | None = None,
+        deliver_to_main_chat: bool = True,
+        origin_kind: str = "chat",
+        source_id: str | None = None,
+        preserved_completed: dict[str, Any] | None = None,
+        on_scheduled_settled: Callable[[str, str], None] | None = None,
     ) -> None:
-        loop, last_trace_publish = asyncio.get_running_loop(), [0.0]
+        loop = asyncio.get_running_loop()
         created_at = time.time()
         t_worker = time.monotonic()
+        worker_entry = self._active_workers.get(ticket_id)
+
+        def _owns_ticket() -> bool:
+            return self._active_stops.get(ticket_id) is stop_ev
 
         def _get_attached_runs() -> list[dict[str, str]]:
             with attach_lock:
                 info = self._active_workers.get(ticket_id)
-                return list(info.get("attached_runs") or ()) if isinstance(info, dict) else []
+                return list(info.get("attached_runs") or ()) if isinstance(info, dict) and info is worker_entry else []
 
         def _settle_other_runs(primary_run_id: str, status: str, *, error: str | None = None) -> None:
             self._settle_chat_runs(
@@ -3141,29 +3545,57 @@ class AgyGateway(SuperAgentGateway):
             )
 
         def _mark_closing() -> None:
-            with attach_lock:
-                self._worker_closing.add(ticket_id)
+            self._mark_worker_closing(ticket_id, attach_lock)
 
         def _seal_followup() -> list[str]:
-            with attach_lock:
-                extra: list[str] = []
-                while True:
-                    try:
-                        _, txt = followup_queue.get_nowait()
-                    except queue.Empty:
-                        break
-                    if txt and txt.strip():
-                        extra.append(txt.strip())
-                if extra:
-                    return extra
-                self._worker_closing.add(ticket_id)
-                return []
+            return self._seal_worker_followup(ticket_id, attach_lock, followup_queue)
+
+        def _persist_preserved_completed(
+            trace_obj: WorkerTrace | None,
+            ended_ts: float,
+            duration_s: int,
+            *,
+            attachments: list[dict[str, Any]] | None = None,
+        ) -> None:
+            assert preserved_completed is not None
+            kept_scope = str(preserved_completed.get("scope") or scope)
+            kept_summary = str(preserved_completed.get("summary") or title)
+            kept_report = str(preserved_completed.get("full_report_md") or kept_summary)
+            kept_ended = preserved_completed.get("ended_at") or ended_ts
+            merged_atts = self._merge_attachments(list(preserved_completed.get("attachments") or []), attachments or [])
+            self._persist_worker_record(
+                ticket_id=ticket_id,
+                title=title,
+                status="completed",
+                origin_kind=origin_kind,
+                scope=kept_scope,
+                summary=kept_summary,
+                full_report_md=kept_report,
+                trace=trace_obj,
+                attachments=merged_atts,
+                worktree_dir=worktree_dir,
+                source_id=source_id,
+                created_at=created_at,
+                ended_at=float(kept_ended),
+                updated_at=ended_ts,
+                duration_s=duration_s,
+                main_delivered=True,
+            )
+            self._upsert_ticket_state(ticket_id, state="ended", outcome="completed", summary=kept_summary[:400])
+            self._persist_proactive_state_on_loop()
+
+        def _abort_as_stopped(trace_obj: WorkerTrace | None, ended_ts: float, duration_s: int) -> None:
+            if preserved_completed is not None:
+                _persist_preserved_completed(trace_obj, ended_ts, duration_s)
+                _settle_other_runs("", "cancelled")
+            self._stop_active_worker_on_loop(ticket_id, reason="已停止")
 
         try:
             async with self._chat_worker_sem:
                 if stop_ev.is_set():
                     _mark_closing()
-                    self._stop_active_worker_on_loop(ticket_id, reason="已停止")
+                    if _owns_ticket():
+                        _abort_as_stopped(existing_trace, time.time(), 0)
                     return
                 mem_snapshot, _ = self._read_memory_snapshot()
                 completion_channel = WorkerCompletionChannel(allow_silent_drop=False)
@@ -3176,18 +3608,7 @@ class AgyGateway(SuperAgentGateway):
                         timeout=self._chat_total_timeout, idle_timeout=self._chat_idle_timeout,
                         segmented_reply=self._segmented_active,
                     )
-
-                    def _publish_if_running() -> None:
-                        if not self._stopping:
-                            with suppress(Exception):
-                                self.publish_live_state()
-
-                    def _on_trace(tr: WorkerTrace) -> None:
-                        self._record_worker_trace(ticket_id, tr)
-                        if not self._stopping and (now_m := time.monotonic()) - last_trace_publish[0] >= 0.8:
-                            last_trace_publish[0] = now_m
-                            with suppress(RuntimeError):
-                                loop.call_soon_threadsafe(_publish_if_running)
+                    _on_trace = self._make_trace_publisher(ticket_id, stop_ev=stop_ev, loop=loop)
 
                     t_worker = time.monotonic()
                     log.info("agy.chat_worker_start ticket_id=%s work_id=%s model=%s", ticket_id, work_id, self.model_name)
@@ -3199,6 +3620,8 @@ class AgyGateway(SuperAgentGateway):
                         stop=stop_ev, on_trace=_on_trace, followup_queue=followup_queue,
                         seal_followup=_seal_followup, on_closing=_mark_closing, max_followup_turns=6,
                         reply_channel=completion_channel,
+                        existing_trace=existing_trace,
+                        initial_user_text=initial_user_text,
                     )
                 finally:
                     self._worker_reply_channels.pop(ticket_id, None)
@@ -3206,23 +3629,33 @@ class AgyGateway(SuperAgentGateway):
                 ended_at = time.time()
                 duration_s = int(max(0, round(time.monotonic() - t_worker)))
                 worker_ms = int((time.monotonic() - t_worker) * 1000)
-                if res.trace is not None:
+                if res.trace is not None and _owns_ticket():
                     self._record_worker_trace(ticket_id, res.trace)
 
                 if res.status == "cancelled" or stop_ev.is_set():
                     log.info("agy.chat_worker_cancelled ticket_id=%s elapsed_ms=%d", ticket_id, worker_ms)
+                    if not _owns_ticket():
+                        return
+                    if preserved_completed is not None:
+                        _abort_as_stopped(res.trace or existing_trace, ended_at, duration_s)
+                        return
                     existing_t = next((t for t in self._cached_tickets if t.get("id") == ticket_id), None)
                     cancel_summary = str((existing_t or {}).get("summary") or "已停止")
                     self._persist_worker_record(
-                        ticket_id=ticket_id, title=title, status="cancelled", origin_kind="chat",
+                        ticket_id=ticket_id, title=title, status="cancelled", origin_kind=origin_kind,
                         scope=scope, summary=cancel_summary, full_report_md=cancel_summary,
                         trace=res.trace, attachments=[], worktree_dir=worktree_dir,
-                        source_id=None, created_at=created_at, ended_at=ended_at, duration_s=duration_s,
+                        source_id=source_id, created_at=created_at, ended_at=ended_at, duration_s=duration_s,
+                        main_delivered=False,
                     )
                     self._record_chat_worker_outcome(ticket_id=ticket_id, title=title, outcome="stopped", summary=cancel_summary, worktree_path=worktree_dir)
+                    if on_scheduled_settled is not None:
+                        on_scheduled_settled("stopped", cancel_summary)
                     self._stop_active_worker_on_loop(ticket_id, reason="已停止")
                     return
 
+                if not _owns_ticket():
+                    return
                 clean_summary = sanitize_message_breaks((res.summary or res.reply_text or "").strip(), replacement=" ").strip() or "任务已处理完毕，但未生成具体结论。"
                 full_report_md = (res.full_report or clean_summary).strip()
                 worker_status = "blocked" if res.status == "blocked" else ("incomplete" if res.status == "incomplete" else "completed")
@@ -3233,11 +3666,17 @@ class AgyGateway(SuperAgentGateway):
                     used_complete_tool=res.used_complete_tool,
                     delivery_cwd=worktree_dir,
                 )
+                if preserved_completed is not None:
+                    _persist_preserved_completed(res.trace or existing_trace, ended_at, duration_s, attachments=attachments)
+                    _settle_other_runs("", "completed")
+                    self.publish_live_state()
+                    return
                 work_ref = self._persist_worker_record(
-                    ticket_id=ticket_id, title=title, status=worker_status, origin_kind="chat",
+                    ticket_id=ticket_id, title=title, status=worker_status, origin_kind=origin_kind,
                     scope=scope, summary=clean_summary, full_report_md=full_report_md,
                     trace=res.trace, attachments=attachments, worktree_dir=worktree_dir,
-                    source_id=None, created_at=created_at, ended_at=ended_at, duration_s=duration_s,
+                    source_id=source_id, created_at=created_at, ended_at=ended_at, duration_s=duration_s,
+                    main_delivered=(worker_status == "completed" and deliver_to_main_chat),
                 )
                 log.info(
                     "agy.chat_worker_done ticket_id=%s status=%s elapsed_ms=%d turns=%d steps=%d attachments=%d",
@@ -3249,9 +3688,13 @@ class AgyGateway(SuperAgentGateway):
                 self._upsert_ticket_state(ticket_id, state="ended", outcome=ticket_outcome, summary=clean_summary[:400])
                 self._record_chat_worker_outcome(ticket_id=ticket_id, title=title, outcome=ticket_outcome, summary=clean_summary[:320], worktree_path=worktree_dir)
                 self._persist_proactive_state_on_loop()
+                if on_scheduled_settled is not None:
+                    on_scheduled_settled(ticket_outcome, clean_summary)
 
                 attached = _get_attached_runs()
-                if (target := self._select_active_attached_run(attached)) is not None:
+                if not deliver_to_main_chat:
+                    _settle_other_runs("", "completed")
+                elif (target := self._select_active_attached_run(attached)) is not None:
                     target_run_id = str(target["run_id"])
                     other_run_ids = [
                         str(e.get("run_id") or "").strip()
@@ -3269,7 +3712,7 @@ class AgyGateway(SuperAgentGateway):
                         )
                     handoff_payload = self._build_handoff_payload(
                         ticket_id=ticket_id,
-                        origin_kind="chat",
+                        origin_kind=origin_kind,
                         title=title,
                         scope=scope,
                         status=worker_status,
@@ -3294,24 +3737,29 @@ class AgyGateway(SuperAgentGateway):
         except asyncio.CancelledError:
             _mark_closing()
             stop_ev.set()
-            with suppress(Exception):
-                self._stop_active_worker_on_loop(ticket_id, reason="已停止")
+            if _owns_ticket():
+                with suppress(Exception):
+                    _abort_as_stopped(self._get_worker_trace(ticket_id) or existing_trace, time.time(), int(max(0, round(time.monotonic() - t_worker))))
             raise
         except Exception as exc:
             _mark_closing()
+            if not _owns_ticket():
+                return
             if stop_ev.is_set():
-                self._stop_active_worker_on_loop(ticket_id, reason="已停止")
+                _abort_as_stopped(self._get_worker_trace(ticket_id) or existing_trace, time.time(), int(max(0, round(time.monotonic() - t_worker))))
                 return
             attached = _get_attached_runs()
             primary_run_id = str(attached[-1]["run_id"]) if attached else ticket_id
             log.warning("AGY chat worker failed (%s, run=%s): %s", ticket_id, primary_run_id, exc)
             err_msg = await self._resolve_agy_error_message(exc, run_id=primary_run_id)
+            if not _owns_ticket():
+                return
             if stop_ev.is_set():
-                self._stop_active_worker_on_loop(ticket_id, reason="已停止")
+                _abort_as_stopped(self._get_worker_trace(ticket_id) or existing_trace, time.time(), int(max(0, round(time.monotonic() - t_worker))))
                 return
             duration_s = int(max(0, round(time.monotonic() - t_worker)))
-            fail_trace = self._get_worker_trace(ticket_id)
-            preserved_files, progress_note = self._summarize_stage_progress(worktree_dir, fail_trace, duration_s)
+            base_trace = self._get_worker_trace(ticket_id) or existing_trace
+            preserved_files, progress_note = self._summarize_stage_progress(worktree_dir, base_trace, duration_s)
             fail_summary = f"{err_msg} · {progress_note}" if progress_note else err_msg
             report_lines = [f"「{title}」执行中断：{err_msg}"]
             if progress_note:
@@ -3319,17 +3767,34 @@ class AgyGateway(SuperAgentGateway):
             if preserved_files:
                 report_lines.append("已保留文件：" + "、".join(preserved_files))
             fail_report = "\n\n".join(report_lines)
+            fail_trace = self._record_worker_failure_trace(
+                ticket_id=ticket_id,
+                worktree_dir=worktree_dir,
+                existing_trace=existing_trace,
+                seed_text=initial_user_text or "",
+                fail_report=fail_report,
+            )
+            if preserved_completed is not None:
+                _persist_preserved_completed(fail_trace, time.time(), duration_s)
+                _settle_other_runs("", "failed", error=err_msg)
+                self.publish_live_state()
+                return
             fail_work_ref = self._persist_worker_record(
-                ticket_id=ticket_id, title=title, status="failed", origin_kind="chat",
+                ticket_id=ticket_id, title=title, status="failed", origin_kind=origin_kind,
                 scope=scope, summary=fail_summary, full_report_md=fail_report,
                 trace=fail_trace, attachments=[], worktree_dir=worktree_dir,
-                source_id=None, created_at=created_at, ended_at=time.time(),
+                source_id=source_id, created_at=created_at, ended_at=time.time(),
                 duration_s=duration_s,
+                main_delivered=False,
             )
             self._upsert_ticket_state(ticket_id, state="ended", outcome="failed", summary=fail_summary[:400])
             self._record_chat_worker_outcome(ticket_id=ticket_id, title=title, outcome="failed", summary=fail_summary[:320], worktree_path=worktree_dir)
             self._persist_proactive_state_on_loop()
-            if (target := self._select_active_attached_run(attached)) is not None:
+            if on_scheduled_settled is not None:
+                on_scheduled_settled("failed", fail_summary)
+            if not deliver_to_main_chat:
+                _settle_other_runs("", "failed", error=err_msg)
+            elif (target := self._select_active_attached_run(attached)) is not None:
                 target_run_id = str(target["run_id"])
                 resume_card = self._build_resume_choices_card(
                     ticket_id=ticket_id,
@@ -3356,15 +3821,13 @@ class AgyGateway(SuperAgentGateway):
                 _settle_other_runs("", "failed", error=err_msg)
             self.publish_live_state()
         finally:
-            with attach_lock:
-                self._worker_closing.add(ticket_id)
-                attached_final = list((self._active_workers.get(ticket_id) or {}).get("attached_runs") or ())
-                self._active_workers.pop(ticket_id, None)
-                self._active_worker_queues.pop(ticket_id, None)
-            self._worker_attach_locks.pop(ticket_id, None)
-            self._worker_closing.discard(ticket_id)
-            if self._active_stops.get(ticket_id) is stop_ev:
-                self._active_stops.pop(ticket_id, None)
+            attached_final, _ = self._release_worker_registration(
+                ticket_id=ticket_id,
+                worker_entry=worker_entry,
+                attach_lock=attach_lock,
+                followup_queue=followup_queue,
+                stop_ev=stop_ev,
+            )
             work_ids_to_clean = {work_id}
             for entry in attached_final:
                 if (rid := str(entry.get("run_id") or "")) and self._active_stops.get(rid) is stop_ev:
@@ -3494,7 +3957,7 @@ class AgyGateway(SuperAgentGateway):
                     if kind == "transcripts" and thread_id else ""
                 )
                 recent_tickets, proactive_feedback, life_ctx = await asyncio.to_thread(self._build_proactive_context_pack_sync, kind=kind, text=text, source_id=source_id)
-                active_workers_snapshot = [{k: v for k, v in w.items() if k not in ("attached_runs", "started_mono")} for tid, w in self._active_workers.items() if w.get("kind") != "chat" and self._is_worker_live(tid)]
+                active_workers_snapshot = [{k: v for k, v in w.items() if k not in ("attached_runs", "started_mono", "task", "preserved_completed")} for tid, w in self._active_workers.items() if w.get("kind") != "chat" and self._is_worker_live(tid)]
 
                 mcp_servers, desired_model = self._mcp_servers(read_only=True), self.model_name
                 triage_dir = self.data / "agy/triage"
@@ -3642,21 +4105,24 @@ class AgyGateway(SuperAgentGateway):
 
         if decision.decision == "worker":
             scope = decision.worker_scope or decision.reason
-            followup_q: queue.Queue[tuple[int | None, str]] = queue.Queue()
-            self._active_worker_queues[ticket_id] = followup_q
+            worker_stop_ev, followup_q, attach_lock = self._init_worker_channels(ticket_id)
             worktree_dir = self._register_active_worker_ticket(
                 ticket_id=ticket_id, kind="proactive", title=decision.title, scope=scope,
                 thread_id=thread_id, strength="inferred", now_iso=now_iso, source_id=source_id or "",
                 mandate_basis={"scope": {"sourceId": source_id}} if source_id else {},
             )
-            self.publish_live_state()
-            self._track_task(
+            initial_trace = self._seed_worker_trace(ticket_id, worktree_dir, scope.strip() or decision.title)
+            worker_task = self._track_task(
                 self._worker_tasks,
                 self._run_proactive_worker(
                     ticket_id=ticket_id, title=decision.title, scope=scope, context_text=text,
-                    source_id=source_id, thread_id=thread_id, now_iso=now_iso, worktree_dir=worktree_dir, followup_queue=followup_q,
+                    source_id=source_id, thread_id=thread_id, now_iso=now_iso, worktree_dir=worktree_dir,
+                    followup_queue=followup_q, attach_lock=attach_lock, stop_ev=worker_stop_ev,
+                    existing_trace=initial_trace,
                 ),
             )
+            self._active_workers[ticket_id]["task"] = worker_task
+            self.publish_live_state()
 
     def _dispatch_scheduled_task(self, task: dict, *, slot_key: str, work_id: str, trigger_kind: str) -> None:
         import scheduled_tasks as scheduled_tasks_mod
@@ -3664,28 +4130,26 @@ class AgyGateway(SuperAgentGateway):
         now_iso = _iso_now()
         prompt_text = scheduled_tasks_mod.build_scheduled_trigger_prompt(task, trigger_kind=trigger_kind)
         thread_id = f"scheduled:{task['id']}:{slot_key}"
+        worker_stop_ev, followup_q, attach_lock = self._init_worker_channels(work_id)
         worktree_dir = self._register_active_worker_ticket(
             ticket_id=work_id, kind="scheduled", title=task["title"], scope=task["prompt"],
             thread_id=thread_id, strength="explicit", now_iso=now_iso,
         )
+        initial_trace = self._seed_worker_trace(work_id, worktree_dir, str(task.get("prompt") or "").strip() or str(task.get("title") or ""))
         self._notify_scheduled_tasks_changed()
-        self.publish_live_state()
-        task_id = task["id"]
+        on_settled = self._make_scheduled_settled_callback(task["id"])
 
-        def _on_settled(outcome: str, summary: str) -> None:
-            status = {"completed": "completed", "dropped": "skipped", "stopped": "cancelled"}.get(outcome, "failed")
-            with suppress(Exception):
-                self.scheduled_tasks.record_outcome(task_id, status=status, summary=summary)
-            self._notify_scheduled_tasks_changed()
-
-        self._track_task(
+        worker_task = self._track_task(
             self._worker_tasks,
             self._run_proactive_worker(
                 ticket_id=work_id, title=task["title"], scope=prompt_text, context_text="",
                 source_id=None, thread_id=thread_id, now_iso=now_iso, worktree_dir=worktree_dir,
-                channel_id=thread_id, on_settled=_on_settled,
+                followup_queue=followup_q, attach_lock=attach_lock, stop_ev=worker_stop_ev,
+                existing_trace=initial_trace, channel_id=thread_id, on_settled=on_settled,
             ),
         )
+        self._active_workers[work_id]["task"] = worker_task
+        self.publish_live_state()
 
     async def _run_proactive_worker(
         self,
@@ -3699,14 +4163,36 @@ class AgyGateway(SuperAgentGateway):
         now_iso: str,
         worktree_dir: Path,
         followup_queue: queue.Queue[tuple[int | None, str]] | None = None,
+        attach_lock: threading.Lock | None = None,
+        stop_ev: threading.Event | None = None,
+        existing_trace: WorkerTrace | None = None,
         channel_id: str | None = None,
         on_settled: Callable[[str, str], None] | None = None,
     ) -> None:
-        stop_ev = threading.Event()
+        loop = asyncio.get_running_loop()
+        if stop_ev is None:
+            stop_ev = threading.Event()
         self._active_stops[ticket_id] = stop_ev
+        if attach_lock is None:
+            attach_lock = self._worker_attach_locks.get(ticket_id) or threading.Lock()
+            self._worker_attach_locks[ticket_id] = attach_lock
+        self._worker_closing.discard(ticket_id)
+        if followup_queue is None:
+            followup_queue = self._active_worker_queues.get(ticket_id) or queue.Queue()
+            self._active_worker_queues[ticket_id] = followup_queue
+        worker_entry = self._active_workers.get(ticket_id)
         created_at = time.time()
         t_worker = time.monotonic()
         origin_kind = "scheduled" if str(channel_id or thread_id or "").startswith("scheduled:") else "proactive"
+
+        def _owns_ticket() -> bool:
+            return self._active_stops.get(ticket_id) is stop_ev
+
+        def _mark_closing() -> None:
+            self._mark_worker_closing(ticket_id, attach_lock)
+
+        def _seal_followup() -> list[str]:
+            return self._seal_worker_followup(ticket_id, attach_lock, followup_queue)
 
         def _finish(outcome: str, summary: str) -> None:
             self._upsert_ticket_state(ticket_id, state="ended", outcome=outcome, summary=summary)
@@ -3714,11 +4200,25 @@ class AgyGateway(SuperAgentGateway):
             if on_settled is not None:
                 on_settled(outcome, summary)
 
+        def _finish_stopped(trace_obj: WorkerTrace | None, ended_ts: float, duration_s: int) -> None:
+            if trace_obj is not None:
+                trace_obj.mark_interrupted()
+            self._persist_worker_record(
+                ticket_id=ticket_id, title=title, status="cancelled", origin_kind=origin_kind,
+                scope=scope, summary="已停止", full_report_md="已停止",
+                trace=trace_obj, attachments=[], worktree_dir=worktree_dir,
+                source_id=source_id, created_at=created_at, ended_at=ended_ts, duration_s=duration_s,
+                main_delivered=False,
+            )
+            _finish("stopped", "已停止")
+            self.publish_live_state()
+
         try:
             async with self._worker_sem:
                 if stop_ev.is_set():
-                    _finish("stopped", "已停止")
-                    self.publish_live_state()
+                    _mark_closing()
+                    if _owns_ticket():
+                        _finish_stopped(existing_trace, time.time(), 0)
                     return
                 mem_snapshot, _ = self._read_memory_snapshot()
                 completion_channel = WorkerCompletionChannel(allow_silent_drop=True)
@@ -3729,24 +4229,33 @@ class AgyGateway(SuperAgentGateway):
                         env=self._acp_env(), add_dirs=(), mcp_servers=self._mcp_servers(read_only=False, worker_ticket_id=ticket_id),
                         worktrees_root=self.dsh_work_dir, model=self.model_name, segmented_reply=self._segmented_active,
                     )
+                    _on_trace = self._make_trace_publisher(ticket_id, stop_ev=stop_ev, loop=loop)
+
                     t_worker = time.monotonic()
                     log.info("agy.worker_start ticket_id=%s model=%s", ticket_id, self.model_name)
                     res = await asyncio.to_thread(
                         worker.run_task,
                         ticket_id=ticket_id, title=title, scope=scope, context_text=context_text,
                         source_id=source_id, memory_snapshot=mem_snapshot, stop=stop_ev,
-                        on_trace=lambda tr: self._record_worker_trace(ticket_id, tr), followup_queue=followup_queue,
-                        reply_channel=completion_channel,
+                        on_trace=_on_trace, followup_queue=followup_queue,
+                        seal_followup=_seal_followup, on_closing=_mark_closing, max_followup_turns=6,
+                        reply_channel=completion_channel, existing_trace=existing_trace,
                     )
                 finally:
                     self._worker_reply_channels.pop(ticket_id, None)
+                _mark_closing()
+                if not _owns_ticket():
+                    return
                 ended_at = time.time()
                 duration_s = int(max(0, round(time.monotonic() - t_worker)))
                 if res.trace is not None:
                     self._record_worker_trace(ticket_id, res.trace)
+                if res.status == "cancelled" or stop_ev.is_set():
+                    _finish_stopped(res.trace or existing_trace, ended_at, duration_s)
+                    return
                 needs_notify = res.status in ("completed", "blocked") and bool((res.reply_text or "").strip())
-                outcome = "dropped" if (res.status == "completed" and not needs_notify) else ("completed" if res.status in ("completed", "blocked") else ("stopped" if res.status == "cancelled" else res.status))
-                record_status = "cancelled" if outcome == "stopped" else ("blocked" if res.status == "blocked" else outcome)
+                outcome = "dropped" if (res.status == "completed" and not needs_notify) else ("completed" if res.status in ("completed", "blocked") else res.status)
+                record_status = "blocked" if res.status == "blocked" else outcome
                 attachments, delivery_errors = (
                     self._materialize_worker_deliverables(
                         ticket_id=ticket_id,
@@ -3762,6 +4271,7 @@ class AgyGateway(SuperAgentGateway):
                     scope=scope, summary=res.summary, full_report_md=res.full_report or res.summary,
                     trace=res.trace, attachments=attachments, worktree_dir=worktree_dir,
                     source_id=source_id, created_at=created_at, ended_at=ended_at, duration_s=duration_s,
+                    main_delivered=(record_status == "completed" and needs_notify),
                 )
                 log.info(
                     "agy.worker_done ticket_id=%s outcome=%s elapsed_ms=%d turns=%d steps=%d notify=%s",
@@ -3795,26 +4305,47 @@ class AgyGateway(SuperAgentGateway):
                 else:
                     self.publish_live_state()
         except asyncio.CancelledError:
+            _mark_closing()
             stop_ev.set()
-            with suppress(Exception):
-                _finish("stopped", "已停止")
-                self.publish_live_state()
+            if _owns_ticket():
+                with suppress(Exception):
+                    _finish("stopped", "已停止")
+                    self.publish_live_state()
             raise
         except Exception as exc:
+            _mark_closing()
+            if not _owns_ticket():
+                return
+            if stop_ev.is_set():
+                _finish_stopped(self._get_worker_trace(ticket_id) or existing_trace, time.time(), int(max(0, round(time.monotonic() - t_worker))))
+                return
             log.warning("AGY proactive worker failed (%s): %s", ticket_id, exc)
             self._record_provider_issue(exc, provider="agy")
             err_summary = await self._resolve_agy_error_message(exc, run_id=ticket_id)
+            if not _owns_ticket():
+                return
+            if stop_ev.is_set():
+                _finish_stopped(self._get_worker_trace(ticket_id) or existing_trace, time.time(), int(max(0, round(time.monotonic() - t_worker))))
+                return
             duration_s = int(max(0, round(time.monotonic() - t_worker)))
-            fail_trace = self._get_worker_trace(ticket_id)
+            fail_report = f"「{title}」执行中断：{err_summary}"
+            fail_trace = self._record_worker_failure_trace(
+                ticket_id=ticket_id,
+                worktree_dir=worktree_dir,
+                existing_trace=existing_trace,
+                seed_text=scope.strip() or title,
+                fail_report=fail_report,
+            )
             fail_work_ref = self._persist_worker_record(
                 ticket_id=ticket_id, title=title, status="failed", origin_kind=origin_kind,
-                scope=scope, summary=err_summary, full_report_md=err_summary,
+                scope=scope, summary=err_summary, full_report_md=fail_report,
                 trace=fail_trace, attachments=[], worktree_dir=worktree_dir,
                 source_id=source_id, created_at=created_at, ended_at=time.time(),
                 duration_s=duration_s,
+                main_delivered=False,
             )
             _finish("failed", err_summary)
-            if origin_kind == "scheduled" and not stop_ev.is_set():
+            if origin_kind == "scheduled":
                 retry_card = {
                     "id": f"resume-{ticket_id}",
                     "kind": "decision",
@@ -3843,13 +4374,18 @@ class AgyGateway(SuperAgentGateway):
                     )
             self.publish_live_state()
         finally:
-            self._active_stops.pop(ticket_id, None)
-            self._active_workers.pop(ticket_id, None)
-            if (fq := self._active_worker_queues.pop(ticket_id, None)) is not None:
+            _, popped_fq = self._release_worker_registration(
+                ticket_id=ticket_id,
+                worker_entry=worker_entry,
+                attach_lock=attach_lock,
+                followup_queue=followup_queue,
+                stop_ev=stop_ev,
+            )
+            if popped_fq is not None:
                 stragglers: list[int] = []
                 while True:
                     try:
-                        seq_val, _ = fq.get_nowait()
+                        seq_val, _ = popped_fq.get_nowait()
                     except queue.Empty:
                         break
                     if seq_val is not None:
