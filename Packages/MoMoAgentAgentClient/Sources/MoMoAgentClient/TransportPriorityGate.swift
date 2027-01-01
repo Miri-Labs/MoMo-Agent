@@ -84,13 +84,17 @@ public actor TransportPriorityGate {
         "/momo/v1/conversation/subscribe", "/momo/v1/conversation/read",
         "/momo/v1/conversation/choices/respond", "/v1/capabilities",
     ]
+    private static let criticalPathPrefixes = ["/momo/v1/conversation/work/"]
     private static let interactiveContextPaths: Set<String> = [
         "/context/v1/audio/clip", "/context/v1/audio/stream", "/context/v1/speech/dictate",
         "/context/v1/speech/settings", "/context/v1/transcription/status", "/context/v1/transcription/retranscribe",
     ]
 
     public nonisolated static func isCriticalChatRequest(_ request: URLRequest) -> Bool {
-        request.url.map { criticalPaths.contains($0.path) } ?? false
+        guard let path = request.url?.path else { return false }
+        if criticalPaths.contains(path) { return true }
+        guard criticalPathPrefixes.contains(where: { path.hasPrefix($0) }) else { return false }
+        return (request.httpMethod ?? "GET").uppercased() != "GET" || request.networkServiceType == .responsiveData
     }
 
     public nonisolated static func isDeferrableBackgroundRequest(_ request: URLRequest) -> Bool {

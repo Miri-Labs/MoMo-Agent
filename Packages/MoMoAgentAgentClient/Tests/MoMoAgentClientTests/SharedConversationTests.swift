@@ -973,6 +973,10 @@ import XCTest
         let requests = await wire.requests
         XCTAssertEqual(requests, 1)
         XCTAssertEqual(overview.recent.first?.id, "superagent:t-done")
+        let cached = store.resolveCachedWork(id: "superagent:t-done")
+        XCTAssertEqual(cached.id, "superagent:t-done")
+        XCTAssertEqual(cached.state, overview.recent.first?.state)
+        XCTAssertEqual(cached.summary, overview.recent.first?.summary)
         store.background()
         let restored = try RemoteTaskStore(file: file, connection: connection, client: client)
         XCTAssertEqual(restored.workOverview, overview)
@@ -987,7 +991,7 @@ import XCTest
     }
 
     func testWorkOverviewAndDetailDecodingAndFetching() async throws {
-        let (_, connection, client, folder) = try fixture()
+        let (wire, connection, client, folder) = try fixture()
         let store = try RemoteTaskStore(file: folder.appendingPathComponent("works.json"), connection: connection, client: client)
         let overview = try await store.fetchWorkOverview(limit: 10)
         XCTAssertEqual(overview.active.count, 1)
@@ -1009,6 +1013,13 @@ import XCTest
         XCTAssertEqual(detail.todos.count, 1)
         XCTAssertEqual(detail.activities.count, 1)
         XCTAssertEqual(detail.activities.first?.kind, "subagent")
+
+        _ = try await store.fetchWorkDetail(id: "superagent:t-live", interactive: false)
+        let detailRequests = await wire.workDetailRequests
+        XCTAssertEqual(detailRequests.count, 2)
+        XCTAssertTrue(TransportPriorityGate.isCriticalChatRequest(detailRequests[0]))
+        XCTAssertFalse(TransportPriorityGate.isCriticalChatRequest(detailRequests[1]))
+        XCTAssertFalse(TransportPriorityGate.isDeferrableBackgroundRequest(detailRequests[1]))
     }
 
     func testWorkAttentionDecodingRetryDismissAndMessageFocus() async throws {
@@ -1388,6 +1399,7 @@ private actor SharedWire: AgentTransport {
     func enableConversationEventsWithoutDomains() { conversationEventsEnabled = true; domainEventsEnabled = false; messageRetention = 86400 }
     func enableDomainEvents() { conversationEventsEnabled = true; domainEventsEnabled = true; messageRetention = 86400 }
     var requests = 0
+    var workDetailRequests: [URLRequest] = []
     var textEvents = false
     func enableTextEvents() { textEvents = true }
     var committedEvents = false
@@ -1651,6 +1663,7 @@ private actor SharedWire: AgentTransport {
         } else if path.hasSuffix("/dismiss-attention") && request.httpMethod == "POST" {
             value = ["id": "superagent:t-fail", "dismissed": true]
         } else if path.contains("/conversation/work/") && request.httpMethod == "GET" {
+            workDetailRequests.append(request)
             value = [
                 "id": "superagent:t-live",
                 "ticket_id": "t-live",

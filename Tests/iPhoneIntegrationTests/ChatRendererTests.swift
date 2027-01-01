@@ -834,4 +834,93 @@ final class ChatRendererTests: XCTestCase {
         }
         XCTAssertEqual(shapes.count, 9)
     }
+
+    func testPresentedWorkDetailReusesCachedSummaryAndLoadStateTransitions() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let file = folder.appendingPathComponent("tasks.json")
+        let connection = AgentConnection(
+            workspaceID: UUID(),
+            assistantID: UUID(),
+            instanceID: UUID(),
+            baseURL: URL(string: "https://workref-cache.invalid")!
+        )
+        let client = try AgentClient(baseURL: connection.baseURL, credential: "fixture", assistantID: connection.assistantID)
+        let sessionID = "momo-main-" + connection.assistantID.uuidString.lowercased()
+
+        let seedStore = try RemoteTaskStore(file: file, connection: connection, client: client)
+        seedStore.background()
+        var doc = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+        doc["conversation"] = [
+            "conversation_id": "conv-workref-cache", "session_id": sessionID,
+            "assistant_id": connection.assistantID.uuidString, "instance_id": connection.instanceID.uuidString,
+            "capabilities": ["shared_conversation": true]
+        ]
+        doc["messages"] = [[
+            "id": "asst-workref-1", "seq": 1, "role": "assistant",
+            "content": "四处根因已经查清楚啦。", "created_at": 1_796_965_800.0,
+            "work_ref": [
+                "id": "superagent:agy-chat-2050e75cb5",
+                "ticket_id": "agy-chat-2050e75cb5",
+                "title": "核查 HTML 附件漏显并补发任务详情页最新交互预览",
+                "status": "completed",
+                "step_count": 28
+            ]
+        ]]
+        doc["workOverview"] = [
+            "attention": [],
+            "active": [],
+            "recent": [[
+                "id": "superagent:agy-chat-2050e75cb5",
+                "state": "completed",
+                "report_state": "reported",
+                "title": "核查 HTML 附件漏显并补发任务详情页最新交互预览",
+                "summary": "已补发单文件交互预览并核对全部附件。"
+            ]],
+            "skipped": []
+        ]
+        try JSONSerialization.data(withJSONObject: doc).write(to: file)
+
+        let store = try RemoteTaskStore(file: file, connection: connection, client: client)
+        defer { store.background() }
+
+        let presented = PresentedWorkDetail.resolve("superagent:agy-chat-2050e75cb5", in: store)
+        XCTAssertEqual(presented.id, "superagent:agy-chat-2050e75cb5")
+        XCTAssertEqual(presented.work.summary, "已补发单文件交互预览并核对全部附件。")
+        XCTAssertFalse(presented.work.isPending)
+
+        // Calm user-facing error mapping for auth-expired, transport-cancelled, timeout, 404, 408, 503, and decode errors.
+        XCTAssertEqual(
+            AgentTaskDetailView.loadFailureMessage(for: URLError(.userAuthenticationRequired), connectionState: .authenticationRequired),
+            String(localized: "配对已失效，请重新连接")
+        )
+        XCTAssertEqual(
+            AgentTaskDetailView.loadFailureMessage(for: CancellationError(), connectionState: .retrying),
+            String(localized: "暂时无法连接 Mac，请稍后重试")
+        )
+        XCTAssertEqual(
+            AgentTaskDetailView.loadFailureMessage(for: URLError(.cancelled), connectionState: .ready),
+            String(localized: "暂时无法连接 Mac，请稍后重试")
+        )
+        XCTAssertEqual(
+            AgentTaskDetailView.loadFailureMessage(for: URLError(.timedOut), connectionState: .ready),
+            String(localized: "暂时无法连接 Mac，请稍后重试")
+        )
+        XCTAssertEqual(
+            AgentTaskDetailView.loadFailureMessage(for: AgentClientError.http(status: 404, code: nil, message: nil, retryAfter: nil), connectionState: .ready),
+            String(localized: "这条任务已不存在")
+        )
+        XCTAssertEqual(
+            AgentTaskDetailView.loadFailureMessage(for: AgentClientError.http(status: 408, code: nil, message: nil, retryAfter: nil), connectionState: .ready),
+            String(localized: "请求超时，请稍后重试")
+        )
+        XCTAssertEqual(
+            AgentTaskDetailView.loadFailureMessage(for: AgentClientError.http(status: 503, code: nil, message: nil, retryAfter: nil), connectionState: .ready),
+            String(localized: "Mac 服务暂时繁忙，请稍后重试")
+        )
+        XCTAssertEqual(
+            AgentTaskDetailView.loadFailureMessage(for: AgentClientError.invalidResponse, connectionState: .ready),
+            String(localized: "暂时无法加载对话，请稍后重试")
+        )
+    }
 }

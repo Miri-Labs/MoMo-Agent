@@ -331,4 +331,106 @@ struct WorkThreadTimelineTests {
         #expect(OrcaTimelineBuilder.isMessageEchoed(optByText, in: blocked.threadMessages) == true)
         #expect(OrcaTimelineBuilder.isMessageEchoed(optNew, in: blocked.threadMessages) == false)
     }
+
+    @Test("Reuses cached workOverview summary for workRef entry, prefers live work, and ignores stale active overview")
+    func resolveCachedWorkReusesOverviewSummaryAndHandlesStaleActive() {
+        var cachedDone = ConversationWork(id: "superagent:tk-done", state: "completed", reportState: "reported", title: "核查 HTML 附件")
+        cachedDone.summary = "已定位四处根因并补发预览。"
+        cachedDone.stepCount = 28
+
+        var staleActive = ConversationWork(id: "superagent:tk-just-done", state: "running", reportState: "pending", title: "刚完成的任务")
+        staleActive.summary = nil
+
+        var liveRunning = ConversationWork(id: "superagent:tk-live", state: "running", reportState: "pending", title: nil)
+        liveRunning.cancellable = true
+        liveRunning.executionGeneration = 3
+
+        var overviewRunning = ConversationWork(id: "superagent:tk-live", state: "running", reportState: "pending", title: "进行中任务")
+        overviewRunning.summary = "正在跑测试"
+
+        let overview = ConversationWorkOverview(
+            attention: [],
+            active: [staleActive, overviewRunning],
+            recent: [cachedDone],
+            skipped: []
+        )
+
+        // 1. Completed chat workRef hits cached overview.recent and preserves summary so preview renders immediately.
+        let doneRef = ChatWorkReference(id: "superagent:tk-done", title: "核查 HTML 附件", status: "completed", stepCount: 28)
+        let resolvedDone = RemoteTaskStore.resolveCachedWork(
+            id: doneRef.id,
+            backgroundWork: [],
+            attentionWork: [],
+            workOverview: overview,
+            workRef: doneRef
+        )
+        #expect(resolvedDone.summary == "已定位四处根因并补发预览。")
+        #expect(resolvedDone.isPending == false)
+        let cachedSnap = OrcaTimelineBuilder.build(from: nil, fallbackWork: resolvedDone)
+        #expect(cachedSnap.turns.count == 2)
+        #expect(cachedSnap.turns[0].role == .user)
+        #expect(cachedSnap.turns[1].role == .assistant)
+        #expect(cachedSnap.turns[1].text == "已定位四处根因并补发预览。")
+
+        // 2. Live backgroundWork wins over overview, backfilling missing summary from overview and title from workRef.
+        let liveRef = ChatWorkReference(id: "superagent:tk-live", title: "实时任务标题", status: "running")
+        let resolvedLive = RemoteTaskStore.resolveCachedWork(
+            id: liveRef.id,
+            backgroundWork: [liveRunning],
+            attentionWork: [],
+            workOverview: overview,
+            workRef: liveRef
+        )
+        #expect(resolvedLive.executionGeneration == 3)
+        #expect(resolvedLive.summary == "正在跑测试")
+        #expect(resolvedLive.title == "实时任务标题")
+        #expect(resolvedLive.isPending == true)
+
+        // 3. Stale overview.active entry is ignored once chat workRef already reports a terminal status.
+        let terminalRef = ChatWorkReference(id: "superagent:tk-just-done", title: "刚完成的任务", status: "completed", stepCount: 12, durationSeconds: 45)
+        let resolvedJustDone = RemoteTaskStore.resolveCachedWork(
+            id: terminalRef.id,
+            backgroundWork: [],
+            attentionWork: [],
+            workOverview: overview,
+            workRef: terminalRef
+        )
+        #expect(resolvedJustDone.state == "completed")
+        #expect(resolvedJustDone.isPending == false)
+        #expect(resolvedJustDone.stepCount == 12)
+        #expect(resolvedJustDone.durationSeconds == 45)
+        let noSummarySnap = OrcaTimelineBuilder.build(from: nil, fallbackWork: resolvedJustDone)
+        #expect(noSummarySnap.turns.count == 1)
+
+        // 4. Uncached running workRef gets reportState="pending" rather than hardcoded "reported".
+        let runningRef = ChatWorkReference(id: "superagent:tk-uncached-run", title: "未缓存运行任务", status: "running")
+        let resolvedUncachedRun = RemoteTaskStore.resolveCachedWork(
+            id: runningRef.id,
+            backgroundWork: [],
+            attentionWork: [],
+            workOverview: nil,
+            workRef: runningRef
+        )
+        #expect(resolvedUncachedRun.isPending == true)
+        #expect(resolvedUncachedRun.title == "未缓存运行任务")
+
+        // 5. Fresh overview.attention wins over stale overview.recent when the same ID appears in both.
+        var freshAttention = ConversationWork(id: "superagent:tk-done", state: "blocked", reportState: "reported", title: "核查 HTML 附件")
+        freshAttention.summary = "需要确认后继续。"
+        let overlapOverview = ConversationWorkOverview(
+            attention: [freshAttention],
+            active: [],
+            recent: [cachedDone],
+            skipped: []
+        )
+        let resolvedOverlap = RemoteTaskStore.resolveCachedWork(
+            id: "superagent:tk-done",
+            backgroundWork: [],
+            attentionWork: [],
+            workOverview: overlapOverview,
+            workRef: doneRef
+        )
+        #expect(resolvedOverlap.state == "blocked")
+        #expect(resolvedOverlap.summary == "需要确认后继续。")
+    }
 }

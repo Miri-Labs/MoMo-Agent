@@ -313,9 +313,7 @@ struct DesktopRoot: View {
         .sheet(item: $inspectingWorkDetail) { item in
             AgentTaskDetailView(
                 store: model.taskStore,
-                workID: item.id,
-                title: item.title,
-                status: item.status,
+                initialWork: item.work,
                 onJumpToMessage: { msgID in
                     inspectingWorkDetail = nil
                     model.selection = "chat"

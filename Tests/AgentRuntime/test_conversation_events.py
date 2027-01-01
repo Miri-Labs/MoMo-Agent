@@ -44,6 +44,26 @@ class ConversationEventsTests(unittest.IsolatedAsyncioTestCase):
             return web.json_response({'accepted': True})
         app.router.add_get('/v1/audio/chunks', audio_chunks)
         app.router.add_post('/v1/audio/chunks', audio_chunks_post)
+        async def work_detail(request):
+            work_id = request.match_info['work_id']
+            activities = [
+                {'id': f'act-{i}', 'kind': 'tool', 'title': f'读取文件 {i}', 'status': 'completed',
+                 'output': ('detail output line ' * 120)}
+                for i in range(40)
+            ]
+            return web.json_response({
+                'id': work_id, 'ticket_id': work_id.split(':', 1)[-1], 'title': '排查任务详情加载',
+                'status': 'completed', 'status_label': '已完成', 'cancellable': False,
+                'thread_messages': [
+                    {'id': 'u1', 'role': 'user', 'text': '查一下为什么不加载', 'turn': 1, 'timestamp': 100},
+                    {'id': 'a1', 'role': 'assistant', 'text': '已定位根因并修复。', 'turn': 1, 'timestamp': 105},
+                ],
+                'activities': activities,
+            })
+        async def work_message(_req):
+            return web.json_response({'id': 'op-1', 'ticket_id': 'agy-chat-1', 'mode': 'attached', 'accepted': True, 'duplicate': False})
+        app.router.add_get('/momo/v1/conversation/work/{work_id}', work_detail)
+        app.router.add_post('/momo/v1/conversation/work/{work_id}/message', work_message)
         self.native = TestServer(app); await self.native.start_server()
         self.session = ClientSession()
         service = AccessService.__new__(AccessService); service.tunnel = SimpleNamespace(enabled=True)
@@ -95,6 +115,39 @@ class ConversationEventsTests(unittest.IsolatedAsyncioTestCase):
                 self.assertLess(len(body) * 4, len(original))
                 self.assertEqual(gzip.decompress(body), original)
             async with client.post(url, headers={**self.headers, 'Accept-Encoding': 'gzip'}, data=b'{}') as post_resp:
+                self.assertEqual(post_resp.status, 200)
+                self.assertNotIn('Content-Encoding', post_resp.headers)
+
+    async def test_work_detail_get_uses_gzip_while_post_action_stays_plain(self):
+        detail_url = self.public.make_url('/momo/v1/conversation/work/superagent%3Aagy-chat-2050e75cb5')
+        post_url = self.public.make_url('/momo/v1/conversation/work/superagent%3Aagy-chat-2050e75cb5/message')
+        async with ClientSession(auto_decompress=False) as client:
+            async with client.get(detail_url, headers={**self.headers, 'Accept-Encoding': 'identity'}) as plain:
+                self.assertEqual(plain.status, 200)
+                self.assertEqual(plain.headers.get('Vary'), 'Accept-Encoding')
+                self.assertNotIn('Content-Encoding', plain.headers)
+                original = await plain.read()
+                self.assertGreater(len(original), 80_000)
+            async with client.get(detail_url, headers={**self.headers, 'Accept-Encoding': 'gzip'}) as compressed:
+                self.assertEqual(compressed.status, 200)
+                self.assertEqual(compressed.headers.get('Vary'), 'Accept-Encoding')
+                self.assertEqual(compressed.headers.get('Content-Encoding'), 'gzip')
+                body = await compressed.read()
+                self.assertLess(len(body) * 4, len(original))
+                self.assertEqual(gzip.decompress(body), original)
+            async with client.get(detail_url, headers={**self.headers, 'Accept-Encoding': 'br, gzip;q=0.5'}) as weighted:
+                self.assertEqual(weighted.status, 200)
+                self.assertEqual(weighted.headers.get('Content-Encoding'), 'gzip')
+                self.assertEqual(gzip.decompress(await weighted.read()), original)
+            async with client.get(detail_url, headers={**self.headers, 'Accept-Encoding': 'gzip;q=0'}) as opted_out:
+                self.assertEqual(opted_out.status, 200)
+                self.assertNotIn('Content-Encoding', opted_out.headers)
+                self.assertEqual(await opted_out.read(), original)
+            async with client.get(detail_url, headers={**self.headers, 'Accept-Encoding': ''}) as missing_enc:
+                self.assertEqual(missing_enc.status, 200)
+                self.assertNotIn('Content-Encoding', missing_enc.headers)
+                self.assertEqual(await missing_enc.read(), original)
+            async with client.post(post_url, headers={**self.headers, 'Accept-Encoding': 'gzip'}, json={'operation_id': 'op-1', 'content': '继续'}) as post_resp:
                 self.assertEqual(post_resp.status, 200)
                 self.assertNotIn('Content-Encoding', post_resp.headers)
 

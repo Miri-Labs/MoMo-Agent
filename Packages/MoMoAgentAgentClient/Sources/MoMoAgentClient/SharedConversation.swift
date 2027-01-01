@@ -744,8 +744,12 @@ extension AgentClient {
     public func workOverview(limit: Int = 50) async throws -> ConversationWorkOverview {
         try await decode(ConversationWorkOverview.self, path: ["momo", "v1", "conversation", "works"], query: [.init(name: "limit", value: String(max(1, min(100, limit))))])
     }
-    public func workDetail(id: String) async throws -> ConversationWorkDetail {
-        try await decode(ConversationWorkDetail.self, path: ["momo", "v1", "conversation", "work", id])
+    public func workDetail(id: String, interactive: Bool = true) async throws -> ConversationWorkDetail {
+        try await decode(
+            ConversationWorkDetail.self,
+            path: ["momo", "v1", "conversation", "work", id],
+            networkServiceType: interactive ? .responsiveData : .default
+        )
     }
     public func sendWorkMessage(id: String, content: String, operationID: UUID = UUID()) async throws -> WorkMessageResponse {
         let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
