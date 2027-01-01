@@ -412,6 +412,362 @@ private final class ReplyQuoteBubbleButton: UIControl {
     @objc private func handleTap() { onTap?() }
 }
 
+// MARK: - User Video Attachment Tile with Concentric Progress Ring & Resumable Retry
+
+@MainActor
+private final class NativeVideoAttachmentTileButton: UIControl {
+    enum VisualState: Equatable {
+        case uploading
+        case failed
+        case done
+    }
+
+    private let posterImageView = UIImageView()
+    private let scrimView = UIView()
+    private let centerHub = UIView()
+    private let hubBlurView = UIVisualEffectView(effect: UIBlurEffect(style: .systemUltraThinMaterialDark))
+    private let hubTintView = UIView()
+    private let ringContainer = UIView()
+    private let trackLayer = CAShapeLayer()
+    private let progressLayer = CAShapeLayer()
+    private let percentLabel = UILabel()
+    private let retryIcon = UIImageView()
+    private let playIcon = UIImageView()
+    private let durationLabel = UILabel()
+
+    private var hubWidthConstraint: NSLayoutConstraint!
+    private var hubHeightConstraint: NSLayoutConstraint!
+
+    private var currentState: VisualState?
+    private var pendingDoneTransition = false
+    private var completionTask: Task<Void, Never>?
+    private var loadedPreviewURL: String?
+    private var reduceMotion = false
+
+    var onCancel: (() -> Void)?
+    var onRetry: (() -> Void)?
+    var onPreview: (() -> Void)?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = UIColor(red: 16 / 255, green: 17 / 255, blue: 22 / 255, alpha: 1)
+        layer.cornerRadius = 14
+        layer.cornerCurve = .continuous
+        layer.borderWidth = 0.5
+        layer.borderColor = NativeChatColors.line.resolvedColor(with: traitCollection).cgColor
+        clipsToBounds = true
+        isAccessibilityElement = true
+        accessibilityTraits = .button
+        addTarget(self, action: #selector(handleTap), for: .touchUpInside)
+
+        posterImageView.contentMode = .scaleAspectFill
+        posterImageView.isUserInteractionEnabled = false
+        addPinned(posterImageView)
+
+        scrimView.backgroundColor = UIColor.black.withAlphaComponent(0.24)
+        scrimView.isUserInteractionEnabled = false
+        addPinned(scrimView)
+
+        centerHub.translatesAutoresizingMaskIntoConstraints = false
+        centerHub.isUserInteractionEnabled = false
+        centerHub.clipsToBounds = true
+        centerHub.layer.cornerRadius = 17
+        centerHub.layer.borderWidth = 0.75
+        centerHub.layer.borderColor = UIColor.white.withAlphaComponent(0.34).cgColor
+
+        hubBlurView.isUserInteractionEnabled = false
+        centerHub.addPinned(hubBlurView)
+
+        hubTintView.backgroundColor = UIColor(red: 24 / 255, green: 24 / 255, blue: 28 / 255, alpha: 0.34)
+        hubTintView.isUserInteractionEnabled = false
+        centerHub.addPinned(hubTintView)
+
+        ringContainer.translatesAutoresizingMaskIntoConstraints = false
+        ringContainer.isUserInteractionEnabled = false
+        ringContainer.alpha = 0
+
+        let ringPath = UIBezierPath(
+            arcCenter: CGPoint(x: 22, y: 22),
+            radius: 15.5,
+            startAngle: -.pi / 2,
+            endAngle: 1.5 * .pi,
+            clockwise: true
+        ).cgPath
+
+        trackLayer.path = ringPath
+        trackLayer.fillColor = UIColor.clear.cgColor
+        trackLayer.strokeColor = UIColor.white.withAlphaComponent(0.24).cgColor
+        trackLayer.lineWidth = 2.35
+        ringContainer.layer.addSublayer(trackLayer)
+
+        progressLayer.path = ringPath
+        progressLayer.fillColor = UIColor.clear.cgColor
+        progressLayer.strokeColor = UIColor.white.cgColor
+        progressLayer.lineWidth = 2.35
+        progressLayer.lineCap = .round
+        progressLayer.strokeStart = 0
+        progressLayer.strokeEnd = 0
+        ringContainer.layer.addSublayer(progressLayer)
+
+        percentLabel.translatesAutoresizingMaskIntoConstraints = false
+        percentLabel.isUserInteractionEnabled = false
+        percentLabel.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold)
+        percentLabel.textColor = .white
+        percentLabel.textAlignment = .center
+        percentLabel.layer.shadowColor = UIColor.black.cgColor
+        percentLabel.layer.shadowOpacity = 0.35
+        percentLabel.layer.shadowRadius = 1.5
+        percentLabel.layer.shadowOffset = CGSize(width: 0, height: 1)
+        percentLabel.alpha = 0
+        ringContainer.addSubview(percentLabel)
+
+        retryIcon.translatesAutoresizingMaskIntoConstraints = false
+        retryIcon.isUserInteractionEnabled = false
+        retryIcon.image = UIImage(
+            systemName: "arrow.clockwise",
+            withConfiguration: UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold)
+        )
+        retryIcon.tintColor = .white
+        retryIcon.alpha = 0
+
+        playIcon.translatesAutoresizingMaskIntoConstraints = false
+        playIcon.isUserInteractionEnabled = false
+        playIcon.image = UIImage(
+            systemName: "play.fill",
+            withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
+        )
+        playIcon.tintColor = .white
+        playIcon.alpha = 1
+
+        centerHub.addSubview(ringContainer)
+        centerHub.addSubview(retryIcon)
+        centerHub.addSubview(playIcon)
+        addSubview(centerHub)
+
+        durationLabel.translatesAutoresizingMaskIntoConstraints = false
+        durationLabel.isUserInteractionEnabled = false
+        durationLabel.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold)
+        durationLabel.textColor = UIColor.white.withAlphaComponent(0.95)
+        durationLabel.layer.shadowColor = UIColor.black.cgColor
+        durationLabel.layer.shadowOpacity = 0.72
+        durationLabel.layer.shadowRadius = 2
+        durationLabel.layer.shadowOffset = CGSize(width: 0, height: 1)
+        addSubview(durationLabel)
+
+        hubWidthConstraint = centerHub.widthAnchor.constraint(equalToConstant: 34)
+        hubHeightConstraint = centerHub.heightAnchor.constraint(equalToConstant: 34)
+
+        NSLayoutConstraint.activate([
+            widthAnchor.constraint(equalToConstant: 112),
+            heightAnchor.constraint(equalToConstant: 112),
+            centerHub.centerXAnchor.constraint(equalTo: centerXAnchor),
+            centerHub.centerYAnchor.constraint(equalTo: centerYAnchor),
+            hubWidthConstraint,
+            hubHeightConstraint,
+            ringContainer.centerXAnchor.constraint(equalTo: centerHub.centerXAnchor),
+            ringContainer.centerYAnchor.constraint(equalTo: centerHub.centerYAnchor),
+            ringContainer.widthAnchor.constraint(equalToConstant: 44),
+            ringContainer.heightAnchor.constraint(equalToConstant: 44),
+            percentLabel.centerXAnchor.constraint(equalTo: ringContainer.centerXAnchor),
+            percentLabel.centerYAnchor.constraint(equalTo: ringContainer.centerYAnchor),
+            retryIcon.centerXAnchor.constraint(equalTo: centerHub.centerXAnchor),
+            retryIcon.centerYAnchor.constraint(equalTo: centerHub.centerYAnchor),
+            playIcon.centerXAnchor.constraint(equalTo: centerHub.centerXAnchor, constant: 1),
+            playIcon.centerYAnchor.constraint(equalTo: centerHub.centerYAnchor),
+            durationLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -7),
+            durationLabel.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -6),
+        ])
+
+        registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: Self, _) in
+            self.layer.borderColor = NativeChatColors.line.resolvedColor(with: self.traitCollection).cgColor
+        }
+    }
+
+    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
+
+    override var isHighlighted: Bool {
+        didSet {
+            guard !reduceMotion else { transform = .identity; return }
+            UIView.animate(withDuration: 0.14, delay: 0, options: [.beginFromCurrentState, .curveEaseOut]) {
+                self.transform = self.isHighlighted ? CGAffineTransform(scaleX: 0.975, y: 0.975) : .identity
+            }
+        }
+    }
+
+    private func cancelCompletionTransition() {
+        completionTask?.cancel()
+        completionTask = nil
+        pendingDoneTransition = false
+    }
+
+    func resetForReuse() {
+        cancelCompletionTransition()
+        currentState = nil
+        loadedPreviewURL = nil
+        reduceMotion = false
+        posterImageView.image = nil
+        durationLabel.text = nil
+        durationLabel.isHidden = true
+        percentLabel.text = nil
+        percentLabel.alpha = 0
+        ringContainer.alpha = 0
+        retryIcon.alpha = 0
+        playIcon.alpha = 1
+        setStrokeEnd(0, animated: false)
+        centerHub.layer.removeAllAnimations()
+        layer.removeAllAnimations()
+        transform = .identity
+        onCancel = nil
+        onRetry = nil
+        onPreview = nil
+    }
+
+    func configure(item: NativeChatItem.AttachmentItem, reduceMotion: Bool) {
+        self.reduceMotion = reduceMotion
+        if let url = item.previewDataURL, loadedPreviewURL != url {
+            loadedPreviewURL = url
+            posterImageView.image = DataURLImageCache.image(for: url)
+        } else if item.previewDataURL == nil, posterImageView.image == nil {
+            loadedPreviewURL = nil
+        }
+        durationLabel.text = item.duration
+        durationLabel.isHidden = (item.duration?.isEmpty != false)
+
+        let nextState: VisualState = switch item.uploadState {
+        case "uploading": .uploading
+        case "failed": .failed
+        default: .done
+        }
+        let rawProgress = max(0, min(1, item.uploadProgress ?? 0))
+        let pct = Int((rawProgress * 100).rounded())
+
+        let wasInitial = currentState == nil
+        let previous = currentState
+
+        switch nextState {
+        case .uploading:
+            cancelCompletionTransition()
+            currentState = .uploading
+            let visualArc = max(0.04, rawProgress)
+            percentLabel.text = "\(pct)%"
+            accessibilityLabel = String(localized: "视频上传中，\(pct)%，轻点可取消", bundle: AppLanguage.resourceBundle)
+            applyHubVisual(state: .uploading, animated: !wasInitial && !reduceMotion)
+            setStrokeEnd(CGFloat(visualArc), animated: !wasInitial && previous == .uploading && !reduceMotion)
+
+        case .failed:
+            cancelCompletionTransition()
+            currentState = .failed
+            let visualArc = rawProgress > 0 ? max(0.04, rawProgress) : 0
+            accessibilityLabel = VL("上传中断，轻点重试")
+            applyHubVisual(state: .failed, animated: !wasInitial && !reduceMotion)
+            setStrokeEnd(CGFloat(visualArc), animated: false)
+
+        case .done:
+            accessibilityLabel = "\(VL("播放视频")) \(item.title)"
+            if previous == .uploading, !wasInitial, !reduceMotion {
+                guard !pendingDoneTransition else { return }
+                pendingDoneTransition = true
+                percentLabel.text = "100%"
+                setStrokeEnd(1.0, animated: true)
+                completionTask?.cancel()
+                completionTask = Task { @MainActor [weak self] in
+                    do { try await Task.sleep(for: .milliseconds(220)) } catch { return }
+                    guard let self, self.pendingDoneTransition else { return }
+                    self.pendingDoneTransition = false
+                    self.currentState = .done
+                    self.applyHubVisual(state: .done, animated: true)
+                }
+            } else {
+                cancelCompletionTransition()
+                currentState = .done
+                applyHubVisual(state: .done, animated: !wasInitial && !reduceMotion)
+            }
+        }
+    }
+
+    private func setStrokeEnd(_ target: CGFloat, animated: Bool) {
+        let clamped = max(0, min(1, target))
+        let current = progressLayer.presentation()?.strokeEnd ?? progressLayer.strokeEnd
+        if animated, abs(current - clamped) > 0.001 {
+            let anim = CABasicAnimation(keyPath: "strokeEnd")
+            anim.fromValue = current
+            anim.toValue = clamped
+            anim.duration = 0.14
+            anim.timingFunction = CAMediaTimingFunction(name: .linear)
+            progressLayer.strokeEnd = clamped
+            progressLayer.add(anim, forKey: "strokeEnd")
+        } else {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            progressLayer.removeAnimation(forKey: "strokeEnd")
+            progressLayer.strokeEnd = clamped
+            CATransaction.commit()
+        }
+    }
+
+    private func applyHubVisual(state: VisualState, animated: Bool) {
+        let targetSize: CGFloat = (state == .done) ? 34 : 44
+        let targetRadius: CGFloat = targetSize / 2
+        let borderColor: CGColor = (state == .done)
+            ? UIColor.white.withAlphaComponent(0.34).cgColor
+            : UIColor.clear.cgColor
+        let trackColor: CGColor = (state == .failed)
+            ? UIColor.white.withAlphaComponent(0.16).cgColor
+            : UIColor.white.withAlphaComponent(0.24).cgColor
+        let arcColor: CGColor = (state == .failed)
+            ? UIColor.white.withAlphaComponent(0.42).cgColor
+            : UIColor.white.cgColor
+        let scrimAlpha: CGFloat = (state == .done) ? 0.24 : 0.38
+        let hubTintAlpha: CGFloat = (state == .done) ? 0.32 : 0.42
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(!animated)
+        CATransaction.setAnimationDuration(0.20)
+        trackLayer.strokeColor = trackColor
+        progressLayer.strokeColor = arcColor
+        centerHub.layer.borderColor = borderColor
+        CATransaction.commit()
+
+        let changes = {
+            self.hubWidthConstraint.constant = targetSize
+            self.hubHeightConstraint.constant = targetSize
+            self.centerHub.layer.cornerRadius = targetRadius
+            self.scrimView.backgroundColor = UIColor.black.withAlphaComponent(scrimAlpha)
+            self.hubTintView.backgroundColor = UIColor(red: 20 / 255, green: 20 / 255, blue: 24 / 255, alpha: hubTintAlpha)
+
+            self.ringContainer.alpha = (state == .done) ? 0 : 1
+            self.ringContainer.transform = (state == .done) ? CGAffineTransform(scaleX: 0.92, y: 0.92) : .identity
+            self.percentLabel.alpha = (state == .uploading) ? 1 : 0
+            self.retryIcon.alpha = (state == .failed) ? 1 : 0
+            self.retryIcon.transform = (state == .failed) ? .identity : CGAffineTransform(scaleX: 0.84, y: 0.84)
+            self.playIcon.alpha = (state == .done) ? 1 : 0
+            self.playIcon.transform = (state == .done) ? .identity : CGAffineTransform(scaleX: 0.76, y: 0.76)
+            self.layoutIfNeeded()
+        }
+
+        if animated {
+            UIView.animate(withDuration: 0.24, delay: 0, options: [.beginFromCurrentState, .curveEaseOut], animations: changes)
+        } else {
+            changes()
+        }
+    }
+
+    @objc private func handleTap() {
+        if pendingDoneTransition {
+            onPreview?()
+            return
+        }
+        switch currentState {
+        case .uploading:
+            onCancel?()
+        case .failed:
+            onRetry?()
+        case .done, nil:
+            onPreview?()
+        }
+    }
+}
+
 // MARK: - Unified Hot-Path Bubble Cell (User + Assistant, pure UIKit)
 
 @MainActor
@@ -422,6 +778,7 @@ final class NativeBubbleCell: UICollectionViewCell {
     private var leadingC: NSLayoutConstraint!, trailingC: NSLayoutConstraint!, bottomC: NSLayoutConstraint!
     private var primaryText: SelectableChatTextView?, codeBlocks: [(view: UIView, code: String)] = []
     private var retryUUID: UUID?, reactionMessageID: String?, lastReaction: String?, replyTargetMessageID: String?
+    private var renderedUserAttachmentKeys: [String] = []
     private weak var coordinator: NativeChatCoordinator?
 
     override init(frame: CGRect) {
@@ -471,6 +828,11 @@ final class NativeBubbleCell: UICollectionViewCell {
         super.prepareForReuse()
         primaryText?.deactivateInPlaceSelection()
         replyTargetMessageID = nil
+        renderedUserAttachmentKeys = []
+        attachmentsRow.arrangedSubviews.forEach {
+            ($0 as? NativeVideoAttachmentTileButton)?.resetForReuse()
+            $0.removeFromSuperview()
+        }
         bubble.canReply = false
         bubble.canonicalMessageID = ""
         bubble.resetHighlightState()
@@ -513,9 +875,29 @@ final class NativeBubbleCell: UICollectionViewCell {
             replyQuoteButton.isHidden = true
         }
 
-        attachmentsRow.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        let nextKeys = row.attachments.map {
+            let keyID = $0.attachmentID?.uuidString ?? $0.id
+            if $0.cardKind == "video" { return "\(keyID)|video" }
+            return "\(keyID)|\($0.cardKind)|\($0.name)|\($0.duration ?? "")|\($0.previewDataURL?.count ?? 0)"
+        }
         attachmentsRow.isHidden = row.attachments.isEmpty
-        for item in row.attachments { attachmentsRow.addArrangedSubview(makeUserTile(item)) }
+        if nextKeys == renderedUserAttachmentKeys, attachmentsRow.arrangedSubviews.count == row.attachments.count {
+            for (view, item) in zip(attachmentsRow.arrangedSubviews, row.attachments) {
+                if let videoTile = view as? NativeVideoAttachmentTileButton {
+                    bindVideoTileActions(videoTile, item: item)
+                    videoTile.configure(item: item, reduceMotion: coordinator.reduceMotion)
+                }
+            }
+        } else {
+            attachmentsRow.arrangedSubviews.forEach {
+                ($0 as? NativeVideoAttachmentTileButton)?.resetForReuse()
+                $0.removeFromSuperview()
+            }
+            renderedUserAttachmentKeys = nextKeys
+            for item in row.attachments {
+                attachmentsRow.addArrangedSubview(makeUserTile(item, reduceMotion: coordinator.reduceMotion))
+            }
+        }
 
         bubble.isHidden = row.text.isEmpty
         if !row.text.isEmpty {
@@ -538,7 +920,13 @@ final class NativeBubbleCell: UICollectionViewCell {
         let prevReaction = reactionMessageID == row.messageID ? lastReaction : nil
         self.coordinator = coordinator; setAlignment(user: false)
         retryUUID = nil; replyTargetMessageID = nil; replyQuoteButton.isHidden = true
-        if !attachmentsRow.arrangedSubviews.isEmpty { attachmentsRow.arrangedSubviews.forEach { $0.removeFromSuperview() } }
+        if !attachmentsRow.arrangedSubviews.isEmpty {
+            attachmentsRow.arrangedSubviews.forEach {
+                ($0 as? NativeVideoAttachmentTileButton)?.resetForReuse()
+                $0.removeFromSuperview()
+            }
+        }
+        renderedUserAttachmentKeys = []
         attachmentsRow.isHidden = true; metaRow.isHidden = true; bubble.isHidden = false
         reactionMessageID = row.canFeedback ? row.messageID : nil; lastReaction = row.reaction
         bubble.spinePosition = row.spinePosition; bubble.messageID = row.messageID; bubble.canonicalMessageID = row.canonicalMessageID; bubble.copyText = row.markdown
@@ -587,27 +975,33 @@ final class NativeBubbleCell: UICollectionViewCell {
         primaryText = tv; codeBlocks = []; contentStack.addArrangedSubview(tv)
     }
 
-    private func makeUserTile(_ item: NativeChatItem.AttachmentItem) -> UIView {
+    private func bindVideoTileActions(_ tile: NativeVideoAttachmentTileButton, item: NativeChatItem.AttachmentItem) {
+        let attachmentID = item.attachmentID
+        let turnID = retryUUID
+        tile.onCancel = { [weak self] in
+            if let id = attachmentID { self?.coordinator?.cancelAttachmentUpload(id: id) }
+        }
+        tile.onRetry = { [weak self] in
+            if let tid = turnID { self?.coordinator?.retryMessage(turnID: tid) }
+        }
+        tile.onPreview = { [weak self] in
+            if let id = attachmentID { self?.coordinator?.performAttachmentAction(id: id, action: .preview) }
+        }
+    }
+
+    private func makeUserTile(_ item: NativeChatItem.AttachmentItem, reduceMotion: Bool) -> UIView {
+        if item.cardKind == "video" {
+            let tile = NativeVideoAttachmentTileButton()
+            bindVideoTileActions(tile, item: item)
+            tile.configure(item: item, reduceMotion: reduceMotion)
+            return tile
+        }
         let btn = UIButton(type: .custom)
         btn.backgroundColor = NativeChatColors.elevated; btn.layer.cornerRadius = 14; btn.layer.cornerCurve = .continuous
         btn.layer.borderWidth = 0.5; btn.layer.borderColor = NativeChatColors.line.resolvedColor(with: traitCollection).cgColor; btn.clipsToBounds = true
         NSLayoutConstraint.activate([btn.widthAnchor.constraint(equalToConstant: 112), btn.heightAnchor.constraint(equalToConstant: 112)])
         if let id = item.attachmentID { btn.addAction(UIAction { [weak self] _ in self?.coordinator?.performAttachmentAction(id: id, action: .preview) }, for: .touchUpInside) }
-        if item.cardKind == "video" {
-            btn.backgroundColor = UIColor(red: 16/255, green: 17/255, blue: 22/255, alpha: 1)
-            btn.accessibilityLabel = "\(VL("播放视频")) \(item.title)"
-            if let url = item.previewDataURL, let img = DataURLImageCache.image(for: url) {
-                let iv = UIImageView(image: img); iv.contentMode = .scaleAspectFill; iv.isUserInteractionEnabled = false; btn.addPinned(iv)
-            }
-            ClientVideoThumbnailOverlay.install(
-                on: btn,
-                duration: item.duration,
-                orbSize: 34,
-                iconPointSize: 13,
-                durationFontSize: 10.5,
-                durationInsets: UIEdgeInsets(top: 0, left: 0, bottom: 6, right: 7)
-            )
-        } else if item.kind == "image", let url = item.previewDataURL, let img = DataURLImageCache.image(for: url) {
+        if item.kind == "image", let url = item.previewDataURL, let img = DataURLImageCache.image(for: url) {
             let iv = UIImageView(image: img); iv.contentMode = .scaleAspectFill; iv.isUserInteractionEnabled = false; btn.addPinned(iv)
         } else {
             let name = UILabel(); name.text = item.name; name.numberOfLines = 3; name.font = .systemFont(ofSize: 12.5); name.textColor = NativeChatColors.ink

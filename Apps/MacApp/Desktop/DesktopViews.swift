@@ -2384,6 +2384,9 @@ private struct DesktopChatTranscriptStage: View {
                     onPreviewAttachment(att, action)
                 }
             },
+            onCancelAttachmentUpload: { id in
+                _ = store.cancelAttachmentUpload(attachmentID: id)
+            },
             onRetryMessage: { id in
                 do {
                     if try store.reselectRecording(id: id) {

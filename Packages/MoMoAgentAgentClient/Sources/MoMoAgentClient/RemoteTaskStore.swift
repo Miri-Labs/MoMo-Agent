@@ -2,8 +2,41 @@ import CryptoKit
 import Foundation
 import Observation
 
+private final class AttachmentUploadProgressBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var receivedBytes: Int
+    init(_ initial: Int) { self.receivedBytes = max(0, initial) }
+    func set(_ value: Int) { lock.withLock { receivedBytes = max(0, value) } }
+    var value: Int { lock.withLock { receivedBytes } }
+}
+
+public struct AttachmentUploadProgress: Equatable, Sendable {
+    public enum Phase: String, Equatable, Sendable {
+        case uploading
+        case failed
+    }
+
+    public let phase: Phase
+    public let receivedBytes: Int
+    public let totalBytes: Int
+    public let errorMessage: String?
+
+    public init(phase: Phase, receivedBytes: Int, totalBytes: Int, errorMessage: String? = nil) {
+        let clampedTotal = max(0, totalBytes)
+        self.phase = phase
+        self.receivedBytes = max(0, min(receivedBytes, clampedTotal))
+        self.totalBytes = clampedTotal
+        self.errorMessage = errorMessage
+    }
+
+    public var fraction: Double {
+        guard totalBytes > 0 else { return 0 }
+        return min(1, max(0, Double(receivedBytes) / Double(totalBytes)))
+    }
+}
+
 public struct RemoteTask: Codable, Sendable, Identifiable, Equatable {
-    public enum DeliveryFailure: String, Codable, Sendable { case macUpgradeRequired, recordingReferenceChanged }
+    public enum DeliveryFailure: String, Codable, Sendable { case macUpgradeRequired, recordingReferenceChanged, uploadCancelled }
 
     public let id: UUID, sessionID: String, input: String, createdAt: Date
     public fileprivate(set) var firstAttemptAt: Date?, deliveryStartedAt: Date?, sourcesPreparedAt: Date?, admittedAt: Date?
@@ -105,6 +138,7 @@ public final class RemoteTaskStore {
     public private(set) var eventCursor: Int?
     public private(set) var isLoadingOlderMessages = false
     public private(set) var olderMessagesError: String?
+    public private(set) var attachmentUploadStates: [UUID: AttachmentUploadProgress] = [:]
 
     private var failures: [FailureSource: String] = [:] { didSet { let n = [FailureSource.storage, .control].compactMap { failures[$0] }.first; if interactionFailure != n { interactionFailure = n } } }
     private var dismissedProviderNoticeIDs: [String] = UserDefaults.standard.stringArray(forKey: "MoMoDismissedProviderNoticeIDs") ?? []
@@ -136,7 +170,7 @@ public final class RemoteTaskStore {
     // Invariant-referenced private storage kept at top-level (single-var @ObservationIgnored for Swift 6).
     @ObservationIgnored private var inFlightSubmissions: Set<UUID> = []
     @ObservationIgnored private var pendingMessagePosts: [UUID: Task<AgentRun, Error>] = [:] { didSet { notifyOutboxUploadActivityIfChanged() } }
-    @ObservationIgnored private var pendingAttachmentUploads: [UUID: (generation: UInt64, task: Task<AgentClient.UploadedAttachmentReceipt, Error>)] = [:] { didSet { notifyOutboxUploadActivityIfChanged() } }
+    @ObservationIgnored private var pendingAttachmentUploads: [UUID: (generation: UInt64, attachmentID: UUID, attemptID: UUID, progressBox: AttachmentUploadProgressBox, task: Task<AgentClient.UploadedAttachmentReceipt, Error>)] = [:] { didSet { notifyOutboxUploadActivityIfChanged() } }
     @ObservationIgnored private var activeOutboxSubmissions: Set<UUID> = [] { didSet { notifyOutboxUploadActivityIfChanged() } }
     @ObservationIgnored private var draftSaveWorkItem: DispatchWorkItem?
     @ObservationIgnored private var outboxCursorBlockedGeneration: UInt64 = 0
@@ -359,6 +393,7 @@ public final class RemoteTaskStore {
         let atts = (current.attachments ?? []).filter { current.deliveryFailure != .recordingReferenceChanged || $0.recording == nil }
         do {
             try persistOutbox(tasks: updated, draft: current.input, draftAttachments: atts, draftReplyTo: .some(current.replyTo), steeringTarget: nil, dirtyTaskIDs: dirtyIDs)
+            clearAttachmentUploadStates(for: current.id)
             steeringTarget = nil; tasks = updated; draft = current.input; draftAttachments = atts; draftReplyTo = current.replyTo; draftExternalRevision &+= 1
             return true
         } catch { steeringTarget = oldTarget; failures[.storage] = error.localizedDescription; return false }
@@ -890,6 +925,7 @@ public final class RemoteTaskStore {
         try persistOutbox(tasks: updated, draft: consumingDraft ? "" : draft, draftAttachments: consumingDraft ? [] : draftAttachments,
                           draftReplyTo: consumingDraft ? .some(nil) : nil, steeringTarget: consumingDraft ? nil : steeringTarget, dirtyTaskIDs: [task.id])
         tasks = updated
+        markPendingVideoUploads(in: attachments, phase: .uploading)
         if consumingDraft { draft = ""; draftAttachments = []; draftReplyTo = nil; steeringTarget = nil; draftExternalRevision &+= 1 }
         if connectionState == .ready, canSubmitConcurrently(task) { st.freshUserTaskIDs.insert(task.id) }
         onUserMessageSent?()
@@ -953,6 +989,81 @@ public final class RemoteTaskStore {
     public func cancelBackgroundOutboxDelivery() {
         guard observing == nil else { return }
         cancelPendingAttachmentUploads()
+    }
+
+    private static func isPendingVideoUpload(_ item: AgentAttachment) -> Bool {
+        item.isVideoDocument && item.data != nil && item.assetSHA256 == nil
+    }
+
+    @discardableResult
+    public func cancelAttachmentUpload(attachmentID: UUID) -> Bool {
+        guard let task = tasks.first(where: { t in
+            t.run == nil && (t.attachments?.contains(where: { $0.id == attachmentID && Self.isPendingVideoUpload($0) }) == true)
+        }) else { return false }
+        let id = task.id
+        let active = pendingAttachmentUploads.removeValue(forKey: id)
+        active?.task.cancel()
+        markPendingVideoUploads(
+            in: task.attachments ?? [],
+            phase: .failed,
+            activeBox: active.map { ($0.attachmentID, $0.progressBox) }
+        )
+        do {
+            try update(id) {
+                $0.needsReview = true
+                $0.deliveryFailure = .uploadCancelled
+                $0.retryableDeliveryError = false
+                $0.lastError = String(localized: "已取消上传")
+            }
+            return true
+        } catch {
+            failures[.storage] = error.localizedDescription
+            return false
+        }
+    }
+
+    private func markPendingVideoUploads(
+        in attachments: [AgentAttachment],
+        phase: AttachmentUploadProgress.Phase,
+        errorMessage: String? = nil,
+        activeBox: (attachmentID: UUID, box: AttachmentUploadProgressBox)? = nil
+    ) {
+        for item in attachments where Self.isPendingVideoUpload(item) {
+            let prev = attachmentUploadStates[item.id]
+            let received = (activeBox?.attachmentID == item.id) ? activeBox!.box.value : (prev?.receivedBytes ?? 0)
+            setAttachmentUploadState(
+                .init(phase: phase, receivedBytes: received, totalBytes: prev?.totalBytes ?? item.byteCount, errorMessage: errorMessage),
+                for: item.id
+            )
+        }
+    }
+
+    private func setAttachmentUploadState(_ state: AttachmentUploadProgress, for attachmentID: UUID) {
+        if attachmentUploadStates[attachmentID] != state {
+            attachmentUploadStates[attachmentID] = state
+        }
+    }
+
+    private func clearAttachmentUploadStates(for taskID: UUID) {
+        guard !attachmentUploadStates.isEmpty,
+              let atts = tasks.first(where: { $0.id == taskID })?.attachments else { return }
+        for item in atts {
+            attachmentUploadStates.removeValue(forKey: item.id)
+        }
+    }
+
+    private func pruneAttachmentUploadStates() {
+        guard !attachmentUploadStates.isEmpty else { return }
+        let confirmedOps = Set(messages.compactMap(\.operationID))
+        var activeIDs: Set<UUID> = []
+        for task in tasks where task.run == nil && task.steeringRecovered != true && !confirmedOps.contains(task.id) {
+            for item in task.attachments ?? [] where Self.isPendingVideoUpload(item) {
+                activeIDs.insert(item.id)
+            }
+        }
+        for id in Array(attachmentUploadStates.keys) where !activeIDs.contains(id) {
+            attachmentUploadStates.removeValue(forKey: id)
+        }
     }
 
     private func cancelPendingAttachmentUploads(onlyBeforeGeneration generation: UInt64? = nil) {
@@ -1267,10 +1378,28 @@ public final class RemoteTaskStore {
     public func checkAgain(id: UUID) async {
         guard let task = tasks.first(where: { $0.id == id }), !task.isFinished else { return }
         let awaitingUpgrade = task.firstAttemptAt == nil && task.deliveryFailure == .macUpgradeRequired
-        guard !task.needsReview || task.run != nil || awaitingUpgrade else { return }
+        let retryableVideoUpload = task.run == nil && task.deliveryFailure != .recordingReferenceChanged
+            && (task.deliveryFailure == .uploadCancelled || (task.attachments?.contains(where: Self.isPendingVideoUpload) == true))
+        guard !task.needsReview || task.run != nil || awaitingUpgrade || retryableVideoUpload else { return }
+        guard !inFlightSubmissions.contains(id), pendingAttachmentUploads[id] == nil else { return }
         if task.run == nil {
-            do { try update(id) { $0.lastError = nil; $0.retryableDeliveryError = nil; if awaitingUpgrade { $0.needsReview = false; $0.deliveryFailure = nil } } }
-            catch { failures[.storage] = error.localizedDescription; return }
+            if nextConnectionAttempt != nil, !serverIsThrottling {
+                nextConnectionAttempt = nil
+                if connectionState == .retrying { connectionState = .ready }
+            }
+            guard canContactServer, !serverIsThrottling else { return }
+            markPendingVideoUploads(in: task.attachments ?? [], phase: .uploading)
+            do {
+                try update(id) {
+                    $0.lastError = nil; $0.retryableDeliveryError = nil
+                    if awaitingUpgrade || retryableVideoUpload {
+                        $0.needsReview = false; $0.deliveryFailure = nil
+                        if retryableVideoUpload, let deadline = $0.replayBefore, now() >= deadline {
+                            $0.firstAttemptAt = nil; $0.replayBefore = nil
+                        }
+                    }
+                }
+            } catch { failures[.storage] = error.localizedDescription; return }
             onUserMessageSent?(); await deliverPending()
         }
         guard !isRefreshing else { return }
@@ -1960,6 +2089,7 @@ public final class RemoteTaskStore {
     private func submit(_ id: UUID, repairConnection: Bool = true) async {
         guard let original = tasks.first(where: { $0.id == id }), original.run == nil, !original.needsReview else { return }
         guard original.sessionID != sharedSessionID || conversation != nil else { return }
+        var activeUploadBox: (attachmentID: UUID, box: AttachmentUploadProgressBox)? = nil
         do {
             if original.retryableDeliveryError == true, original.lastError != nil {
                 try? update(id, persistImmediately: false) { $0.lastError = nil; $0.retryableDeliveryError = nil }
@@ -2006,15 +2136,44 @@ public final class RemoteTaskStore {
                 }
                 if requiresBin && !supportsBin { guard connectionState == .ready, !st.refreshConversationOnRecovery else { return }; throw StoreError.unsupportedBinaryAttachmentUpload }
                 if supportsBin {
-                    let resumable = conversation?.capabilities.resumableAttachmentUpload == true, probeFirst = original.firstAttemptAt != nil
+                    let resumable = conversation?.capabilities.resumableAttachmentUpload == true
                     var resolved = pendingAtts
+                    markPendingVideoUploads(in: resolved, phase: .uploading)
                     for i in resolved.indices {
+                        guard tasks.first(where: { $0.id == id })?.deliveryFailure != .uploadCancelled else { return }
                         let item = resolved[i]; guard let raw = item.data, item.assetSHA256 == nil else { continue }
-                        let expected = Self.sha256Hex(raw), gen = st.transportRecoveryGeneration
-                        let uploadTask = Task { [client] in try await client.uploadConversationAttachment(raw, mediaType: item.mediaType, filename: item.name, operationID: item.id, resumable: resumable, probeServerOffsetFirst: probeFirst) }
-                        pendingAttachmentUploads[id] = (generation: gen, task: uploadTask)
-                        defer { if pendingAttachmentUploads[id]?.task == uploadTask { pendingAttachmentUploads.removeValue(forKey: id) } }
+                        let expected = Self.sha256Hex(raw), gen = st.transportRecoveryGeneration, attemptID = UUID()
+                        let trackVideo = item.isVideoDocument
+                        let progressBox = AttachmentUploadProgressBox(trackVideo ? (attachmentUploadStates[item.id]?.receivedBytes ?? 0) : 0)
+                        let probeFirst = original.firstAttemptAt != nil || progressBox.value > 0
+                        let progressHandler: (@Sendable (Int, Int) -> Void)?
+                        if trackVideo {
+                            progressHandler = { [weak self] received, total in
+                                progressBox.set(received)
+                                Task { @MainActor [weak self] in
+                                    guard let self,
+                                          let active = self.pendingAttachmentUploads[id],
+                                          active.attemptID == attemptID,
+                                          active.attachmentID == item.id,
+                                          self.tasks.first(where: { $0.id == id })?.deliveryFailure != .uploadCancelled else { return }
+                                    self.setAttachmentUploadState(.init(phase: .uploading, receivedBytes: received, totalBytes: total), for: item.id)
+                                }
+                            }
+                        } else {
+                            progressHandler = nil
+                        }
+                        let uploadTask = Task { [client] in
+                            try await client.uploadConversationAttachment(
+                                raw, mediaType: item.mediaType, filename: item.name, operationID: item.id,
+                                resumable: resumable, probeServerOffsetFirst: probeFirst, onProgress: progressHandler
+                            )
+                        }
+                        if trackVideo { activeUploadBox = (item.id, progressBox) }
+                        pendingAttachmentUploads[id] = (generation: gen, attachmentID: item.id, attemptID: attemptID, progressBox: progressBox, task: uploadTask)
+                        defer { if pendingAttachmentUploads[id]?.attemptID == attemptID { pendingAttachmentUploads.removeValue(forKey: id) } }
                         let receipt = try await request { try await withTaskCancellationHandler { try await uploadTask.value } onCancel: { uploadTask.cancel() } }
+                        try Task.checkCancellation()
+                        guard tasks.first(where: { $0.id == id })?.deliveryFailure != .uploadCancelled else { return }
                         guard receipt.assetSHA256 == expected else { throw StoreError.invalidResponse }
                         await Self.writeCachedAttachment(raw, sha256: receipt.assetSHA256)
                         let updatedItem = item.withUploadedAsset(sha256: receipt.assetSHA256); resolved[i] = updatedItem
@@ -2022,10 +2181,15 @@ public final class RemoteTaskStore {
                             t.lastError = nil; t.retryableDeliveryError = nil
                             if var cur = t.attachments, let idx = cur.firstIndex(where: { $0.id == item.id }) { cur[idx] = updatedItem; t.attachments = cur } else { t.attachments = resolved }
                         }
+                        if trackVideo {
+                            activeUploadBox = nil
+                            attachmentUploadStates.removeValue(forKey: item.id)
+                        }
                         submissionAttachments = resolved
                     }
                 }
             }
+            guard tasks.first(where: { $0.id == id })?.deliveryFailure != .uploadCancelled else { return }
             if original.replyTo != nil && conversation?.capabilities.messageReplies == nil && !st.conversationCapabilitiesProbed { await discoverConversation(refreshContract: true) }
             let structured = conversation?.capabilities.messageReplies == true
             let wireReply = structured ? original.replyTo : nil
@@ -2049,13 +2213,23 @@ public final class RemoteTaskStore {
                 $0.lastError = nil; $0.admittedAt = $0.admittedAt ?? now()
                 if receipt.status == "not_applied" { $0.needsReview = true; $0.lastError = String(localized: "补充未送达，可改为新消息。") }
             }
+            clearAttachmentUploadStates(for: id)
             observeReplyIfNeeded(id, events: events)
             if original.sessionID == sessionID { await adoptLegacyConversationIfNeeded() }
         } catch {
+            if tasks.first(where: { $0.id == id })?.deliveryFailure == .uploadCancelled { return }
             if (AgentTransportFailure.isTransient(error) || AgentTransportFailure.isCancelled(error)), tasks.first(where: { $0.id == id })?.run != nil { return }
             let timedOutLargeAtt = (error as? URLError)?.code == .timedOut && original.attachments?.contains(where: { $0.data != nil || ($0.text?.utf8.count ?? 0) > 32 * 1024 }) == true
             if repairConnection, !timedOutLargeAtt, Self.isRepairableSocketFailure(error), tasks.first(where: { $0.id == id })?.firstAttemptAt != nil {
                 nextConnectionAttempt = nil; await submit(id, repairConnection: false); return
+            }
+            if !AgentTransportFailure.isCancelled(error), let currentTask = tasks.first(where: { $0.id == id }), currentTask.run == nil {
+                markPendingVideoUploads(
+                    in: currentTask.attachments ?? [],
+                    phase: .failed,
+                    errorMessage: error.localizedDescription,
+                    activeBox: activeUploadBox
+                )
             }
             record(error, id: id)
         }
@@ -2222,6 +2396,7 @@ public final class RemoteTaskStore {
         let adds = incoming.filter { idxByID[$0.id] == nil }
         if !adds.isEmpty { messages = (messages + adds).sorted { $0.seq < $1.seq } }
         messageCursor = max(messageCursor, incoming.map(\.seq).max() ?? 0)
+        pruneAttachmentUploadStates()
     }
 
     @discardableResult
@@ -2235,7 +2410,7 @@ public final class RemoteTaskStore {
             tasks[i].run = run; tasks[i].admittedAt = tasks[i].admittedAt ?? now(); tasks[i].lastConfirmedAt = now(); tasks[i].lastError = nil
             if run.isTerminal { tasks[i].finishedAt = tasks[i].finishedAt ?? now() }
             tasks[i].needsReview = !Self.knownRunStatuses.contains(run.status) || run.status == "not_applied"
-            sharedRunReplies.removeValue(forKey: run.runID); return tasks[i].id
+            sharedRunReplies.removeValue(forKey: run.runID); clearAttachmentUploadStates(for: tasks[i].id); return tasks[i].id
         } else if run.isTerminal { sharedRunReplies.removeValue(forKey: run.runID) }
         return nil
     }

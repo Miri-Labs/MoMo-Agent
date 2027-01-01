@@ -1567,4 +1567,111 @@ test('work-ref-chip renders only title and chevron without step counts across iO
     assert.equal(view.workRefRow, null, `${jsPath}: streaming turn must not display workRefRow`);
   }
 });
+
+test('user video upload ring patches progress, failure resume, 220ms done fade, and cleanup across iOS/Mac and Android', () => {
+  const dirs = [web, path.join(__dirname, '../../Apps/AndroidApp/app/src/main/assets/chat')];
+  for (const baseDir of dirs) {
+    const js = fs.readFileSync(path.join(baseDir, 'chat.js'), 'utf8');
+    const css = fs.readFileSync(path.join(baseDir, 'chat.css'), 'utf8');
+    for (const selector of [
+      '.message-attachment.is-video .video-center-hub',
+      '.message-attachment.is-video[data-upload-state="uploading"] .ring-layer',
+      '.message-attachment.is-video[data-upload-state="failed"] .retry-layer',
+      '.message-attachment.is-video[data-upload-state="done"] .play-layer',
+      '.message-attachment.is-video .ring-cancel'
+    ]) {
+      assert.ok(css.includes(selector), `${baseDir}/chat.css: missing ${selector}`);
+    }
+
+    const timers = [];
+    let reduced = false;
+    const harness = vm.createContext({
+      core,
+      get reduced() { return reduced; },
+      isSafeImageDataURL: value => typeof value === 'string' && value.startsWith('data:image/'),
+      element: (tag, cls, text = '') => ({ tag, className: cls, textContent: text, removed: false, remove() { this.removed = true; } }),
+      t: (key, ...args) => args.reduce((acc, val, idx) => acc.replace(`{${idx}}`, val), key),
+      setTimeout: (fn, delay) => { const handle = { fn, delay, cleared: false }; timers.push(handle); return handle; },
+      clearTimeout: handle => { if (handle) handle.cleared = true; },
+    });
+    const api = vm.runInContext(
+      [
+        'const VIDEO_RING_RADIUS = 15.5;',
+        'const VIDEO_RING_CIRCUMFERENCE = 2 * Math.PI * VIDEO_RING_RADIUS;',
+        extractFunction(js, 'stopPendingVideoDone'),
+        extractFunction(js, 'clearVideoUploadTimers'),
+        extractFunction(js, 'patchUserVideoUploads'),
+        '({ stopPendingVideoDone, clearVideoUploadTimers, patchUserVideoUploads, VIDEO_RING_CIRCUMFERENCE })'
+      ].join('\n'),
+      harness,
+      { filename: path.basename(baseDir) + '/chat.js' }
+    );
+
+    // Ensure userSignature stabilizes video identity across server echo preview/duration changes.
+    assert.ok(js.includes("kind === 'video'\n            ? [item.attachmentID, 'video']"), `${baseDir}/chat.js: video userSignature must ignore preview/duration diffs so 220ms fade is preserved`);
+
+    const arc = { style: { strokeDashoffset: '' } };
+    const pctEl = { textContent: '0%' };
+    const imgEl = { src: 'data:image/jpeg;base64,local', getAttribute(k) { return k === 'src' ? this.src : null; } };
+    const durEl = { textContent: '0:26', remove() { this.removed = true; } };
+    const attrs = {};
+    const card = {
+      dataset: { attachmentId: 'vid-1', turnId: 'turn-1', title: 'seoul', uploadState: 'done' },
+      querySelector: sel => (
+        sel === '.progress-arc' ? arc
+          : sel === '.ring-pct' ? pctEl
+          : sel === 'img.attachment-preview' ? imgEl
+          : sel === '.video-duration' ? durEl
+          : null
+      ),
+      setAttribute: (k, v) => { attrs[k] = v; },
+      getAttribute: k => attrs[k] ?? null,
+    };
+    const container = { querySelectorAll: sel => (sel === '.message-attachment.is-video' ? [card] : []) };
+    const makeTurn = (uploadState, uploadProgress, extra = {}) => ({
+      turnID: 'turn-1',
+      attachments: [{ attachmentID: 'vid-1', cardKind: 'video', title: 'seoul', name: 'seoul.mp4', duration: '0:26', preview: 'data:image/jpeg;base64,local', uploadState, uploadProgress, ...extra }]
+    });
+
+    // 1. Uploading at 0% shows 4% visual starter arc and 0% label.
+    api.patchUserVideoUploads(container, makeTurn('uploading', 0));
+    assert.equal(card.dataset.uploadState, 'uploading');
+    assert.equal(pctEl.textContent, '0%');
+    assert.equal(arc.style.strokeDashoffset, (api.VIDEO_RING_CIRCUMFERENCE * 0.96).toFixed(2));
+
+    // 2. Advances to 41% then fails preserving exact 41% arc.
+    api.patchUserVideoUploads(container, makeTurn('uploading', 0.41));
+    assert.equal(pctEl.textContent, '41%');
+    assert.equal(arc.style.strokeDashoffset, (api.VIDEO_RING_CIRCUMFERENCE * 0.59).toFixed(2));
+
+    api.patchUserVideoUploads(container, makeTurn('failed', 0.41));
+    assert.equal(card.dataset.uploadState, 'failed');
+    assert.equal(arc.style.strokeDashoffset, (api.VIDEO_RING_CIRCUMFERENCE * 0.59).toFixed(2));
+
+    // 3. Resumes from 41%, completes on server echo (even if echo omits preview and rounds duration) with 220ms 100% hold before fading to done.
+    api.patchUserVideoUploads(container, makeTurn('uploading', 0.41));
+    assert.equal(card.dataset.uploadState, 'uploading');
+    assert.equal(pctEl.textContent, '41%');
+
+    api.patchUserVideoUploads(container, makeTurn(undefined, undefined, { preview: null, duration: '0:27' }));
+    assert.equal(card._pendingDone, true);
+    assert.equal(pctEl.textContent, '100%');
+    assert.equal(arc.style.strokeDashoffset, '0.00');
+    assert.equal(imgEl.src, 'data:image/jpeg;base64,local', 'Existing local poster must be preserved when server echo omits preview');
+    assert.equal(durEl.textContent, '0:27', 'Duration must update in place without rebuilding DOM');
+    assert.equal(timers.length, 1);
+    assert.equal(timers[0].delay, 220);
+    timers[0].fn();
+    assert.equal(card._pendingDone, false);
+    assert.equal(card.dataset.uploadState, 'done');
+
+    // 4. clearVideoUploadTimers cancels any pending 220ms done timer cleanly.
+    api.patchUserVideoUploads(container, makeTurn('uploading', 0.8));
+    api.patchUserVideoUploads(container, makeTurn(undefined, undefined));
+    assert.equal(card._pendingDone, true);
+    api.clearVideoUploadTimers(container);
+    assert.equal(card._pendingDone, false);
+    assert.equal(timers[1].cleared, true);
+  }
+});
 console.log(`${passed} renderer core tests passed`);

@@ -944,6 +944,297 @@ final class RemoteTaskStoreTests: XCTestCase {
         let leftoverTemps = (try? FileManager.default.contentsOfDirectory(atPath: cacheDir.path))?.filter { $0.hasPrefix(".download-") } ?? []
         XCTAssertTrue(leftoverTemps.isEmpty, "Cancelled download must clean up .download-* temp files")
     }
+
+    func testResumableVideoUploadReportsChunkProgressAndClearsStateOnCompletion() async throws {
+        let state = DeliveryScenario(
+            supportsBinaryAttachmentUpload: true,
+            supportsResumableAttachmentUpload: true
+        )
+        DeliveryProtocol.install(state)
+        let (_, _, client, store) = try setup()
+
+        let payload = Data((0..<(500 * 1024)).map { UInt8(($0 * 13 + 7) & 0xFF) })
+        let expectedDigest = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
+
+        // 1. Direct AgentClient callback reports exact per-chunk received_bytes / total_bytes.
+        final class ProgressRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            private var items: [(Int, Int)] = []
+            func append(_ received: Int, _ total: Int) { lock.withLock { items.append((received, total)) } }
+            var snapshot: [(Int, Int)] { lock.withLock { items } }
+        }
+        let recorder = ProgressRecorder()
+        let directReceipt = try await client.uploadConversationAttachment(
+            payload,
+            mediaType: "video/mp4",
+            filename: "direct.mp4",
+            operationID: UUID(),
+            resumable: true,
+            onProgress: { received, total in
+                recorder.append(received, total)
+            }
+        )
+        XCTAssertEqual(directReceipt.assetSHA256, expectedDigest)
+        let recordedDirect = recorder.snapshot
+        XCTAssertEqual(recordedDirect.map(\.0), [192 * 1024, 384 * 1024, payload.count])
+        XCTAssertTrue(recordedDirect.allSatisfy { $0.1 == payload.count })
+
+        // 2. Store enqueue initializes uploading state immediately and clears it completely once delivered.
+        let videoPayload = Data((0..<(420 * 1024)).map { UInt8(($0 * 11 + 3) & 0xFF) })
+        let videoDigest = SHA256.hash(data: videoPayload).map { String(format: "%02x", $0) }.joined()
+        let video = AgentAttachment(
+            name: "seoul-walk.mp4",
+            kind: .document,
+            mediaType: "video/mp4",
+            byteCount: videoPayload.count,
+            data: videoPayload,
+            durationSeconds: 18
+        )
+        try store.addAttachments([video])
+        let taskID = try store.enqueue()
+        let initial = try XCTUnwrap(store.attachmentUploadStates[video.id])
+        XCTAssertEqual(initial.phase, .uploading)
+        XCTAssertEqual(initial.receivedBytes, 0)
+        XCTAssertEqual(initial.totalBytes, videoPayload.count)
+
+        await store.refresh()
+        let delivered = try XCTUnwrap(store.tasks.first(where: { $0.id == taskID }))
+        XCTAssertEqual(delivered.run?.runID, "run-one")
+        XCTAssertEqual(delivered.attachments?.first?.assetSHA256, videoDigest)
+        XCTAssertNil(store.attachmentUploadStates[video.id], "Completed video upload must clear attachmentUploadStates")
+        XCTAssertTrue(store.attachmentUploadStates.isEmpty)
+        XCTAssertEqual(state.resumableStoredBytes(for: videoDigest), videoPayload)
+    }
+
+    func testVideoUploadFailurePreservesProgressAndCheckAgainResumesWithoutResettingToZero() async throws {
+        // Chunk 0 (192 KiB) & chunk 1 (384 KiB) succeed; attempt 3 & immediate repair attempt 4 fail.
+        let state = DeliveryScenario(
+            supportsBinaryAttachmentUpload: true,
+            supportsResumableAttachmentUpload: true,
+            failAttachmentUploadAttempts: [3, 4]
+        )
+        DeliveryProtocol.install(state)
+        let (_, _, _, store) = try setup()
+
+        let payload = Data((0..<(500 * 1024)).map { UInt8(($0 * 17 + 5) & 0xFF) })
+        let expectedDigest = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
+        let video = AgentAttachment(
+            name: "climb-clip.mp4",
+            kind: .document,
+            mediaType: "video/mp4",
+            byteCount: payload.count,
+            data: payload,
+            durationSeconds: 26
+        )
+        try store.addAttachments([video])
+        let taskID = try store.enqueue()
+
+        await store.refresh()
+        let failedProgress = try XCTUnwrap(store.attachmentUploadStates[video.id])
+        XCTAssertEqual(failedProgress.phase, .failed)
+        XCTAssertEqual(failedProgress.receivedBytes, 384 * 1024, "Interrupted upload must preserve confirmed chunk progress")
+        XCTAssertEqual(failedProgress.totalBytes, payload.count)
+        XCTAssertNil(store.tasks.first(where: { $0.id == taskID })?.run)
+
+        // Manual retry resumes from 384 KiB without resetting progress to 0 or re-uploading earlier chunks.
+        await store.checkAgain(id: taskID)
+        let task = try XCTUnwrap(store.tasks.first(where: { $0.id == taskID }))
+        XCTAssertEqual(task.run?.runID, "run-one")
+        XCTAssertEqual(task.attachments?.first?.assetSHA256, expectedDigest)
+        XCTAssertNil(store.attachmentUploadStates[video.id])
+        XCTAssertEqual(state.resumableStoredBytes(for: expectedDigest), payload)
+        XCTAssertEqual(state.resumableChunkOffsets(for: expectedDigest), [0, 192 * 1024, 384 * 1024, 384 * 1024, 384 * 1024])
+    }
+
+    func testCancelVideoUploadStopsAutoRetryPreservesProgressAndResumesOnCheckAgain() async throws {
+        let hitThirdChunk = DispatchSemaphore(value: 0)
+        let releaseThirdChunk = DispatchSemaphore(value: 0)
+        final class OnceFlag: @unchecked Sendable {
+            private let lock = NSLock()
+            private var triggered = false
+            func take() -> Bool { lock.withLock { if triggered { return false }; triggered = true; return true } }
+        }
+        let pauseOnce = OnceFlag()
+        let state = DeliveryScenario(
+            supportsBinaryAttachmentUpload: true,
+            supportsResumableAttachmentUpload: true,
+            onBeforeChunkAttempt: { attempt in
+                if attempt == 3, pauseOnce.take() {
+                    hitThirdChunk.signal()
+                    _ = releaseThirdChunk.wait(timeout: .now() + 2)
+                    throw URLError(.cancelled)
+                }
+            }
+        )
+        DeliveryProtocol.install(state)
+        let (_, _, _, store) = try setup()
+
+        let payload = Data((0..<(700 * 1024)).map { UInt8(($0 * 19 + 11) & 0xFF) })
+        let expectedDigest = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
+        let video = AgentAttachment(
+            name: "cancel-resume.mp4",
+            kind: .document,
+            mediaType: "video/mp4",
+            byteCount: payload.count,
+            data: payload,
+            durationSeconds: 42
+        )
+        try store.addAttachments([video])
+        let taskID = try store.enqueue()
+
+        let refreshTask = Task { await store.refresh() }
+        let reached: Bool = await withCheckedContinuation { cont in
+            DispatchQueue.global(qos: .userInitiated).async {
+                cont.resume(returning: hitThirdChunk.wait(timeout: .now() + 5) == .success)
+            }
+        }
+        XCTAssertTrue(reached, "Expected upload to reach chunk 3 after chunks 1 & 2 succeeded")
+        // Allow MainActor progress callbacks for chunks 1 & 2 to settle before user taps cancel.
+        for _ in 0..<20 where (store.attachmentUploadStates[video.id]?.receivedBytes ?? 0) < 384 * 1024 {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+
+        let cancelled = store.cancelAttachmentUpload(attachmentID: video.id)
+        releaseThirdChunk.signal()
+        await refreshTask.value
+
+        XCTAssertTrue(cancelled)
+        let cancelledTask = try XCTUnwrap(store.tasks.first(where: { $0.id == taskID }))
+        XCTAssertEqual(cancelledTask.deliveryFailure, .uploadCancelled)
+        XCTAssertTrue(cancelledTask.needsReview)
+        XCTAssertTrue(cancelledTask.deliveryFailed)
+        XCTAssertFalse(store.hasPendingOutboxDelivery, "User-cancelled video upload must NOT auto-retry in background")
+
+        let pausedState = try XCTUnwrap(store.attachmentUploadStates[video.id])
+        XCTAssertEqual(pausedState.phase, .failed)
+        XCTAssertEqual(pausedState.receivedBytes, 384 * 1024, "Cancelled upload must keep 384 KiB progress")
+
+        // Background refresh must not auto-restart a user-cancelled upload.
+        let offsetsBeforeRefresh = state.resumableChunkOffsets(for: expectedDigest)
+        await store.refresh()
+        XCTAssertEqual(state.resumableChunkOffsets(for: expectedDigest), offsetsBeforeRefresh)
+        XCTAssertEqual(store.tasks.first(where: { $0.id == taskID })?.deliveryFailure, .uploadCancelled)
+
+        // Explicit retry resumes seamlessly from 384 KiB (even with rapid double-tap checkAgain calls).
+        async let retry1: Void = store.checkAgain(id: taskID)
+        async let retry2: Void = store.checkAgain(id: taskID)
+        _ = await (retry1, retry2)
+
+        let finished = try XCTUnwrap(store.tasks.first(where: { $0.id == taskID }))
+        XCTAssertEqual(finished.run?.runID, "run-one")
+        XCTAssertNil(finished.deliveryFailure)
+        XCTAssertFalse(finished.needsReview)
+        XCTAssertEqual(finished.attachments?.first?.assetSHA256, expectedDigest)
+        XCTAssertNil(store.attachmentUploadStates[video.id])
+        XCTAssertEqual(state.resumableStoredBytes(for: expectedDigest), payload)
+        // Must resume from 384 KiB -> 576 KiB without ever restarting from byte 0.
+        XCTAssertEqual(state.resumableChunkOffsets(for: expectedDigest), [0, 192 * 1024, 384 * 1024, 576 * 1024])
+    }
+
+    func testMultiVideoCancelPreservesFirstUploadedVideoAndResumesSecondFromProgress() async throws {
+        let hitSecondVideoChunk2 = DispatchSemaphore(value: 0)
+        let releaseSecondVideoChunk2 = DispatchSemaphore(value: 0)
+        final class OnceFlag: @unchecked Sendable {
+            private let lock = NSLock()
+            private var triggered = false
+            func take() -> Bool { lock.withLock { if triggered { return false }; triggered = true; return true } }
+        }
+        let pauseOnce = OnceFlag()
+        // video1 is 120 KiB (1 chunk = attempt 1); video2 is 450 KiB (chunk 0 = attempt 2, chunk 1 = attempt 3).
+        let state = DeliveryScenario(
+            supportsBinaryAttachmentUpload: true,
+            supportsResumableAttachmentUpload: true,
+            onBeforeChunkAttempt: { attempt in
+                if attempt == 3, pauseOnce.take() {
+                    hitSecondVideoChunk2.signal()
+                    _ = releaseSecondVideoChunk2.wait(timeout: .now() + 2)
+                    throw URLError(.cancelled)
+                }
+            }
+        )
+        DeliveryProtocol.install(state)
+        let (_, _, _, store) = try setup()
+
+        let payload1 = Data((0..<(120 * 1024)).map { UInt8(($0 * 5 + 1) & 0xFF) })
+        let payload2 = Data((0..<(450 * 1024)).map { UInt8(($0 * 7 + 3) & 0xFF) })
+        let digest1 = SHA256.hash(data: payload1).map { String(format: "%02x", $0) }.joined()
+        let digest2 = SHA256.hash(data: payload2).map { String(format: "%02x", $0) }.joined()
+        let video1 = AgentAttachment(name: "clip-1.mp4", kind: .document, mediaType: "video/mp4", byteCount: payload1.count, data: payload1, durationSeconds: 8)
+        let video2 = AgentAttachment(name: "clip-2.mp4", kind: .document, mediaType: "video/mp4", byteCount: payload2.count, data: payload2, durationSeconds: 21)
+        let image = AgentAttachment(name: "note.jpg", kind: .image, mediaType: "image/jpeg", byteCount: 8_192, data: Data(repeating: 0xAA, count: 8_192))
+
+        try store.addAttachments([video1, video2, image])
+        let taskID = try store.enqueue()
+        // Non-video image must not populate attachmentUploadStates.
+        XCTAssertNil(store.attachmentUploadStates[image.id])
+        XCTAssertNotNil(store.attachmentUploadStates[video1.id])
+        XCTAssertNotNil(store.attachmentUploadStates[video2.id])
+
+        let refreshTask = Task { await store.refresh() }
+        let reached: Bool = await withCheckedContinuation { cont in
+            DispatchQueue.global(qos: .userInitiated).async {
+                cont.resume(returning: hitSecondVideoChunk2.wait(timeout: .now() + 5) == .success)
+            }
+        }
+        XCTAssertTrue(reached)
+        // Cancel immediately without waiting for MainActor progress drain: synchronous UploadProgressBox must retain exact 192 KiB.
+        XCTAssertTrue(store.cancelAttachmentUpload(attachmentID: video2.id))
+        releaseSecondVideoChunk2.signal()
+        await refreshTask.value
+
+        let paused = try XCTUnwrap(store.tasks.first(where: { $0.id == taskID }))
+        XCTAssertEqual(paused.attachments?.first(where: { $0.id == video1.id })?.assetSHA256, digest1)
+        XCTAssertNil(store.attachmentUploadStates[video1.id], "Already uploaded video1 must stay cleared")
+        XCTAssertNil(store.attachmentUploadStates[image.id], "Non-video attachment must not leak into attachmentUploadStates")
+        let pausedVideo2 = try XCTUnwrap(store.attachmentUploadStates[video2.id])
+        XCTAssertEqual(pausedVideo2.phase, .failed)
+        XCTAssertEqual(pausedVideo2.receivedBytes, 192 * 1024)
+
+        // Retry must NOT re-upload video1 and must resume video2 from 192 KiB.
+        await store.checkAgain(id: taskID)
+        let done = try XCTUnwrap(store.tasks.first(where: { $0.id == taskID }))
+        XCTAssertEqual(done.run?.runID, "run-one")
+        XCTAssertEqual(done.attachments?.first(where: { $0.id == video1.id })?.assetSHA256, digest1)
+        XCTAssertEqual(done.attachments?.first(where: { $0.id == video2.id })?.assetSHA256, digest2)
+        XCTAssertTrue(store.attachmentUploadStates.isEmpty)
+        XCTAssertEqual(state.resumableChunkOffsets(for: digest1), [0])
+        XCTAssertEqual(state.resumableChunkOffsets(for: digest2), [0, 192 * 1024, 384 * 1024])
+    }
+
+    func testVideoUploadNeedsReviewFailureCanBeRetriedViaCheckAgain() async throws {
+        // Attempt 2 returns HTTP 400 (non-transient -> sets needsReview = true while video is still pending upload).
+        let state = DeliveryScenario(
+            supportsBinaryAttachmentUpload: true,
+            supportsResumableAttachmentUpload: true,
+            httpErrorStatusByAttempt: [2: 400]
+        )
+        DeliveryProtocol.install(state)
+        let (_, _, _, store) = try setup()
+
+        let payload = Data((0..<(320 * 1024)).map { UInt8(($0 * 23 + 9) & 0xFF) })
+        let digest = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
+        let video = AgentAttachment(name: "retry-400.mp4", kind: .document, mediaType: "video/mp4", byteCount: payload.count, data: payload, durationSeconds: 14)
+
+        try store.addAttachments([video])
+        let taskID = try store.enqueue()
+        await store.refresh()
+
+        let failed = try XCTUnwrap(store.tasks.first(where: { $0.id == taskID }))
+        XCTAssertTrue(failed.needsReview)
+        XCTAssertTrue(failed.deliveryFailed)
+        XCTAssertNil(failed.run)
+        XCTAssertEqual(store.attachmentUploadStates[video.id]?.phase, .failed)
+        XCTAssertEqual(store.attachmentUploadStates[video.id]?.receivedBytes, 192 * 1024)
+
+        // Because the message was never submitted to the server yet, tapping retry must resume upload cleanly.
+        await store.checkAgain(id: taskID)
+        let done = try XCTUnwrap(store.tasks.first(where: { $0.id == taskID }))
+        XCTAssertEqual(done.run?.runID, "run-one")
+        XCTAssertFalse(done.needsReview)
+        XCTAssertEqual(done.attachments?.first?.assetSHA256, digest)
+        XCTAssertTrue(store.attachmentUploadStates.isEmpty)
+        XCTAssertEqual(state.resumableStoredBytes(for: digest), payload)
+    }
 }
 
 private final class DeliveryScenario: @unchecked Sendable {
@@ -963,6 +1254,8 @@ private final class DeliveryScenario: @unchecked Sendable {
     let supportsBinaryAttachmentUpload: Bool
     let supportsResumableAttachmentUpload: Bool
     let failAttachmentUploadAttempts: Set<Int>
+    let httpErrorStatusByAttempt: [Int: Int]
+    let onBeforeChunkAttempt: (@Sendable (Int) throws -> Void)?
     private var remainingDigestMismatches: Int
     let alwaysReturnUploadOffsetMismatch: Bool
     private var resumableBuffers: [String: Data] = [:]
@@ -971,8 +1264,10 @@ private final class DeliveryScenario: @unchecked Sendable {
          supportsRecordingReferences: Bool = false, rejectsRecordingReference: Bool = false,
          supportsBinaryAttachmentUpload: Bool = false, supportsResumableAttachmentUpload: Bool = false,
          failAttachmentUploadAttempts: Set<Int> = [],
+         httpErrorStatusByAttempt: [Int: Int] = [:],
          injectDigestMismatchCount: Int = 0,
-         alwaysReturnUploadOffsetMismatch: Bool = false) {
+         alwaysReturnUploadOffsetMismatch: Bool = false,
+         onBeforeChunkAttempt: (@Sendable (Int) throws -> Void)? = nil) {
         self.receiptsToLose = receiptsToLose; self.status = status; self.missingRun = missingRun
         self.loseFirstStatus = loseFirstStatus
         self.supportsRecordingReferences = supportsRecordingReferences
@@ -980,8 +1275,10 @@ private final class DeliveryScenario: @unchecked Sendable {
         self.supportsBinaryAttachmentUpload = supportsBinaryAttachmentUpload
         self.supportsResumableAttachmentUpload = supportsResumableAttachmentUpload
         self.failAttachmentUploadAttempts = failAttachmentUploadAttempts
+        self.httpErrorStatusByAttempt = httpErrorStatusByAttempt
         self.remainingDigestMismatches = injectDigestMismatchCount
         self.alwaysReturnUploadOffsetMismatch = alwaysReturnUploadOffsetMismatch
+        self.onBeforeChunkAttempt = onBeforeChunkAttempt
     }
     var requests: [URLRequest] { lock.withLock { recorded } }
     var submissions: [Data] { lock.withLock { bodies } }
@@ -990,7 +1287,23 @@ private final class DeliveryScenario: @unchecked Sendable {
     func resumableChunkOffsets(for sha: String) -> [Int] { lock.withLock { resumableOffsets[sha] ?? [] } }
 
     func reply(_ request: URLRequest) throws -> Data {
-        try lock.withLock {
+        var beforeChunkAttempt: Int?
+        if request.httpMethod == "POST", request.url!.path == "/momo/v1/conversation/attachments",
+           request.value(forHTTPHeaderField: "X-MoMo-Upload-SHA256") != nil {
+            let body = request.httpBody ?? Data()
+            if body.isEmpty, request.httpBodyStream != nil {
+                // Peek via Content-Length header to avoid consuming the stream before lock.
+                if let len = request.value(forHTTPHeaderField: "Content-Length").flatMap(Int.init), len > 0 {
+                    beforeChunkAttempt = lock.withLock { uploadedKeys.count + 1 }
+                }
+            } else if !body.isEmpty {
+                beforeChunkAttempt = lock.withLock { uploadedKeys.count + 1 }
+            }
+        }
+        if let attempt = beforeChunkAttempt {
+            try onBeforeChunkAttempt?(attempt)
+        }
+        return try lock.withLock {
             recorded.append(request)
             if request.url!.path == "/momo/v1/conversation" {
                 let c = connection!
@@ -1029,6 +1342,15 @@ private final class DeliveryScenario: @unchecked Sendable {
                    let total = Int(rawTotal) {
                     var current = resumableBuffers[expectedSHA] ?? Data()
                     if body.isEmpty {
+                        if current.count == total {
+                            let digest = SHA256.hash(data: current).map { String(format: "%02x", $0) }.joined()
+                            let mediaType = request.value(forHTTPHeaderField: "Content-Type") ?? "application/octet-stream"
+                            return try JSONSerialization.data(withJSONObject: [
+                                "asset_sha256": digest,
+                                "byte_count": current.count,
+                                "media_type": mediaType
+                            ])
+                        }
                         return try JSONSerialization.data(withJSONObject: [
                             "received_bytes": current.count,
                             "total_bytes": total,
@@ -1041,6 +1363,12 @@ private final class DeliveryScenario: @unchecked Sendable {
                     resumableOffsets[expectedSHA, default: []].append(offset)
                     if failAttachmentUploadAttempts.contains(uploadedKeys.count) {
                         throw URLError(.networkConnectionLost)
+                    }
+                    if let status = httpErrorStatusByAttempt[uploadedKeys.count] {
+                        return try JSONSerialization.data(withJSONObject: [
+                            "error": ["code": "temporary_reject", "message": "rejected"],
+                            "__status": status
+                        ])
                     }
                     if alwaysReturnUploadOffsetMismatch || offset != current.count {
                         return try JSONSerialization.data(withJSONObject: [

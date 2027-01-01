@@ -345,8 +345,137 @@ button[hidden], [hidden] { display: none !important; }
 .message-attachment.is-image { padding:0; position:relative; }
 .message-attachment.is-video { background:#101116; }
 .message-attachment.is-video .assistant-media-video-fallback { width:100%; height:100%; min-height:0; aspect-ratio:auto; }
-.video-play-orb-sm { width:34px; height:34px; }
-.video-play-orb-sm svg { width:13px; height:13px; margin-left:1.5px; }
+.message-attachment.is-video .attachment-preview { transition: filter 260ms ease, transform 260ms ease; }
+.message-attachment.is-video[data-upload-state="uploading"] .attachment-preview,
+.message-attachment.is-video[data-upload-state="failed"] .attachment-preview { filter: brightness(0.84); }
+.message-attachment.is-video[data-upload-state="uploading"] .video-scrim,
+.message-attachment.is-video[data-upload-state="failed"] .video-scrim {
+  background: linear-gradient(to top, rgba(0, 0, 0, 0.48) 0%, rgba(0, 0, 0, 0.24) 55%, rgba(0, 0, 0, 0.24) 100%);
+}
+.message-attachment.is-video .video-center-hub {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 44px;
+  height: 44px;
+  transform: translate(-50%, -50%);
+  border-radius: 50%;
+  background: rgba(20, 20, 24, 0.50);
+  border: 0.75px solid transparent;
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.28);
+  display: grid;
+  place-items: center;
+  pointer-events: none;
+  transition: width 240ms cubic-bezier(.22, 1, .36, 1),
+              height 240ms cubic-bezier(.22, 1, .36, 1),
+              background 200ms ease,
+              border-color 200ms ease,
+              transform 180ms cubic-bezier(.22, 1, .36, 1);
+}
+.message-attachment.is-video[data-upload-state="done"] .video-center-hub {
+  width: 36px;
+  height: 36px;
+  background: rgba(24, 24, 28, 0.44);
+  border-color: rgba(255, 255, 255, 0.34);
+}
+.message-attachment.is-video[data-upload-state="done"]:hover .video-center-hub {
+  transform: translate(-50%, -50%) scale(1.06);
+  background: rgba(24, 24, 28, 0.58);
+}
+.message-attachment.is-video .ring-layer {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  opacity: 0;
+  transform: scale(0.92);
+  transition: opacity 220ms ease, transform 220ms cubic-bezier(.22, 1, .36, 1);
+}
+.message-attachment.is-video[data-upload-state="uploading"] .ring-layer,
+.message-attachment.is-video[data-upload-state="failed"] .ring-layer {
+  opacity: 1;
+  transform: scale(1);
+}
+.message-attachment.is-video .progress-svg {
+  width: 44px;
+  height: 44px;
+  transform: rotate(-90deg);
+  display: block;
+}
+.message-attachment.is-video .progress-track {
+  fill: none;
+  stroke: rgba(255, 255, 255, 0.24);
+  stroke-width: 2.35;
+}
+.message-attachment.is-video .progress-arc {
+  fill: none;
+  stroke: #ffffff;
+  stroke-width: 2.35;
+  stroke-linecap: round;
+  transition: stroke-dashoffset 120ms linear, stroke 180ms ease;
+}
+.message-attachment.is-video[data-upload-state="failed"] .progress-track {
+  stroke: rgba(255, 255, 255, 0.16);
+}
+.message-attachment.is-video[data-upload-state="failed"] .progress-arc {
+  stroke: rgba(255, 255, 255, 0.42);
+}
+.message-attachment.is-video .ring-pct {
+  position: absolute;
+  font: 600 10.5px/1 var(--ui);
+  font-variant-numeric: tabular-nums;
+  color: #ffffff;
+  letter-spacing: -0.02em;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
+  opacity: 0;
+  transition: opacity 160ms ease;
+}
+.message-attachment.is-video[data-upload-state="uploading"] .ring-pct { opacity: 1; }
+.message-attachment.is-video .ring-cancel {
+  position: absolute;
+  color: #ffffff;
+  display: grid;
+  place-items: center;
+  opacity: 0;
+  transition: opacity 140ms ease;
+}
+.message-attachment.is-video .ring-cancel svg { width: 12px; height: 12px; display: block; }
+@media (hover: hover) {
+  .message-attachment.is-video[data-upload-state="uploading"]:hover .ring-pct { opacity: 0; }
+  .message-attachment.is-video[data-upload-state="uploading"]:hover .ring-cancel { opacity: 0.95; }
+}
+.message-attachment.is-video .retry-layer {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  color: #ffffff;
+  opacity: 0;
+  transform: scale(0.84);
+  transition: opacity 180ms ease, transform 200ms cubic-bezier(.22, 1, .36, 1);
+}
+.message-attachment.is-video .retry-layer svg { width: 16px; height: 16px; display: block; }
+.message-attachment.is-video[data-upload-state="failed"] .retry-layer {
+  opacity: 1;
+  transform: scale(1);
+}
+.message-attachment.is-video .play-layer {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  color: #ffffff;
+  opacity: 0;
+  transform: scale(0.76);
+  transition: opacity 240ms ease, transform 260ms cubic-bezier(.22, 1, .36, 1);
+}
+.message-attachment.is-video .play-layer svg { width: 14px; height: 14px; margin-left: 1.5px; display: block; }
+.message-attachment.is-video[data-upload-state="done"] .play-layer {
+  opacity: 1;
+  transform: scale(1);
+}
 .video-duration-sm { right:7px; bottom:6px; font-size:.6875rem; }
 .attachment-preview { display:block; width:100%; height:100%; object-fit:cover; }
 .attachment-name { font:12.5px/1.35 var(--ui); overflow-wrap:anywhere; display:-webkit-box; -webkit-line-clamp:3; -webkit-box-orient:vertical; overflow:hidden; }

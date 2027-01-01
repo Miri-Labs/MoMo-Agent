@@ -1003,7 +1003,12 @@
       if (turn.role === 'user') {
         const showReceipt = ['delivered','read'].includes(turn.delivery) && index === receiptIndex && !items.slice(index + 1).some(item => item.role === 'assistant');
         const replySig = turn.replyTo ? [turn.replyTo.message_id || turn.replyTo.messageID || '', turn.replyTo.role || '', turn.replyTo.excerpt || ''] : null;
-        const signature = JSON.stringify([turn.text, replySig, turn.attachments.map(item => [item.attachmentID,item.name,item.preview,item.format,item.size,item.cardKind,item.duration])]);
+        const signature = JSON.stringify([turn.text, replySig, turn.attachments.map(item => {
+          const kind = core.classifyAttachmentCard(item);
+          return kind === 'video'
+            ? [item.attachmentID, 'video']
+            : [item.attachmentID, item.name, item.preview, item.format, item.size, kind, item.duration];
+        })]);
         if (view.userSignature !== signature) {
           const firstBubble = view.userSignature === undefined;
           view.userSignature = signature;
@@ -1035,26 +1040,54 @@
               const cardKind = core.classifyAttachmentCard(item);
               const card = element('button','message-attachment');
               card.type = 'button';
-              card.setAttribute('aria-label', cardKind === 'video' ? `${t("播放视频")} ${item.name || t("附件")}` : t("预览{0}", item.name || t("附件")));
-              card.addEventListener('click',() => post('attachment',{attachmentID:item.attachmentID,sessionID:latest.sessionID}));
+              card.dataset.attachmentId = item.attachmentID || '';
+              card.dataset.turnId = turn.turnID || '';
+              card.dataset.title = item.title || item.name || t("附件");
               if (cardKind === 'video') {
+                const ringC = VIDEO_RING_CIRCUMFERENCE.toFixed(2);
                 card.classList.add('is-image', 'is-video');
+                card.dataset.uploadState = 'done';
+                card.setAttribute('aria-label', `${t("播放视频")} ${card.dataset.title}`);
+                card.addEventListener('click',() => {
+                  const st = card.dataset.uploadState || 'done';
+                  if (st === 'uploading' && !card._pendingDone) {
+                    post('cancelAttachmentUpload',{attachmentID:card.dataset.attachmentId,turnID:card.dataset.turnId,sessionID:latest.sessionID});
+                  } else if (st === 'failed') {
+                    post('retryMessage',{turnID:card.dataset.turnId,sessionID:latest.sessionID});
+                  } else {
+                    post('attachment',{attachmentID:card.dataset.attachmentId,sessionID:latest.sessionID});
+                  }
+                });
                 if (isSafeImageDataURL(item.preview)) {
                   const image = element('img','attachment-preview'); image.src = item.preview; image.alt = ''; image.decoding = 'async'; card.append(image);
                 } else {
                   card.append(element('div', 'assistant-media-video-fallback'));
                 }
                 card.append(element('div', 'video-scrim'));
-                const orb = element('div', 'video-play-orb video-play-orb-sm');
-                orb.innerHTML = '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7.5 5.2v13.6L19 12 7.5 5.2Z"/></svg>';
-                card.append(orb);
+                const hub = element('div', 'video-center-hub');
+                hub.innerHTML =
+                  `<div class="ring-layer">` +
+                    `<svg class="progress-svg" viewBox="0 0 44 44" aria-hidden="true">` +
+                      `<circle class="progress-track" cx="22" cy="22" r="${VIDEO_RING_RADIUS}"/>` +
+                      `<circle class="progress-arc" cx="22" cy="22" r="${VIDEO_RING_RADIUS}" stroke-dasharray="${ringC}" stroke-dashoffset="${ringC}"/>` +
+                    `</svg>` +
+                    `<span class="ring-pct">0%</span>` +
+                    `<span class="ring-cancel" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg></span>` +
+                  `</div>` +
+                  `<div class="retry-layer" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg></div>` +
+                  `<div class="play-layer" aria-hidden="true"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M7.5 5.2v13.6L19 12 7.5 5.2Z"/></svg></div>`;
+                card.append(hub);
                 if (item.duration) {
                   card.append(element('span', 'video-duration video-duration-sm', item.duration));
                 }
               } else if (isSafeImageDataURL(item.preview)) {
+                card.setAttribute('aria-label', t("预览{0}", item.name || t("附件")));
+                card.addEventListener('click',() => post('attachment',{attachmentID:item.attachmentID,sessionID:latest.sessionID}));
                 card.classList.add('is-image');
                 const image = element('img','attachment-preview'); image.src = item.preview; image.alt = ''; image.decoding = 'async'; card.append(image);
               } else {
+                card.setAttribute('aria-label', t("预览{0}", item.name || t("附件")));
+                card.addEventListener('click',() => post('attachment',{attachmentID:item.attachmentID,sessionID:latest.sessionID}));
                 card.append(element('span','attachment-name',item.name || t("附件")),
                   element('span','attachment-size',item.size || ''),element('span','attachment-format',item.format || t("文件")));
               }
@@ -1072,8 +1105,10 @@
             const row = element('div','user-message-row'); row.append(bubble);
             nodes.push(row);
           }
+          clearVideoUploadTimers(view.parts);
           view.parts.replaceChildren(...nodes);
         }
+        patchUserVideoUploads(view.parts, turn);
         // Patch delivery details separately to preserve the bubble and attachment cards.
         let failure = view.parts.querySelector('.delivery-failure');
         if (turn.delivery === 'failed') {
@@ -1119,6 +1154,7 @@
     });
     for (const [id,view] of views) if (!kept.has(id)) {
       if (openReactionPopover?.turnNode === view.node) closeReactionPopover();
+      clearVideoUploadTimers(view.node);
       view.node.remove();
       views.delete(id);
     }
@@ -1133,6 +1169,92 @@
       }
     }
     syncResponseFooter(items.at(-1), core.responseActivity(items,latest.busy && !latest.stopped,latest.stopped ? 'idle' : latest.contextState));
+  }
+  const VIDEO_RING_RADIUS = 15.5;
+  const VIDEO_RING_CIRCUMFERENCE = 2 * Math.PI * VIDEO_RING_RADIUS;
+  function stopPendingVideoDone(card) {
+    if (card._doneTimer) { clearTimeout(card._doneTimer); card._doneTimer = null; }
+    card._pendingDone = false;
+  }
+  function clearVideoUploadTimers(container) {
+    if (!container) return;
+    for (const card of container.querySelectorAll('.message-attachment.is-video')) stopPendingVideoDone(card);
+  }
+  function patchUserVideoUploads(container, turn) {
+    if (!container || !turn.attachments.length) return;
+    const cards = container.querySelectorAll('.message-attachment.is-video');
+    if (!cards.length) return;
+    const byID = new Map();
+    for (const item of turn.attachments) {
+      if (core.classifyAttachmentCard(item) === 'video' && item.attachmentID) byID.set(item.attachmentID, item);
+    }
+    for (const card of cards) {
+      const item = byID.get(card.dataset.attachmentId);
+      if (!item) continue;
+      card.dataset.turnId = turn.turnID || '';
+      const title = item.title || item.name || card.dataset.title || t("附件");
+      card.dataset.title = title;
+      if (typeof isSafeImageDataURL === 'function' && isSafeImageDataURL(item.preview)) {
+        const img = card.querySelector('img.attachment-preview');
+        if (img) {
+          if (img.getAttribute('src') !== item.preview) img.src = item.preview;
+        } else {
+          const fallback = card.querySelector('.assistant-media-video-fallback');
+          if (fallback && typeof element === 'function') {
+            const nextImg = element('img', 'attachment-preview');
+            nextImg.src = item.preview; nextImg.alt = ''; nextImg.decoding = 'async';
+            fallback.replaceWith(nextImg);
+          }
+        }
+      }
+      const durEl = card.querySelector('.video-duration');
+      if (item.duration) {
+        if (durEl) {
+          if (durEl.textContent !== item.duration) durEl.textContent = item.duration;
+        } else if (typeof element === 'function' && typeof card.append === 'function') {
+          card.append(element('span', 'video-duration video-duration-sm', item.duration));
+        }
+      } else if (durEl && typeof durEl.remove === 'function') {
+        durEl.remove();
+      }
+      const nextState = item.uploadState === 'uploading' || item.uploadState === 'failed' ? item.uploadState : 'done';
+      const raw = Number.isFinite(item.uploadProgress) ? Math.max(0, Math.min(1, item.uploadProgress)) : 0;
+      const pct = Math.round(raw * 100);
+      const prevState = card._uploadStateInitialized ? (card.dataset.uploadState || 'done') : null;
+      card._uploadStateInitialized = true;
+      const arc = card.querySelector('.progress-arc');
+      const pctEl = card.querySelector('.ring-pct');
+
+      if (nextState === 'uploading') {
+        stopPendingVideoDone(card);
+        card.dataset.uploadState = 'uploading';
+        const visual = Math.max(0.04, raw);
+        if (arc) arc.style.strokeDashoffset = (VIDEO_RING_CIRCUMFERENCE * (1 - visual)).toFixed(2);
+        if (pctEl) pctEl.textContent = `${pct}%`;
+        card.setAttribute('aria-label', t("视频上传中，{0}%，轻点可取消", String(pct)));
+      } else if (nextState === 'failed') {
+        stopPendingVideoDone(card);
+        card.dataset.uploadState = 'failed';
+        const visual = raw > 0 ? Math.max(0.04, raw) : 0;
+        if (arc) arc.style.strokeDashoffset = (VIDEO_RING_CIRCUMFERENCE * (1 - visual)).toFixed(2);
+        card.setAttribute('aria-label', t("上传中断，轻点重试"));
+      } else if (prevState === 'uploading' && !reduced) {
+        if (card._pendingDone) continue;
+        card._pendingDone = true;
+        if (arc) arc.style.strokeDashoffset = '0.00';
+        if (pctEl) pctEl.textContent = '100%';
+        card._doneTimer = setTimeout(() => {
+          card._doneTimer = null;
+          card._pendingDone = false;
+          card.dataset.uploadState = 'done';
+          card.setAttribute('aria-label', `${t("播放视频")} ${card.dataset.title || title}`);
+        }, 220);
+      } else {
+        stopPendingVideoDone(card);
+        card.dataset.uploadState = 'done';
+        card.setAttribute('aria-label', `${t("播放视频")} ${title}`);
+      }
+    }
   }
   function syncBubbleSpineGroups() {
     const entries = [];
