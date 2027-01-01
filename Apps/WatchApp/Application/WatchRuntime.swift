@@ -240,6 +240,7 @@ final class WatchRuntime {
     @ObservationIgnored private let recoverySleep: @Sendable (Duration) async throws -> Void
     @ObservationIgnored private var recoveryTask: Task<Void, Never>?
     @ObservationIgnored private var recoveryTaskID: UUID?
+    @ObservationIgnored private var recoveryTaskFireAt: TimeInterval?
     @ObservationIgnored private var recoveryBackoff = LinkRetryBackoff()
     @ObservationIgnored private var replayReconciliationRequest = false
     @ObservationIgnored var widgetPublisher: (@Sendable (WatchWidgetSnapshot) async -> Void)?
@@ -553,6 +554,7 @@ final class WatchRuntime {
         recoveryTask?.cancel()
         recoveryTask = nil
         recoveryTaskID = nil
+        recoveryTaskFireAt = nil
         recoveryBackoff.reset()
     }
 
@@ -568,11 +570,19 @@ final class WatchRuntime {
         let peerAvailable = linkActivated && transport.canSendToPeer
         let outstandingFiles = hasAdmittedAudio && peerAvailable ? transport.outstandingFileCount : 0
         let fallbackStalled = transport.hasStalledBackgroundFiles(olderThan: Self.stalledBackgroundTransferThreshold)
-        let routeInput = currentRouteInput(now: now, fallbackQueueStalled: fallbackStalled)
+        let fallbackRotationDelay = transport.nextStallRotationDelay()
+        let fallbackRotationDue = peerAvailable && !transport.isReachable && fallbackRotationDelay == 0
+        let routeInput = currentRouteInput(
+            now: now,
+            fallbackQueueStalled: fallbackStalled,
+            fallbackRotationDue: fallbackRotationDue
+        )
         let fileBacklogRecheckDelay = WatchTransportPolicy.fileBacklogRecheckDelay(
             hasActionableAudio: hasActionableAudio, hasAdmittedAudio: hasAdmittedAudio,
             outstandingFileCount: outstandingFiles, peerAvailable: peerAvailable,
-            isReachable: transport.isReachable, fallbackQueueStalled: fallbackStalled)
+            isReachable: transport.isReachable, fallbackQueueStalled: fallbackStalled,
+            fallbackRotationDelay: fallbackRotationDelay,
+            hasCancellingFallback: transport.hasCancellingBackgroundFiles)
         let route = peerAvailable ? WatchTransportPolicy.selectRoute(routeInput) : .idle
         let canSubmitFiles = (route == .localSync && localBulkSyncTask == nil)
             || (route == .audioBlock && !transport.hasActiveAudioBlockTransfer)
@@ -595,16 +605,14 @@ final class WatchRuntime {
             resetAutomaticRecovery()
             return
         }
-        if hasActiveWork || fileBacklogRecheckDelay != nil {
+        if hasActiveWork || fileBacklogRecheckDelay != nil || routeDeferredDelay != nil {
             onBackgroundRetryNeeded()
         }
-        guard recoveryTask == nil else { return }
-        let id = UUID()
         var delay: Double
         if !hasActiveWork, let earliestDeferred = deferredDelays.min() {
             delay = max(1, earliestDeferred.rounded(.up))
         } else {
-            delay = Double(recoveryBackoff.nextDelay())
+            delay = Double(recoveryBackoff.currentDelay)
             if let hint = transport.nextRetryDelay(), hint > 0 {
                 delay = min(delay, max(1, hint.rounded(.up)))
             }
@@ -612,18 +620,31 @@ final class WatchRuntime {
                 delay = min(delay, max(1, earliestDeferred.rounded(.up)))
             }
         }
+        if recoveryTask != nil {
+            // Preempt a long sleep (e.g. 30m/60m fallback rotation) when a shorter retry deadline arrives.
+            guard let fireAt = recoveryTaskFireAt, now + delay + 1 < fireAt else { return }
+            recoveryTask?.cancel()
+            recoveryTask = nil
+            recoveryTaskID = nil
+            recoveryTaskFireAt = nil
+        }
+        if hasActiveWork || deferredDelays.isEmpty {
+            _ = recoveryBackoff.nextDelay()
+        }
+        let id = UUID()
         recoveryTaskID = id
+        recoveryTaskFireAt = now + delay
         recoveryTask = Task { @MainActor [weak self, recoverySleep] in
             do { try await recoverySleep(.seconds(delay)) }
             catch is CancellationError { return }
             catch {
                 guard let self, self.recoveryTaskID == id else { return }
-                self.recoveryTask = nil; self.recoveryTaskID = nil
+                self.recoveryTask = nil; self.recoveryTaskID = nil; self.recoveryTaskFireAt = nil
                 self.reportBackgroundFailure(error.localizedDescription)
                 return
             }
             guard !Task.isCancelled, let self, self.recoveryTaskID == id else { return }
-            self.recoveryTask = nil; self.recoveryTaskID = nil
+            self.recoveryTask = nil; self.recoveryTaskID = nil; self.recoveryTaskFireAt = nil
             await self.resumeSynchronization(flushAudio: false)
         }
     }
@@ -2471,6 +2492,10 @@ final class WatchRuntime {
             lastScannedAdmittedBatch = admittedThrough
         }
         try transport.refreshFileQueue()
+        if transport.isStalledBackgroundFileRotationDue(),
+           try transport.rotateStalledBackgroundFileIfDue() != nil {
+            fileScanCursor.noteNewAdmission()
+        }
         guard !transport.isFileChannelCoolingDown, transport.canAdmitMoreFiles else { return }
         let pageSize = connectivityGrant ? 16 : 32
         guard let outcome = try await scanPrioritizedFileBatch(
@@ -2597,7 +2622,8 @@ final class WatchRuntime {
 
     private func currentRouteInput(
         now: TimeInterval = ProcessInfo.processInfo.systemUptime,
-        fallbackQueueStalled: Bool? = nil
+        fallbackQueueStalled: Bool? = nil,
+        fallbackRotationDue: Bool? = nil
     ) -> WatchSyncRouteInput {
         let phonePayload = boundPhoneStatusPayload
         return WatchSyncRouteInput(
@@ -2618,8 +2644,15 @@ final class WatchRuntime {
             phonePendingReceiptCount: phonePayload?.pendingReceiptCount ?? 0,
             hasLocalPendingReceipts: hasUndeliveredLocalReceipts,
             fallbackQueueStalled: fallbackQueueStalled ?? transport.hasStalledBackgroundFiles(olderThan: Self.stalledBackgroundTransferThreshold),
-            canAdmitMoreFallbackFiles: transport.canAdmitMoreFiles
+            canAdmitMoreFallbackFiles: transport.canAdmitMoreFiles,
+            fallbackRotationDue: fallbackRotationDue ?? transport.isStalledBackgroundFileRotationDue()
         )
+    }
+
+    private func scheduleLocalSyncBackoff() {
+        let base = localSyncBackoff.nextDelay()
+        let delay = transport.isReachable ? base : min(300, base * 2)
+        localSyncRetryAt = ProcessInfo.processInfo.systemUptime + delay
     }
 
     private func selectedAudioSyncRoute(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> WatchSyncRoute {
@@ -2665,12 +2698,12 @@ final class WatchRuntime {
         guard let bound = try? await store.boundReceiver(),
               bound.deviceID == expectedDeviceID,
               bound.libraryInstanceID == expectedLibraryID else {
-            localSyncRetryAt = ProcessInfo.processInfo.systemUptime + localSyncBackoff.nextDelay()
+            scheduleLocalSyncBackoff()
             return pendingChunkCount > 0 || pendingLocalSyncWork
         }
         do {
             guard try await store.hasLocalSyncPayload(excluding: invalidAudioBlockSources) else {
-                localSyncRetryAt = ProcessInfo.processInfo.systemUptime + localSyncBackoff.nextDelay()
+                scheduleLocalSyncBackoff()
                 return pendingChunkCount > 0 || pendingLocalSyncWork
             }
         } catch is CancellationError { return false }
@@ -2685,7 +2718,7 @@ final class WatchRuntime {
             expectedLibraryInstanceID: expectedLibraryID
         ) else {
             if lastObservedLocalSyncEndpoint == endpoint {
-                localSyncRetryAt = ProcessInfo.processInfo.systemUptime + localSyncBackoff.nextDelay()
+                scheduleLocalSyncBackoff()
                 if pendingChunkCount > 0, transport.isReachable {
                     transport.requestPeerStatus(viewing: false, passive: true)
                 }
@@ -2724,7 +2757,7 @@ final class WatchRuntime {
             await flushLocalReceiptsApplied(route: route, receiver: bound)
         }
         if encounteredNetworkError, lastObservedLocalSyncEndpoint == endpoint {
-            localSyncRetryAt = ProcessInfo.processInfo.systemUptime + localSyncBackoff.nextDelay()
+            scheduleLocalSyncBackoff()
         }
         return true
     }
@@ -3049,6 +3082,11 @@ final class WatchRuntime {
         let thermalState = min(3, max(0, ProcessInfo.processInfo.thermalState.rawValue))
         let freeStorageBytes = Self.currentWatchFreeStorageBytes(near: encoderDirectory)
         let locationAnchor = continuityEnabled ? latestLocationAnchor : nil
+        let fallbackStalled = transport.hasStalledBackgroundFiles(olderThan: Self.stalledBackgroundTransferThreshold)
+        let routeInput = currentRouteInput(now: sampledAtUptime, fallbackQueueStalled: fallbackStalled)
+        let currentSyncRoute: WatchSyncRoute = (linkActivated && transport.canSendToPeer)
+            ? WatchTransportPolicy.selectRoute(routeInput)
+            : .idle
         let payload = try WatchCaptureStatus(receiverLibraryInstanceID: receiver?.libraryInstanceID,
             sessionID: sessionID, epochID: epochID, activity: observedCaptureActivity,
             capturedDuration: sessionID == nil ? 0 : max(elapsedSeconds, sealedSeconds),
@@ -3063,7 +3101,12 @@ final class WatchRuntime {
             locationLatitude: locationAnchor?.latitude,
             locationLongitude: locationAnchor?.longitude,
             locationAccuracy: locationAnchor?.horizontalAccuracy,
-            locationSampledAt: locationAnchor?.timestamp.timeIntervalSince1970)
+            locationSampledAt: locationAnchor?.timestamp.timeIntervalSince1970,
+            syncRoute: currentSyncRoute.rawValue,
+            wcReachable: transport.isReachable,
+            outstandingFileCount: transport.outstandingFileCount,
+            fallbackQueueStalled: fallbackStalled,
+            hasLocalSyncEndpoint: boundPhoneStatusPayload?.localSync != nil)
         return try await store.saveStatus(sourceDeviceID: sourceDeviceID, sourceBuild: sourceBuild, payload: payload,
             refreshObservation: refreshObservation)
     }
@@ -3162,15 +3205,26 @@ final class WatchRuntime {
     private func applyAcceptedPhoneStatus(_ snapshot: StatusSnapshot, origin: StatusReceptionOrigin) throws -> Bool {
         try phoneStatuses.receive(snapshot)
         phoneStatus = phoneStatuses.boundStatus
+        let now = ProcessInfo.processInfo.systemUptime
+        let previousPhoneStatusUptime = lastPhoneStatusReceivedUptime
         if origin != .restoredApplicationContext, phoneStatus != nil {
-            lastPhoneStatusReceivedUptime = ProcessInfo.processInfo.systemUptime
+            lastPhoneStatusReceivedUptime = now
         }
-        if case .phone(let payload) = phoneStatus?.payload,
-           payload.localSync != lastObservedLocalSyncEndpoint {
+        guard case .phone(let payload) = phoneStatus?.payload else { return false }
+        if payload.localSync != lastObservedLocalSyncEndpoint {
             lastObservedLocalSyncEndpoint = payload.localSync
             localSyncRetryAt = 0
             localSyncBackoff.reset()
             return payload.localSync != nil
+        }
+        // A live phone status arriving after >=60s of silence proves iPhone is awake with its
+        // LocalSyncServer listening even if its port/token did not rotate across background suspension.
+        let phoneResumedAfterSilence = origin != .restoredApplicationContext
+            && (previousPhoneStatusUptime.map { now - $0 >= 60 } ?? true)
+        if phoneResumedAfterSilence, payload.localSync != nil, localBulkSyncTask == nil, localSyncRetryAt > now {
+            localSyncRetryAt = 0
+            localSyncBackoff.reset()
+            return true
         }
         return false
     }

@@ -28,12 +28,44 @@ public struct FileTransferObservation: Sendable {
 /// A small restart-safe journal. Only actual SDK byte progress renews the stall clock.
 public struct FileAttemptLedger: Codable, Sendable, Equatable {
     public static let lease: TimeInterval = 15 * 60
+    public static let stallRotationIntervals: [TimeInterval] = [15 * 60, 30 * 60, 60 * 60]
+    public static let cancelledRetryCooldown: TimeInterval = 5 * 60
     public private(set) var controlGeneration = UUID()
     public private(set) var acceptsLegacyControlCallbacks = true
     public private(set) var controlScopeID: UUID?
     public private(set) var attempts: [UUID: FileTransferAttempt] = [:]
+    public private(set) var stallRotationCount: Int = 0
+    public private(set) var lastStallRotationAt: Date?
 
     public init() {}
+
+    private enum CodingKeys: String, CodingKey {
+        case controlGeneration, acceptsLegacyControlCallbacks, controlScopeID, attempts
+        case stallRotationCount, lastStallRotationAt
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        controlGeneration = try c.decode(UUID.self, forKey: .controlGeneration)
+        acceptsLegacyControlCallbacks = try c.decode(Bool.self, forKey: .acceptsLegacyControlCallbacks)
+        controlScopeID = try c.decodeIfPresent(UUID.self, forKey: .controlScopeID)
+        attempts = try c.decode([UUID: FileTransferAttempt].self, forKey: .attempts)
+        stallRotationCount = max(0, try c.decodeIfPresent(Int.self, forKey: .stallRotationCount) ?? 0)
+        lastStallRotationAt = try c.decodeIfPresent(Date.self, forKey: .lastStallRotationAt)
+    }
+
+    public var nextStallRotationInterval: TimeInterval {
+        Self.stallRotationIntervals[min(stallRotationCount, Self.stallRotationIntervals.count - 1)]
+    }
+
+    public var hasCancellingOutstanding: Bool {
+        attempts.values.contains { $0.outstanding && $0.cancellationRequestedAt != nil }
+    }
+
+    private mutating func resetStallRotationBackoff() {
+        stallRotationCount = 0
+        lastStallRotationAt = nil
+    }
 
     public func acceptsControlCallback(generation: UUID?) -> Bool {
         generation.map { $0 == controlGeneration } ?? acceptsLegacyControlCallbacks
@@ -43,6 +75,7 @@ public struct FileAttemptLedger: Codable, Sendable, Equatable {
         controlGeneration = UUID()
         acceptsLegacyControlCallbacks = false
         clearCompletedSubmissions()
+        resetStallRotationBackoff()
     }
 
     public mutating func clearCompletedSubmissions(chunkIDs: [UUID]? = nil) {
@@ -75,6 +108,9 @@ public struct FileAttemptLedger: Codable, Sendable, Equatable {
             if completedUnits > next.completedUnits {
                 next.lastProgressAt = now
                 next.completedUnits = completedUnits
+                if next.cancellationRequestedAt == nil {
+                    resetStallRotationBackoff()
+                }
             }
             next.outstanding = true
             attempts[id] = next
@@ -178,6 +214,57 @@ public struct FileAttemptLedger: Codable, Sendable, Equatable {
         return active.contains { now.timeIntervalSince($0.lastProgressAt) >= threshold }
     }
 
+    /// Remaining seconds until the next bounded single-slot stall rotation (15m -> 30m -> 60m).
+    /// Returns `0` when rotation is due now, or `nil` if the queue is empty, moving, or already cancelling a slot.
+    public func nextStallRotationDelay(now: Date = Date()) -> TimeInterval? {
+        let active = attempts.values.filter { $0.outstanding && $0.cancellationRequestedAt == nil }
+        guard !active.isEmpty, !hasCancellingOutstanding else { return nil }
+        if hasRecentProgress(within: Self.lease, now: now) {
+            return nil
+        }
+        guard let oldestProgressAt = active.map(\.lastProgressAt).min() else { return nil }
+        let oldestDueAt = oldestProgressAt.addingTimeInterval(Self.lease)
+        let backoffDueAt = lastStallRotationAt?.addingTimeInterval(nextStallRotationInterval) ?? oldestDueAt
+        let dueAt = max(oldestDueAt, backoffDueAt)
+        return max(0, dueAt.timeIntervalSince(now))
+    }
+
+    /// Retires at most 1 oldest stalled background transfer so `wcd` can accept a fresh high-priority chunk,
+    /// advancing the exponential backoff window (15m -> 30m -> 60m) to prevent cancel-retry storms.
+    @discardableResult
+    public mutating func rotateStalledAttempt(now: Date = Date()) -> UUID? {
+        guard nextStallRotationDelay(now: now) == 0 else { return nil }
+        let stalled = attempts.values.filter {
+            $0.outstanding && $0.cancellationRequestedAt == nil
+                && now.timeIntervalSince($0.lastProgressAt) >= Self.lease
+        }
+        guard let victim = stalled.min(by: { lhs, rhs in
+            if lhs.completedUnits != rhs.completedUnits { return lhs.completedUnits < rhs.completedUnits }
+            if lhs.lastProgressAt != rhs.lastProgressAt { return lhs.lastProgressAt < rhs.lastProgressAt }
+            if lhs.startedAt != rhs.startedAt { return lhs.startedAt < rhs.startedAt }
+            return lhs.chunkID.uuidString < rhs.chunkID.uuidString
+        }) else {
+            return nil
+        }
+        var updated = victim
+        updated.cancellationRequestedAt = now
+        updated.retryNotBefore = now.addingTimeInterval(Self.cancelledRetryCooldown)
+        attempts[victim.chunkID] = updated
+        stallRotationCount += 1
+        lastStallRotationAt = now
+        return victim.chunkID
+    }
+
+    public func nextCancelledRetryDelay(now: Date = Date()) -> TimeInterval? {
+        attempts.values.compactMap { attempt -> TimeInterval? in
+            guard !attempt.outstanding,
+                  attempt.cancellationRequestedAt != nil,
+                  let retryAt = attempt.retryNotBefore else { return nil }
+            let remaining = retryAt.timeIntervalSince(now)
+            return remaining > 0 ? remaining : nil
+        }.min()
+    }
+
     public func acceptsFileCallback(chunkID: UUID, attemptID: UUID?) -> Bool {
         guard let current = attempts[chunkID] else { return false }
         return current.attemptID == attemptID && current.cancellationRequestedAt == nil
@@ -192,10 +279,14 @@ public struct FileAttemptLedger: Codable, Sendable, Equatable {
             } ?? LinkSubmissionState.initialReceiptWaitDelay
             attempts[chunkID]?.completedAt = succeededAt
             attempts[chunkID]?.receiptWaitDelay = waitDuration
+            resetStallRotationBackoff()
         } else {
             attempts[chunkID]?.completedAt = nil
         }
     }
 
-    public mutating func confirm(chunkID: UUID) { attempts.removeValue(forKey: chunkID) }
+    public mutating func confirm(chunkID: UUID) {
+        attempts.removeValue(forKey: chunkID)
+        resetStallRotationBackoff()
+    }
 }

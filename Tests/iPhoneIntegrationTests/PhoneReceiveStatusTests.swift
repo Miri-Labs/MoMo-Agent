@@ -1199,6 +1199,60 @@ final class PhoneReceiveStatusTests: XCTestCase {
         let endpoint = await server.awaitCurrentEndpoint(timeout: 2.0)
         XCTAssertNotNil(endpoint)
     }
+
+    func testWatchStatusDiagnosticsSummaryExportsSourceBuildAndSyncRouteFields() async throws {
+        let fixture = try await Fixture()
+        let agent = try PhoneRemoteAgent(
+            directory: fixture.root.appendingPathComponent("remote-diag"),
+            archive: fixture.archive,
+            deviceID: fixture.receiver
+        )
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+
+        // Legacy Watch build without optional sync diagnostic fields still exports watch_source_build cleanly.
+        let legacySnapshot = try StatusSnapshot(
+            sourceDeviceID: fixture.source, sourceBuild: "196",
+            sourceStoreInstanceID: fixture.store, revision: 1, sampledAt: now.addingTimeInterval(-30),
+            payload: .watch(WatchCaptureStatus(
+                receiverLibraryInstanceID: fixture.archive.libraryInstanceID,
+                sessionID: fixture.session, epochID: fixture.epoch, activity: .recording,
+                capturedDuration: 120, sealedDuration: 60, pendingChunkCount: 5, pendingBytes: 102_400,
+                lastSampleFrame: 960_000, timebaseHz: 16_000, lastSampleAge: 0.2
+            ))
+        )
+        agent.updateWatchStatus(WatchStatusObservation(snapshot: legacySnapshot, observedAt: now.addingTimeInterval(-10), restored: false))
+        let legacySummary = agent.watchStatusDiagnosticsSummary(now: now)
+        XCTAssertEqual(legacySummary["watch_source_build"], "196")
+        XCTAssertEqual(legacySummary["watch_status_present"], "true")
+        XCTAssertNil(legacySummary["watch_sync_route"])
+        XCTAssertNil(legacySummary["watch_wc_reachable"])
+        XCTAssertNil(legacySummary["watch_outstanding_files"])
+        XCTAssertNil(legacySummary["watch_fallback_stalled"])
+        XCTAssertNil(legacySummary["watch_has_local_sync"])
+
+        // Updated Watch build populates syncRoute, reachability, queue depth, stall state, and LocalSync endpoint flag.
+        let modernSnapshot = try StatusSnapshot(
+            sourceDeviceID: fixture.source, sourceBuild: "197",
+            sourceStoreInstanceID: fixture.store, revision: 2, sampledAt: now.addingTimeInterval(-5),
+            payload: .watch(WatchCaptureStatus(
+                receiverLibraryInstanceID: fixture.archive.libraryInstanceID,
+                sessionID: fixture.session, epochID: fixture.epoch, activity: .recording,
+                capturedDuration: 3600, sealedDuration: 3540, pendingChunkCount: 59, pendingBytes: 12_104_862,
+                lastSampleFrame: 960_000, timebaseHz: 16_000, lastSampleAge: 0.2,
+                audioBatchVersion: 1,
+                syncRoute: WatchSyncRoute.localSync.rawValue, wcReachable: false,
+                outstandingFileCount: 2, fallbackQueueStalled: true, hasLocalSyncEndpoint: true
+            ))
+        )
+        agent.updateWatchStatus(WatchStatusObservation(snapshot: modernSnapshot, observedAt: now.addingTimeInterval(-5), restored: false))
+        let modernSummary = agent.watchStatusDiagnosticsSummary(now: now)
+        XCTAssertEqual(modernSummary["watch_source_build"], "197")
+        XCTAssertEqual(modernSummary["watch_sync_route"], "localSync")
+        XCTAssertEqual(modernSummary["watch_wc_reachable"], "false")
+        XCTAssertEqual(modernSummary["watch_outstanding_files"], "2")
+        XCTAssertEqual(modernSummary["watch_fallback_stalled"], "true")
+        XCTAssertEqual(modernSummary["watch_has_local_sync"], "true")
+    }
 }
 
 private actor PhoneReceiptRecoverySleeper {

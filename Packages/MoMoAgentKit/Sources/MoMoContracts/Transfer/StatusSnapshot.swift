@@ -36,6 +36,12 @@ public struct WatchCaptureStatus: Codable, Equatable, Sendable {
     public let locationLongitude: Double?
     public let locationAccuracy: Double?
     public let locationSampledAt: TimeInterval?
+    /// Compact sync transport diagnostics for troubleshooting; absent in older Watch builds.
+    public let syncRoute: String?
+    public let wcReachable: Bool?
+    public let outstandingFileCount: Int?
+    public let fallbackQueueStalled: Bool?
+    public let hasLocalSyncEndpoint: Bool?
 
     private static let validBatteryStates: Set<String> = ["unknown", "unplugged", "charging", "full"]
 
@@ -45,7 +51,9 @@ public struct WatchCaptureStatus: Codable, Equatable, Sendable {
                 audioBatchVersion: Int? = nil, captureLease: CaptureLease? = nil, batteryLevel: Double? = nil, batteryState: String? = nil,
                 lowPowerMode: Bool? = nil, thermalState: Int? = nil, freeStorageBytes: Int64? = nil,
                 locationLatitude: Double? = nil, locationLongitude: Double? = nil,
-                locationAccuracy: Double? = nil, locationSampledAt: TimeInterval? = nil) throws {
+                locationAccuracy: Double? = nil, locationSampledAt: TimeInterval? = nil,
+                syncRoute: String? = nil, wcReachable: Bool? = nil, outstandingFileCount: Int? = nil,
+                fallbackQueueStalled: Bool? = nil, hasLocalSyncEndpoint: Bool? = nil) throws {
         self.receiverLibraryInstanceID = receiverLibraryInstanceID; self.sessionID = sessionID; self.epochID = epochID
         self.activity = activity; self.capturedDuration = capturedDuration; self.sealedDuration = sealedDuration
         self.pendingChunkCount = pendingChunkCount; self.pendingBytes = pendingBytes
@@ -57,6 +65,10 @@ public struct WatchCaptureStatus: Codable, Equatable, Sendable {
         self.freeStorageBytes = freeStorageBytes
         self.locationLatitude = locationLatitude; self.locationLongitude = locationLongitude
         self.locationAccuracy = locationAccuracy; self.locationSampledAt = locationSampledAt
+        self.syncRoute = syncRoute; self.wcReachable = wcReachable
+        self.outstandingFileCount = outstandingFileCount
+        self.fallbackQueueStalled = fallbackQueueStalled
+        self.hasLocalSyncEndpoint = hasLocalSyncEndpoint
         try validate()
     }
 
@@ -71,6 +83,8 @@ public struct WatchCaptureStatus: Codable, Equatable, Sendable {
               batteryState.map({ Self.validBatteryStates.contains($0) }) ?? true,
               thermalState.map({ (0...3).contains($0) }) ?? true,
               freeStorageBytes.map({ $0 >= 0 }) ?? true,
+              syncRoute.map(Self.isValidSyncRoute) ?? true,
+              outstandingFileCount.map({ $0 >= 0 }) ?? true,
               Self.hasConsistentLocationFields(
                   latitude: locationLatitude, longitude: locationLongitude,
                   accuracy: locationAccuracy, sampledAt: locationSampledAt),
@@ -82,6 +96,13 @@ public struct WatchCaptureStatus: Codable, Equatable, Sendable {
         }
         if activity == .recording, epochID == nil || lastSampleFrame == nil {
             throw ContractError.invalidField("watch_recording_sample")
+        }
+    }
+
+    private static func isValidSyncRoute(_ value: String) -> Bool {
+        !value.isEmpty && value.utf8.count <= 64 && value.utf8.allSatisfy {
+            ($0 >= 0x30 && $0 <= 0x39) || ($0 >= 0x41 && $0 <= 0x5A)
+                || ($0 >= 0x61 && $0 <= 0x7A) || $0 == 0x5F || $0 == 0x2D
         }
     }
 
@@ -106,6 +127,7 @@ public struct WatchCaptureStatus: Codable, Equatable, Sendable {
         case pendingChunkCount, pendingBytes, lastSampleFrame, timebaseHz, lastSampleAge, audioBatchVersion, captureLease
         case batteryLevel, batteryState, lowPowerMode, thermalState, freeStorageBytes
         case locationLatitude, locationLongitude, locationAccuracy, locationSampledAt
+        case syncRoute, wcReachable, outstandingFileCount, fallbackQueueStalled, hasLocalSyncEndpoint
     }
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -125,7 +147,12 @@ public struct WatchCaptureStatus: Codable, Equatable, Sendable {
                       locationLatitude: c.decodeIfPresent(Double.self, forKey: .locationLatitude),
                       locationLongitude: c.decodeIfPresent(Double.self, forKey: .locationLongitude),
                       locationAccuracy: c.decodeIfPresent(Double.self, forKey: .locationAccuracy),
-                      locationSampledAt: c.decodeIfPresent(TimeInterval.self, forKey: .locationSampledAt))
+                      locationSampledAt: c.decodeIfPresent(TimeInterval.self, forKey: .locationSampledAt),
+                      syncRoute: c.decodeIfPresent(String.self, forKey: .syncRoute),
+                      wcReachable: c.decodeIfPresent(Bool.self, forKey: .wcReachable),
+                      outstandingFileCount: c.decodeIfPresent(Int.self, forKey: .outstandingFileCount),
+                      fallbackQueueStalled: c.decodeIfPresent(Bool.self, forKey: .fallbackQueueStalled),
+                      hasLocalSyncEndpoint: c.decodeIfPresent(Bool.self, forKey: .hasLocalSyncEndpoint))
     }
 }
 
