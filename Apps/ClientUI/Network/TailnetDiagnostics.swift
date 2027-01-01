@@ -122,6 +122,8 @@ final class TailnetDiagnostics: @unchecked Sendable {
         "/momo/v1/conversation/feedback": "conversation-feedback", "/momo/v1/conversation/choices/respond": "choice-respond", "/momo/v1/conversation": "conversation",
         "/momo/v1/memories/learned-preferences": "learned-preferences", "/momo/v1/memories/learned-preferences/decide": "learned-preferences-decide",
         "/momo/v1/memories/learned-preferences/edit": "learned-preferences-edit", "/momo/v1/memories/learned-preferences/revoke": "learned-preferences-revoke",
+        "/momo/v1/profile/preferences": "profile-preferences", "/momo/v1/space": "space", "/momo/v1/space/star": "space-star",
+        "/momo/v1/space/notes": "space-notes", "/momo/v1/space/notes/delete": "space-notes-delete",
         "/momo/v1/briefing/reading": "interest-reading", "/momo/v1/briefing/editions": "today-editions", "/momo/v1/briefing/edition": "today-edition",
         "/momo/v1/model/quota": "model-quota", "/momo/v1/diagnostics/upload": "diagnostics-upload", "/v1/capabilities": "capabilities", "/pair/identity": "identity",
         "/context/v1/audio/chunks": "audio-upload", "/context/v1/audio/chunks/batch": "audio-upload-batch", "/context/v1/audio/chunks/batch-status": "audio-status",

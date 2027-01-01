@@ -5,7 +5,7 @@ private extension KeyedDecodingContainer {
 }
 
 public enum ConversationDomainResource: String, CaseIterable, Sendable {
-    case illustrations, memories, scheduledTasks = "scheduled_tasks", summaries, today, transcripts, voiceprints, chatFeedback = "chat_feedback", works
+    case illustrations, memories, scheduledTasks = "scheduled_tasks", space, summaries, today, transcripts, voiceprints, chatFeedback = "chat_feedback", works
 }
 
 public struct SharedConversation: Codable, Sendable, Equatable {

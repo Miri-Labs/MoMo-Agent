@@ -1,14 +1,18 @@
 import SwiftUI
 import UIKit
+import MoMoAgentClient
 import MoMoArchive
 
-private enum PhoneTab: Hashable { case chat, today, transcripts, memory }
+private enum PhoneTab: Hashable { case chat, today, transcripts, space }
 
 struct PhoneRootView: View {
     let runtime: PhoneRuntime
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var selectedTab: PhoneTab = .chat
     @State private var showingSettings = false
+    @State private var showingProfile = false
+    @State private var profileInitialDestination: MoMoProfileDestination? = nil
     @State private var notebookTarget: String?
     @State private var discussionRequest: UUID?
     @State private var composerFocusToken: UInt64 = 0
@@ -30,7 +34,7 @@ struct PhoneRootView: View {
         }
         .environment(runtime.earphone)
         .onChange(of: runtime.remoteAgent.notifications.navigationRevision) { _, _ in
-            showingSettings = false; selectedTab = .chat
+            showingSettings = false; showingProfile = false; selectedTab = .chat
         }
         .background {
             PhoneProviderNoticeHost(agent: runtime.remoteAgent)
@@ -40,7 +44,7 @@ struct PhoneRootView: View {
                 todoFocusTask?.cancel()
                 todoFocusTask = nil
             }
-            runtime.setActiveTabIsChat(tab == .chat && !showingSettings)
+            runtime.setActiveTabIsChat(tab == .chat && !showingSettings && !showingProfile)
             updateChatVisibility()
         }
         .onChange(of: showingSettings) { _, showing in
@@ -48,7 +52,15 @@ struct PhoneRootView: View {
                 todoFocusTask?.cancel()
                 todoFocusTask = nil
             }
-            runtime.setActiveTabIsChat(selectedTab == .chat && !showing)
+            runtime.setActiveTabIsChat(selectedTab == .chat && !showing && !showingProfile)
+            updateChatVisibility()
+        }
+        .onChange(of: showingProfile) { _, showing in
+            if showing {
+                todoFocusTask?.cancel()
+                todoFocusTask = nil
+            }
+            runtime.setActiveTabIsChat(selectedTab == .chat && !showingSettings && !showing)
             updateChatVisibility()
         }
         .onChange(of: scenePhase) { _, phase in
@@ -70,86 +82,97 @@ struct PhoneRootView: View {
                 switch initial {
                 case "transcripts", "timeline": selectedTab = .transcripts
                 case "today", "briefing": selectedTab = .today
-                case "memory", "memories": selectedTab = .memory
+                case "space": selectedTab = .space
+                case "memory", "memories":
+                    selectedTab = .chat
+                    profileInitialDestination = .memory
+                    showingProfile = true
                 default: selectedTab = .chat
                 }
             }
             #endif
-            if runtime.remoteAgent.notifications.route.pending != nil { selectedTab = .chat; showingSettings = false }
-            runtime.setActiveTabIsChat(selectedTab == .chat && !showingSettings)
+            if runtime.remoteAgent.notifications.route.pending != nil { selectedTab = .chat; showingSettings = false; showingProfile = false }
+            runtime.setActiveTabIsChat(selectedTab == .chat && !showingSettings && !showingProfile)
             updateChatVisibility()
             if scenePhase == .active { await runtime.foreground() } else { await runtime.start() }
         }
     }
 
+    private func openMoMoProfile(destination: MoMoProfileDestination? = nil) {
+        profileInitialDestination = destination
+        if reduceMotion {
+            showingProfile = true
+        } else {
+            withAnimation(.spring(response: 0.44, dampingFraction: 0.85)) {
+                showingProfile = true
+            }
+        }
+    }
+
+    private func closeMoMoProfile() {
+        if reduceMotion {
+            showingProfile = false
+            profileInitialDestination = nil
+        } else {
+            withAnimation(.spring(response: 0.40, dampingFraction: 0.86)) {
+                showingProfile = false
+                profileInitialDestination = nil
+            }
+        }
+    }
+
+    private func focusComposerSoon() {
+        todoFocusTask?.cancel()
+        todoFocusTask = Task { @MainActor in
+            // Let the iOS TabView transition and multi-line composer height commit
+            // settle before requesting first responder so UIKeyboardTaskQueue never
+            // races an in-flight tab / safeAreaInset relayout.
+            try? await Task.sleep(for: .milliseconds(220))
+            guard !Task.isCancelled, selectedTab == .chat, !showingSettings, !showingProfile, scenePhase == .active else { return }
+            composerFocusToken &+= 1
+        }
+    }
+
     private var mainTabs: some View {
-        TabView(selection: $selectedTab) {
-            Tab(String(localized: "聊天"), systemImage: "bubble.left.and.bubble.right", value: .chat) {
-                // Mount PhoneRemoteView directly without an empty NavigationStack wrapper so the
-                // chat composer responder chain stays flat and ChatKeyboardDockedViewController's
-                // explicit composerBottomConstraint coordinates directly with UITabBarController.
-                PhoneRemoteView(agent: runtime.remoteAgent, openSettings: { showingSettings = true },
-                    updater: runtime.updater,
-                    library: runtime.library, requestWatchStatus: runtime.requestWatchStatus(viewing:),
-                    openLibrary: { selectedTab = .transcripts },
-                    openToday: { selectedTab = .today },
-                    openMemory: { id in notebookTarget = id; selectedTab = .memory },
-                    canDictate: { [weak agent = runtime.remoteAgent] in agent?.backendDataClient != nil },
-                    dictate: { [weak agent = runtime.remoteAgent] samples in
-                        guard let agent else { throw ChatVoiceFailure.unavailable }
-                        return try await agent.dictateAudio(samples: samples)
-                    },
-                    stopPlayback: { await runtime.playback.stop(deactivateImmediately: true) },
-                    chatIsVisible: selectedTab == .chat && !showingSettings, chatIsSelected: selectedTab == .chat,
-                    composerFocusToken: composerFocusToken)
-                    .recordingSourceLinks(archive: runtime.archive, playback: runtime.playback)
-            }
-            Tab(String(localized: "今日"), systemImage: "sun.horizon", value: .today) {
-                NavigationStack {
-                    PhoneTodayTabHost(
-                        agent: runtime.remoteAgent,
-                        isTabSelected: selectedTab == .today,
-                        onOpenChat: { selectedTab = .chat },
-                        onFocusComposer: {
-                            todoFocusTask?.cancel()
-                            todoFocusTask = Task { @MainActor in
-                                // Let the iOS TabView transition and multi-line composer height commit
-                                // settle before requesting first responder so UIKeyboardTaskQueue never
-                                // races an in-flight tab / safeAreaInset relayout.
-                                try? await Task.sleep(for: .milliseconds(220))
-                                guard !Task.isCancelled, selectedTab == .chat, !showingSettings, scenePhase == .active else { return }
-                                composerFocusToken &+= 1
-                            }
-                        },
-                        onOpenMemory: { targetID in
-                            if let targetID { notebookTarget = targetID }
-                            selectedTab = .memory
+        ZStack {
+            tabViewContent
+                .tint(MoMoPalette.ink)
+                .phonePageSurface()
+                .scaleEffect(showingProfile && !reduceMotion ? 0.93 : 1.0)
+                .blur(radius: showingProfile && !reduceMotion ? 5.5 : 0)
+                .opacity(showingProfile ? 0.08 : 1.0)
+                .allowsHitTesting(!showingProfile)
+                .accessibilityHidden(showingProfile)
+
+            if showingProfile {
+                MoMoProfileHomeView(
+                    spaceStore: runtime.remoteAgent.space,
+                    isOnline: runtime.remoteAgent.connectionManager.state == .ready,
+                    isBusy: runtime.remoteAgent.store?.hasActiveTask == true,
+                    fallbackMemoryCount: runtime.remoteAgent.context?.memories.count ?? 0,
+                    initialDestination: profileInitialDestination,
+                    onDismiss: { closeMoMoProfile() },
+                    onTalkToAdjustPreferences: {
+                        if let store = runtime.remoteAgent.store {
+                            store.setDraft(String(localized: "帮我微调一下咱俩的相处偏好："))
                         }
-                    )
-                }
-            }
-            Tab(String(localized: "转录"), systemImage: "doc.text", value: .transcripts) {
-                NavigationStack {
-                    PhoneTranscriptsTabHost(
-                        runtime: runtime,
-                        isTabSelected: selectedTab == .transcripts,
-                        discuss: { discuss([$0]) },
-                        discussSources: { sources, window in discuss(sources, window: window) }
-                    )
-                }
-            }
-            Tab(String(localized: "记忆"), systemImage: "book.closed", value: .memory) {
-                NavigationStack {
+                        selectedTab = .chat
+                        focusComposerSoon()
+                    }
+                ) {
                     PhoneMemoryTabHost(
                         runtime: runtime,
                         notebookTarget: $notebookTarget,
-                        onOpenChat: { selectedTab = .chat }
+                        onOpenChat: {
+                            closeMoMoProfile()
+                            selectedTab = .chat
+                        }
                     )
                 }
+                .transition(.opacity)
+                .zIndex(40)
             }
         }
-        .tint(MoMoPalette.ink)
-        .phonePageSurface()
         .environment(runtime.remoteAgent)
         .environment(runtime.uploader)
         .sheet(isPresented: $showingSettings) {
@@ -172,16 +195,89 @@ struct PhoneRootView: View {
         }
         .overlay {
             PhoneTabBarEdgeTouchOverlay(
-                tabs: [.chat, .today, .transcripts, .memory],
+                tabs: [.chat, .today, .transcripts, .space],
                 selectedTab: $selectedTab,
-                isEnabled: !showingSettings
+                isEnabled: !showingSettings && !showingProfile
             )
             .ignoresSafeArea()
         }
     }
 
+    private var tabViewContent: some View {
+        TabView(selection: $selectedTab) {
+            Tab(String(localized: "聊天"), systemImage: "bubble.left.and.bubble.right", value: .chat) {
+                // Mount PhoneRemoteView directly without an empty NavigationStack wrapper so the
+                // chat composer responder chain stays flat and ChatKeyboardDockedViewController's
+                // explicit composerBottomConstraint coordinates directly with UITabBarController.
+                PhoneRemoteView(agent: runtime.remoteAgent, openSettings: { showingSettings = true },
+                    updater: runtime.updater,
+                    library: runtime.library, requestWatchStatus: runtime.requestWatchStatus(viewing:),
+                    openLibrary: { selectedTab = .transcripts },
+                    openToday: { selectedTab = .today },
+                    openMemory: { id in
+                        notebookTarget = id
+                        openMoMoProfile(destination: .memory)
+                    },
+                    openSpace: { selectedTab = .space },
+                    openProfile: { openMoMoProfile(destination: nil) },
+                    canDictate: { [weak agent = runtime.remoteAgent] in agent?.backendDataClient != nil },
+                    dictate: { [weak agent = runtime.remoteAgent] samples in
+                        guard let agent else { throw ChatVoiceFailure.unavailable }
+                        return try await agent.dictateAudio(samples: samples)
+                    },
+                    stopPlayback: { await runtime.playback.stop(deactivateImmediately: true) },
+                    chatIsVisible: selectedTab == .chat && !showingSettings && !showingProfile, chatIsSelected: selectedTab == .chat,
+                    composerFocusToken: composerFocusToken)
+                    .recordingSourceLinks(archive: runtime.archive, playback: runtime.playback)
+            }
+            Tab(String(localized: "今日"), systemImage: "sun.horizon", value: .today) {
+                NavigationStack {
+                    PhoneTodayTabHost(
+                        agent: runtime.remoteAgent,
+                        isTabSelected: selectedTab == .today,
+                        onOpenChat: { selectedTab = .chat },
+                        onFocusComposer: { focusComposerSoon() },
+                        onOpenMemory: { targetID in
+                            if let targetID { notebookTarget = targetID }
+                            openMoMoProfile(destination: .memory)
+                        }
+                    )
+                }
+            }
+            Tab(String(localized: "转录"), systemImage: "doc.text", value: .transcripts) {
+                NavigationStack {
+                    PhoneTranscriptsTabHost(
+                        runtime: runtime,
+                        isTabSelected: selectedTab == .transcripts,
+                        discuss: { discuss([$0]) },
+                        discussSources: { sources, window in discuss(sources, window: window) }
+                    )
+                }
+            }
+            Tab(String(localized: "Space"), systemImage: "square.grid.2x2", value: .space) {
+                NavigationStack {
+                    PhoneSpaceTabHost(
+                        runtime: runtime,
+                        isTabSelected: selectedTab == .space,
+                        onAskMoMo: { item in
+                            if let store = runtime.remoteAgent.store {
+                                store.setDraft(String(localized: "结合「\(item.title)」，帮我继续细化一下："))
+                            }
+                            selectedTab = .chat
+                            focusComposerSoon()
+                        },
+                        onJumpToMessage: { msgID in
+                            selectedTab = .chat
+                            runtime.remoteAgent.store?.requestMessageFocus(msgID)
+                        }
+                    )
+                }
+            }
+        }
+    }
+
     private func updateChatVisibility() {
-        runtime.remoteAgent.notifications.chatVisible = selectedTab == .chat && !showingSettings && scenePhase == .active
+        runtime.remoteAgent.notifications.chatVisible = selectedTab == .chat && !showingSettings && !showingProfile && scenePhase == .active
     }
 
     private func discuss(_ sources: [SourceReference], window: TimelineWindow? = nil) {
@@ -308,7 +404,38 @@ private struct PhoneTranscriptsTabHost: View {
     }
 }
 
-/// Leaf host isolating `remoteAgent.context` and `remoteAgent.store` observations on the Memory tab from `PhoneRootView`.
+/// Leaf host isolating `remoteAgent.space` observations on the Space tab from `PhoneRootView`.
+private struct PhoneSpaceTabHost: View {
+    let runtime: PhoneRuntime
+    let isTabSelected: Bool
+    let onAskMoMo: (SpaceItem) -> Void
+    let onJumpToMessage: (String) -> Void
+
+    var body: some View {
+        if runtime.remoteAgent.connection != nil {
+            SpaceGalleryView(
+                spaceStore: runtime.remoteAgent.space,
+                taskStore: runtime.remoteAgent.store,
+                isTabSelected: isTabSelected,
+                allowsAutoRefresh: { [weak agent = runtime.remoteAgent] in
+                    agent?.connectionManager.state == .ready
+                },
+                onAskMoMo: onAskMoMo,
+                onJumpToMessage: onJumpToMessage
+            )
+        } else {
+            PhoneUnconnectedMacPlaceholder(
+                navigationTitle: "Space",
+                systemImage: "square.grid.2x2",
+                description: "配对并连接 Mac 后，对话里的网页、文档、图片和视频会自动收纳在这里。"
+            ) {
+                runtime.remoteAgent.advanceSetup(.connect)
+            }
+        }
+    }
+}
+
+/// Leaf host isolating `remoteAgent.context` and `remoteAgent.store` observations on the Memory destination from `PhoneRootView`.
 private struct PhoneMemoryTabHost: View {
     let runtime: PhoneRuntime
     @Binding var notebookTarget: String?

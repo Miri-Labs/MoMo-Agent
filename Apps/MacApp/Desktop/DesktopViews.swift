@@ -22,7 +22,33 @@ struct DesktopRoot: View {
     @State private var previewingMemoryNote: ContextMemory?
     @State private var inspectingWorkDetail: PresentedWorkDetail?
     @State private var speechBannerDismissed = false
+    @State private var showingProfile = false
+    @State private var profileInitialDestination: MoMoProfileDestination? = nil
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.accessibilityReduceMotion) private var reducedMotion
+
+    private func openMoMoProfile(destination: MoMoProfileDestination? = nil) {
+        profileInitialDestination = destination
+        if reducedMotion {
+            showingProfile = true
+        } else {
+            withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
+                showingProfile = true
+            }
+        }
+    }
+
+    private func closeMoMoProfile() {
+        if reducedMotion {
+            showingProfile = false
+            profileInitialDestination = nil
+        } else {
+            withAnimation(.spring(response: 0.36, dampingFraction: 0.88)) {
+                showingProfile = false
+                profileInitialDestination = nil
+            }
+        }
+    }
 
     private func openNote(_ note: ContextMemory) {
         if note.kind == "briefing" {
@@ -67,19 +93,21 @@ struct DesktopRoot: View {
                     selection: model.selection,
                     online: model.status?.agentOnline == true,
                     busy: model.taskStore?.hasActiveTask == true,
-                    memoryCount: model.vaultSnapshot.flatVisibleItems.count,
+                    spaceCount: model.space.items.count,
                     updater: model.updater,
                     isPrepared: model.isPrepared,
                     modelQuota: model.modelQuota,
                     loadingModelQuota: model.loadingModelQuota,
                     modelQuotaError: model.modelQuotaError,
                     onSelect: { target in
+                        if showingProfile { closeMoMoProfile() }
                         if target == "sources" && model.selection == "sources" {
                             sourcesResetToken &+= 1
                         } else {
                             model.selection = target
                         }
                     },
+                    onOpenProfile: { openMoMoProfile(destination: nil) },
                     onOpenQuotaPopover: {
                         Task { await model.refreshModelQuota(force: false) }
                     },
@@ -148,11 +176,15 @@ struct DesktopRoot: View {
                             DesktopKeepAliveTabHost(isActive: active) {
                                 DesktopChat(
                                     model: model,
-                                    isActive: active,
+                                    isActive: active && !showingProfile,
                                     composerFocusToken: model.composerFocusToken,
                                     noteID: $chatNoteID,
-                                    openNotebook: { id in notebookTarget = id; model.selection = "memory" },
+                                    openNotebook: { id in
+                                        notebookTarget = id
+                                        openMoMoProfile(destination: .memory)
+                                    },
                                     onOpenSettings: { openWindow(id: MoMoAgentMacApp.settingsID) },
+                                    onOpenProfile: { openMoMoProfile(destination: nil) },
                                     onOpenWorkDetail: { workID in
                                         inspectingWorkDetail = .resolve(workID, in: model.taskStore)
                                     },
@@ -210,13 +242,36 @@ struct DesktopRoot: View {
                                                 if let matched = DreamMemoryLinkResolver.resolve(url: url, in: model.vaultSnapshot.activeMemories) {
                                                     openNote(matched)
                                                 } else {
-                                                    model.selection = "memory"
+                                                    openMoMoProfile(destination: .memory)
                                                 }
                                             }
                                         }
                                     },
                                     onRefreshRequested: {
                                         await model.loadContext(silent: true)
+                                    }
+                                )
+                                .sandInsetStage(cornerRadius: 16, fill: MoMoPalette.pane)
+                            }
+                            .accessibilityHidden(!active)
+                            .zIndex(active ? 1 : 0)
+                        }
+
+                        if visitedTabs.contains("space") || model.selection == "space" {
+                            let active = model.selection == "space"
+                            DesktopKeepAliveTabHost(isActive: active) {
+                                SpaceGalleryView(
+                                    spaceStore: model.space,
+                                    taskStore: model.taskStore,
+                                    isTabSelected: active,
+                                    allowsAutoRefresh: { model.isAgentOnline },
+                                    onAskMoMo: { item in
+                                        model.taskStore?.prefillDraftAndFocus(String(localized: "结合「\(item.title)」，帮我继续细化一下："))
+                                        model.selection = "chat"
+                                    },
+                                    onJumpToMessage: { msgID in
+                                        model.selection = "chat"
+                                        model.taskStore?.requestMessageFocus(msgID)
                                     }
                                 )
                                 .sandInsetStage(cornerRadius: 16, fill: MoMoPalette.pane)
@@ -239,10 +294,40 @@ struct DesktopRoot: View {
                             .accessibilityHidden(!active)
                             .zIndex(active ? 1 : 0)
                         }
+
+                        if showingProfile {
+                            MoMoProfileHomeView(
+                                spaceStore: model.space,
+                                isOnline: model.isAgentOnline,
+                                isBusy: model.taskStore?.hasActiveTask == true,
+                                fallbackMemoryCount: model.vaultSnapshot.activeMemories.count,
+                                initialDestination: profileInitialDestination,
+                                onDismiss: { closeMoMoProfile() },
+                                onTalkToAdjustPreferences: {
+                                    model.selection = "chat"
+                                    model.taskStore?.prefillDraftAndFocus(String(localized: "帮我微调一下咱俩的相处偏好："))
+                                }
+                            ) {
+                                DesktopMemory(
+                                    model: model,
+                                    notebookTarget: $notebookTarget,
+                                    isActive: true,
+                                    detailOpen: $memoryDetailOpen,
+                                    inspectorWidth: $inspectorWidth
+                                )
+                                .navigationTitle("记忆")
+                            }
+                            .sandInsetStage(cornerRadius: 16, fill: MoMoPalette.pane)
+                            .transition(.opacity.combined(with: .scale(scale: 0.97)))
+                            .zIndex(20)
+                        }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .onChange(of: model.selection, initial: true) { _, next in
+                    .onChange(of: model.selection, initial: true) { old, next in
                         visitedTabs.insert(next)
+                        if old != next && showingProfile {
+                            closeMoMoProfile()
+                        }
                     }
                     .onChange(of: model.speechHost.downloadState) { _, next in
                         if case .failed = next {
@@ -290,7 +375,7 @@ struct DesktopRoot: View {
                         if let matched = DreamMemoryLinkResolver.resolve(url: url, in: model.vaultSnapshot.activeMemories) {
                             openNote(matched)
                         } else {
-                            model.selection = "memory"
+                            openMoMoProfile(destination: .memory)
                         }
                     }
                 }
@@ -307,7 +392,7 @@ struct DesktopRoot: View {
             MemoryNotePreviewSheet(
                 memory: note,
                 allMemories: model.vaultSnapshot.activeMemories,
-                onOpenFullNotebook: { id in notebookTarget = id; model.selection = "memory" }
+                onOpenFullNotebook: { id in notebookTarget = id; openMoMoProfile(destination: .memory) }
             )
         }
         .sheet(item: $inspectingWorkDetail) { item in
@@ -702,13 +787,14 @@ private struct DesktopSidebarRail: View {
     let selection: String
     let online: Bool
     let busy: Bool
-    let memoryCount: Int
+    let spaceCount: Int
     let updater: DesktopUpdater
     let isPrepared: Bool
     let modelQuota: ModelQuotaSnapshot?
     let loadingModelQuota: Bool
     let modelQuotaError: String?
     let onSelect: (String) -> Void
+    let onOpenProfile: () -> Void
     let onOpenQuotaPopover: () -> Void
     let onRefreshQuota: () -> Void
     let onOpenModelSettings: () -> Void
@@ -727,12 +813,12 @@ private struct DesktopSidebarRail: View {
     }
 
     private var brandHelpText: String {
-        if busy { return String(localized: "MoMo 正在处理任务…") }
-        return online ? String(localized: "MoMo 本地在线就绪") : String(localized: "MoMo 服务未运行")
+        if busy { return String(localized: "MoMo 正在处理任务… · 点击进入 MoMo 主页") }
+        return online ? String(localized: "MoMo 个人主页 · 性格与记忆") : String(localized: "MoMo 服务未运行")
     }
 
-    private var memoryHelpText: String {
-        memoryCount > 0 ? String(localized: "记忆（⌘4 · \(memoryCount) 篇）") : String(localized: "记忆（⌘4）")
+    private var spaceHelpText: String {
+        spaceCount > 0 ? String(localized: "Space（⌘4 · \(spaceCount) 项素材）") : String(localized: "Space（⌘4）")
     }
 
     var body: some View {
@@ -743,7 +829,7 @@ private struct DesktopSidebarRail: View {
                 busy: busy,
                 helpText: brandHelpText
             ) {
-                onSelect("chat")
+                onOpenProfile()
             }
             .padding(.top, 4)
             .padding(.bottom, 12)
@@ -798,17 +884,17 @@ private struct DesktopSidebarRail: View {
                 }
 
                 DesktopSidebarRailItem(
-                    title: String(localized: "记忆"),
-                    helpText: memoryHelpText,
-                    icon: "book.closed",
-                    activeIcon: "book.closed.fill",
-                    isSelected: selection == "memory",
+                    title: String(localized: "Space"),
+                    helpText: spaceHelpText,
+                    icon: "square.grid.2x2",
+                    activeIcon: "square.grid.2x2.fill",
+                    isSelected: selection == "space",
                     keycap: commandHeld ? "⌘4" : nil,
                     showBusyDot: false,
-                    accessibilityID: "desktop.destination.memory",
+                    accessibilityID: "desktop.destination.space",
                     namespace: activeTileNamespace
                 ) {
-                    onSelect("memory")
+                    onSelect("space")
                 }
             }
             .animation(reducedMotion ? nil : .spring(duration: 0.30, bounce: 0.14), value: selection)
@@ -1896,8 +1982,9 @@ struct DesktopChat: View {
     var isActive: Bool = true
     var composerFocusToken: UInt64 = 0
     @Binding var noteID: String?
-    let openNotebook: (String) -> Void
+    let openNotebook: (String?) -> Void
     let onOpenSettings: () -> Void
+    let onOpenProfile: () -> Void
     var onOpenWorkDetail: ((String) -> Void)? = nil
     @Binding var detailOpen: Bool
     @Binding var tasksPinned: Bool
@@ -1928,7 +2015,8 @@ struct DesktopChat: View {
                                     size: 136,
                                     active: isActive,
                                     playful: true,
-                                    expression: store.hasActiveTask ? .thinking : .present
+                                    expression: store.hasActiveTask ? .thinking : .present,
+                                    action: onOpenProfile
                                 )
                                 DesktopMascotStatusAnchor(
                                     model: model,
@@ -1965,6 +2053,7 @@ struct DesktopChat: View {
                                 model.failure = nil
                                 model.selection = "sources"
                             },
+                            spaceStore: model.space,
                             onOpenWorkDetail: onOpenWorkDetail,
                             onError: { model.failure = $0 }
                         )
@@ -1973,7 +2062,8 @@ struct DesktopChat: View {
                                 model: model,
                                 store: store,
                                 isActive: isActive && previewAttachment == nil,
-                                onOpenSettings: onOpenSettings
+                                onOpenSettings: onOpenSettings,
+                                onOpenProfile: onOpenProfile
                             )
                             .padding(.top, DesktopChatFloatingHeaderLayout.topOffset)
                         }
@@ -1986,7 +2076,7 @@ struct DesktopChat: View {
                         dismissedBriefingCardIDs: $dismissedBriefingCardIDs,
                         onSent: { composerScroll.requestLatest() },
                         onOpenBriefing: { model.selection = "today" },
-                        onOpenNotebook: { model.selection = "memory" },
+                        onOpenNotebook: { openNotebook(nil) },
                         onError: { model.failure = $0 }
                     )
                     .frame(maxWidth: 724)
@@ -2126,7 +2216,25 @@ struct DesktopChat: View {
         .onChange(of: isActive) { _, active in
             if active, model.notifications.consumePendingScrollToLatest() { composerScroll.requestLatest() }
         }
-        .clientAttachmentPreviewPresenter($previewAttachment, initialAction: previewAttachmentAction, store: model.taskStore)
+        .clientAttachmentPreviewPresenter(
+            $previewAttachment,
+            initialAction: previewAttachmentAction,
+            store: model.taskStore,
+            spaceContext: previewAttachment.map { att in
+                AttachmentSpaceContext(
+                    spaceStore: model.space,
+                    itemID: SpaceItem.attachmentItemID(for: att.id),
+                    title: att.displayTitleWithoutExtension,
+                    messageID: nil,
+                    onAskMoMo: {
+                        let title = att.displayTitleWithoutExtension
+                        previewAttachment = nil
+                        model.taskStore?.prefillDraftAndFocus(String(localized: "结合「\(title)」，帮我继续细化一下："))
+                    },
+                    onJumpToMessage: nil
+                )
+            }
+        )
         .animation(reduced ? nil : .spring(response: 0.5, dampingFraction: 0.86), value: model.taskStore?.isEmpty)
     }
 }
@@ -2140,6 +2248,7 @@ private struct DesktopChatFloatingIdentity: View {
     let store: RemoteTaskStore
     let isActive: Bool
     let onOpenSettings: () -> Void
+    let onOpenProfile: () -> Void
 
     private var online: Bool { model.isAgentOnline }
     private var busy: Bool { store.hasActiveTask }
@@ -2151,7 +2260,8 @@ private struct DesktopChatFloatingIdentity: View {
                     size: DesktopChatFloatingHeaderLayout.avatarSize,
                     active: isActive && online && busy,
                     playful: false,
-                    expression: !online ? .concerned : (busy ? .thinking : .present)
+                    expression: !online ? .concerned : (busy ? .thinking : .present),
+                    action: onOpenProfile
                 )
 
                 DesktopMascotStatusAnchor(
@@ -2358,6 +2468,7 @@ private struct DesktopChatTranscriptStage: View {
     let onReadingPosition: (ChatReadingPosition) -> Void
     let onPreviewAttachment: (AgentAttachment, ChatAttachmentAction) -> Void
     let onNavigateSources: () -> Void
+    var spaceStore: SpaceStore? = nil
     var onOpenWorkDetail: ((String) -> Void)? = nil
     let onError: (String) -> Void
 
@@ -2418,6 +2529,7 @@ private struct DesktopChatTranscriptStage: View {
                 store.beginReply(to: reference, focusComposer: focusComposer)
             },
             onOpenWorkDetail: onOpenWorkDetail,
+            spaceStore: spaceStore,
             onLoadOlder: {
                 Task { await store.loadOlderPage() }
             }
@@ -3504,6 +3616,7 @@ private struct DesktopProactivePromptEditorSheet: View {
                 Button("保存") {
                     do {
                         try model.saveProactivePreferencesMarkdown(draft)
+                        Task { await model.space.refreshProfilePreferences(force: true) }
                         dismiss()
                     } catch {
                         errorMessage = error.localizedDescription

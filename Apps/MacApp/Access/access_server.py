@@ -30,6 +30,7 @@ _PASSTHROUGH_HEADERS = (
 _COMPRESSIBLE_PATHS = frozenset({
     '/momo/v1/conversation/snapshot', '/momo/v1/conversation/works', '/momo/v1/scheduled-tasks',
     '/momo/v1/conversation/messages', '/momo/v1/conversation/feedback', '/momo/v1/memories/learned-preferences',
+    '/momo/v1/profile/preferences', '/momo/v1/space',
     '/momo/v1/briefing/reading', '/momo/v1/briefing/editions', '/momo/v1/briefing/edition',
     '/context/v1/sources', '/context/v1/source', '/context/v1/source/delta',
     '/context/v1/memories', '/context/v1/memories/graph',
@@ -43,6 +44,7 @@ routes = {
     '/momo/v1/conversation/feedback', '/momo/v1/conversation/choices/respond',
     '/momo/v1/memories/learned-preferences', '/momo/v1/memories/learned-preferences/decide',
     '/momo/v1/memories/learned-preferences/edit', '/momo/v1/memories/learned-preferences/revoke',
+    '/momo/v1/profile/preferences', '/momo/v1/space', '/momo/v1/space/star', '/momo/v1/space/notes', '/momo/v1/space/notes/delete',
     '/momo/v1/scheduled-tasks', '/momo/v1/briefing/reading', '/momo/v1/briefing/editions',
     '/momo/v1/briefing/edition', '/momo/v1/model/quota', '/momo/v1/diagnostics/upload',
     '/context/v1/sources', '/context/v1/source', '/context/v1/source/delta', '/context/v1/memories',

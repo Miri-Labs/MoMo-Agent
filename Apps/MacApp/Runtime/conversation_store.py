@@ -917,6 +917,8 @@ class ProductStore:
                 ('work_cancels', 'target_run_id', 'TEXT'), ('completions', 'report_attempt', 'INTEGER NOT NULL DEFAULT 0'),
             ))
             ensure_chat_feedback_schema(self.db, db_path=db_path)
+            from space_store import ensure_space_schema
+            ensure_space_schema(self.db, db_path=db_path)
         with self.db:
             if not self.db.execute('SELECT 1 FROM identity').fetchone():
                 self.db.execute('INSERT INTO identity VALUES(?,?,?)',
@@ -1528,6 +1530,8 @@ class ProductStore:
                     updated = True
                 if updated:
                     self._sync_message_event_payload(found['id'])
+                    if atts_json and atts_json != '[]' and not found['attachments_json']:
+                        self.events.publish_ephemeral('resource.changed', {'resource': 'space'})
                 return found['id']
             ident = 'assistant-' + hashlib.sha256(key.encode()).hexdigest()[:32]
             self.db.execute(
@@ -1554,6 +1558,8 @@ class ProductStore:
             if (found := self.db.execute('SELECT id, attachments_json FROM messages WHERE source_key=?', (key,)).fetchone()):
                 if atts_json and not found['attachments_json']:
                     self.db.execute('UPDATE messages SET attachments_json=? WHERE id=?', (atts_json, found['id']))
+                    if atts_json != '[]':
+                        self.events.publish_ephemeral('resource.changed', {'resource': 'space'})
                 return found['id']
             prev = self.db.execute('SELECT id,content,attachments_json FROM messages WHERE source_key=?', (f'turn:{admission}:{ordinal}',)).fetchone()
             if prev is None or prev['content'] != content:
@@ -1562,6 +1568,8 @@ class ProductStore:
             if prev is not None and prev['content'] == content:
                 if atts_json and not prev['attachments_json']:
                     self.db.execute('UPDATE messages SET source_key=?, attachments_json=? WHERE id=?', (key, atts_json, prev['id']))
+                    if atts_json != '[]':
+                        self.events.publish_ephemeral('resource.changed', {'resource': 'space'})
                 else:
                     self.db.execute('UPDATE messages SET source_key=? WHERE id=?', (key, prev['id']))
                 return prev['id']
@@ -1570,3 +1578,5 @@ class ProductStore:
     def message_event(self, identifier):
         msg = self.db.execute('SELECT * FROM messages WHERE id=?', (identifier,)).fetchone()
         self.events.append('message.created', {'message': self._format_message(msg)})
+        if msg and msg['attachments_json'] and msg['attachments_json'] != '[]':
+            self.events.publish_ephemeral('resource.changed', {'resource': 'space'})

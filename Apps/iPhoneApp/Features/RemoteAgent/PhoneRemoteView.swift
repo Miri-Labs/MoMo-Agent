@@ -13,6 +13,8 @@ struct PhoneRemoteView: View {
     let openLibrary: () -> Void
     var openToday: () -> Void = {}
     var openMemory: (String?) -> Void = { _ in }
+    var openSpace: () -> Void = {}
+    var openProfile: () -> Void = {}
     var canDictate: (() -> Bool)? = nil
     var dictate: (@Sendable ([Float]) async throws -> String)? = nil
     var stopPlayback: () async -> Void = {}
@@ -32,7 +34,8 @@ struct PhoneRemoteView: View {
             if let store = agent.store {
                 RemoteConversationView(store: store, agent: agent, library: library, watchStatus: watchStatus,
                     requestWatchStatus: requestWatchStatus, openLibrary: openLibrary, openToday: openToday, reconnect: { reconnecting = true },
-                    openDesktop: { showingDesktop = true }, openNotebook: openMemory,
+                    openDesktop: { showingDesktop = true }, openNotebook: openMemory, openSpace: openSpace,
+                    openProfile: openProfile,
                     canDictate: canDictate, dictate: dictate, stopPlayback: stopPlayback,
                     chatIsVisible: chatIsVisible && !showingDesktop && !showingTasks && !reconnecting, chatIsSelected: chatIsSelected,
                     composerFocusToken: composerFocusToken)
@@ -235,6 +238,8 @@ private struct RemoteConversationView: View {
     let reconnect: () -> Void
     let openDesktop: () -> Void
     let openNotebook: (String?) -> Void
+    let openSpace: () -> Void
+    let openProfile: () -> Void
     let canDictate: (() -> Bool)?
     let dictate: (@Sendable ([Float]) async throws -> String)?
     let stopPlayback: () async -> Void
@@ -354,6 +359,7 @@ private struct RemoteConversationView: View {
                             onReportMessage: { mid in
                                 reportingTarget = ContentReportTarget(id: mid, kind: .chatMessage)
                             },
+                            onOpenSpace: openSpace,
                             onSafetyBlocked: { message in
                                 safetyBlockAlert = message
                                 sendFailure = message
@@ -446,7 +452,25 @@ private struct RemoteConversationView: View {
             await memories
             await reading
         }
-        .clientAttachmentPreviewPresenter($previewAttachment, initialAction: previewAttachmentAction, store: store)
+        .clientAttachmentPreviewPresenter(
+            $previewAttachment,
+            initialAction: previewAttachmentAction,
+            store: store,
+            spaceContext: previewAttachment.map { att in
+                AttachmentSpaceContext(
+                    spaceStore: agent.space,
+                    itemID: SpaceItem.attachmentItemID(for: att.id),
+                    title: att.displayTitleWithoutExtension,
+                    messageID: nil,
+                    onAskMoMo: {
+                        let title = att.displayTitleWithoutExtension
+                        previewAttachment = nil
+                        store.prefillDraftAndFocus(String(localized: "结合「\(title)」，帮我继续细化一下："))
+                    },
+                    onJumpToMessage: nil
+                )
+            }
+        )
         .sheet(item: $previewingMemoryNote) { note in
             MemoryNotePreviewSheet(
                 memory: note,
@@ -523,7 +547,8 @@ private struct RemoteConversationView: View {
             library: library,
             watchStatus: watchStatus,
             requestWatchStatus: requestWatchStatus,
-            openLibrary: openLibrary
+            openLibrary: openLibrary,
+            openProfile: openProfile
         )
     }
 }
@@ -579,6 +604,7 @@ private struct RemoteIdentityHeader: View {
     let watchStatus: WatchStatusObservation?
     let requestWatchStatus: ((Bool) -> Void)?
     let openLibrary: () -> Void
+    let openProfile: () -> Void
     @Environment(EarphoneCaptureRuntime.self) private var earphone: EarphoneCaptureRuntime?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var badgeGuidePending = PhoneOnboardingState.isHomeBadgeGuidePending()
@@ -600,16 +626,30 @@ private struct RemoteIdentityHeader: View {
     }
 
     var body: some View {
-        // Pause the Avatar WKWebView while the keyboard/IME is active so 30fps WebKit
-        // RemoteLayerTree commits and WKContentView._updateChangedSelection never contend
-        // with ComposerUITextView / third-party IME IPC on the Main Thread.
+        // Pause the Avatar WKWebView while the keyboard/IME is active (or Profile overlays chat,
+        // which drives `active = chatIsVisible == false`) while keeping it mounted so
+        // opening/dismissing Profile never destroys & reloads the WKWebView.
         let avatarActive = active && !editingState.isEditing
         VStack(spacing: 6) {
-            RemoteAvatar(size: isEmpty ? 144 : 84, active: avatarActive, expression: avatarExpression,
-                deferColdMount: true, highlightBadge: showsBadgeGuide, onBadgeTap: dismissBadgeGuide,
-                library: library, watchStatus: watchStatus, requestWatchStatus: requestWatchStatus, openLibrary: openLibrary)
-            PhoneBrandWordmark(.momo, size: isEmpty ? 22 : 14)
-                .accessibilityIdentifier("personalAgent.name")
+            RemoteAvatar(
+                size: isEmpty ? 144 : 84,
+                active: avatarActive,
+                expression: avatarExpression,
+                deferColdMount: true,
+                highlightBadge: showsBadgeGuide,
+                onBadgeTap: dismissBadgeGuide,
+                onAvatarTap: openProfile,
+                library: library,
+                watchStatus: watchStatus,
+                requestWatchStatus: requestWatchStatus,
+                openLibrary: openLibrary
+            )
+            Button(action: openProfile) {
+                PhoneBrandWordmark(.momo, size: isEmpty ? 22 : 14)
+                    .accessibilityIdentifier("personalAgent.name")
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("进入 MoMo 个人主页")
             if showsBadgeGuide {
                 HomeBadgeGuideView(
                     usesPhoneCapture: earphone?.settings.device.capturesOnPhone == true,
@@ -642,6 +682,7 @@ private struct PhoneTranscriptHost: View {
     let onJumpStateChange: (ChatJumpButtonState) -> Void
     let onSentQuickReply: () -> Void
     let onReportMessage: (String) -> Void
+    let onOpenSpace: () -> Void
     let onSafetyBlocked: (String) -> Void
     let onError: (String?) -> Void
 
@@ -707,6 +748,8 @@ private struct PhoneTranscriptHost: View {
             onRequestComposerFocus: {
                 store.requestComposerFocus()
             },
+            spaceStore: agent.space,
+            onOpenSpace: onOpenSpace,
             hiddenMessageIDs: reportStore.hiddenItemIDs,
             onReportMessage: onReportMessage,
             onLoadOlder: {
@@ -815,13 +858,14 @@ private struct RemoteAvatar: View {
     var deferColdMount = false
     var highlightBadge = false
     var onBadgeTap: () -> Void = {}
+    var onAvatarTap: () -> Void = {}
     let library: LibraryModel?
     let watchStatus: WatchStatusObservation?
     let requestWatchStatus: ((Bool) -> Void)?
     let openLibrary: () -> Void
     @Environment(EarphoneCaptureRuntime.self) private var earphone: EarphoneCaptureRuntime?
     var body: some View {
-        PersonalAgentSlot(size: size, active: active, playful: size >= 120, expression: expression, deferColdMount: deferColdMount)
+        PersonalAgentSlot(size: size, active: active, playful: size >= 120, expression: expression, deferColdMount: deferColdMount, action: onAvatarTap)
             .watchStatusRefresh(requestWatchStatus, active: active, initialViewing: false, continuousViewing: false, intervalSeconds: 6)
             .frame(height: size * (72.0 / 84.0), alignment: .top)
             .overlay(alignment: .bottomTrailing) {

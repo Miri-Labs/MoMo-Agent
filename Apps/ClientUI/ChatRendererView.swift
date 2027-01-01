@@ -76,6 +76,8 @@ struct ChatRendererView: View {
     var onReplyToMessage: ((ChatReplyReference, Bool) -> Void)? = nil
     var onOpenWorkDetail: ((String) -> Void)? = nil
     var onRequestComposerFocus: (() -> Void)? = nil
+    var spaceStore: SpaceStore? = nil
+    var onOpenSpace: (() -> Void)? = nil
     var hiddenMessageIDs: Set<String> = []
     var onReportMessage: ((String) -> Void)? = nil
     var onLoadOlder: (() -> Void)? = nil
@@ -119,6 +121,8 @@ struct ChatRendererView: View {
             onReplyToMessage: onReplyToMessage,
             onOpenWorkDetail: onOpenWorkDetail,
             onRequestComposerFocus: onRequestComposerFocus,
+            spaceStore: spaceStore,
+            onOpenSpace: onOpenSpace,
             hiddenMessageIDs: hiddenMessageIDs,
             onReportMessage: onReportMessage,
             loadOlder: onLoadOlder,
@@ -160,6 +164,7 @@ struct ChatRendererView: View {
                         choiceDecision: onChoiceDecision,
                         onReplyToMessage: onReplyToMessage,
                         onOpenWorkDetail: onOpenWorkDetail,
+                        spaceStore: spaceStore,
                         loadOlder: onLoadOlder
                     )
                     .opacity(rendererReady ? 1 : 0)
@@ -438,6 +443,7 @@ private struct ChatWebSurface: NSViewRepresentable {
     let choiceDecision: (ChatChoiceDecisionRequest) -> Void
     let onReplyToMessage: ((ChatReplyReference, Bool) -> Void)?
     let onOpenWorkDetail: ((String) -> Void)?
+    let spaceStore: SpaceStore?
     let loadOlder: (() -> Void)?
 
     private func syncCallbacks(_ coordinator: ChatWebCoordinator) {
@@ -457,6 +463,7 @@ private struct ChatWebSurface: NSViewRepresentable {
         coordinator.onChoiceDecision = choiceDecision
         coordinator.onReplyToMessage = onReplyToMessage
         coordinator.onOpenWorkDetail = onOpenWorkDetail
+        coordinator.spaceStore = spaceStore
         coordinator.onLoadOlder = loadOlder
         coordinator.setBaseBottomInset(baseBottomInset)
         if let composerScroll {
@@ -581,7 +588,9 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
     var onChoiceDecision: (ChatChoiceDecisionRequest) -> Void = { _ in }
     var onReplyToMessage: ((ChatReplyReference, Bool) -> Void)? = nil
     var onOpenWorkDetail: ((String) -> Void)? = nil
+    var spaceStore: SpaceStore? = nil
     var onLoadOlder: (() -> Void)? = nil
+    fileprivate var pendingMacStarTarget: (itemID: String, messageID: String, content: String, source: SpaceItemSource)?
     var rendered: () -> Void = {}
     var recovering: () -> Void = {}
     var bubbleRegions: [ChatBubbleRegion] = []
@@ -1136,8 +1145,27 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
 
         pendingMacFeedbackMessageID = nil
         pendingMacReplyTarget = nil
+        pendingMacStarTarget = nil
         let activeSnapshot = pending?.snapshot ?? sent?.snapshot
         let canFeedback = Self.canFeedback(messageID: hitMessageID, isUser: hitIsUser, in: activeSnapshot)
+        let canStarMessage: Bool = {
+            guard spaceStore != nil, let text = copyText, !text.isEmpty, !hitCanonicalID.isEmpty,
+                  !hitCanonicalID.hasPrefix("outgoing-"), !hitCanonicalID.hasPrefix("local-"), !hitCanonicalID.hasSuffix(":streaming") else {
+                return false
+            }
+            let itemID = SpaceItem.messageItemID(for: hitCanonicalID)
+            pendingMacStarTarget = (itemID: itemID, messageID: hitCanonicalID, content: text, source: hitIsUser ? .user : .momo)
+            return true
+        }()
+        let makeStarMenuItem: () -> NSMenuItem? = { [weak self] in
+            guard let self, canStarMessage, let target = self.pendingMacStarTarget, let store = self.spaceStore else { return nil }
+            let starred = store.isStarred(target.itemID)
+            let title = String(localized: starred ? "取消收藏" : "收藏", bundle: AppLanguage.resourceBundle)
+            let item = NSMenuItem(title: title, action: #selector(toggleMacMessageStar(_:)), keyEquivalent: "")
+            item.target = self
+            item.image = NSImage(systemSymbolName: starred ? "bookmark.fill" : "bookmark", accessibilityDescription: nil)
+            return item
+        }
         let canReply: Bool = {
             guard onReplyToMessage != nil, let text = copyText, !text.isEmpty, !hitCanonicalID.isEmpty,
                   let snap = activeSnapshot,
@@ -1184,6 +1212,7 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
                 pendingMacCopyText = copyText
                 menu.addItem(.separator())
                 if let replyItem = makeReplyMenuItem() { menu.addItem(replyItem) }
+                if let starItem = makeStarMenuItem() { menu.addItem(starItem) }
                 if let feedbackItem = makeFeedbackMenuItem() { menu.addItem(feedbackItem) }
                 let fullItem = NSMenuItem(title: String(localized: "拷贝整条消息", bundle: AppLanguage.resourceBundle),
                                           action: #selector(copyMacFullMessage(_:)), keyEquivalent: "")
@@ -1202,6 +1231,9 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
         }
         if let replyItem = makeReplyMenuItem() {
             menu.addItem(replyItem)
+        }
+        if let starItem = makeStarMenuItem() {
+            menu.addItem(starItem)
         }
         pendingMacCopyText = copyText
         let copyItem = NSMenuItem(title: String(localized: "拷贝", bundle: AppLanguage.resourceBundle),
@@ -1223,6 +1255,18 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
     @objc private func replyToMacMessage(_ sender: Any?) {
         if let ref = pendingMacReplyTarget {
             onReplyToMessage?(ref, true)
+        }
+    }
+
+    @objc private func toggleMacMessageStar(_ sender: Any?) {
+        guard let target = pendingMacStarTarget, let store = spaceStore else { return }
+        Task {
+            await store.toggleStar(
+                itemID: target.itemID,
+                messageID: target.messageID,
+                content: target.content,
+                source: target.source
+            )
         }
     }
 

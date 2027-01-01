@@ -246,6 +246,9 @@ final class DesktopModel {
                     case .memories:
                         self.learnedPreferencesRefreshToken &+= 1
                         await self.loadContext(silent: true)
+                        await self.space.refreshProfilePreferences(minimumInterval: 0, force: true)
+                    case .space:
+                        await self.space.refresh(minimumInterval: 0, force: true)
                     case .transcripts, .voiceprints:
                         await self.loadContext(silent: true)
                     case .chatFeedback:
@@ -280,6 +283,7 @@ final class DesktopModel {
     var contextLoading = false
     let lifeIllustrations: LifeIllustrationStore
     let interestReading: InterestReadingStore
+    let space: SpaceStore
     @ObservationIgnored private var fetchingContext = false
     @ObservationIgnored private var contextRefreshRequested = false
     @ObservationIgnored private var contextRefreshNonSilent = false
@@ -357,6 +361,7 @@ final class DesktopModel {
         dataDirectory = resolvedDataDir
         lifeIllustrations = LifeIllustrationStore(directory: dataDirectory.appendingPathComponent("life-illustrations-cache"))
         interestReading = InterestReadingStore(directory: dataDirectory.appendingPathComponent("interest-reading-cache"))
+        space = SpaceStore(cacheDirectory: dataDirectory.appendingPathComponent("space-cache"))
         tailnet = EmbeddedTailnet(directory: dataDirectory.appendingPathComponent("tailscale"), device: "mac")
         if isLivePreviewClient {
             setupStep = .completed
@@ -966,7 +971,9 @@ final class DesktopModel {
             lifeIllustrations.configure(client: try dataClient(for: connection, url: url), scope: connection.workspaceID.uuidString)
         }
         if let connection {
-            interestReading.configure(client: try baseClient(for: connection), scope: connection.workspaceID.uuidString)
+            let client = try baseClient(for: connection)
+            interestReading.configure(client: client, scope: connection.workspaceID.uuidString)
+            space.configure(client: client)
         }
         if !isLivePreviewClient {
             prepareDesktop()
