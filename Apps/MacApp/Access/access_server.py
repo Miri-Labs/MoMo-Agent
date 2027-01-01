@@ -57,6 +57,19 @@ routes = {
 _LOGGED_PREFIXES = ('/momo/v1/briefing/reading/image/', '/momo/v1/scheduled-tasks/', '/momo/v1/conversation/attachments/', '/momo/v1/conversation/work/')
 
 
+def _accepts_gzip(header: str) -> bool:
+    for item in header.lower().split(','):
+        parts = [p.strip() for p in item.split(';') if p.strip()]
+        if not parts or parts[0] not in ('gzip', 'x-gzip'):
+            continue
+        q_parts = [p[2:].strip() for p in parts[1:] if p.startswith('q=')]
+        try:
+            return float(q_parts[0]) > 0 if q_parts else True
+        except ValueError:
+            return False
+    return False
+
+
 class AccessService:
     last_tailnet_goodput_mono = None
     last_tailnet_goodput_wall = None
@@ -310,10 +323,14 @@ class AccessService:
                 request[UPLOAD_STAGE] = 'mac-response'
             resp_headers = self._forward_headers(response, ('Retry-After', 'Accept-Ranges', 'Content-Range', 'X-MoMo-Chunk-Recorded-At', 'X-Content-Type-Options'))
             outgoing = web.Response(status=response.status, body=data, content_type=response.content_type, zlib_executor_size=64 * 1024, headers=resp_headers)
-            if response.status == 200 and (path in _COMPRESSIBLE_PATHS or (path == '/context/v1/audio/chunks' and request.method == 'GET')):
+            if response.status == 200 and (
+                path in _COMPRESSIBLE_PATHS
+                or (path == '/context/v1/audio/chunks' and request.method == 'GET')
+                or (path.startswith('/momo/v1/conversation/work/') and request.method == 'GET')
+            ):
                 outgoing.headers['Vary'] = 'Accept-Encoding'
-                enc = request.headers.get('Accept-Encoding', '').lower()
-                outgoing.enable_compression(web.ContentCoding.gzip if ('gzip' in enc and 'gzip;q=0' not in enc.replace(' ', '')) else None)
+                if _accepts_gzip(request.headers.get('Accept-Encoding', '')):
+                    outgoing.enable_compression(web.ContentCoding.gzip)
             return outgoing
 
     async def _proxy_attachment_upload(self, request, target, headers):

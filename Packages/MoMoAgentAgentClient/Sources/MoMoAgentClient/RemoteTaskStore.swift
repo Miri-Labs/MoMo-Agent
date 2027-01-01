@@ -1480,9 +1480,68 @@ public final class RemoteTaskStore {
             return false
         }
     }
-    public func fetchWorkDetail(id: String) async throws -> ConversationWorkDetail {
+    public func resolveCachedWork(id workID: String) -> ConversationWork {
+        Self.resolveCachedWork(
+            id: workID,
+            backgroundWork: backgroundWork,
+            attentionWork: attentionWork,
+            workOverview: workOverview,
+            workRef: displayMessages.last(where: { $0.workRef?.id == workID })?.workRef
+        )
+    }
+
+    public nonisolated static func resolveCachedWork(
+        id workID: String,
+        backgroundWork: [ConversationWork],
+        attentionWork: [ConversationWork],
+        workOverview: ConversationWorkOverview?,
+        workRef: ChatWorkReference?
+    ) -> ConversationWork {
+        let activeStates: Set<String> = ["queued", "running", "started", "waiting_for_input", "finalizing", "stalling"]
+        let refIsTerminal = workRef.map { !activeStates.contains($0.status.lowercased()) } ?? false
+
+        let overviewMatch: ConversationWork? = {
+            guard let overview = workOverview else { return nil }
+            for list in [overview.attention, overview.recent, overview.skipped] {
+                if let found = list.first(where: { $0.id == workID }) { return found }
+            }
+            if !refIsTerminal, let found = overview.active.first(where: { $0.id == workID }) {
+                return found
+            }
+            return nil
+        }()
+
+        var resolved: ConversationWork
+        if let live = backgroundWork.first(where: { $0.id == workID }) ?? attentionWork.first(where: { $0.id == workID }) {
+            resolved = live
+            if (resolved.summary ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               let cachedSummary = overviewMatch?.summary,
+               !cachedSummary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                resolved.summary = cachedSummary
+            }
+        } else if let overviewMatch {
+            resolved = overviewMatch
+        } else {
+            let status = workRef?.status ?? "completed"
+            let reportState = activeStates.contains(status.lowercased()) ? "pending" : "reported"
+            resolved = ConversationWork(id: workID, state: status, reportState: reportState, title: workRef?.title)
+            if let workRef {
+                resolved.stepCount = workRef.stepCount > 0 ? workRef.stepCount : nil
+                resolved.durationSeconds = workRef.durationSeconds
+            }
+        }
+
+        if (resolved.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           let refTitle = workRef?.title.trimmingCharacters(in: .whitespacesAndNewlines),
+           !refTitle.isEmpty {
+            resolved.title = refTitle
+        }
+        return resolved
+    }
+
+    public func fetchWorkDetail(id: String, interactive: Bool = true) async throws -> ConversationWorkDetail {
         guard canContactServer else { throw CancellationError() }
-        let detail = try await client.workDetail(id: id)
+        let detail = try await client.workDetail(id: id, interactive: interactive)
         detail.attachments.forEach { st.cachedWorkAttachments[$0.id] = $0 }
         return detail
     }

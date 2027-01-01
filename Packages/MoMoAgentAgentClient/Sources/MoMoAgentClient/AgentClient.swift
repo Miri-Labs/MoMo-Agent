@@ -102,8 +102,10 @@ public struct AgentClient: Sendable {
 
     func decode<T: Decodable>(_ type: T.Type, path: [String], method: String = "GET", body: Data? = nil,
                               operationID: UUID? = nil, query: [URLQueryItem] = [], timeout: TimeInterval? = nil,
-                              extraHeaders: [String: String] = [:], snakeCase: Bool = false) async throws -> T {
-        let data = try await request(path: path, method: method, body: body, operationID: operationID, query: query, timeout: timeout, extraHeaders: extraHeaders)
+                              extraHeaders: [String: String] = [:], networkServiceType: URLRequest.NetworkServiceType? = nil,
+                              snakeCase: Bool = false) async throws -> T {
+        let data = try await request(path: path, method: method, body: body, operationID: operationID, query: query,
+                                     timeout: timeout, extraHeaders: extraHeaders, networkServiceType: networkServiceType)
         return try (snakeCase ? Self.snakeDecoder() : JSONDecoder()).decode(type, from: data)
     }
 
@@ -299,9 +301,11 @@ public struct AgentClient: Sendable {
 
     func request(path: [String], method: String = "GET", body: Data? = nil, operationID: UUID? = nil,
                  query: [URLQueryItem] = [], timeout: TimeInterval? = nil, extraHeaders: [String: String] = [:],
+                 networkServiceType: URLRequest.NetworkServiceType? = nil,
                  maxResponseBytes: Int = 8 * 1024 * 1024, bypassDataChannel: Bool = false) async throws -> Data {
         let res = try await sendRaw(path: path, method: method, body: body, operationID: operationID,
-                                    extraHeaders: extraHeaders, query: query, timeout: timeout, maxResponseBytes: maxResponseBytes,
+                                    extraHeaders: extraHeaders, query: query, timeout: timeout,
+                                    networkServiceType: networkServiceType, maxResponseBytes: maxResponseBytes,
                                     bypassDataChannel: bypassDataChannel, capNonExclusiveBody: false)
         guard (200..<300).contains(res.status) else { throw Self.httpError(status: res.status, data: res.data, retryAfter: res.retryAfter) }
         return res.data
@@ -319,11 +323,13 @@ public struct AgentClient: Sendable {
 
     private func sendRaw(path: [String], method: String = "GET", body: Data? = nil, operationID: UUID? = nil,
                          contentType: String? = nil, extraHeaders: [String: String] = [:], query: [URLQueryItem] = [],
-                         timeout: TimeInterval? = nil, maxResponseBytes: Int = 8 * 1024 * 1024,
+                         timeout: TimeInterval? = nil, networkServiceType: URLRequest.NetworkServiceType? = nil,
+                         maxResponseBytes: Int = 8 * 1024 * 1024,
                          bypassDataChannel: Bool = false, capNonExclusiveBody: Bool = true) async throws -> (data: Data, status: Int, retryAfter: String?) {
         let route = endpoint.route
         var req = try makeRequest(baseURL: route.baseURL, path: path, method: method, body: body, operationID: operationID, query: query)
         if let timeout { req.timeoutInterval = timeout }
+        if let networkServiceType { req.networkServiceType = networkServiceType }
         if let contentType { req.setValue(contentType, forHTTPHeaderField: "Content-Type") }
         extraHeaders.forEach { req.setValue($0.value, forHTTPHeaderField: $0.key) }
         let useTransport = route.transport.map { $0.requiresExclusiveRouting || (!bypassDataChannel && (!capNonExclusiveBody || (body?.count ?? 0) <= 24 * 1024)) } ?? false

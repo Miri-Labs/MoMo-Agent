@@ -630,7 +630,8 @@ enum ScheduledTaskPromptBuilder {
     /// Maps transport and HTTP failures to calm, user-facing messages (never raw `NSURLErrorDomain` text).
     static func userFacingError(
         _ error: Error,
-        notFoundMessage: String = String(localized: "这条定时任务已不存在")
+        notFoundMessage: String = String(localized: "这条定时任务已不存在"),
+        fallbackMessage: String = String(localized: "操作未完成，请稍后重试")
     ) -> String {
         if AgentTransportFailure.isSocketOrLinkFailure(error) {
             return String(localized: "暂时无法连接 Mac，请稍后重试")
@@ -639,12 +640,13 @@ enum ScheduledTaskPromptBuilder {
             switch status {
             case 401, 403: return String(localized: "配对已失效，请重新连接")
             case 404: return notFoundMessage
+            case 408: return String(localized: "请求超时，请稍后重试")
             case 409: return String(localized: "任务正在执行中，请稍候")
             case 500...: return String(localized: "Mac 服务暂时繁忙，请稍后重试")
-            default: return String(localized: "操作未完成，请稍后重试")
+            default: return fallbackMessage
             }
         }
-        return String(localized: "操作未完成，请稍后重试")
+        return fallbackMessage
     }
 }
 
@@ -1576,20 +1578,21 @@ enum AgentWorkLinkResolver {
 }
 
 struct PresentedWorkDetail: Identifiable, Equatable {
-    let id: String
-    var title: String? = nil
-    var status: String? = nil
+    let work: ConversationWork
+    var id: String { work.id }
 
     @MainActor
     static func resolve(_ workID: String, in store: RemoteTaskStore?) -> PresentedWorkDetail {
-        if let ref = store?.displayMessages.last(where: { $0.workRef?.id == workID })?.workRef {
-            return PresentedWorkDetail(id: workID, title: ref.title, status: ref.status)
-        }
-        if let work = store?.backgroundWork.first(where: { $0.id == workID }) {
-            return PresentedWorkDetail(id: workID, title: work.title, status: work.state)
-        }
-        return PresentedWorkDetail(id: workID)
+        let resolved = store?.resolveCachedWork(id: workID)
+            ?? ConversationWork(id: workID, state: "completed", reportState: "reported")
+        return PresentedWorkDetail(work: resolved)
     }
+}
+
+enum AgentTaskDetailLoadState: Equatable {
+    case idle
+    case loading
+    case failed(String)
 }
 
 private extension OrcaToolIcon {
@@ -1953,7 +1956,7 @@ struct AgentTaskDetailView: View {
     @ScaledMetric(relativeTo: .headline) private var sheetTitleSize: CGFloat = sheetHeaderMetrics.titleSize
     @ScaledMetric(relativeTo: .body) private var sheetBubbleSize: CGFloat = 14.5
     @State private var detail: ConversationWorkDetail?
-    @State private var loading = true
+    @State private var loadState: AgentTaskDetailLoadState = .loading
     @State private var stopping = false
     @State private var inFlightSendCount = 0
     @State private var actionError: String?
@@ -1983,28 +1986,27 @@ struct AgentTaskDetailView: View {
         self.onDismissSheet = onDismissSheet
     }
 
-    init(
-        store: RemoteTaskStore?,
-        workID: String,
-        title: String? = nil,
-        status: String? = nil,
-        isPopover: Bool = false,
-        onJumpToMessage _: ((String) -> Void)? = nil,
-        onDismissSheet: @escaping () -> Void
-    ) {
-        var placeholder = ConversationWork(
-            id: workID,
-            state: status ?? "completed",
-            reportState: "reported"
+    private static let notFoundMessage = String(localized: "这条任务已不存在")
+
+    static func loadFailureMessage(
+        for error: Error,
+        connectionState: RemoteTaskStore.ConnectionState
+    ) -> String {
+        if connectionState == .authenticationRequired {
+            return String(localized: "配对已失效，请重新连接")
+        }
+        if AgentTransportFailure.isCancelled(error) {
+            return String(localized: "暂时无法连接 Mac，请稍后重试")
+        }
+        return ScheduledTaskPromptBuilder.userFacingError(
+            error,
+            notFoundMessage: notFoundMessage,
+            fallbackMessage: String(localized: "暂时无法加载对话，请稍后重试")
         )
-        placeholder.title = title
-        self.init(
-            store: store,
-            initialWork: placeholder,
-            isPopover: isPopover,
-            onBack: nil,
-            onDismissSheet: onDismissSheet
-        )
+    }
+
+    private var shouldContinuePolling: Bool {
+        detail.map { $0.isActive || stopping || sending } ?? false
     }
 
     private var sending: Bool { inFlightSendCount > 0 }
@@ -2064,21 +2066,11 @@ struct AgentTaskDetailView: View {
 
     var body: some View {
         let snap = snapshot
+        let activeLoadState: AgentTaskDetailLoadState = detail == nil ? loadState : .idle
         VStack(spacing: 0) {
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
-                        if loading && detail == nil && snap.turns.isEmpty {
-                            HStack(spacing: 6) {
-                                Image(systemName: OrcaToolIcon.brain.sfSymbolName)
-                                    .font(.system(size: 12))
-                                    .foregroundStyle(MoMoPalette.ink.opacity(0.48))
-                                    .frame(width: 14)
-                                OrcaShimmerText(text: String(localized: "加载中…"), font: .system(size: 13))
-                            }
-                            .padding(.top, 4)
-                        }
-
                         ForEach(snap.turns) { turn in
                             if turn.role == .user {
                                 userTurnBubble(turn.text)
@@ -2089,6 +2081,53 @@ struct AgentTaskDetailView: View {
 
                         if !snap.attachments.isEmpty {
                             deliverablesRow(snap.attachments)
+                        }
+
+                        switch activeLoadState {
+                        case .loading:
+                            HStack(spacing: 6) {
+                                Image(systemName: OrcaToolIcon.brain.sfSymbolName)
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(MoMoPalette.ink.opacity(0.48))
+                                    .frame(width: 14, height: 18)
+                                OrcaShimmerText(text: String(localized: "加载中…"), font: .system(size: 13))
+                                Spacer(minLength: 0)
+                            }
+                            .padding(.top, snap.turns.isEmpty ? 4 : 0)
+                            .accessibilityIdentifier("activeTasks.detail.loading")
+
+                        case .failed(let err):
+                            HStack(spacing: 10) {
+                                Image(systemName: "exclamationmark.circle")
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(MoMoPalette.muted)
+                                Text(err)
+                                    .font(.system(size: 12.5))
+                                    .foregroundStyle(MoMoPalette.muted)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                Button("重试") {
+                                    retryLoadDetail()
+                                }
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(MoMoPalette.ink)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(MoMoPalette.hoverFill, in: Capsule())
+                                .buttonStyle(.plain)
+                                .accessibilityIdentifier("activeTasks.detail.retry")
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 10)
+                            .background(MoMoPalette.paper, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                    .strokeBorder(MoMoPalette.borderDefault, lineWidth: 0.5)
+                            }
+                            .accessibilityElement(children: .contain)
+                            .accessibilityIdentifier("activeTasks.detail.loadError")
+
+                        case .idle:
+                            EmptyView()
                         }
 
                         if let liveReason = snap.liveReasoning {
@@ -2110,7 +2149,7 @@ struct AgentTaskDetailView: View {
                                 },
                                 onToggleStep: { toggleSet(&openStepIDs, id: $0) }
                             )
-                        } else if isActive && snap.liveReasoning == nil {
+                        } else if isActive && snap.liveReasoning == nil && activeLoadState == .idle {
                             HStack(spacing: 6) {
                                 Image(systemName: OrcaToolIcon.brain.sfSymbolName)
                                     .font(.system(size: 12))
@@ -2122,7 +2161,7 @@ struct AgentTaskDetailView: View {
                             }
                         }
 
-                        if isStopped {
+                        if isStopped && activeLoadState == .idle {
                             Text(stoppedFooterHint)
                                 .font(.system(size: 12.5))
                                 .foregroundStyle(MoMoPalette.tertiaryInk)
@@ -2206,7 +2245,7 @@ struct AgentTaskDetailView: View {
         .clientAttachmentPreviewPresenter($previewAttachment, store: store)
         .onChange(of: initialWork.id) { _, _ in
             detail = nil
-            loading = true
+            loadState = .loading
             stopping = false
             inFlightSendCount = 0
             actionError = nil
@@ -2219,15 +2258,17 @@ struct AgentTaskDetailView: View {
             openStepIDs = []
             liveActivityAnchor = Date().timeIntervalSince1970
         }
+        .onChange(of: store?.connectionReadyRevision ?? 0) { _, _ in
+            if detail == nil, case .failed(let msg) = loadState, msg != Self.notFoundMessage {
+                retryLoadDetail()
+            }
+        }
         .task(id: "\(initialWork.id)-\(pollNonce)") {
-            await fetchDetail()
-            while !Task.isCancelled {
+            await fetchDetail(interactive: true)
+            while !Task.isCancelled, shouldContinuePolling {
                 try? await Task.sleep(for: .milliseconds(1600))
-                if Task.isCancelled { break }
-                if let detail, !detail.isActive && !stopping && !sending {
-                    break
-                }
-                await fetchDetail()
+                guard !Task.isCancelled, shouldContinuePolling else { break }
+                await fetchDetail(interactive: false)
             }
         }
     }
@@ -2479,22 +2520,37 @@ struct AgentTaskDetailView: View {
         }
     }
 
-    private func fetchDetail() async {
+    private func retryLoadDetail() {
+        loadState = .loading
+        pollNonce &+= 1
+    }
+
+    private func fetchDetail(interactive: Bool = true) async {
         guard let store else {
-            loading = false
+            loadState = .idle
             return
         }
         let targetWorkID = initialWork.id
+        guard store.canContactServer else {
+            if detail == nil && initialWork.id == targetWorkID {
+                loadState = .failed(Self.loadFailureMessage(
+                    for: URLError(.userAuthenticationRequired),
+                    connectionState: store.connectionState
+                ))
+            }
+            return
+        }
         do {
-            let loaded = try await store.fetchWorkDetail(id: targetWorkID)
+            let loaded = try await store.fetchWorkDetail(id: targetWorkID, interactive: interactive)
             guard !Task.isCancelled, initialWork.id == targetWorkID else { return }
             detail = loaded
+            loadState = .idle
             optimisticMessages.removeAll { OrcaTimelineBuilder.isMessageEchoed($0, in: loaded.threadMessages) }
         } catch {
-            // Keep existing detail on transient poll hiccup.
-        }
-        if initialWork.id == targetWorkID {
-            loading = false
+            guard !Task.isCancelled, initialWork.id == targetWorkID else { return }
+            if detail == nil {
+                loadState = .failed(Self.loadFailureMessage(for: error, connectionState: store.connectionState))
+            }
         }
     }
 
@@ -2534,6 +2590,7 @@ struct AgentTaskDetailView: View {
                     optimisticMessages.removeAll { $0.id == optimistic.id }
                     fallbackNotice = String(localized: "已转至主对话继续处理")
                 } else {
+                    if detail == nil { loadState = .loading }
                     pollNonce &+= 1
                 }
             } catch {
@@ -2544,7 +2601,7 @@ struct AgentTaskDetailView: View {
                 }
                 actionError = ScheduledTaskPromptBuilder.userFacingError(
                     error,
-                    notFoundMessage: String(localized: "这条任务已不存在")
+                    notFoundMessage: Self.notFoundMessage
                 )
             }
         }

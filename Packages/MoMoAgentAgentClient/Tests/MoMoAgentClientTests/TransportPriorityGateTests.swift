@@ -55,6 +55,11 @@ final class TransportPriorityGateTests: XCTestCase {
     func testRequestPriorityClassification() {
         let snap = URLRequest(url: URL(string: "http://100.64.0.2:8767/momo/v1/conversation/snapshot")!)
         let sub = URLRequest(url: URL(string: "http://100.64.0.2:8767/momo/v1/conversation/subscribe")!)
+        var workDetailInteractive = URLRequest(url: URL(string: "http://100.64.0.2:8767/momo/v1/conversation/work/superagent%3Aagy-chat-2050e75cb5")!)
+        workDetailInteractive.networkServiceType = .responsiveData
+        let workDetailPoll = URLRequest(url: URL(string: "http://100.64.0.2:8767/momo/v1/conversation/work/superagent%3Aagy-chat-2050e75cb5")!)
+        var workMessage = URLRequest(url: URL(string: "http://100.64.0.2:8767/momo/v1/conversation/work/superagent%3Aagy-chat-2050e75cb5/message")!)
+        workMessage.httpMethod = "POST"
         let chunks = URLRequest(url: URL(string: "http://100.64.0.2:8767/context/v1/audio/chunks/batch")!)
         let memories = URLRequest(url: URL(string: "http://100.64.0.2:8767/context/v1/memories")!)
         let stickers = URLRequest(url: URL(string: "http://100.64.0.2:8767/context/v1/life-illustrations/manifest")!)
@@ -65,7 +70,13 @@ final class TransportPriorityGateTests: XCTestCase {
 
         XCTAssertTrue(TransportPriorityGate.isCriticalChatRequest(snap))
         XCTAssertTrue(TransportPriorityGate.isCriticalChatRequest(sub))
+        XCTAssertTrue(TransportPriorityGate.isCriticalChatRequest(workDetailInteractive))
+        XCTAssertFalse(TransportPriorityGate.isCriticalChatRequest(workDetailPoll))
+        XCTAssertTrue(TransportPriorityGate.isCriticalChatRequest(workMessage))
         XCTAssertFalse(TransportPriorityGate.isDeferrableBackgroundRequest(snap))
+        XCTAssertFalse(TransportPriorityGate.isDeferrableBackgroundRequest(workDetailInteractive))
+        XCTAssertFalse(TransportPriorityGate.isDeferrableBackgroundRequest(workDetailPoll))
+        XCTAssertFalse(TransportPriorityGate.isDeferrableBackgroundRequest(workMessage))
 
         XCTAssertTrue(TransportPriorityGate.isDeferrableBackgroundRequest(chunks))
         XCTAssertTrue(TransportPriorityGate.isDeferrableBackgroundRequest(memories))

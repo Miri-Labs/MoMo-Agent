@@ -464,9 +464,7 @@ private struct RemoteConversationView: View {
         }) { item in
             AgentTaskDetailView(
                 store: store,
-                workID: item.id,
-                title: item.title,
-                status: item.status,
+                initialWork: item.work,
                 onJumpToMessage: { msgID in
                     pendingWorkJumpMessageID = msgID
                     inspectingWorkDetail = nil
