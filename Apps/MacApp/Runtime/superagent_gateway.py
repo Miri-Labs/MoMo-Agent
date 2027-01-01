@@ -138,7 +138,7 @@ _SUPPORTED_UPLOAD_IMAGE_TYPES = frozenset(
 )
 
 ALLOWED_INVALIDATION_RESOURCES = frozenset(
-    {"chat_feedback", "illustrations", "memories", "scheduled_tasks", "summaries", "transcripts", "today", "voiceprints"}
+    {"chat_feedback", "illustrations", "memories", "scheduled_tasks", "summaries", "transcripts", "today", "voiceprints", "works"}
 )
 
 # Outer gateway hang ceilings for Today's Interest Reading curation and cover backfill.
@@ -427,6 +427,10 @@ class BridgeStore:
                 item_id TEXT PRIMARY KEY,
                 dismissed_at REAL NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS work_dismissals(
+                ticket_id TEXT PRIMARY KEY,
+                dismissed_at REAL NOT NULL
+            );
             """
         )
         for table, col, ddl in (
@@ -546,18 +550,21 @@ class BridgeStore:
         row = self.db.execute("SELECT * FROM work_records WHERE ticket_id=?", (tid,)).fetchone()
         return self._decode_work_record_row(row) if row is not None else None
 
-    def list_work_records(self, *, since: float | None = None, limit: int = 80) -> list[dict]:
+    def list_work_records(self, *, since: float | None = None, limit: int = 80, exclude_dismissed: bool = False) -> list[dict]:
         lim = max(1, min(200, int(limit)))
+        clauses: list[str] = []
+        params: list[object] = []
         if since is not None:
-            rows = self.db.execute(
-                "SELECT * FROM work_records WHERE updated_at >= ? ORDER BY updated_at DESC LIMIT ?",
-                (float(since), lim),
-            ).fetchall()
-        else:
-            rows = self.db.execute(
-                "SELECT * FROM work_records ORDER BY updated_at DESC LIMIT ?",
-                (lim,),
-            ).fetchall()
+            clauses.append("updated_at >= ?")
+            params.append(float(since))
+        if exclude_dismissed:
+            clauses.append("ticket_id NOT IN (SELECT ticket_id FROM work_dismissals)")
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(lim)
+        rows = self.db.execute(
+            f"SELECT * FROM work_records{where} ORDER BY updated_at DESC LIMIT ?",
+            tuple(params),
+        ).fetchall()
         return [self._decode_work_record_row(r) for r in rows]
 
     def update_work_record_message_id(self, ticket_id: str, message_id: str, *, only_if_missing: bool = False) -> None:
@@ -595,6 +602,34 @@ class BridgeStore:
 
     def list_dismissed_attention_ids(self) -> set[str]:
         return {str(r[0]) for r in self.db.execute("SELECT item_id FROM attention_dismissals").fetchall() if r[0]}
+
+    def dismiss_work(self, ticket_id: str, *, dismissed_at: float | None = None) -> bool:
+        tid = str(ticket_id or "").strip()
+        if not tid:
+            return False
+        ts = float(dismissed_at or time.time())
+        with self.db:
+            self.db.execute(
+                "INSERT OR REPLACE INTO work_dismissals(ticket_id, dismissed_at) VALUES(?,?)",
+                (tid, ts),
+            )
+            self.db.execute(
+                """DELETE FROM work_dismissals WHERE ticket_id IN (
+                       SELECT ticket_id FROM work_dismissals ORDER BY dismissed_at DESC LIMIT -1 OFFSET 500
+                   )"""
+            )
+        return True
+
+    def restore_work(self, ticket_id: str) -> bool:
+        tid = str(ticket_id or "").strip()
+        if not tid:
+            return False
+        with self.db:
+            cur = self.db.execute("DELETE FROM work_dismissals WHERE ticket_id=?", (tid,))
+        return cur.rowcount > 0
+
+    def list_dismissed_work_ids(self) -> set[str]:
+        return {str(r[0]) for r in self.db.execute("SELECT ticket_id FROM work_dismissals").fetchall() if r[0]}
 
     def enqueue_pending_handoff(self, ticket_id: str, payload: dict) -> None:
         tid = str(ticket_id or "").strip()
@@ -5975,16 +6010,17 @@ class SuperAgentGateway:
     def attention_work(self, *, window_hours: float = 48.0, active_work: list[dict] | None = None) -> list[dict]:
         cutoff = time.time() - max(1.0, float(window_hours)) * 3600.0
         dismissed = self.bridge.list_dismissed_attention_ids()
+        dismissed_works = self.bridge.list_dismissed_work_ids()
         active_list = self.background_work() if active_work is None else active_work
         active_tids = {self._strip_work_prefix(str(w.get("id") or "")) for w in active_list}
         items: list[dict] = []
         seen_tids: set[str] = set()
         claimed_message_ids: set[str] = set()
 
-        for rec in self.bridge.list_work_records(since=cutoff, limit=100):
+        for rec in self.bridge.list_work_records(since=cutoff, limit=100, exclude_dismissed=True):
             tid = str(rec.get("ticket_id") or "").strip()
             status = str(rec.get("status") or "")
-            if not tid or tid in active_tids or tid in seen_tids:
+            if not tid or tid in active_tids or tid in seen_tids or tid in dismissed_works:
                 continue
             if status not in ("failed", "interrupted", "incomplete", "blocked"):
                 continue
@@ -6003,7 +6039,7 @@ class SuperAgentGateway:
             if not isinstance(t, dict):
                 continue
             tid = str(t.get("id") or "").strip()
-            if not tid or tid in active_tids or tid in seen_tids:
+            if not tid or tid in active_tids or tid in seen_tids or tid in dismissed_works:
                 continue
             is_ended, outcome, _ = self._ticket_ended_info(t)
             if not is_ended or outcome not in ("failed", "interrupted", "incomplete", "blocked"):
@@ -6053,30 +6089,36 @@ class SuperAgentGateway:
         items.sort(key=lambda w: float(w.get("updated_at") or w.get("created_at") or 0.0), reverse=True)
         return items
 
-    def recent_work(self, limit: int = 50, *, active_work: list[dict] | None = None) -> list[dict]:
+    def _collect_ended_work(self, *, dropped: bool, limit: int = 50, active_work: list[dict] | None = None) -> list[dict]:
         lim = max(1, min(100, int(limit)))
         active_list = self.background_work() if active_work is None else active_work
         active_tids = {self._strip_work_prefix(str(w.get("id") or "")) for w in active_list}
+        dismissed_works = self.bridge.list_dismissed_work_ids()
         by_tid: dict[str, dict] = {}
-        for rec in self.bridge.list_work_records(limit=lim * 2):
+        for rec in self.bridge.list_work_records(limit=lim * 2, exclude_dismissed=True):
             tid = str(rec.get("ticket_id") or "").strip()
-            if not tid or tid in active_tids or str(rec.get("status") or "") == "dropped":
+            is_dropped = str(rec.get("status") or "") == "dropped"
+            if not tid or tid in active_tids or tid in dismissed_works or is_dropped != dropped:
                 continue
             by_tid[tid] = self._project_work_record(rec)
         for item in self._ended_work_items():
-            if item.get("state") == "dropped":
+            is_dropped = item.get("state") == "dropped"
+            if is_dropped != dropped:
                 continue
-            tid = str(item.get("id") or "").removeprefix("superagent:")
-            if not tid or tid in active_tids or tid in by_tid:
+            tid = self._strip_work_prefix(str(item.get("id") or ""))
+            if not tid or tid in active_tids or tid in dismissed_works or tid in by_tid:
                 continue
-            item["message_id"] = self._lookup_ticket_message_id(tid)
+            if not dropped:
+                item["message_id"] = self._lookup_ticket_message_id(tid)
             by_tid[tid] = item
         merged = sorted(by_tid.values(), key=lambda w: float(w.get("updated_at") or w.get("created_at") or 0.0), reverse=True)
         return merged[:lim]
 
-    def skipped_work(self, limit: int = 50) -> list[dict]:
-        lim = max(1, min(100, int(limit)))
-        return [w for w in self._ended_work_items() if w.get("state") == "dropped"][:lim]
+    def recent_work(self, limit: int = 50, *, active_work: list[dict] | None = None) -> list[dict]:
+        return self._collect_ended_work(dropped=False, limit=limit, active_work=active_work)
+
+    def skipped_work(self, limit: int = 50, *, active_work: list[dict] | None = None) -> list[dict]:
+        return self._collect_ended_work(dropped=True, limit=limit, active_work=active_work)
 
     def build_work_digest(self, *, hours: float = 24.0) -> dict:
         win_hours = max(1.0, min(168.0, float(hours)))
@@ -7011,7 +7053,7 @@ class SuperAgentGateway:
                     "attention": self.attention_work(active_work=active),
                     "active": active,
                     "recent": self.recent_work(limit=limit, active_work=active),
-                    "skipped": self.skipped_work(limit=limit),
+                    "skipped": self.skipped_work(limit=limit, active_work=active),
                 })
             if method == "GET" and suffix.startswith("/work/") and "/" not in suffix[len("/work/") :]:
                 if request.query:
@@ -7049,6 +7091,20 @@ class SuperAgentGateway:
                     raise ValueError("Invalid work")
                 raw_body = await request.json() if request.can_read_body else {}
                 return await self._handle_dismiss_attention(ident, raw_body if isinstance(raw_body, dict) else {})
+            if method == "POST" and suffix.startswith("/work/") and (suffix.endswith("/dismiss") or suffix.endswith("/restore")):
+                is_dismiss = suffix.endswith("/dismiss")
+                action_suffix = "/dismiss" if is_dismiss else "/restore"
+                ident = unquote(suffix[len("/work/") : -len(action_suffix)])
+                if not ident or "/" in ident or ".." in ident:
+                    raise ValueError("Invalid work")
+                raw_bytes = await request.read()
+                if raw_bytes.strip():
+                    raw_body = json.loads(raw_bytes.decode("utf-8"))
+                    if not isinstance(raw_body, dict):
+                        raise ValueError("Expected JSON object")
+                else:
+                    raw_body = {}
+                return await (self._handle_dismiss_work if is_dismiss else self._handle_restore_work)(ident, raw_body)
             if method == "POST" and suffix == "/adopt":
                 return web.json_response({"adopted": False})
             if method == "POST" and suffix == "/invalidate":
@@ -7607,6 +7663,7 @@ class SuperAgentGateway:
                 {**t, "state": "ended", "ended": {"outcome": "stopped"}} if t.get("id") == ticket_id else t
                 for t in self._cached_tickets
             ]
+        self.store.events.publish_ephemeral("resource.changed", {"resource": "works"})
         self.publish_live_state()
         return web.json_response({"id": ident, "cancel_requested": True, "state": "cancelled"}, status=200)
 
@@ -7639,6 +7696,54 @@ class SuperAgentGateway:
         self.bridge.dismiss_attention(keys)
         self.publish_live_state()
         return web.json_response({"id": ident, "dismissed": True}, status=200)
+
+    def _resolve_work_ticket_id(self, ident: str) -> str:
+        tid = self._strip_work_prefix(ident)
+        if not tid:
+            return ""
+        run_row = self.bridge.db.execute(
+            """SELECT ticket_id FROM chat_runs
+               WHERE work_id=? OR run_id=? OR (ticket_id IS NOT NULL AND ticket_id=?)
+               ORDER BY CASE WHEN status IN ('queued','started','waiting_for_input') THEN 0 WHEN ticket_id IS NOT NULL THEN 1 ELSE 2 END, seq DESC LIMIT 1""",
+            (ident, ident, tid),
+        ).fetchone()
+        if run_row and run_row["ticket_id"]:
+            return str(run_row["ticket_id"]).strip() or tid
+        return tid
+
+    def _is_work_running(self, tid: str) -> bool:
+        return tid in {self._strip_work_prefix(str(w.get("id") or "")) for w in self.background_work()}
+
+    def _parse_work_visibility_target(self, ident: str, body: dict, *, action: str) -> str:
+        if set(body) - {"operation_id"}:
+            raise ValueError(f"Invalid {action} work fields")
+        if ident.startswith("choice:"):
+            raise ValueError(f"Decision cards cannot be {action}ed via work {action}")
+        if "operation_id" in body and body["operation_id"] is not None:
+            op = body["operation_id"]
+            if not isinstance(op, str) or not op.strip():
+                raise ValueError("Invalid operation_id")
+            str(uuid.UUID(op.strip()))
+        tid = self._resolve_work_ticket_id(ident)
+        if not tid:
+            raise ValueError("Invalid work")
+        return tid
+
+    async def _handle_dismiss_work(self, ident: str, body: dict) -> web.Response:
+        tid = self._parse_work_visibility_target(ident, body, action="dismiss")
+        if self._is_work_running(tid):
+            raise ConversationConflictError("work_still_running")
+        self.bridge.dismiss_work(tid)
+        self.store.events.publish_ephemeral("resource.changed", {"resource": "works"})
+        self.publish_live_state()
+        return web.json_response({"id": ident, "ticket_id": tid, "dismissed": True}, status=200)
+
+    async def _handle_restore_work(self, ident: str, body: dict) -> web.Response:
+        tid = self._parse_work_visibility_target(ident, body, action="restore")
+        restored = self.bridge.restore_work(tid)
+        self.store.events.publish_ephemeral("resource.changed", {"resource": "works"})
+        self.publish_live_state()
+        return web.json_response({"id": ident, "ticket_id": tid, "dismissed": False, "restored": restored}, status=200)
 
     @staticmethod
     def _resolve_optional_operation_id(body: dict, header_operation_id: str | None = None) -> str:
@@ -7688,8 +7793,10 @@ class SuperAgentGateway:
             or (str(run_row["title"] or "").strip() if run_row and run_row["title"] else "")
             or "后台任务"
         )[:120]
+        self.bridge.restore_work(tid)
         prompt = f"关于后台任务「{title}」的补充指令：{content}"
         run = self._admit_user_message({"operation_id": op_id, "content": prompt, "intent": "new"})
+        self.store.events.publish_ephemeral("resource.changed", {"resource": "works"})
         self.publish_live_state()
         return web.json_response({"id": ident, "ticket_id": tid, "mode": "fallback", "accepted": True, "run": run}, status=200)
 
@@ -7702,16 +7809,18 @@ class SuperAgentGateway:
         mode = str(body.get("mode") or "resume").strip().lower()
         if mode not in ("resume", "fresh"):
             raise ValueError("mode must be 'resume' or 'fresh'")
-        tid = self._strip_work_prefix(ident)
+        tid = self._resolve_work_ticket_id(ident)
         rec = self.bridge.get_work_record(tid)
         title = (str(rec.get("title") or "").strip() if rec else "") or tid
         self.bridge.dismiss_attention(self._dismiss_attention_keys_for(ident))
+        self.bridge.restore_work(tid)
         if mode == "fresh":
             prompt = f"重新从头执行刚才中断的任务「{title}」。"
         else:
             ws = str(rec.get("workspace_path") or "").strip() if rec else ""
             prompt = f"请接着上次的进度继续完成任务「{title}」" + (f"（原工作区：{ws}）" if ws else "") + "。"
         run = self._admit_user_message({"operation_id": op_id, "content": prompt, "intent": "new"})
+        self.store.events.publish_ephemeral("resource.changed", {"resource": "works"})
         self.publish_live_state()
         return web.json_response({"id": ident, "mode": mode, "retried": True, "run": run}, status=200)
 

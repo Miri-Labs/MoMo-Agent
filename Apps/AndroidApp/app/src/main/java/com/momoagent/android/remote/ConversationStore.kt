@@ -1463,6 +1463,7 @@ class ConversationStore(
         if (event.kind == "resource.changed") {
             val resource = event.resource?.trim().orEmpty()
             if (resource == "chat_feedback") scheduleIncrementalFeedbackRefresh()
+            if (resource == "works" && _state.value.workOverview != null) loadWorksOverview()
             if (resource.isNotEmpty()) {
                 onDomainInvalidation?.invoke(resource)
             }

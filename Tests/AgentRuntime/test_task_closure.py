@@ -553,6 +553,334 @@ class TaskClosureTests(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_work_dismiss_and_restore_persists_preserves_detail_and_auto_restores_on_followup(self) -> None:
+        """POST /work/{id}/dismiss & /restore hide both work_records & _cached_tickets across restarts,
+        keep GET /work/{id} readable, block running tasks (409), emit works invalidation, and auto-restore on /message."""
+
+        async def _run() -> None:
+            now = time.time()
+            rec_tid = "agy-chat-dismiss-rec"
+            cached_tid = "agy-chat-dismiss-cached"
+            skipped_tid = "agy-chat-dismiss-skipped"
+            running_tid = "agy-chat-dismiss-running"
+
+            class _QuickFollowupClient:
+                def start(self) -> None:
+                    return None
+
+                def initialize(self, timeout: float = 30.0) -> None:
+                    return None
+
+                def new_session(self, cwd: Path, **kwargs) -> str:
+                    return "sid-followup"
+
+                def set_session_model(self, sid: str, model: str, timeout: float = 30.0) -> None:
+                    return None
+
+                def prompt(self, sid: str, text: str, **kwargs) -> AcpTurnResult:
+                    return AcpTurnResult(text="续跑完成", stop_reason="end_turn")
+
+                def close_session(self, sid: str, timeout: float = 3.0) -> None:
+                    return None
+
+                def close(self) -> None:
+                    return None
+
+            gw = self._make_gateway(client_factory=lambda _cwd: _QuickFollowupClient())
+            gw.bridge.upsert_work_record(
+                {
+                    "ticket_id": rec_tid,
+                    "title": "已停止任务记录",
+                    "status": "cancelled",
+                    "origin_kind": "chat",
+                    "origin_label": "对话派发",
+                    "scope": "原始范围",
+                    "summary": "已停止 · 发消息就能继续",
+                    "full_report_md": "详细记录内容",
+                    "created_at": now - 120,
+                    "ended_at": now - 60,
+                    "updated_at": now - 60,
+                }
+            )
+            gw.bridge.upsert_work_record(
+                {
+                    "ticket_id": skipped_tid,
+                    "title": "核查跳过记录",
+                    "status": "dropped",
+                    "origin_kind": "proactive",
+                    "origin_label": "主动发现",
+                    "summary": "无需打扰",
+                    "created_at": now - 180,
+                    "ended_at": now - 170,
+                    "updated_at": now - 170,
+                }
+            )
+            iso_now = "2027-01-01T11:00:00Z"
+            gw._cached_tickets = [
+                {
+                    "id": cached_tid,
+                    "title": "仅缓存的历史任务",
+                    "state": "ended",
+                    "strength": "explicit",
+                    "threads": ["momo:chat:w-cached"],
+                    "createdAt": iso_now,
+                    "updatedAt": iso_now,
+                    "ended": {"outcome": "stopped", "at": iso_now, "summary": "已停止"},
+                },
+            ]
+            gw._persist_proactive_state_on_loop()
+
+            seen_invalidation_resources: list[str] = []
+            orig_pub = gw.store.events.publish_ephemeral
+
+            def _capture_pub(kind: str, payload: dict) -> None:
+                if kind == "resource.changed" and isinstance(payload, dict) and payload.get("resource"):
+                    seen_invalidation_resources.append(str(payload["resource"]))
+                orig_pub(kind, payload)
+
+            gw.store.events.publish_ephemeral = _capture_pub  # type: ignore[method-assign]
+
+            async with TestServer(gw.create_app()) as server, TestClient(server) as client:
+                # Register an active running ticket after startup (startup reconciles orphaned active tickets).
+                gw._cached_tickets.append(
+                    {
+                        "id": running_tid,
+                        "title": "正在运行中的任务",
+                        "state": "active",
+                        "strength": "explicit",
+                        "threads": ["momo:chat:w-running"],
+                        "createdAt": iso_now,
+                        "updatedAt": iso_now,
+                    }
+                )
+                # 1. Baseline: all items visible in /works
+                ov0 = await (await client.get("/momo/v1/conversation/works", headers=self.headers)).json()
+                recent_ids0 = {w["id"] for w in ov0["recent"]}
+                skipped_ids0 = {w["id"] for w in ov0["skipped"]}
+                active_ids0 = {w["id"] for w in ov0["active"]}
+                self.assertIn(f"superagent:{rec_tid}", recent_ids0)
+                self.assertIn(f"superagent:{cached_tid}", recent_ids0)
+                self.assertIn(f"superagent:{skipped_tid}", skipped_ids0)
+                self.assertIn(f"superagent:{running_tid}", active_ids0)
+
+                # 2. Running work cannot be dismissed (409 Conflict)
+                run_resp = await client.post(
+                    f"/momo/v1/conversation/work/superagent:{running_tid}/dismiss",
+                    headers=self.headers,
+                    json={"operation_id": str(uuid.uuid4())},
+                )
+                self.assertEqual(run_resp.status, 409)
+
+                # 3. Dismiss record-backed, cached-ticket-backed, and skipped items
+                for tid in (rec_tid, cached_tid, skipped_tid):
+                    resp = await client.post(
+                        f"/momo/v1/conversation/work/superagent:{tid}/dismiss",
+                        headers=self.headers,
+                        json={"operation_id": str(uuid.uuid4())},
+                    )
+                    self.assertEqual(resp.status, 200)
+                    body = await resp.json()
+                    self.assertTrue(body["dismissed"])
+                    self.assertEqual(body["ticket_id"], tid)
+
+                self.assertIn("works", seen_invalidation_resources)
+
+                ov1 = await (await client.get("/momo/v1/conversation/works", headers=self.headers)).json()
+                self.assertNotIn(f"superagent:{rec_tid}", {w["id"] for w in ov1["recent"]})
+                self.assertNotIn(f"superagent:{cached_tid}", {w["id"] for w in ov1["recent"]})
+                self.assertNotIn(f"superagent:{skipped_tid}", {w["id"] for w in ov1["skipped"]})
+                self.assertNotIn(f"superagent:{rec_tid}", {w["id"] for w in ov1["attention"]})
+                self.assertIn(f"superagent:{running_tid}", {w["id"] for w in ov1["active"]})
+
+                # 4. Chat historical link detail remains fully readable even while dismissed
+                detail_resp = await client.get(
+                    f"/momo/v1/conversation/work/superagent:{rec_tid}",
+                    headers=self.headers,
+                )
+                self.assertEqual(detail_resp.status, 200)
+                detail = await detail_resp.json()
+                self.assertEqual(detail["title"], "已停止任务记录")
+                self.assertIn("详细记录内容", detail.get("full_report") or "")
+
+                # 5. Restore works immediately and re-exposes the item in /works
+                restore_resp = await client.post(
+                    f"/momo/v1/conversation/work/superagent:{cached_tid}/restore",
+                    headers=self.headers,
+                    json={"operation_id": str(uuid.uuid4())},
+                )
+                self.assertEqual(restore_resp.status, 200)
+                restore_body = await restore_resp.json()
+                self.assertFalse(restore_body["dismissed"])
+                self.assertTrue(restore_body["restored"])
+
+                ov2 = await (await client.get("/momo/v1/conversation/works", headers=self.headers)).json()
+                self.assertIn(f"superagent:{cached_tid}", {w["id"] for w in ov2["recent"]})
+                self.assertNotIn(f"superagent:{rec_tid}", {w["id"] for w in ov2["recent"]})
+
+            # 6. Gateway restart: dismissed item MUST NOT resurrect after reload
+            gw2 = self._make_gateway(client_factory=lambda _cwd: _QuickFollowupClient())
+            async with TestServer(gw2.create_app()) as server2, TestClient(server2) as client2:
+                ov_after_restart = await (await client2.get("/momo/v1/conversation/works", headers=self.headers)).json()
+                self.assertNotIn(f"superagent:{rec_tid}", {w["id"] for w in ov_after_restart["recent"]})
+                self.assertNotIn(f"superagent:{skipped_tid}", {w["id"] for w in ov_after_restart["skipped"]})
+                self.assertIn(f"superagent:{cached_tid}", {w["id"] for w in ov_after_restart["recent"]})
+
+                # 7. Sending a follow-up message to a dismissed task auto-restores it
+                msg_resp = await client2.post(
+                    f"/momo/v1/conversation/work/superagent:{rec_tid}/message",
+                    headers=self.headers,
+                    json={"operation_id": str(uuid.uuid4()), "content": "接着排查一下"},
+                )
+                self.assertEqual(msg_resp.status, 200)
+                self.assertNotIn(rec_tid, gw2.bridge.list_dismissed_work_ids())
+                if gw2._worker_tasks:
+                    await asyncio.gather(*list(gw2._worker_tasks), return_exceptions=True)
+                ov_after_followup = await (await client2.get("/momo/v1/conversation/works", headers=self.headers)).json()
+                visible_ids = {w["id"] for w in ov_after_followup["active"]} | {w["id"] for w in ov_after_followup["recent"]}
+                self.assertIn(f"superagent:{rec_tid}", visible_ids)
+
+        asyncio.run(_run())
+
+    def test_work_dismiss_boundaries_validation_key_normalization_and_cancel_invalidation(self) -> None:
+        """Verify idempotency, malformed payload rejection, key normalization (work_id/run_id/proactive-),
+        live-worker race guard, cancel -> works invalidation, and active dropped exclusion."""
+
+        async def _run() -> None:
+            now = time.time()
+            norm_tid = "agy-chat-norm-1"
+            live_only_tid = "agy-chat-live-only"
+            dropped_tid = "agy-chat-dropped-resumed"
+            gw = self._make_gateway()
+
+            gw.bridge.upsert_work_record(
+                {
+                    "ticket_id": norm_tid,
+                    "title": "键归一化任务",
+                    "status": "completed",
+                    "origin_kind": "chat",
+                    "origin_label": "对话派发",
+                    "summary": "完成",
+                    "created_at": now - 90,
+                    "ended_at": now - 30,
+                    "updated_at": now - 30,
+                }
+            )
+            gw.bridge.upsert_work_record(
+                {
+                    "ticket_id": dropped_tid,
+                    "title": "续跑中的跳过任务",
+                    "status": "dropped",
+                    "origin_kind": "proactive",
+                    "origin_label": "主动发现",
+                    "summary": "原跳过",
+                    "created_at": now - 100,
+                    "ended_at": now - 80,
+                    "updated_at": now - 80,
+                }
+            )
+            with gw.bridge.db:
+                gw.bridge.db.execute(
+                    "INSERT INTO chat_runs(run_id, operation_id, session_id, work_id, title, status, ticket_id, intent, cancellable, created_at, updated_at) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                    ("run-norm-1", None, gw.store.identity["root"], "work-norm-1", "键归一化任务", "completed", norm_tid, "new", 0, now - 90, now - 30),
+                )
+
+            seen_invalidation_resources: list[str] = []
+            orig_pub = gw.store.events.publish_ephemeral
+
+            def _capture_pub(kind: str, payload: dict) -> None:
+                if kind == "resource.changed" and isinstance(payload, dict) and payload.get("resource"):
+                    seen_invalidation_resources.append(str(payload["resource"]))
+                orig_pub(kind, payload)
+
+            gw.store.events.publish_ephemeral = _capture_pub  # type: ignore[method-assign]
+
+            async with TestServer(gw.create_app()) as server, TestClient(server) as client:
+                # 1. Input validation: choice:, invalid JSON, non-object JSON, invalid operation_id, unknown fields -> 400
+                for bad_path, kw in (
+                    ("/momo/v1/conversation/work/choice:msg-1:card-0/dismiss", {"json": {}}),
+                    ("/momo/v1/conversation/work/choice:msg-1:card-0/restore", {"json": {}}),
+                    (f"/momo/v1/conversation/work/superagent:{norm_tid}/dismiss", {"data": "{bad-json", "headers": {**self.headers, "Content-Type": "application/json"}}),
+                    (f"/momo/v1/conversation/work/superagent:{norm_tid}/dismiss", {"json": ["not", "object"]}),
+                    (f"/momo/v1/conversation/work/superagent:{norm_tid}/dismiss", {"json": {"operation_id": "not-a-uuid"}}),
+                    (f"/momo/v1/conversation/work/superagent:{norm_tid}/dismiss", {"json": {"operation_id": ""}}),
+                    (f"/momo/v1/conversation/work/superagent:{norm_tid}/dismiss", {"json": {"operation_id": 0}}),
+                    (f"/momo/v1/conversation/work/superagent:{norm_tid}/dismiss", {"json": {"unexpected": True}}),
+                ):
+                    hdrs = kw.pop("headers", self.headers)
+                    resp = await client.post(bad_path, headers=hdrs, **kw)
+                    self.assertEqual(resp.status, 400, f"Expected 400 for {bad_path}")
+
+                # 2. Empty body + idempotent dismiss via work_id, then restore via run_id, then dismiss via proactive- prefix
+                r1 = await client.post("/momo/v1/conversation/work/work-norm-1/dismiss", headers=self.headers)
+                self.assertEqual(r1.status, 200)
+                self.assertEqual((await r1.json())["ticket_id"], norm_tid)
+                r1_dup = await client.post(f"/momo/v1/conversation/work/{norm_tid}/dismiss", headers=self.headers, json={})
+                self.assertEqual(r1_dup.status, 200)
+
+                r2 = await client.post("/momo/v1/conversation/work/run-norm-1/restore", headers=self.headers, json={})
+                self.assertEqual(r2.status, 200)
+                b2 = await r2.json()
+                self.assertEqual(b2["ticket_id"], norm_tid)
+                self.assertTrue(b2["restored"])
+                r2_dup = await client.post(f"/momo/v1/conversation/work/proactive-{norm_tid}/restore", headers=self.headers, json={})
+                self.assertEqual(r2_dup.status, 200)
+                self.assertFalse((await r2_dup.json())["restored"])
+
+                # 3. Non-existent ID is clean and idempotent
+                r_missing = await client.post("/momo/v1/conversation/work/superagent:does-not-exist/dismiss", headers=self.headers, json={})
+                self.assertEqual(r_missing.status, 200)
+                r_missing_restore = await client.post("/momo/v1/conversation/work/superagent:does-not-exist/restore", headers=self.headers, json={})
+                self.assertEqual(r_missing_restore.status, 200)
+                self.assertTrue((await r_missing_restore.json())["restored"])
+
+                # 4. Live worker in _active_workers (even if missing from _cached_tickets) is blocked with 409;
+                # cancelling it via AgyGateway emits resource.changed('works') and unlocks immediate dismiss.
+                gw._active_workers[live_only_tid] = {"id": live_only_tid, "kind": "chat", "title": "仅在活跃表中的任务"}
+                gw._active_stops[live_only_tid] = threading.Event()
+                blocked_resp = await client.post(
+                    f"/momo/v1/conversation/work/superagent:{live_only_tid}/dismiss",
+                    headers=self.headers,
+                    json={"operation_id": str(uuid.uuid4())},
+                )
+                self.assertEqual(blocked_resp.status, 409)
+
+                seen_invalidation_resources.clear()
+                cancel_resp = await client.post(
+                    f"/momo/v1/conversation/work/superagent:{live_only_tid}/cancel",
+                    headers=self.headers,
+                    json={"operation_id": str(uuid.uuid4()), "execution_generation": 1},
+                )
+                self.assertEqual(cancel_resp.status, 200)
+                self.assertIn("works", seen_invalidation_resources)
+
+                # Immediately after stop (even while worker unwinds in _active_workers), dismiss succeeds.
+                dismiss_after_stop = await client.post(
+                    f"/momo/v1/conversation/work/superagent:{live_only_tid}/dismiss",
+                    headers=self.headers,
+                    json={"operation_id": str(uuid.uuid4())},
+                )
+                self.assertEqual(dismiss_after_stop.status, 200)
+
+                # 5. If a previously dropped work record becomes active again, skipped_work excludes it.
+                iso_now = "2027-01-01T11:05:00Z"
+                gw._cached_tickets.append(
+                    {
+                        "id": dropped_tid,
+                        "title": "续跑中的跳过任务",
+                        "state": "active",
+                        "strength": "explicit",
+                        "threads": ["momo:chat:w-dropped"],
+                        "createdAt": iso_now,
+                        "updatedAt": iso_now,
+                    }
+                )
+                ov = await (await client.get("/momo/v1/conversation/works", headers=self.headers)).json()
+                self.assertIn(f"superagent:{dropped_tid}", {w["id"] for w in ov["active"]})
+                self.assertNotIn(f"superagent:{dropped_tid}", {w["id"] for w in ov["skipped"]})
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

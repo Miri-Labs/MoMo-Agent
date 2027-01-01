@@ -1078,6 +1078,73 @@ import XCTest
         XCTAssertNil(store.pendingMessageFocus)
     }
 
+    func testDismissAndRestoreWorkOptimisticSyncAndRollback() async throws {
+        let (wire, connection, client, folder) = try fixture()
+        let store = try RemoteTaskStore(file: folder.appendingPathComponent("work-dismiss.json"), connection: connection, client: client)
+
+        try await store.refreshWorkOverview()
+        let doneWork = try XCTUnwrap(store.workOverview?.recent.first(where: { $0.id == "superagent:t-done" }))
+        let skippedWork = try XCTUnwrap(store.workOverview?.skipped.first(where: { $0.id == "superagent:t-old" }))
+        let runningWork = try XCTUnwrap(store.workOverview?.active.first(where: { $0.id == "superagent:t-live" }))
+
+        // 1. Optimistic dismiss removes item immediately and persists on server
+        try await store.dismissWork(doneWork)
+        XCTAssertFalse(store.workOverview?.recent.contains(where: { $0.id == doneWork.id }) ?? true)
+        let dismissedIDs = await wire.dismissedWorkIDs
+        XCTAssertTrue(dismissedIDs.contains(doneWork.id))
+
+        // Refresh confirms server keeps it hidden
+        try await store.refreshWorkOverview()
+        XCTAssertFalse(store.workOverview?.recent.contains(where: { $0.id == doneWork.id }) ?? true)
+
+        // 2. Restore brings item back and persists on server
+        try await store.restoreWork(doneWork)
+        XCTAssertTrue(store.workOverview?.recent.contains(where: { $0.id == doneWork.id }) ?? false)
+        let dismissedAfterRestore = await wire.dismissedWorkIDs
+        XCTAssertFalse(dismissedAfterRestore.contains(doneWork.id))
+
+        // 3. Dismissing a skipped item works cleanly
+        try await store.dismissWork(skippedWork)
+        XCTAssertFalse(store.workOverview?.skipped.contains(where: { $0.id == skippedWork.id }) ?? true)
+
+        // 4. Failed dismiss (e.g. 409 work_still_running) rolls back optimistic state and throws
+        await wire.setNextWorkDismissFailure(409)
+        do {
+            try await store.dismissWork(doneWork)
+            XCTFail("Expected dismissWork to throw on HTTP 409")
+        } catch let err as AgentClientError {
+            if case .http(let status, _, _, _) = err {
+                XCTAssertEqual(status, 409)
+            } else {
+                XCTFail("Unexpected AgentClientError: \(err)")
+            }
+        }
+        XCTAssertTrue(store.workOverview?.recent.contains(where: { $0.id == doneWork.id }) ?? false)
+        XCTAssertTrue(store.workOverview?.active.contains(where: { $0.id == runningWork.id }) ?? false)
+
+        // 5. Domain resource enum exposes .works for SSE cross-device invalidation
+        XCTAssertEqual(ConversationDomainResource(rawValue: "works"), .works)
+
+        // 6. Concurrent rapid dismiss A (fails 409) + B (succeeds):
+        // A is surgically restored without resurrecting B, and mid-flight refresh does not flicker B back.
+        try await store.restoreWork(skippedWork)
+        await wire.setDelayedWorkDismiss(id: doneWork.id, delayNanoseconds: 120_000_000, failStatus: 409)
+        async let dismissA: Result<Void, Error> = {
+            do { try await store.dismissWork(doneWork); return .success(()) }
+            catch { return .failure(error) }
+        }()
+        // Yield so A enters in-flight, then immediately dismiss B before A settles.
+        try await Task.sleep(nanoseconds: 20_000_000)
+        // Mid-flight refresh while A is dismissing must not flicker A back into recent.
+        try await store.refreshWorkOverview()
+        XCTAssertFalse(store.workOverview?.recent.contains(where: { $0.id == doneWork.id }) ?? true)
+        try await store.dismissWork(skippedWork)
+        let resultA = await dismissA
+        if case .success = resultA { XCTFail("Expected concurrent dismissA to fail with 409") }
+        XCTAssertTrue(store.workOverview?.recent.contains(where: { $0.id == doneWork.id }) ?? false)
+        XCTAssertFalse(store.workOverview?.skipped.contains(where: { $0.id == skippedWork.id }) ?? true)
+    }
+
     func testSendWorkMessageHTTPContractAndInputValidation() async throws {
         let (wire, connection, client, folder) = try fixture()
         let store = try RemoteTaskStore(file: folder.appendingPathComponent("work-msg.json"), connection: connection, client: client)
@@ -1425,6 +1492,13 @@ private actor SharedWire: AgentTransport {
     var unappliedSteering = false
     var cancellationBodies: [Data] = []
     var workMessagePayloads: [[String: String]] = []
+    var dismissedWorkIDs: Set<String> = []
+    var nextWorkDismissFailureStatus: Int? = nil
+    var delayedWorkDismiss: (id: String, delayNanoseconds: UInt64, failStatus: Int?)? = nil
+    func setNextWorkDismissFailure(_ status: Int?) { nextWorkDismissFailureStatus = status }
+    func setDelayedWorkDismiss(id: String, delayNanoseconds: UInt64, failStatus: Int?) {
+        delayedWorkDismiss = (id, delayNanoseconds, failStatus)
+    }
     private var seenWorkMessageOpIDs: Set<String> = []
     var cancellationFailure: Int? = nil
     var failCancellation = false
@@ -1599,16 +1673,37 @@ private actor SharedWire: AgentTransport {
             }
             return AgentByteStream(status: 200, contentType: "text/event-stream", chunks: AsyncThrowingStream { $0.yield(frame); $0.finish() })
         } else if path.hasSuffix("/conversation/works") {
+            let allAttention: [[String: Any]] = [[
+                "id": "superagent:t-fail",
+                "state": "failed",
+                "report_state": "reported",
+                "title": "声纹榜单评测",
+                "message_id": "assistant-msg-1",
+                "attention_kind": "failure",
+                "worktree_has_files": true
+            ]]
+            let allRecent: [[String: Any]] = [[
+                "id": "superagent:t-done",
+                "state": "completed",
+                "report_state": "reported",
+                "title": "整理架构纪要",
+                "execution_generation": 1,
+                "cancellable": false,
+                "origin_kind": "proactive_transcript",
+                "origin_label": "录音主动派发"
+            ]]
+            let allSkipped: [[String: Any]] = [[
+                "id": "superagent:t-old",
+                "state": "dropped",
+                "report_state": "reported",
+                "title": "历史讨论跳过",
+                "execution_generation": 1,
+                "cancellable": false,
+                "origin_kind": "proactive_transcript",
+                "origin_label": "录音主动派发"
+            ]]
             value = [
-                "attention": [[
-                    "id": "superagent:t-fail",
-                    "state": "failed",
-                    "report_state": "reported",
-                    "title": "声纹榜单评测",
-                    "message_id": "assistant-msg-1",
-                    "attention_kind": "failure",
-                    "worktree_has_files": true
-                ]],
+                "attention": allAttention.filter { !dismissedWorkIDs.contains($0["id"] as! String) },
                 "active": [[
                     "id": "superagent:t-live",
                     "state": "running",
@@ -1620,26 +1715,8 @@ private actor SharedWire: AgentTransport {
                     "origin_label": "录音主动派发",
                     "source_recorded_at": 1761897600.0
                 ]],
-                "recent": [[
-                    "id": "superagent:t-done",
-                    "state": "completed",
-                    "report_state": "reported",
-                    "title": "整理架构纪要",
-                    "execution_generation": 1,
-                    "cancellable": false,
-                    "origin_kind": "proactive_transcript",
-                    "origin_label": "录音主动派发"
-                ]],
-                "skipped": [[
-                    "id": "superagent:t-old",
-                    "state": "dropped",
-                    "report_state": "reported",
-                    "title": "历史讨论跳过",
-                    "execution_generation": 1,
-                    "cancellable": false,
-                    "origin_kind": "proactive_transcript",
-                    "origin_label": "录音主动派发"
-                ]]
+                "recent": allRecent.filter { !dismissedWorkIDs.contains($0["id"] as! String) },
+                "skipped": allSkipped.filter { !dismissedWorkIDs.contains($0["id"] as! String) }
             ]
         } else if path.hasSuffix("/message") && path.contains("/conversation/work/") && request.httpMethod == "POST" {
             let raw = (try JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as? [String: Any]) ?? [:]
@@ -1662,6 +1739,29 @@ private actor SharedWire: AgentTransport {
             value = ["id": "superagent:t-fail", "mode": "resume", "retried": true]
         } else if path.hasSuffix("/dismiss-attention") && request.httpMethod == "POST" {
             value = ["id": "superagent:t-fail", "dismissed": true]
+        } else if path.hasSuffix("/dismiss") && path.contains("/conversation/work/") && request.httpMethod == "POST" {
+            let prefix = "/momo/v1/conversation/work/"
+            let rawID = String(path.dropFirst(prefix.count).dropLast("/dismiss".count))
+            let id = rawID.removingPercentEncoding ?? rawID
+            if let delayed = delayedWorkDismiss, delayed.id == id {
+                delayedWorkDismiss = nil
+                try? await Task.sleep(nanoseconds: delayed.delayNanoseconds)
+                if let failStatus = delayed.failStatus {
+                    throw AgentClientError.http(status: failStatus, code: "work_still_running", message: "Work still running")
+                }
+            }
+            if let failStatus = nextWorkDismissFailureStatus {
+                nextWorkDismissFailureStatus = nil
+                throw AgentClientError.http(status: failStatus, code: "work_still_running", message: "Work still running")
+            }
+            dismissedWorkIDs.insert(id)
+            value = ["id": id, "ticket_id": id, "dismissed": true]
+        } else if path.hasSuffix("/restore") && path.contains("/conversation/work/") && request.httpMethod == "POST" {
+            let prefix = "/momo/v1/conversation/work/"
+            let rawID = String(path.dropFirst(prefix.count).dropLast("/restore".count))
+            let id = rawID.removingPercentEncoding ?? rawID
+            dismissedWorkIDs.remove(id)
+            value = ["id": id, "ticket_id": id, "dismissed": false, "restored": true]
         } else if path.contains("/conversation/work/") && request.httpMethod == "GET" {
             workDetailRequests.append(request)
             value = [

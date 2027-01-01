@@ -5,7 +5,7 @@ private extension KeyedDecodingContainer {
 }
 
 public enum ConversationDomainResource: String, CaseIterable, Sendable {
-    case illustrations, memories, scheduledTasks = "scheduled_tasks", summaries, today, transcripts, voiceprints, chatFeedback = "chat_feedback"
+    case illustrations, memories, scheduledTasks = "scheduled_tasks", summaries, today, transcripts, voiceprints, chatFeedback = "chat_feedback", works
 }
 
 public struct SharedConversation: Codable, Sendable, Equatable {
@@ -768,6 +768,14 @@ extension AgentClient {
     public func dismissWorkAttention(id: String, operationID: UUID = UUID()) async throws {
         let payload: [String: Any] = ["operation_id": operationID.uuidString.lowercased()]
         _ = try await request(path: ["momo", "v1", "conversation", "work", id, "dismiss-attention"], method: "POST", body: try JSONSerialization.data(withJSONObject: payload))
+    }
+    public func dismissWork(id: String, operationID: UUID = UUID()) async throws {
+        let payload: [String: Any] = ["operation_id": operationID.uuidString.lowercased()]
+        _ = try await request(path: ["momo", "v1", "conversation", "work", id, "dismiss"], method: "POST", body: try JSONSerialization.data(withJSONObject: payload))
+    }
+    public func restoreWork(id: String, operationID: UUID = UUID()) async throws {
+        let payload: [String: Any] = ["operation_id": operationID.uuidString.lowercased()]
+        _ = try await request(path: ["momo", "v1", "conversation", "work", id, "restore"], method: "POST", body: try JSONSerialization.data(withJSONObject: payload))
     }
     public func setMessageFeedback(messageID: String, reaction: String?, operationID: UUID = UUID(), note: String = "") async throws -> MessageFeedbackResponse {
         guard !messageID.isEmpty else { throw AgentClientError.invalidInput }

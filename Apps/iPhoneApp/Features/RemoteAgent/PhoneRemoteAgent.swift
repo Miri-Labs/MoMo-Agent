@@ -595,7 +595,7 @@ final class PhoneRemoteAgent {
         switch domain {
         case .illustrations: lifeIllustrations.requestRefresh(minimumInterval: 0)
         case .memories: learnedPreferencesRefreshToken &+= 1; Task { [weak self] in await self?.context?.refreshMemories(minimumInterval: 0) }
-        case .chatFeedback, .scheduledTasks: break
+        case .chatFeedback, .scheduledTasks, .works: break
         case .summaries:
             context?.recordingSummaries?.requestRefresh()
             Task { [weak sync = context] in await sync?.recordingSummaries?.syncCompletedSummaries(minimumInterval: 0) }
