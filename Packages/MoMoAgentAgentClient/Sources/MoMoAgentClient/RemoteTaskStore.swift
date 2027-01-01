@@ -1392,9 +1392,13 @@ public final class RemoteTaskStore {
         defer { controlsInFlight.remove(work.id) }; await cancel(id: work.id, generation: gen)
     }
 
-    public func cancelBackgroundWorkByID(_ id: String, generation: Int = 1) async {
-        guard controlsInFlight.insert(id).inserted else { return }
-        defer { controlsInFlight.remove(id) }; await cancel(id: id, generation: generation)
+    @discardableResult
+    public func cancelBackgroundWorkByID(_ id: String, generation: Int = 1) async -> String? {
+        guard controlsInFlight.insert(id).inserted else { return nil }
+        defer { controlsInFlight.remove(id) }
+        failures[.control] = nil
+        await cancel(id: id, generation: generation)
+        return failures[.control]
     }
 
     public func chatMode(setting mode: ChatMode? = nil) async throws -> ChatMode {

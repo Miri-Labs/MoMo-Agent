@@ -238,6 +238,22 @@ public enum OrcaTimelineBuilder {
         return clauses.joined(separator: "、")
     }
 
+    /// Shared deduplication predicate for locally optimistic user messages vs server-echoed thread messages.
+    public static func isMessageEchoed(
+        _ optimistic: ConversationWorkDetail.ThreadMessage,
+        in messages: [ConversationWorkDetail.ThreadMessage]
+    ) -> Bool {
+        if messages.contains(where: { $0.id == optimistic.id }) {
+            return true
+        }
+        let cleanText = optimistic.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return messages.contains {
+            $0.role == "user"
+                && $0.text.trimmingCharacters(in: .whitespacesAndNewlines) == cleanText
+                && abs(($0.timestamp ?? 0) - (optimistic.timestamp ?? 0)) < 30
+        }
+    }
+
     public static func build(
         from detail: ConversationWorkDetail?,
         fallbackWork: ConversationWork,
@@ -245,7 +261,7 @@ public enum OrcaTimelineBuilder {
     ) -> OrcaThreadSnapshot {
         let status = (detail?.status ?? fallbackWork.state).lowercased()
         let isActive = detail?.isActive ?? fallbackWork.isPending
-        let isStopped = ["cancelled", "failed", "interrupted", "incomplete"].contains(status)
+        let isStopped = ["cancelled", "failed", "interrupted", "incomplete", "blocked"].contains(status)
 
         // 1. Collect chronological messages (preferring real persisted thread_messages, falling back to legacy fields).
         var rawMessages = detail?.threadMessages ?? []
@@ -272,16 +288,24 @@ public enum OrcaTimelineBuilder {
                     timestamp: detail?.endedAt ?? detail?.updatedAt ?? fallbackWork.updatedAt
                 ))
             }
+        } else if !isActive && isStopped && rawMessages.last?.role == "user" {
+            // Defense-in-depth for pre-fix failed/interrupted records where thread_messages only holds the user seed.
+            let reportBody = stripChoiceBlocks(detail?.fullReport ?? detail?.summary ?? fallbackWork.summary ?? "")
+            let lastAssistantText = rawMessages.last(where: { $0.role == "assistant" })?.text
+            if !reportBody.isEmpty && reportBody != "已停止" && reportBody != lastAssistantText {
+                rawMessages.append(ConversationWorkDetail.ThreadMessage(
+                    id: "asst-\(fallbackWork.id)-fallback",
+                    role: "assistant",
+                    text: reportBody,
+                    turn: max(1, rawMessages.last?.turn ?? detail?.turnCount ?? 1),
+                    timestamp: detail?.endedAt ?? detail?.updatedAt ?? fallbackWork.updatedAt
+                ))
+            }
         }
 
         // Merge any optimistic locally-sent user messages not yet echoed by server poll.
-        let existingIDs = Set(rawMessages.map(\.id))
-        for opt in optimisticUserMessages where !existingIDs.contains(opt.id) {
-            let cleanText = opt.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            let alreadyEchoed = rawMessages.contains { $0.role == "user" && $0.text.trimmingCharacters(in: .whitespacesAndNewlines) == cleanText && abs(($0.timestamp ?? 0) - (opt.timestamp ?? 0)) < 30 }
-            if !alreadyEchoed {
-                rawMessages.append(opt)
-            }
+        for opt in optimisticUserMessages where !isMessageEchoed(opt, in: rawMessages) {
+            rawMessages.append(opt)
         }
 
         // Stably order messages by turn (preserving arrival order within the same turn) so

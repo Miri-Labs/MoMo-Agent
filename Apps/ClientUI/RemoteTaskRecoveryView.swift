@@ -607,7 +607,6 @@ private enum AgentTaskDateFormatter {
 
     static func full(_ date: Date) -> String { fullFormatter.string(from: date) }
     static func monthDay(_ date: Date) -> String { dayShortFormatter.string(from: date) }
-    static func timeOnly(_ date: Date) -> String { timeOnlyFormatter.string(from: date) }
 
     static func shortTimestamp(_ date: Date) -> String {
         if Calendar.current.isDateInToday(date) {
@@ -628,15 +627,18 @@ enum ScheduledTaskPromptBuilder {
         return String(localized: "帮我调整定时任务「\(title)」（当前：\(task.scheduleLabel)）：")
     }
 
-    /// Maps transport and HTTP failures to calm, user-facing Chinese messages (never raw `NSURLErrorDomain` text).
-    static func userFacingError(_ error: Error) -> String {
+    /// Maps transport and HTTP failures to calm, user-facing messages (never raw `NSURLErrorDomain` text).
+    static func userFacingError(
+        _ error: Error,
+        notFoundMessage: String = String(localized: "这条定时任务已不存在")
+    ) -> String {
         if AgentTransportFailure.isSocketOrLinkFailure(error) {
             return String(localized: "暂时无法连接 Mac，请稍后重试")
         }
         if case AgentClientError.http(let status, _, _, _) = error {
             switch status {
             case 401, 403: return String(localized: "配对已失效，请重新连接")
-            case 404: return String(localized: "这条定时任务已不存在")
+            case 404: return notFoundMessage
             case 409: return String(localized: "任务正在执行中，请稍候")
             case 500...: return String(localized: "Mac 服务暂时繁忙，请稍后重试")
             default: return String(localized: "操作未完成，请稍后重试")
@@ -766,7 +768,6 @@ struct AgentActiveTasksSheet: View {
                 if merged.updatedAt == nil { merged.updatedAt = rich.updatedAt }
                 if merged.summary == nil { merged.summary = rich.summary }
                 if merged.messageID == nil { merged.messageID = rich.messageID }
-                if merged.stepCount == nil { merged.stepCount = rich.stepCount }
             }
             return AgentActiveTasksSnapshot.makeItem(from: merged, store: store, isRecent: false)
         }
@@ -864,6 +865,7 @@ struct AgentActiveTasksSheet: View {
                     onBack: { selectedWork = nil },
                     onDismissSheet: { dismiss() }
                 )
+                .id(work.id)
             } else if let task = selectedScheduledTask {
                 ScheduledTaskDetailView(
                     store: store,
@@ -984,7 +986,7 @@ struct AgentActiveTasksSheet: View {
 
                     if !earlierDone.isEmpty {
                         quietDisclosureHeader(
-                            title: "更早 · \(earlierDone.count) 项已完成",
+                            title: "更早 · \(earlierDone.count) 项",
                             isExpanded: $isEarlierExpanded,
                             id: "activeTasks.earlier"
                         )
@@ -1908,6 +1910,7 @@ struct AgentTaskDetailView: View {
     @State private var stopping = false
     @State private var inFlightSendCount = 0
     @State private var actionError: String?
+    @State private var fallbackNotice: String?
     @State private var previewAttachment: AgentAttachment?
     @State private var subInput = ""
     @State private var optimisticMessages: [ConversationWorkDetail.ThreadMessage] = []
@@ -1974,7 +1977,15 @@ struct AgentTaskDetailView: View {
     }
 
     private var isStopped: Bool {
-        !isActive && ["cancelled", "failed", "interrupted", "incomplete"].contains(effectiveStatus)
+        !isActive && ["cancelled", "failed", "interrupted", "incomplete", "blocked"].contains(effectiveStatus)
+    }
+
+    private var stoppedFooterHint: LocalizedStringKey {
+        switch effectiveStatus {
+        case "cancelled": return "已停止，发消息就能继续"
+        case "blocked": return "已暂停，发消息就能继续"
+        default: return "执行中断，发消息就能继续"
+        }
     }
 
     private var threadSurface: Color {
@@ -2053,12 +2064,33 @@ struct AgentTaskDetailView: View {
                         }
 
                         if isStopped {
-                            Text(effectiveStatus == "cancelled"
-                                 ? LocalizedStringKey("已停止，发消息就能继续")
-                                 : LocalizedStringKey("执行中断，发消息就能继续"))
+                            Text(stoppedFooterHint)
                                 .font(.system(size: 12.5))
                                 .foregroundStyle(MoMoPalette.tertiaryInk)
                                 .padding(.top, 2)
+                        }
+
+                        if let notice = fallbackNotice, !notice.isEmpty {
+                            HStack(spacing: 8) {
+                                Text(notice)
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(MoMoPalette.ink)
+                                Spacer(minLength: 4)
+                                Button("回到主对话") {
+                                    fallbackNotice = nil
+                                    onDismissSheet()
+                                }
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .buttonStyle(.plain)
+                                .foregroundStyle(MoMoPalette.ink)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 8)
+                            .background(MoMoPalette.sheetCard, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                    .strokeBorder(MoMoPalette.borderDefault, lineWidth: 0.5)
+                            }
                         }
 
                         if let err = actionError, !err.isEmpty {
@@ -2102,6 +2134,21 @@ struct AgentTaskDetailView: View {
         }
         .background(threadSurface.ignoresSafeArea())
         .clientAttachmentPreviewPresenter($previewAttachment, store: store)
+        .onChange(of: initialWork.id) { _, _ in
+            detail = nil
+            loading = true
+            stopping = false
+            inFlightSendCount = 0
+            actionError = nil
+            fallbackNotice = nil
+            subInput = ""
+            optimisticMessages = []
+            openReasoningIDs = []
+            openSettledRunIDs = []
+            liveRunOpen = true
+            openStepIDs = []
+            liveActivityAnchor = Date().timeIntervalSince1970
+        }
         .task(id: "\(initialWork.id)-\(pollNonce)") {
             await fetchDetail()
             while !Task.isCancelled {
@@ -2300,7 +2347,8 @@ struct AgentTaskDetailView: View {
 
     private var subthreadComposerBar: some View {
         let hasText = !subInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let showStop = !hasText && isActive
+        let canCancel = detail?.cancellable ?? (initialWork.cancellable ?? true)
+        let showStop = !hasText && isActive && !sending && canCancel
         let actionReady = (hasText || showStop) && store?.canContactServer == true && !stopping
 
         return HStack(alignment: .bottom, spacing: 4) {
@@ -2382,23 +2430,18 @@ struct AgentTaskDetailView: View {
             loading = false
             return
         }
+        let targetWorkID = initialWork.id
         do {
-            let loaded = try await store.fetchWorkDetail(id: initialWork.id)
+            let loaded = try await store.fetchWorkDetail(id: targetWorkID)
+            guard !Task.isCancelled, initialWork.id == targetWorkID else { return }
             detail = loaded
-            let serverIDs = Set(loaded.threadMessages.map(\.id))
-            optimisticMessages.removeAll { opt in
-                let cleanOpt = opt.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                return serverIDs.contains(opt.id)
-                    || loaded.threadMessages.contains {
-                        $0.role == "user"
-                            && $0.text.trimmingCharacters(in: .whitespacesAndNewlines) == cleanOpt
-                            && abs(($0.timestamp ?? 0) - (opt.timestamp ?? 0)) < 30
-                    }
-            }
+            optimisticMessages.removeAll { OrcaTimelineBuilder.isMessageEchoed($0, in: loaded.threadMessages) }
         } catch {
             // Keep existing detail on transient poll hiccup.
         }
-        loading = false
+        if initialWork.id == targetWorkID {
+            loading = false
+        }
     }
 
     private func sendSubthreadMessage() {
@@ -2416,39 +2459,59 @@ struct AgentTaskDetailView: View {
         )
         subInput = ""
         actionError = nil
+        fallbackNotice = nil
         inFlightSendCount += 1
         stopping = false
         liveRunOpen = true
         liveActivityAnchor = nowTs
         optimisticMessages.append(optimistic)
 
+        let targetWorkID = initialWork.id
         Task {
-            defer { inFlightSendCount = max(0, inFlightSendCount - 1) }
+            defer {
+                if initialWork.id == targetWorkID {
+                    inFlightSendCount = max(0, inFlightSendCount - 1)
+                }
+            }
             do {
-                _ = try await store.sendWorkMessage(id: initialWork.id, content: trimmed, operationID: opID)
-                pollNonce &+= 1
-                await fetchDetail()
+                let response = try await store.sendWorkMessage(id: targetWorkID, content: trimmed, operationID: opID)
+                guard initialWork.id == targetWorkID else { return }
+                if response.mode == "fallback" {
+                    optimisticMessages.removeAll { $0.id == optimistic.id }
+                    fallbackNotice = String(localized: "已转至主对话继续处理")
+                } else {
+                    pollNonce &+= 1
+                }
             } catch {
+                guard initialWork.id == targetWorkID else { return }
                 optimisticMessages.removeAll { $0.id == optimistic.id }
                 if subInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     subInput = trimmed
                 }
-                actionError = ScheduledTaskPromptBuilder.userFacingError(error)
+                actionError = ScheduledTaskPromptBuilder.userFacingError(
+                    error,
+                    notFoundMessage: String(localized: "这条任务已不存在")
+                )
             }
         }
     }
 
     private func stopSubthread() {
         guard let store, store.canContactServer, !stopping else { return }
+        let targetWorkID = initialWork.id
+        let gen = detail?.executionGeneration ?? initialWork.executionGeneration ?? 1
         stopping = true
         actionError = nil
         Task {
-            await store.cancelBackgroundWorkByID(
-                initialWork.id,
-                generation: detail?.executionGeneration ?? initialWork.executionGeneration ?? 1
-            )
+            let err = await store.cancelBackgroundWorkByID(targetWorkID, generation: gen)
+            guard initialWork.id == targetWorkID else { return }
+            if let err, !err.isEmpty {
+                actionError = err
+            }
             await fetchDetail()
-            stopping = false
+            if initialWork.id == targetWorkID {
+                stopping = false
+            }
         }
     }
 }

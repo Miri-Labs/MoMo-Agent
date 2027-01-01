@@ -523,6 +523,17 @@ class ScheduledTaskStore:
             refreshed = conn.execute("SELECT * FROM scheduled_tasks WHERE id=?", (task_id,)).fetchone()
         return self._row_to_task(refreshed), slot_key, work_id
 
+    def task_id_for_work(self, work_id: str) -> str | None:
+        wid = str(work_id or "").strip()
+        if not wid:
+            return None
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT task_id FROM scheduled_task_dispatches WHERE work_id=? ORDER BY dispatched_at DESC LIMIT 1",
+                (wid,),
+            ).fetchone()
+        return str(row["task_id"]) if row and row["task_id"] else None
+
     def record_outcome(
         self,
         task_id: str,

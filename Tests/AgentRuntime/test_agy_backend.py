@@ -7107,6 +7107,361 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await gw.on_cleanup(app)
 
+    async def test_subthread_blockers_completed_preservation_failure_visibility_and_scheduled_proactive_attach(self):
+        """Regression tests for PR #546 blockers #3, #4, #5 and non-blocking origin preservation."""
+        from aiohttp import web
+        from backends.agy.acp_client import AcpTurnResult
+
+        gw = AgyGateway(
+            self.data,
+            self.connection,
+            python_executable=Path(sys.executable),
+            base_env={},
+            client_factory=self._client_factory,
+            manage_acp=False,
+        )
+        self.addCleanup(gw.bridge.close)
+        self.addCleanup(gw.store.db.close)
+        app = web.Application()
+        await gw.on_startup(app)
+        orig_factory = gw._client_factory
+        try:
+            now_t = time.time()
+
+            # ── Blocker #3a + #4: Silent post-completion Q&A exception preserves completed state & main_delivered,
+            #    exposes failure reason in thread_messages, and next follow-up still does NOT leak to main chat!
+            done_err_tid = "agy-chat-done-err"
+            done_err_wt = gw.dsh_work_dir / done_err_tid
+            done_err_wt.mkdir(parents=True, exist_ok=True)
+            gw._upsert_ticket({
+                "id": done_err_tid, "title": "已完成调研", "state": "ended", "strength": "explicit",
+                "threads": ["momo:chat:orig"], "createdAt": "2027-01-01T00:00:00Z", "updatedAt": "2027-01-01T00:01:00Z",
+                "summary": "原始完整报告摘要", "ended": {"outcome": "completed", "at": "2027-01-01T00:01:00Z", "reason": "原始完整报告摘要"},
+            })
+            gw.bridge.upsert_work_record({
+                "ticket_id": done_err_tid, "title": "已完成调研", "status": "completed",
+                "origin_kind": "chat", "origin_label": "对话派发", "scope": "调研价格",
+                "summary": "原始完整报告摘要", "full_report_md": "原始完整报告全文",
+                "activities": [], "thread_messages": [
+                    {"id": "u-1", "role": "user", "text": "调研价格", "turn": 1, "timestamp": now_t - 60},
+                    {"id": "a-1", "role": "assistant", "text": "原始完整报告全文", "turn": 1, "timestamp": now_t - 30},
+                ],
+                "step_count": 1, "turn_count": 1, "workspace_path": str(done_err_wt),
+                "created_at": now_t - 60, "ended_at": now_t - 30, "updated_at": now_t - 30,
+                "main_delivered": 1,
+            })
+
+            class _FailingClient:
+                alive = True
+                def start(self, **kw): pass
+                def new_session(self, **kw): return "fail-sid"
+                def set_model(self, sid, model_id, **kw): pass
+                def prompt(self, sid, content, **kw):
+                    raise RuntimeError("HTTP 429 rate limit exceeded")
+                def close_session(self, sid, **kw): pass
+                def close(self): self.alive = False
+
+            gw._client_factory = lambda _cwd: _FailingClient()
+            main_before = len(gw.store.page(after=0, limit=50)["data"])
+            await gw._handle_work_message(f"superagent:{done_err_tid}", {"operation_id": str(uuid.uuid4()), "content": "补充查个细节"})
+            for t in list(gw._worker_tasks):
+                await t
+
+            rec_after_err = gw.bridge.get_work_record(done_err_tid)
+            assert rec_after_err is not None
+            self.assertEqual(rec_after_err["status"], "completed")
+            self.assertEqual(rec_after_err["summary"], "原始完整报告摘要")
+            self.assertEqual(rec_after_err["full_report_md"], "原始完整报告全文")
+            self.assertEqual(rec_after_err["main_delivered"], 1)
+            self.assertEqual(len(gw.store.page(after=0, limit=50)["data"]), main_before)
+            # Failure reason MUST be visible in subthread messages!
+            self.assertEqual(rec_after_err["thread_messages"][-1]["role"], "assistant")
+            self.assertIn("执行中断", rec_after_err["thread_messages"][-1]["text"])
+            cached_after_err = next(t for t in gw._cached_tickets if t["id"] == done_err_tid)
+            self.assertEqual(cached_after_err["ended"]["outcome"], "completed")
+
+            # Subsequent Q&A on the same completed task STILL must stay quiet in subthread (zero main chat leak).
+            class _QuietOkClient:
+                alive = True
+                def start(self, **kw): pass
+                def new_session(self, **kw): return "ok-sid"
+                def set_model(self, sid, model_id, **kw): pass
+                def prompt(self, sid, content, **kw):
+                    ch = gw._worker_reply_channels.get(done_err_tid)
+                    if ch is not None:
+                        ch.submit(status="completed", summary="价格约 99 元。")
+                    return AcpTurnResult(text="价格约 99 元。")
+                def close_session(self, sid, **kw): pass
+                def close(self): self.alive = False
+
+            gw._client_factory = lambda _cwd: _QuietOkClient()
+            await gw._handle_work_message(f"superagent:{done_err_tid}", {"operation_id": str(uuid.uuid4()), "content": "具体多少钱？"})
+            for t in list(gw._worker_tasks):
+                await t
+            self.assertEqual(len(gw.store.page(after=0, limit=50)["data"]), main_before, "Follow-up after failed silent Q&A must not leak duplicate closure to main chat")
+            rec_after_ok = gw.bridge.get_work_record(done_err_tid)
+            assert rec_after_ok is not None
+            self.assertEqual(rec_after_ok["status"], "completed")
+            self.assertEqual(rec_after_ok["summary"], "原始完整报告摘要")
+            self.assertEqual(rec_after_ok["full_report_md"], "原始完整报告全文")
+            self.assertEqual(rec_after_ok["scope"], "调研价格")
+            self.assertAlmostEqual(rec_after_ok["ended_at"], now_t - 30, places=2)
+            self.assertGreaterEqual(rec_after_ok["updated_at"], now_t)
+            self.assertIn("价格约 99 元", rec_after_ok["thread_messages"][-1]["text"])
+
+            # ── Blocker #3b: Silent post-completion Q&A cancelled synchronously preserves completed state in BOTH _cached_tickets & work_records.
+            entered_cancel = threading.Event()
+            release_cancel = threading.Event()
+
+            class _SlowCancelClient:
+                alive = True
+                def start(self, **kw): pass
+                def new_session(self, **kw): return "cancel-sid"
+                def set_model(self, sid, model_id, **kw): pass
+                def prompt(self, sid, content, *, stop=None, **kw):
+                    entered_cancel.set()
+                    while not release_cancel.is_set() and (stop is None or not stop.is_set()):
+                        time.sleep(0.01)
+                    return AcpTurnResult(text="", stop_reason="cancelled")
+                def close_session(self, sid, **kw): pass
+                def close(self): self.alive = False
+
+            gw._client_factory = lambda _cwd: _SlowCancelClient()
+            await gw._handle_work_message(f"superagent:{done_err_tid}", {"operation_id": str(uuid.uuid4()), "content": "再查个慢接口"})
+            self.assertTrue(await asyncio.to_thread(entered_cancel.wait, 3.0))
+            gw._stop_active_worker_on_loop(done_err_tid, reason="已停止")
+            # Synchronous check right after stop: _cached_tickets MUST already preserve outcome="completed"!
+            cached_sync = next(t for t in gw._cached_tickets if t["id"] == done_err_tid)
+            self.assertEqual(cached_sync["ended"]["outcome"], "completed")
+            release_cancel.set()
+            for t in list(gw._worker_tasks):
+                await t
+            rec_after_cancel = gw.bridge.get_work_record(done_err_tid)
+            assert rec_after_cancel is not None
+            self.assertEqual(rec_after_cancel["status"], "completed")
+            self.assertEqual(rec_after_cancel["main_delivered"], 1)
+
+            # ── Blocker #3c: Silent post-completion Q&A returning blocked preserves completed state.
+            class _BlockedClient:
+                alive = True
+                def start(self, **kw): pass
+                def new_session(self, **kw): return "blocked-sid"
+                def set_model(self, sid, model_id, **kw): pass
+                def prompt(self, sid, content, **kw):
+                    ch = gw._worker_reply_channels.get(done_err_tid)
+                    if ch is not None:
+                        ch.submit(status="blocked", summary="需要你提供账号密码")
+                    return AcpTurnResult(text="需要你提供账号密码")
+                def close_session(self, sid, **kw): pass
+                def close(self): self.alive = False
+
+            gw._client_factory = lambda _cwd: _BlockedClient()
+            await gw._handle_work_message(f"superagent:{done_err_tid}", {"operation_id": str(uuid.uuid4()), "content": "帮我查私密订单"})
+            for t in list(gw._worker_tasks):
+                await t
+            rec_after_blocked = gw.bridge.get_work_record(done_err_tid)
+            assert rec_after_blocked is not None
+            self.assertEqual(rec_after_blocked["status"], "completed")
+            self.assertEqual(rec_after_blocked["main_delivered"], 1)
+            self.assertIn("需要你提供账号密码", rec_after_blocked["thread_messages"][-1]["text"])
+
+            # ── Blocker #4: Unfinished chat worker & proactive worker exceptions write visible error bubble to thread_messages.
+            unfin_tid = "agy-chat-unfin-fail"
+            unfin_wt = gw.dsh_work_dir / unfin_tid
+            unfin_wt.mkdir(parents=True, exist_ok=True)
+            gw.bridge.upsert_work_record({
+                "ticket_id": unfin_tid, "title": "未完成任务报错", "status": "cancelled",
+                "origin_kind": "chat", "origin_label": "对话派发", "scope": "拉取报告",
+                "summary": "已停止", "full_report_md": "已停止",
+                "activities": [], "thread_messages": [{"id": "seed-u", "role": "user", "text": "拉取报告", "turn": 1, "timestamp": now_t}],
+                "step_count": 0, "turn_count": 1, "workspace_path": str(unfin_wt),
+                "created_at": now_t, "ended_at": now_t, "updated_at": now_t,
+            })
+            gw._client_factory = lambda _cwd: _FailingClient()
+            await gw._handle_work_message(f"superagent:{unfin_tid}", {"operation_id": str(uuid.uuid4()), "content": "继续"})
+            for t in list(gw._worker_tasks):
+                await t
+            fail_detail = gw._build_work_detail(f"superagent:{unfin_tid}")
+            assert fail_detail is not None
+            self.assertEqual(fail_detail["status"], "failed")
+            self.assertEqual(fail_detail["thread_messages"][-1]["role"], "assistant")
+            self.assertIn("执行中断", fail_detail["thread_messages"][-1]["text"])
+
+            # ── Blocker #5 + Non-blocking #2: Running scheduled task accepts Path A attach (NO 409!),
+            #    records subthread user message in thread_messages, processes follow-up via seal_followup,
+            #    and stop -> immediate Path B continue drains cleanly & preserves origin_kind="scheduled"!
+            sched_task = gw.scheduled_tasks.create_task(
+                title="每晚复盘",
+                prompt="整理今天录音和待办",
+                schedule_kind="daily",
+                time_hhmm="22:00",
+            )
+            sched_work_id = f"agy-sched-{uuid.uuid4().hex[:8]}"
+            sched_entered = threading.Event()
+            sched_release = threading.Event()
+            sched_prompts: list[str] = []
+
+            class _SchedAttachClient:
+                alive = True
+                def start(self, **kw): pass
+                def new_session(self, **kw): return "sched-sid"
+                def set_model(self, sid, model_id, **kw): pass
+                def prompt(self, sid, content, *, stop=None, **kw):
+                    text_p = str(content)
+                    if gw._worker_reply_channels.get(sched_work_id) is None:
+                        return AcpTurnResult(text="已帮你把复盘和支出统计整理好啦。")
+                    sched_prompts.append(text_p)
+                    if len(sched_prompts) == 1:
+                        sched_entered.set()
+                        while not sched_release.is_set() and (stop is None or not stop.is_set()):
+                            time.sleep(0.01)
+                        ch = gw._worker_reply_channels.get(sched_work_id)
+                        if ch is not None:
+                            ch.submit(status="completed", summary="初版复盘完成")
+                        return AcpTurnResult(text="初版复盘完成")
+                    ch = gw._worker_reply_channels.get(sched_work_id)
+                    if ch is not None:
+                        ch.submit(status="completed", summary="已补充支出统计，复盘完成")
+                    return AcpTurnResult(text="已补充支出统计，复盘完成")
+                def close_session(self, sid, **kw): pass
+                def close(self): self.alive = False
+
+            gw._client_factory = lambda _cwd: _SchedAttachClient()
+            gw._dispatch_scheduled_task(sched_task, slot_key="2027-01-01", work_id=sched_work_id, trigger_kind="manual")
+            self.assertTrue(await asyncio.to_thread(sched_entered.wait, 3.0))
+
+            # Path A attach while scheduled task is actively running MUST return 200 attached (NOT 409)!
+            attach_resp = await gw._handle_work_message(
+                f"superagent:{sched_work_id}",
+                {"operation_id": str(uuid.uuid4()), "content": "顺便加上今天的支出统计"},
+            )
+            self.assertEqual(json.loads(attach_resp.text)["mode"], "attached")
+            sched_release.set()
+            for t in list(gw._worker_tasks):
+                await t
+            self.assertEqual(len(sched_prompts), 2, "Scheduled worker must drain attached subthread message as turn 2")
+            self.assertIn("顺便加上今天的支出统计", sched_prompts[1])
+            sched_detail = gw._build_work_detail(f"superagent:{sched_work_id}")
+            assert sched_detail is not None
+            self.assertEqual(sched_detail["origin_kind"], "scheduled")
+            self.assertTrue(any(m["role"] == "user" and "支出统计" in m["text"] for m in sched_detail["thread_messages"]))
+
+            # Now test stop -> immediate Path B continue on a running scheduled task: must drain old_task (NO 409!)
+            # and preserve origin_kind="scheduled" + update scheduled_tasks.record_outcome!
+            sched_task2 = gw.scheduled_tasks.create_task(
+                title="晨间核查",
+                prompt="核查今日日程",
+                schedule_kind="daily",
+                time_hhmm="09:00",
+            )
+            _, _, sched_work_id2 = gw.scheduled_tasks.claim_manual_run(sched_task2["id"])
+            s2_entered = threading.Event()
+
+            class _SchedStopThenContinueClient:
+                alive = True
+                call_idx = 0
+                def start(self, **kw): pass
+                def new_session(self, **kw): return "s2-sid"
+                def set_model(self, sid, model_id, **kw): pass
+                def prompt(self, sid, content, *, stop=None, **kw):
+                    _SchedStopThenContinueClient.call_idx += 1
+                    if _SchedStopThenContinueClient.call_idx == 1:
+                        s2_entered.set()
+                        while stop is None or not stop.is_set():
+                            time.sleep(0.01)
+                        time.sleep(0.05)  # Simulate brief ACP unwind after stop
+                        return AcpTurnResult(text="", stop_reason="cancelled")
+                    ch = gw._worker_reply_channels.get(sched_work_id2)
+                    if ch is not None:
+                        ch.submit(status="completed", summary="晨间核查续跑完成")
+                    return AcpTurnResult(text="晨间核查续跑完成")
+                def close_session(self, sid, **kw): pass
+                def close(self): self.alive = False
+
+            gw._client_factory = lambda _cwd: _SchedStopThenContinueClient()
+            gw._dispatch_scheduled_task(sched_task2, slot_key="2027-01-01-s2", work_id=sched_work_id2, trigger_kind="manual")
+            self.assertTrue(await asyncio.to_thread(s2_entered.wait, 3.0))
+            gw._stop_active_worker_on_loop(sched_work_id2, reason="已停止")
+            # Immediate Path B follow-up right after stop MUST drain old_task and succeed (NOT 409)!
+            cont_s2 = await gw._handle_work_message(
+                f"superagent:{sched_work_id2}",
+                {"operation_id": str(uuid.uuid4()), "content": "只查下午的会议即可"},
+            )
+            self.assertEqual(json.loads(cont_s2.text)["mode"], "continued")
+            for t in list(gw._worker_tasks):
+                await t
+            s2_rec = gw.bridge.get_work_record(sched_work_id2)
+            assert s2_rec is not None
+            self.assertEqual(s2_rec["status"], "completed")
+            self.assertEqual(s2_rec["origin_kind"], "scheduled")
+            refreshed_t2 = gw.scheduled_tasks.get_task(sched_task2["id"])
+            assert refreshed_t2 is not None
+            self.assertEqual(refreshed_t2["last_run_status"], "completed")
+            self.assertIn("晨间核查续跑完成", refreshed_t2["last_run_summary"] or "")
+
+            # ── Blocker #4 (proactive): Proactive worker exception (even with no pre-existing trace) writes visible error bubble.
+            pro_fail_tid = "agy-proactive-fail1"
+            pro_fail_wt = gw.dsh_work_dir / pro_fail_tid
+            pro_fail_wt.mkdir(parents=True, exist_ok=True)
+            gw._register_active_worker_ticket(
+                ticket_id=pro_fail_tid, kind="proactive", title="主动跟进异常",
+                scope="查一下客户邮件", thread_id="proactive:fail1", strength="inferred",
+                now_iso="2027-01-01T00:00:00Z", worktree_dir=pro_fail_wt,
+            )
+            gw._client_factory = lambda _cwd: _FailingClient()
+            await gw._run_proactive_worker(
+                ticket_id=pro_fail_tid, title="主动跟进异常", scope="查一下客户邮件",
+                context_text="", source_id=None, thread_id="proactive:fail1",
+                now_iso="2027-01-01T00:00:00Z", worktree_dir=pro_fail_wt,
+            )
+            pro_fail_detail = gw._build_work_detail(f"superagent:{pro_fail_tid}")
+            assert pro_fail_detail is not None
+            self.assertEqual(pro_fail_detail["status"], "failed")
+            self.assertEqual(pro_fail_detail["thread_messages"][-1]["role"], "assistant")
+            self.assertIn("执行中断", pro_fail_detail["thread_messages"][-1]["text"])
+
+            # ── Proactive/Scheduled stop-during-exception & stop-at-completion races MUST NOT mark failed or notify main chat!
+            sched_task3 = gw.scheduled_tasks.create_task(
+                title="停止竞态核查",
+                prompt="核查指标",
+                schedule_kind="daily",
+                time_hhmm="10:00",
+            )
+            _, _, sched_work_id3 = gw.scheduled_tasks.claim_manual_run(sched_task3["id"])
+            s3_entered = threading.Event()
+
+            class _RaiseOnStopClient:
+                alive = True
+                def start(self, **kw): pass
+                def new_session(self, **kw): return "s3-sid"
+                def set_model(self, sid, model_id, **kw): pass
+                def prompt(self, sid, content, *, stop=None, **kw):
+                    s3_entered.set()
+                    while stop is None or not stop.is_set():
+                        time.sleep(0.01)
+                    raise RuntimeError("subprocess terminated on cancel")
+                def close_session(self, sid, **kw): pass
+                def close(self): self.alive = False
+
+            gw._client_factory = lambda _cwd: _RaiseOnStopClient()
+            main_before_s3 = len(gw.store.page(after=0, limit=50)["data"])
+            gw._dispatch_scheduled_task(sched_task3, slot_key="2027-01-01-s3", work_id=sched_work_id3, trigger_kind="manual")
+            self.assertTrue(await asyncio.to_thread(s3_entered.wait, 3.0))
+            gw._stop_active_worker_on_loop(sched_work_id3, reason="已停止")
+            for t in list(gw._worker_tasks):
+                await t
+            s3_rec = gw.bridge.get_work_record(sched_work_id3)
+            assert s3_rec is not None
+            self.assertEqual(s3_rec["status"], "cancelled")
+            self.assertFalse(any("执行中断" in str(m.get("text") or "") for m in s3_rec["thread_messages"]))
+            self.assertEqual(len(gw.store.page(after=0, limit=50)["data"]), main_before_s3)
+            refreshed_t3 = gw.scheduled_tasks.get_task(sched_task3["id"])
+            assert refreshed_t3 is not None
+            self.assertEqual(refreshed_t3["last_run_status"], "cancelled")
+        finally:
+            gw._client_factory = orig_factory
+            await gw.on_cleanup(app)
+
 
 if __name__ == "__main__":
     unittest.main()

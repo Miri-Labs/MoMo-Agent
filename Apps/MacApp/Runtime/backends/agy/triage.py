@@ -1428,8 +1428,6 @@ class AgyWorkerRunner:
                     and turn.stop_reason != "cancelled"
                     and (stop is None or not stop.is_set())
                 ):
-                    if settled_by_recovery and not is_explicit_chat:
-                        break
                     remaining: float | None = None
                     if deadline is not None:
                         remaining = deadline - time.monotonic()
@@ -1454,6 +1452,9 @@ class AgyWorkerRunner:
                         chunks = [c.strip() for c in (seal_followup() or []) if c and c.strip()]
                     if not chunks:
                         break
+                    has_subthread_user_msg = any(c.startswith("[subthread_msg_id:") for c in chunks)
+                    if settled_by_recovery and not is_explicit_chat and not has_subthread_user_msg:
+                        break
                     _record_turn_assistant(turn, latest_packet)
                     prior_recovered_summary = ""
                     if settled_by_recovery:
@@ -1469,6 +1470,9 @@ class AgyWorkerRunner:
                             raise
                         settled_by_recovery = False
                     followup_turns += 1
+                    if followup_turns >= max(0, int(max_followup_turns)) and on_closing is not None:
+                        with contextlib.suppress(Exception):
+                            on_closing()
                     trace.bump_turn()
                     cleaned_chunks: list[str] = []
                     for raw_chunk in chunks:
@@ -1482,7 +1486,7 @@ class AgyWorkerRunner:
                                 body_chunk = body_chunk[nl + 1 :].strip() if nl >= 0 else ""
                         if body_chunk:
                             cleaned_chunks.append(body_chunk)
-                            if is_explicit_chat:
+                            if is_explicit_chat or explicit_mid is not None:
                                 trace.record_user_message(
                                     body_chunk,
                                     message_id=explicit_mid or f"user-{tid}-t{trace.turn_count}-{len(cleaned_chunks)}",
@@ -1513,7 +1517,7 @@ class AgyWorkerRunner:
                         if prior_recovered_summary
                         else ""
                     )
-                    if is_explicit_chat:
+                    if is_explicit_chat or has_subthread_user_msg:
                         followup_prompt = (
                             f"{recovered_prefix}[主人刚刚补充/纠偏的新消息]\n{merged_chunks}{ego_suffix}\n\n"
                             f"请结合刚才已核实的进展与主人的最新补充/修正继续完善处理，{followup_submit}。"
@@ -1543,6 +1547,9 @@ class AgyWorkerRunner:
                         latest_packet = None
                         turn = followup_turn
                     settled_by_recovery = followup_recovered
+                if on_closing is not None:
+                    with contextlib.suppress(Exception):
+                        on_closing()
                 _run_single_nudge()
             finally:
                 if on_closing is not None:

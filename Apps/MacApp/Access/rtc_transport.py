@@ -114,7 +114,7 @@ def permitted_route(method, path):
                 if (method == 'GET' and (suf in ('', '/push', '/mode') or (re.fullmatch(r'/work/[A-Za-z0-9_%:-]+', suf) and '..' not in suf))) or (
                     method in ('GET', 'HEAD') and re.fullmatch(r'/attachments/[a-f0-9]{64}', suf)
                 ) or (
-                    method == 'POST' and (suf in _CONV_POST or (re.fullmatch(r'/work/[A-Za-z0-9_%:-]+/(cancel|report-retry|retry|dismiss-attention)', suf) and '..' not in suf))
+                    method == 'POST' and (suf in _CONV_POST or (re.fullmatch(r'/work/[A-Za-z0-9_%:-]+/(cancel|report-retry|retry|dismiss-attention|message)', suf) and '..' not in suf))
                 ):
                     return path, False, False
             if method == 'GET' and suf == '/feedback':

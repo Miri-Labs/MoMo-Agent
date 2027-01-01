@@ -414,7 +414,8 @@ class BridgeStore:
                 ended_at REAL,
                 updated_at REAL NOT NULL,
                 message_id TEXT,
-                thread_messages_json TEXT NOT NULL DEFAULT '[]'
+                thread_messages_json TEXT NOT NULL DEFAULT '[]',
+                main_delivered INTEGER NOT NULL DEFAULT 0
             );
             CREATE INDEX IF NOT EXISTS work_records_updated ON work_records(updated_at DESC);
             CREATE TABLE IF NOT EXISTS pending_handoffs(
@@ -439,6 +440,7 @@ class BridgeStore:
             ("chat_runs", "legacy_failure_ticket_id", "TEXT"),
             ("work_records", "message_id", "TEXT"),
             ("work_records", "thread_messages_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("work_records", "main_delivered", "INTEGER NOT NULL DEFAULT 0"),
         ):
             cols = {row[1] for row in self.db.execute(f"PRAGMA table_info({table})")}
             if col not in cols:
@@ -461,13 +463,14 @@ class BridgeStore:
         todos = record.get("todos") if isinstance(record.get("todos"), list) else []
         attachments = record.get("attachments") if isinstance(record.get("attachments"), list) else []
         thread_messages = record.get("thread_messages") if isinstance(record.get("thread_messages"), list) else None
+        main_delivered = 1 if record.get("main_delivered") else 0
         with self.db:
             self.db.execute(
                 """INSERT INTO work_records(
                        ticket_id, title, status, origin_kind, origin_label, scope, summary, full_report_md,
                        activities_json, todos_json, attachments_json, step_count, turn_count,
-                       workspace_path, source_id, created_at, ended_at, updated_at, message_id, thread_messages_json
-                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                       workspace_path, source_id, created_at, ended_at, updated_at, message_id, thread_messages_json, main_delivered
+                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                    ON CONFLICT(ticket_id) DO UPDATE SET
                        title=excluded.title,
                        status=excluded.status,
@@ -487,7 +490,8 @@ class BridgeStore:
                        ended_at=COALESCE(excluded.ended_at, work_records.ended_at),
                        updated_at=excluded.updated_at,
                        message_id=COALESCE(excluded.message_id, work_records.message_id),
-                       thread_messages_json=CASE WHEN excluded.thread_messages_json != '[]' THEN excluded.thread_messages_json ELSE work_records.thread_messages_json END""",
+                       thread_messages_json=CASE WHEN excluded.thread_messages_json != '[]' THEN excluded.thread_messages_json ELSE work_records.thread_messages_json END,
+                       main_delivered=MAX(work_records.main_delivered, excluded.main_delivered)""",
                 (
                     tid,
                     str(record.get("title") or tid)[:120],
@@ -509,6 +513,7 @@ class BridgeStore:
                     now,
                     record.get("message_id"),
                     json.dumps((thread_messages or [])[-80:], ensure_ascii=False),
+                    main_delivered,
                 ),
             )
             self.db.execute(
@@ -6374,8 +6379,6 @@ class SuperAgentGateway:
             scope = scope or self._format_dsh_reason(decision.get("reason")) or (work_record.get("scope") if work_record else None)
             matched_rules = list(dict.fromkeys(str(r.get("name") or r.get("id") or "").strip() for r in (decision.get("rules") if isinstance(decision.get("rules"), list) else ()) if isinstance(r, dict) and r.get("matched") and str(r.get("name") or r.get("id") or "").strip()))
             summary = self._ticket_summary_text(detail_ticket) or None
-            attention = detail_ticket.get("attention")
-            attention_question = (str(attention.get("question") or "").strip() or None) if isinstance(attention, dict) else None
             turn_count, step_count, session_cwd, todos, activities = self._parse_worker_session(
                 tid,
                 is_active=is_active,
@@ -7029,7 +7032,11 @@ class SuperAgentGateway:
                 if not ident or "/" in ident or ".." in ident:
                     raise ValueError("Invalid work")
                 raw_body = await request.json() if request.can_read_body else {}
-                return await self._handle_work_message(ident, raw_body if isinstance(raw_body, dict) else {})
+                return await self._handle_work_message(
+                    ident,
+                    raw_body if isinstance(raw_body, dict) else {},
+                    header_operation_id=request.headers.get("Idempotency-Key"),
+                )
             if method == "POST" and suffix.startswith("/work/") and suffix.endswith("/retry"):
                 ident = unquote(suffix[len("/work/") : -len("/retry")])
                 if not ident or "/" in ident or ".." in ident:
@@ -7633,7 +7640,16 @@ class SuperAgentGateway:
         self.publish_live_state()
         return web.json_response({"id": ident, "dismissed": True}, status=200)
 
-    async def _handle_work_message(self, ident: str, body: dict) -> web.Response:
+    @staticmethod
+    def _resolve_optional_operation_id(body: dict, header_operation_id: str | None = None) -> str:
+        header_op = str(header_operation_id or "").strip()
+        body_op = str(body.get("operation_id") or "").strip()
+        if header_op and body_op and header_op != body_op:
+            raise ValueError("operation_id does not match Idempotency-Key")
+        raw_op = body_op or header_op
+        return str(uuid.UUID(raw_op)) if raw_op else str(uuid.uuid4())
+
+    async def _handle_work_message(self, ident: str, body: dict, *, header_operation_id: str | None = None) -> web.Response:
         if set(body) - {"operation_id", "content"}:
             raise ValueError("Invalid work message fields")
         if ident.startswith("choice:"):
@@ -7641,12 +7657,37 @@ class SuperAgentGateway:
         content = str(body.get("content") or "").strip()
         if not content or len(content) > 12000:
             raise ValueError("Message content must be 1..12000 characters")
-        op_id = str(uuid.UUID(str(body["operation_id"]))) if body.get("operation_id") else str(uuid.uuid4())
+        op_id = self._resolve_optional_operation_id(body, header_operation_id)
         tid = self._strip_work_prefix(ident)
         if not tid:
             raise ValueError("Invalid work")
+
+        run_row = self.bridge.db.execute(
+            """SELECT title, ticket_id FROM chat_runs
+               WHERE work_id=? OR run_id=? OR (ticket_id IS NOT NULL AND ticket_id=?)
+               ORDER BY CASE WHEN status IN ('queued','started','waiting_for_input') THEN 0 WHEN ticket_id IS NOT NULL THEN 1 ELSE 2 END, seq DESC LIMIT 1""",
+            (ident, ident, tid),
+        ).fetchone()
+        if run_row and run_row["ticket_id"]:
+            tid = str(run_row["ticket_id"])
         rec = self.bridge.get_work_record(tid)
-        title = (str(rec.get("title") or "").strip() if rec else "") or tid
+        detail_ticket = next((t for t in self._cached_tickets if isinstance(t, dict) and str(t.get("id")) == tid), None)
+        if detail_ticket is None and rec is None and (run_row is None or not str(run_row["title"] or "").strip()) and self.dsh_ready:
+            with suppress(Exception):
+                fetched = await asyncio.to_thread(
+                    dsh_api_request, self.dsh_port, "GET", f"/orchestrator/api/tickets/{quote(tid, safe='')}", timeout=4.0
+                )
+                if isinstance(fetched, dict) and fetched.get("id"):
+                    detail_ticket = fetched
+        if rec is None and detail_ticket is None and run_row is None:
+            raise LookupError("Work item not found")
+
+        title = (
+            (str(rec.get("title") or "").strip() if rec else "")
+            or (str(detail_ticket.get("title") or "").strip() if isinstance(detail_ticket, dict) else "")
+            or (str(run_row["title"] or "").strip() if run_row and run_row["title"] else "")
+            or "后台任务"
+        )[:120]
         prompt = f"关于后台任务「{title}」的补充指令：{content}"
         run = self._admit_user_message({"operation_id": op_id, "content": prompt, "intent": "new"})
         self.publish_live_state()

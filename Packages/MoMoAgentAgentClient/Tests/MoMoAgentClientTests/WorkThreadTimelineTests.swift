@@ -250,4 +250,85 @@ struct WorkThreadTimelineTests {
         #expect(snap.turns[1].toolRun?.steps.map(\.id) == ["s1"])
         #expect(snap.turns[3].toolRun?.steps.map(\.id) == ["s2", "s3"])
     }
+
+    @Test("Surfaces failure report fallback for pre-fix failed work whose threadMessages only contains user seed")
+    func preFixFailedWorkShowsFailureReasonFallback() {
+        let detail = ConversationWorkDetail(
+            id: "superagent:tk-legacy-fail",
+            ticketID: "tk-legacy-fail",
+            title: "历史失败任务",
+            status: "failed",
+            statusLabel: "执行中断",
+            summary: "请求触发限流（429）",
+            fullReport: "「历史失败任务」执行中断：请求触发限流（429）",
+            cancellable: false,
+            turnCount: 1,
+            stepCount: 1,
+            activities: [],
+            threadMessages: [
+                .init(id: "seed-tk-legacy-fail", role: "user", text: "帮我拉取本周数据", turn: 1, timestamp: 100),
+            ]
+        )
+        let work = ConversationWork(id: detail.id, state: "failed", reportState: "failed", title: detail.title)
+        let snap = OrcaTimelineBuilder.build(from: detail, fallbackWork: work)
+        #expect(snap.isStopped == true)
+        #expect(snap.turns.count == 2)
+        #expect(snap.turns[1].role == .assistant)
+        #expect(snap.turns[1].text.contains("429"))
+
+        // Cancelled task with generic "已停止" should not duplicate footer text as an assistant bubble.
+        let cancelled = ConversationWorkDetail(
+            id: "superagent:tk-cancel-plain",
+            ticketID: "tk-cancel-plain",
+            title: "手动停止任务",
+            status: "cancelled",
+            statusLabel: "已停止",
+            summary: "已停止",
+            fullReport: "已停止",
+            cancellable: false,
+            turnCount: 1,
+            stepCount: 0,
+            activities: [],
+            threadMessages: [
+                .init(id: "seed-tk-cancel-plain", role: "user", text: "跑个检查", turn: 1, timestamp: 100),
+            ]
+        )
+        let cancelSnap = OrcaTimelineBuilder.build(
+            from: cancelled,
+            fallbackWork: ConversationWork(id: cancelled.id, state: "cancelled", reportState: "cancelled", title: cancelled.title)
+        )
+        #expect(cancelSnap.turns.count == 1)
+    }
+
+    @Test("Treats blocked status as stopped and deduplicates echoed optimistic messages via shared helper")
+    func blockedIsStoppedAndOptimisticDedupHelper() {
+        let blocked = ConversationWorkDetail(
+            id: "superagent:tk-blocked",
+            ticketID: "tk-blocked",
+            title: "等待确认",
+            status: "blocked",
+            statusLabel: "已暂停",
+            cancellable: false,
+            turnCount: 1,
+            stepCount: 0,
+            activities: [],
+            threadMessages: [
+                .init(id: "u1", role: "user", text: "发一封邮件", turn: 1, timestamp: 100),
+                .init(id: "a1", role: "assistant", text: "请确认收件人邮箱。", turn: 1, timestamp: 105),
+            ]
+        )
+        let snap = OrcaTimelineBuilder.build(
+            from: blocked,
+            fallbackWork: ConversationWork(id: blocked.id, state: "blocked", reportState: "reported", title: blocked.title)
+        )
+        #expect(snap.isStopped == true)
+        #expect(snap.isActive == false)
+
+        let optByID = ConversationWorkDetail.ThreadMessage(id: "u1", role: "user", text: "different", turn: 1, timestamp: 999)
+        let optByText = ConversationWorkDetail.ThreadMessage(id: "opt-2", role: "user", text: " 发一封邮件 ", turn: 1, timestamp: 112)
+        let optNew = ConversationWorkDetail.ThreadMessage(id: "opt-3", role: "user", text: "新消息", turn: 2, timestamp: 115)
+        #expect(OrcaTimelineBuilder.isMessageEchoed(optByID, in: blocked.threadMessages) == true)
+        #expect(OrcaTimelineBuilder.isMessageEchoed(optByText, in: blocked.threadMessages) == true)
+        #expect(OrcaTimelineBuilder.isMessageEchoed(optNew, in: blocked.threadMessages) == false)
+    }
 }
