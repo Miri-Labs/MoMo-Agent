@@ -227,6 +227,51 @@ struct StatusSnapshotTests {
                 activity: .idle, capturedDuration: 0, sealedDuration: 0, pendingChunkCount: 0, pendingBytes: 0,
                 locationLatitude: 95.0, locationLongitude: 121.4737, locationAccuracy: 1000, locationSampledAt: 1_766_000_000)
         }
+
+        // Sync route diagnostic fields default to nil on legacy JSON, round-trip cleanly, and validate strictly.
+        #expect(decodedLegacy.syncRoute == nil)
+        #expect(decodedLegacy.wcReachable == nil)
+        #expect(decodedLegacy.outstandingFileCount == nil)
+        #expect(decodedLegacy.fallbackQueueStalled == nil)
+        #expect(decodedLegacy.hasLocalSyncEndpoint == nil)
+
+        let withSyncDiag = try WatchCaptureStatus(
+            receiverLibraryInstanceID: UUID(), sessionID: UUID(), epochID: UUID(),
+            activity: .recording, capturedDuration: 60, sealedDuration: 60,
+            pendingChunkCount: 12, pendingBytes: 240_000, lastSampleFrame: 960_000, timebaseHz: 16_000,
+            lastSampleAge: 0.1, audioBatchVersion: 1,
+            syncRoute: WatchSyncRoute.localSync.rawValue, wcReachable: false,
+            outstandingFileCount: 2, fallbackQueueStalled: true, hasLocalSyncEndpoint: true
+        )
+        let syncDiagRoundTrip = try WireJSON.decode(WatchCaptureStatus.self, from: WireJSON.encode(withSyncDiag))
+        #expect(syncDiagRoundTrip == withSyncDiag)
+        #expect(syncDiagRoundTrip.syncRoute == "localSync")
+        #expect(syncDiagRoundTrip.wcReachable == false)
+        #expect(syncDiagRoundTrip.outstandingFileCount == 2)
+        #expect(syncDiagRoundTrip.fallbackQueueStalled == true)
+        #expect(syncDiagRoundTrip.hasLocalSyncEndpoint == true)
+
+        // Future route identifiers must decode cleanly for forward compatibility across Watch/iPhone versions,
+        // while empty, whitespace, or oversized tokens fail closed.
+        let futureRoute = try WatchCaptureStatus(
+            receiverLibraryInstanceID: nil, sessionID: nil, epochID: nil,
+            activity: .idle, capturedDuration: 0, sealedDuration: 0, pendingChunkCount: 0, pendingBytes: 0,
+            syncRoute: "directRelay_v2"
+        )
+        #expect(try WireJSON.decode(WatchCaptureStatus.self, from: WireJSON.encode(futureRoute)).syncRoute == "directRelay_v2")
+
+        for invalidRoute in ["", "local sync", String(repeating: "a", count: 65)] {
+            #expect(throws: ContractError.invalidField("watch_status")) {
+                try WatchCaptureStatus(receiverLibraryInstanceID: nil, sessionID: nil, epochID: nil,
+                    activity: .idle, capturedDuration: 0, sealedDuration: 0, pendingChunkCount: 0, pendingBytes: 0,
+                    syncRoute: invalidRoute)
+            }
+        }
+        #expect(throws: ContractError.invalidField("watch_status")) {
+            try WatchCaptureStatus(receiverLibraryInstanceID: nil, sessionID: nil, epochID: nil,
+                activity: .idle, capturedDuration: 0, sealedDuration: 0, pendingChunkCount: 0, pendingBytes: 0,
+                outstandingFileCount: -1)
+        }
     }
 
     private func watchSnapshot(device: UUID = UUID(), store: UUID = UUID(), revision: Int64 = 1,

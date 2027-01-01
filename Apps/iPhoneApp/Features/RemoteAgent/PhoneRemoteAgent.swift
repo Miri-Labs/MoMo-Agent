@@ -119,6 +119,7 @@ final class PhoneRemoteAgent {
         let ref = obs.observedAt ?? obs.snapshot.sampledAt
         out.merge([
             "watch_status_present": "true", "watch_status_restored": obs.restored ? "true" : "false",
+            "watch_source_build": obs.snapshot.sourceBuild,
             "watch_capture_activity": w.activity.rawValue, "watch_pending_chunks": String(w.pendingChunkCount),
             "watch_pending_bytes": String(w.pendingBytes), "watch_captured_duration_s": String(Int(w.capturedDuration.rounded())),
             "watch_sealed_duration_s": String(Int(w.sealedDuration.rounded())),
@@ -126,6 +127,11 @@ final class PhoneRemoteAgent {
         ]) { _, new in new }
         if let bat = w.batteryLevel { out["watch_battery_pct"] = String(Int((bat * 100.0).rounded())) }
         if let lp = w.lowPowerMode { out["watch_low_power_mode"] = lp ? "true" : "false" }
+        if let route = w.syncRoute { out["watch_sync_route"] = route }
+        if let reachable = w.wcReachable { out["watch_wc_reachable"] = reachable ? "true" : "false" }
+        if let outstanding = w.outstandingFileCount { out["watch_outstanding_files"] = String(outstanding) }
+        if let stalled = w.fallbackQueueStalled { out["watch_fallback_stalled"] = stalled ? "true" : "false" }
+        if let hasLocalSync = w.hasLocalSyncEndpoint { out["watch_has_local_sync"] = hasLocalSync ? "true" : "false" }
         return out
     }
 

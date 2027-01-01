@@ -2,14 +2,14 @@ import Foundation
 
 /// Mutually exclusive audio sync routes from Apple Watch to iPhone.
 /// Future direct Watch→Mac/Relay upload can be added as another route without rewriting scheduling.
-public enum WatchSyncRoute: Equatable, Sendable {
-    /// Active reachable Wi-Fi HTTP bulk sync (inline durable Receipt + /v1/reconcile + /v1/receipts-applied).
+public enum WatchSyncRoute: String, Equatable, Sendable {
+    /// Direct Wi-Fi HTTP bulk sync (inline durable Receipt + /v1/reconcile + /v1/receipts-applied); independent of WCSession.isReachable.
     case localSync
     /// Active reachable 44 KiB binary sendMessage streaming (inline durable Receipt, deterministic per-frame timeout).
     case audioBlock
-    /// Unreachable (or legacy peer) 1–2 slot WCSession.transferFile fallback queue.
+    /// Unreachable (or legacy peer) 1–2 slot WCSession.transferFile fallback queue with bounded single-slot stall rotation.
     case backgroundFileFallback
-    /// No audio channel should submit right now (batching, cooling down, stalled unreachable fallback, or caught up).
+    /// No audio channel should submit right now (batching, cooling down, waiting for next rotation window, or caught up).
     case idle
 }
 
@@ -32,6 +32,7 @@ public struct WatchSyncRouteInput: Equatable, Sendable {
     public var hasLocalPendingReceipts: Bool
     public var fallbackQueueStalled: Bool
     public var canAdmitMoreFallbackFiles: Bool
+    public var fallbackRotationDue: Bool
 
     public init(
         isConnectivityGrant: Bool = false,
@@ -51,7 +52,8 @@ public struct WatchSyncRouteInput: Equatable, Sendable {
         phonePendingReceiptCount: Int = 0,
         hasLocalPendingReceipts: Bool = false,
         fallbackQueueStalled: Bool = false,
-        canAdmitMoreFallbackFiles: Bool = true
+        canAdmitMoreFallbackFiles: Bool = true,
+        fallbackRotationDue: Bool = false
     ) {
         self.isConnectivityGrant = isConnectivityGrant
         self.isReachable = isReachable
@@ -71,6 +73,7 @@ public struct WatchSyncRouteInput: Equatable, Sendable {
         self.hasLocalPendingReceipts = hasLocalPendingReceipts
         self.fallbackQueueStalled = fallbackQueueStalled
         self.canAdmitMoreFallbackFiles = canAdmitMoreFallbackFiles
+        self.fallbackRotationDue = fallbackRotationDue
     }
 }
 
@@ -118,9 +121,10 @@ public enum WatchSyncPlanner {
     }
 
     /// Selects the single active audio sync channel.
-    /// Reachable peers prefer LocalSync (>=6 chunks or >=32 receipts) or AudioBlock and never enqueue new transferFile
-    /// copies (except for legacy peers that do not advertise AudioBlock support). Unreachable peers use 1–2 slot
-    /// transferFile fallback and silently pause when the queue stalls with 0-byte progress.
+    /// Direct Wi-Fi LocalSync (>=6 chunks or >=32 receipts) runs independently of WCSession.isReachable so screen-off
+    /// audio sessions still drain over shared Wi-Fi. Reachable peers fall through to AudioBlock and never enqueue new
+    /// transferFile copies (except legacy peers). Unreachable peers use 1–2 slot transferFile fallback with bounded
+    /// single-slot rotation (15m -> 30m -> 60m) when `wcd` stalls at 0 bytes.
     public static func selectRoute(_ input: WatchSyncRouteInput) -> WatchSyncRoute {
         if input.localSyncActive { return .localSync }
         if input.audioBlockActive { return .audioBlock }
@@ -131,20 +135,23 @@ public enum WatchSyncPlanner {
         )
         let modernOrHandshakingPeer = !input.hasPhoneStatus || input.phoneSupportsAudioBlocks
 
-        if !input.isConnectivityGrant, input.isReachable {
-            if input.hasBoundReceiver,
-               input.hasLocalSyncEndpoint,
-               !input.localSyncCoolingDown,
-               shouldTriggerLocalBulkSync(
-                   hasAdmittedAudio: input.hasAdmittedAudio,
-                   pendingChunkCount: input.pendingChunkCount,
-                   invalidLocalSyncChunkCount: input.invalidLocalSyncChunkCount,
-                   phonePendingReceiptCount: input.phonePendingReceiptCount,
-                   hasLocalPendingReceipts: input.hasLocalPendingReceipts
-               ) {
-                return .localSync
-            }
-            if input.hasAdmittedAudio,
+        if !input.isConnectivityGrant,
+           input.hasBoundReceiver,
+           input.hasLocalSyncEndpoint,
+           !input.localSyncCoolingDown,
+           shouldTriggerLocalBulkSync(
+               hasAdmittedAudio: input.hasAdmittedAudio,
+               pendingChunkCount: input.pendingChunkCount,
+               invalidLocalSyncChunkCount: input.invalidLocalSyncChunkCount,
+               phonePendingReceiptCount: input.phonePendingReceiptCount,
+               hasLocalPendingReceipts: input.hasLocalPendingReceipts
+           ) {
+            return .localSync
+        }
+
+        if input.isReachable {
+            if !input.isConnectivityGrant,
+               input.hasAdmittedAudio,
                eligibleDirect > 0,
                input.hasBoundReceiver,
                input.phoneSupportsAudioBlocks {
@@ -155,13 +162,9 @@ public enum WatchSyncPlanner {
             }
         }
 
-        if input.isConnectivityGrant, input.isReachable, modernOrHandshakingPeer {
-            return .idle
-        }
         guard input.hasAdmittedAudio,
               input.canSendBackground,
-              !input.fallbackQueueStalled,
-              input.canAdmitMoreFallbackFiles else {
+              input.fallbackRotationDue || input.canAdmitMoreFallbackFiles else {
             return .idle
         }
         return .backgroundFileFallback
@@ -183,34 +186,40 @@ public enum WatchSyncPlanner {
         outstandingFileCount: Int,
         peerAvailable: Bool,
         isReachable: Bool,
-        fallbackQueueStalled: Bool
+        fallbackQueueStalled: Bool,
+        fallbackRotationDelay: TimeInterval? = nil,
+        hasCancellingFallback: Bool = false
     ) -> TimeInterval? {
         guard hasActionableAudio else { return nil }
         guard peerAvailable else { return fallbackRecheckInterval }
-        guard hasAdmittedAudio, !isReachable, outstandingFileCount > 0, !fallbackQueueStalled else {
+        guard hasAdmittedAudio, !isReachable, outstandingFileCount > 0 else {
             return nil
+        }
+        if fallbackQueueStalled {
+            if hasCancellingFallback { return fallbackRecheckInterval }
+            guard let fallbackRotationDelay, fallbackRotationDelay > 0 else { return nil }
+            return max(1, fallbackRotationDelay.rounded(.up))
+        }
+        if let fallbackRotationDelay, fallbackRotationDelay > 0 {
+            return min(fallbackRecheckInterval, max(1, fallbackRotationDelay.rounded(.up)))
         }
         return fallbackRecheckInterval
     }
 
-    /// Bounded recheck delay for deferred route work when reachable (missing peer status handshake,
-    /// LocalSync backoff, or AudioBlock cooldown) so Watch never stalls permanently in `.idle`.
+    /// Bounded recheck delay for deferred route work (LocalSync Wi-Fi backoff regardless of WCSession.isReachable,
+    /// plus reachable peer status handshake or AudioBlock cooldown) so Watch never stalls permanently in `.idle`.
     public static func deferredRouteRecheckDelay(
         for input: WatchSyncRouteInput,
         peerAvailable: Bool,
         localSyncRetryDelay: TimeInterval? = nil,
         audioBlockRetryDelay: TimeInterval? = nil
     ) -> TimeInterval? {
-        guard peerAvailable, !input.isConnectivityGrant, input.isReachable else { return nil }
+        guard peerAvailable, !input.isConnectivityGrant else { return nil }
         let eligibleDirect = eligibleDirectChunkCount(
             pendingChunkCount: input.pendingChunkCount,
             invalidLocalSyncChunkCount: input.invalidLocalSyncChunkCount
         )
         var delays: [TimeInterval] = []
-        if input.hasAdmittedAudio, eligibleDirect > 0,
-           (!input.hasBoundReceiver || !input.hasPhoneStatus) {
-            delays.append(StatusRequestBudget.passiveInterval)
-        }
         if let localSyncRetryDelay, localSyncRetryDelay > 0,
            !input.localSyncActive,
            input.hasBoundReceiver,
@@ -224,13 +233,19 @@ public enum WatchSyncPlanner {
            ) {
             delays.append(localSyncRetryDelay)
         }
-        if let audioBlockRetryDelay, audioBlockRetryDelay > 0,
-           !input.audioBlockActive,
-           input.hasAdmittedAudio,
-           eligibleDirect > 0,
-           input.hasBoundReceiver,
-           input.phoneSupportsAudioBlocks {
-            delays.append(audioBlockRetryDelay)
+        if input.isReachable {
+            if input.hasAdmittedAudio, eligibleDirect > 0,
+               (!input.hasBoundReceiver || !input.hasPhoneStatus) {
+                delays.append(StatusRequestBudget.passiveInterval)
+            }
+            if let audioBlockRetryDelay, audioBlockRetryDelay > 0,
+               !input.audioBlockActive,
+               input.hasAdmittedAudio,
+               eligibleDirect > 0,
+               input.hasBoundReceiver,
+               input.phoneSupportsAudioBlocks {
+                delays.append(audioBlockRetryDelay)
+            }
         }
         return delays.min()
     }

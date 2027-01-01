@@ -254,6 +254,130 @@ struct FileAttemptLedgerTests {
         #expect(journal.hasStalledOutstanding(olderThan: threshold, now: start.addingTimeInterval(62 * 60)))
     }
 
+    @Test func boundedSingleSlotStallRotationBacksOff15mTo30mTo60mAndResetsOnProgress() throws {
+        let first = try envelope(), second = try envelope(), third = try envelope(), fourth = try envelope()
+        let start = Date(timeIntervalSince1970: 20_000)
+        var journal = FileAttemptLedger()
+
+        let firstID = try journal.begin(first, now: start)
+        let secondID = try journal.begin(second, now: start.addingTimeInterval(5))
+
+        // Before 15m: not due yet.
+        let before15m = start.addingTimeInterval(15 * 60 - 1)
+        #expect(journal.nextStallRotationDelay(now: before15m) == 1)
+        #expect(journal.rotateStalledAttempt(now: before15m) == nil)
+
+        // Rotation #1 at +15m: cancels ONLY the single oldest 0-byte slot (`first`).
+        let t15m = start.addingTimeInterval(15 * 60)
+        #expect(journal.nextStallRotationDelay(now: t15m) == 0)
+        #expect(journal.rotateStalledAttempt(now: t15m) == first.manifest.chunkID)
+        #expect(journal.stallRotationCount == 1)
+        #expect(journal.lastStallRotationAt == t15m)
+        #expect(journal.hasCancellingOutstanding)
+        #expect(!journal.acceptsFileCallback(chunkID: first.manifest.chunkID, attemptID: firstID))
+        #expect(journal.acceptsFileCallback(chunkID: second.manifest.chunkID, attemptID: secondID))
+        // Cannot rotate a second slot while the first cancellation is still exiting wcd.
+        #expect(journal.nextStallRotationDelay(now: t15m.addingTimeInterval(1)) == nil)
+        #expect(journal.rotateStalledAttempt(now: t15m.addingTimeInterval(1)) == nil)
+
+        // Persist across restart while cancelling, then observe SDK dropping `first` and submitting `third`.
+        journal = try JSONDecoder().decode(FileAttemptLedger.self, from: JSONEncoder().encode(journal))
+        let t15m1 = t15m.addingTimeInterval(1)
+        journal.reconcileOutstanding([second.manifest.chunkID], now: t15m1)
+        #expect(!journal.hasCancellingOutstanding)
+        #expect(try !journal.canAdmit(first, now: t15m1))
+        #expect(journal.nextCancelledRetryDelay(now: t15m1) == FileAttemptLedger.cancelledRetryCooldown - 1)
+        _ = try journal.begin(third, now: t15m1)
+
+        // Next backoff window is 30m from t15m (i.e. t45m); cannot rotate early even though `second` is >15m old.
+        let t44m = t15m.addingTimeInterval(30 * 60 - 60)
+        #expect(journal.nextStallRotationDelay(now: t44m) == 60)
+        #expect(journal.rotateStalledAttempt(now: t44m) == nil)
+
+        // Rotation #2 at +45m (30m after rotation #1): cancels `second` (oldest), advancing next interval to 60m.
+        let t45m = t15m.addingTimeInterval(30 * 60)
+        #expect(journal.nextStallRotationDelay(now: t45m) == 0)
+        #expect(journal.rotateStalledAttempt(now: t45m) == second.manifest.chunkID)
+        #expect(journal.stallRotationCount == 2)
+        journal.reconcileOutstanding([third.manifest.chunkID], now: t45m.addingTimeInterval(1))
+        let fourthID = try journal.begin(fourth, now: t45m.addingTimeInterval(1))
+
+        // Next backoff window is capped at 60m (t105m).
+        let t104m = t45m.addingTimeInterval(60 * 60 - 60)
+        #expect(journal.nextStallRotationDelay(now: t104m) == 60)
+        #expect(journal.rotateStalledAttempt(now: t104m) == nil)
+
+        // Rotation #3 at +105m (60m after rotation #2): cancels `third`, stays capped at 60m.
+        let t105m = t45m.addingTimeInterval(60 * 60)
+        #expect(journal.rotateStalledAttempt(now: t105m) == third.manifest.chunkID)
+        #expect(journal.stallRotationCount == 3)
+        #expect(journal.nextStallRotationInterval == 60 * 60)
+        journal.reconcileOutstanding([fourth.manifest.chunkID], now: t105m.addingTimeInterval(1))
+
+        // Real byte progress on any active slot immediately resets the rotation backoff back to 15m.
+        try journal.observe(envelope: fourth, attemptID: fourthID, completedUnits: 256, now: t105m.addingTimeInterval(2))
+        #expect(journal.stallRotationCount == 0)
+        #expect(journal.lastStallRotationAt == nil)
+        #expect(journal.nextStallRotationInterval == 15 * 60)
+    }
+
+    @Test func singleChunkQueuePreservesRotationBackoffAcrossCancelExitAndResetsOnConfirm() throws {
+        let only = try envelope()
+        let start = Date(timeIntervalSince1970: 30_000)
+        var journal = FileAttemptLedger()
+        _ = try journal.begin(only, now: start)
+
+        let t15m = start.addingTimeInterval(15 * 60)
+        #expect(journal.rotateStalledAttempt(now: t15m) == only.manifest.chunkID)
+        journal.reconcileOutstanding([], now: t15m.addingTimeInterval(1))
+        // Emptying outstanding via cancellation must NOT reset the 30m backoff.
+        #expect(journal.stallRotationCount == 1)
+        #expect(journal.lastStallRotationAt == t15m)
+
+        // After 5m cancelled cooldown, re-admitting the same chunk still honors the 30m rotation backoff.
+        let t20m = t15m.addingTimeInterval(FileAttemptLedger.cancelledRetryCooldown)
+        journal.reconcileOutstanding([], now: t20m)
+        _ = try journal.begin(only, now: t20m)
+        #expect(journal.nextStallRotationDelay(now: t20m.addingTimeInterval(15 * 60)) == 600)
+
+        // Durable confirmation resets backoff immediately.
+        journal.confirm(chunkID: only.manifest.chunkID)
+        #expect(journal.stallRotationCount == 0)
+        #expect(journal.lastStallRotationAt == nil)
+    }
+
+    @Test func stallRotationPrefersZeroByteSlotOverPartiallyTransferredAndRecoversAfterPartialStall() throws {
+        let partial = try envelope(), zeroByte = try envelope()
+        let start = Date(timeIntervalSince1970: 40_000)
+        var journal = FileAttemptLedger()
+        let partialID = try journal.begin(partial, now: start)
+        _ = try journal.begin(zeroByte, now: start.addingTimeInterval(5))
+
+        // Partial transfer makes initial byte progress at +10s then freezes permanently.
+        let t10s = start.addingTimeInterval(10)
+        try journal.observe(envelope: partial, attemptID: partialID, completedUnits: 512, now: t10s)
+        // While partial progress is <15m old, queue is considered moving (no rotation yet).
+        #expect(journal.nextStallRotationDelay(now: t10s.addingTimeInterval(FileAttemptLedger.lease - 1)) == nil)
+
+        // Once 15m pass with no further bytes, both are stalled; rotation picks the 0-byte slot first.
+        let tStalled = t10s.addingTimeInterval(FileAttemptLedger.lease)
+        #expect(journal.nextStallRotationDelay(now: tStalled) == 0)
+        #expect(journal.rotateStalledAttempt(now: tStalled) == zeroByte.manifest.chunkID)
+        journal.reconcileOutstanding([partial.manifest.chunkID], now: tStalled.addingTimeInterval(1))
+
+        // After 30m backoff, the frozen partial transfer is itself eligible for rotation.
+        let tNext = tStalled.addingTimeInterval(30 * 60)
+        #expect(journal.nextStallRotationDelay(now: tNext) == 0)
+        #expect(journal.rotateStalledAttempt(now: tNext) == partial.manifest.chunkID)
+
+        // Verify LinkRetryBackoff.currentDelay peeks without advancing.
+        var backoff = LinkRetryBackoff()
+        #expect(backoff.currentDelay == 30)
+        #expect(backoff.currentDelay == 30)
+        #expect(backoff.nextDelay() == 30)
+        #expect(backoff.currentDelay == 60)
+    }
+
     private func envelope() throws -> ManifestEnvelope {
         try ManifestEnvelope(manifest: ChunkManifest(sessionID: UUID(), epochID: UUID(), sourceDeviceID: UUID(),
             sourceBuild: "lease-tests", sequence: 0, frames: FrameRange(start: 0, count: 8), timebaseHz: 16_000,

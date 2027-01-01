@@ -28,6 +28,8 @@ private struct FileQueueDiagnostic: Encodable {
     let audioBlockOffset: Int64
     let audioBlockPhase: String
     let audioBlockLastProgressAt: Date?
+    let stallRotationCount: Int
+    let lastStallRotationAt: Date?
     let transfers: [Transfer]
 }
 
@@ -665,7 +667,9 @@ private struct FileQueueDiagnostic: Encodable {
     public var hasPendingContent: Bool { session.hasContentPending }
     public var hasRetryableControls: Bool { controlSubmissions.hasRetryableControls || interactiveControls.hasRetryableControls }
     public var hasDueControlRetries: Bool { controlSubmissions.hasDueControlRetries() || interactiveControls.hasDueControlRetries() }
-    public var hasRetryableFiles: Bool { submissions.hasRetryableFiles }
+    public var hasRetryableFiles: Bool {
+        submissions.hasRetryableFiles || fileAttempts.nextCancelledRetryDelay() != nil
+    }
     public var hasDueFileRetries: Bool { submissions.hasDueFileRetries() }
     public var isFileChannelCoolingDown: Bool { submissions.isChannelCoolingDown() }
     public func audioBlockRetryDelay(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> TimeInterval? {
@@ -679,6 +683,34 @@ private struct FileQueueDiagnostic: Encodable {
     public func hasStalledBackgroundFiles(olderThan threshold: TimeInterval = FileAttemptLedger.lease, now: Date = Date()) -> Bool {
         fileAttempts.hasStalledOutstanding(olderThan: threshold, now: now)
     }
+    public var hasCancellingBackgroundFiles: Bool {
+        fileAttempts.hasCancellingOutstanding
+    }
+    public func nextStallRotationDelay(now: Date = Date()) -> TimeInterval? {
+        fileAttempts.nextStallRotationDelay(now: now)
+    }
+    public func isStalledBackgroundFileRotationDue(now: Date = Date()) -> Bool {
+        session.activationState == .activated && !session.isReachable && fileAttempts.nextStallRotationDelay(now: now) == 0
+    }
+    @discardableResult
+    public func rotateStalledBackgroundFileIfDue(now: Date = Date()) throws -> UUID? {
+        guard session.activationState == .activated, !session.isReachable else { return nil }
+        let transfers = try refreshOutstanding()
+        var next = fileAttempts
+        guard let rotatedChunkID = next.rotateStalledAttempt(now: now) else { return nil }
+        try saveAttempts(next, immediate: true)
+        submissions.retireFileAttempt(chunkID: rotatedChunkID)
+        for (transfer, envelope) in transfers where envelope.manifest.chunkID == rotatedChunkID {
+            transfer.cancel()
+        }
+        logger.notice("Rotated stalled background file transfer; chunk=\(rotatedChunkID.uuidString, privacy: .public), rotationCount=\(next.stallRotationCount)")
+        // If `wcd` dropped the cancelled transfer synchronously, reconcile immediately so the caller
+        // sees the vacated slot in `submissions` without waiting for a separate `didFinish` callback.
+        if !session.outstandingFileTransfers.contains(where: { ($0.file.metadata?["chunk_id"] as? String) == rotatedChunkID.uuidString }) {
+            _ = try refreshOutstanding()
+        }
+        return rotatedChunkID
+    }
     public var outstandingControlCount: Int { session.outstandingUserInfoTransfers.count }
     public var outstandingControlBytes: Int { controlSubmissions.outstandingByteCount }
     public var interactiveOutstandingControlCount: Int { interactiveControls.outstandingCount }
@@ -691,6 +723,7 @@ private struct FileQueueDiagnostic: Encodable {
         return [
             blockDelay,
             submissions.nextRetryDelay(now: now),
+            fileAttempts.nextCancelledRetryDelay(),
             controlSubmissions.nextRetryDelay(now: now),
             session.isReachable ? interactiveControls.nextRetryDelay(now: now) : nil
         ].compactMap { $0 }.min()
@@ -808,6 +841,8 @@ private struct FileQueueDiagnostic: Encodable {
             audioBlockRetryAfter: max(0, audioBlockRetryAt - now),
             audioBlockOffset: audioBlockOffset, audioBlockPhase: audioBlockPhase,
             audioBlockLastProgressAt: audioBlockLastProgressAt,
+            stallRotationCount: fileAttempts.stallRotationCount,
+            lastStallRotationAt: fileAttempts.lastStallRotationAt,
             transfers: transfers.prefix(max(submissions.maximumOutstandingCount, LinkSubmissionState.bulkMaximumOutstandingFiles)).map { transfer, envelope in
                 let attempt = fileAttempts.attempts[envelope.manifest.chunkID]
                 return FileQueueDiagnostic.Transfer(chunkID: envelope.manifest.chunkID,

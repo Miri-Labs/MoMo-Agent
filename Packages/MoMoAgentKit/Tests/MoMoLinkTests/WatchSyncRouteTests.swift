@@ -79,9 +79,10 @@ struct WatchSyncRouteTests {
         #expect(WatchSyncPlanner.selectRoute(receiptOnly) == .localSync)
     }
 
-    @Test func unreachableModeUsesBoundedFallbackAndSilentlyPausesWhenStalledUntilReachabilityReturns() throws {
-        // Unreachable with admitted audio and open fallback slot -> backgroundFileFallback.
-        let offline = WatchSyncRouteInput(
+    @Test func unreachableModePrefersDirectWiFiAndUsesBoundedSingleSlotFallbackRotationWhenOffline() throws {
+        // Screen-off Watch (!isReachable) with shared Wi-Fi LocalSync endpoint and >=6 chunks MUST use .localSync
+        // directly instead of stalling behind WCSession.isReachable (MOMO-32AJ-W9GY regression guard).
+        let screenOffWiFi = WatchSyncRouteInput(
             isReachable: false,
             canSendBackground: true,
             hasBoundReceiver: true,
@@ -90,13 +91,33 @@ struct WatchSyncRouteTests {
             hasLocalSyncEndpoint: true,
             hasAdmittedAudio: true,
             pendingChunkCount: 10,
-            fallbackQueueStalled: false,
-            canAdmitMoreFallbackFiles: true
+            fallbackQueueStalled: true,
+            canAdmitMoreFallbackFiles: false
         )
+        #expect(WatchSyncPlanner.selectRoute(screenOffWiFi) == .localSync)
+
+        // Connectivity grants must still avoid spinning up Wi-Fi sockets even with a LocalSync endpoint.
+        var grantWiFi = screenOffWiFi
+        grantWiFi.isConnectivityGrant = true
+        grantWiFi.canAdmitMoreFallbackFiles = true
+        grantWiFi.fallbackQueueStalled = false
+        #expect(WatchSyncPlanner.selectRoute(grantWiFi) == .backgroundFileFallback)
+
+        // When Wi-Fi probe fails and LocalSync cools down (or phone has no Wi-Fi endpoint), fall through cleanly to BLE fallback.
+        var offline = screenOffWiFi
+        offline.localSyncCoolingDown = true
+        offline.fallbackQueueStalled = false
+        offline.canAdmitMoreFallbackFiles = true
         #expect(WatchSyncPlanner.selectRoute(offline) == .backgroundFileFallback)
 
-        // Once 2 fallback slots are full and still healthy, stop admitting more and recheck every 300s.
-        var slotsFull = offline
+        var noWiFi = screenOffWiFi
+        noWiFi.hasLocalSyncEndpoint = false
+        noWiFi.fallbackQueueStalled = false
+        noWiFi.canAdmitMoreFallbackFiles = true
+        #expect(WatchSyncPlanner.selectRoute(noWiFi) == .backgroundFileFallback)
+
+        // Once 2 fallback slots are full and still healthy, stop admitting more and recheck every 300s (or earlier if 15m nears).
+        var slotsFull = noWiFi
         slotsFull.canAdmitMoreFallbackFiles = false
         #expect(WatchSyncPlanner.selectRoute(slotsFull) == .idle)
         #expect(WatchSyncPlanner.fileBacklogRecheckDelay(
@@ -104,21 +125,53 @@ struct WatchSyncRouteTests {
             outstandingFileCount: LinkSubmissionState.fallbackMaximumOutstandingFiles,
             peerAvailable: true, isReachable: false, fallbackQueueStalled: false
         ) == 300)
-
-        // Once the fallback queue stalls (0-byte progress >= 15 min), silently pause:
-        // route is .idle AND recheck delay is nil (zero wcd cancel-retry churn).
-        var stalled = offline
-        stalled.fallbackQueueStalled = true
-        #expect(WatchSyncPlanner.selectRoute(stalled) == .idle)
         #expect(WatchSyncPlanner.fileBacklogRecheckDelay(
             hasActionableAudio: true, hasAdmittedAudio: true,
             outstandingFileCount: LinkSubmissionState.fallbackMaximumOutstandingFiles,
-            peerAvailable: true, isReachable: false, fallbackQueueStalled: true
-        ) == nil)
+            peerAvailable: true, isReachable: false, fallbackQueueStalled: false,
+            fallbackRotationDelay: 120
+        ) == 120)
+
+        // Once the fallback queue stalls (0-byte >= 15m) with 2/2 slots full:
+        // - Between rotation windows, route is .idle and recheck schedules the bounded backoff delay (30m -> 60m), never nil deadlock.
+        var stalledWaiting = slotsFull
+        stalledWaiting.fallbackQueueStalled = true
+        stalledWaiting.fallbackRotationDue = false
+        #expect(WatchSyncPlanner.selectRoute(stalledWaiting) == .idle)
+        #expect(WatchSyncPlanner.fileBacklogRecheckDelay(
+            hasActionableAudio: true, hasAdmittedAudio: true,
+            outstandingFileCount: LinkSubmissionState.fallbackMaximumOutstandingFiles,
+            peerAvailable: true, isReachable: false, fallbackQueueStalled: true,
+            fallbackRotationDelay: 30 * 60
+        ) == 1_800)
+        #expect(WatchSyncPlanner.fileBacklogRecheckDelay(
+            hasActionableAudio: true, hasAdmittedAudio: true,
+            outstandingFileCount: LinkSubmissionState.fallbackMaximumOutstandingFiles,
+            peerAvailable: true, isReachable: false, fallbackQueueStalled: true,
+            fallbackRotationDelay: 60 * 60
+        ) == 3_600)
+        // While a rotated slot's cancel is still exiting wcd, keep a 300s safety recheck.
+        #expect(WatchSyncPlanner.fileBacklogRecheckDelay(
+            hasActionableAudio: true, hasAdmittedAudio: true,
+            outstandingFileCount: LinkSubmissionState.fallbackMaximumOutstandingFiles,
+            peerAvailable: true, isReachable: false, fallbackQueueStalled: true,
+            fallbackRotationDelay: nil, hasCancellingFallback: true
+        ) == 300)
+
+        // When a bounded single-slot rotation window matures, selectRoute enters .backgroundFileFallback even with 2/2 full.
+        var rotationDue = stalledWaiting
+        rotationDue.fallbackRotationDue = true
+        #expect(WatchSyncPlanner.selectRoute(rotationDue) == .backgroundFileFallback)
+
+        // Once the cancelled slot exits wcd (1/2 open), allow admitting 1 fresh chunk even while the surviving slot is still stalled.
+        var refillSlot = stalledWaiting
+        refillSlot.canAdmitMoreFallbackFiles = true
+        #expect(WatchSyncPlanner.selectRoute(refillSlot) == .backgroundFileFallback)
 
         // The moment reachability returns, bypass the stalled BLE queue immediately via LocalSync or AudioBlock.
-        var recovered = stalled
+        var recovered = stalledWaiting
         recovered.isReachable = true
+        recovered.hasLocalSyncEndpoint = true
         #expect(WatchSyncPlanner.selectRoute(recovered) == .localSync)
         recovered.hasLocalSyncEndpoint = false
         #expect(WatchSyncPlanner.selectRoute(recovered) == .audioBlock)
@@ -252,13 +305,21 @@ struct WatchSyncRouteTests {
             audioBlockRetryDelay: 30
         ) == 15)
 
-        // Unreachable peers rely strictly on fileBacklogRecheckDelay, never reachable route rechecks.
+        // Unreachable peers still schedule LocalSync Wi-Fi backoff retries (independent of isReachable),
+        // while ignoring reachable-only AudioBlock and interactive status handshake delays.
         var unreachable = coolingBoth
         unreachable.isReachable = false
         #expect(WatchSyncPlanner.deferredRouteRecheckDelay(
             for: unreachable,
             peerAvailable: true,
-            localSyncRetryDelay: 10,
+            localSyncRetryDelay: 60,
+            audioBlockRetryDelay: 5
+        ) == 60)
+        unreachable.hasLocalSyncEndpoint = false
+        #expect(WatchSyncPlanner.deferredRouteRecheckDelay(
+            for: unreachable,
+            peerAvailable: true,
+            localSyncRetryDelay: 60,
             audioBlockRetryDelay: 5
         ) == nil)
     }
