@@ -710,6 +710,7 @@ final class DesktopModel {
         if clearLoadedState {
             lifeIllustrations.resetForMigration()
             await interestReading.resetForMigration()
+            await space.resetForMigration()
         }
         let tailnetRef = tailnet
         let relayRef = relayCoordinator
@@ -973,7 +974,7 @@ final class DesktopModel {
         if let connection {
             let client = try baseClient(for: connection)
             interestReading.configure(client: client, scope: connection.workspaceID.uuidString)
-            space.configure(client: client)
+            space.configure(client: client, scope: connection.workspaceID.uuidString)
         }
         if !isLivePreviewClient {
             prepareDesktop()
@@ -1575,6 +1576,7 @@ final class DesktopModel {
             if status?.agentOnline == true {
                 Task { [weak self] in await self?.lifeIllustrations.refresh(minimumInterval: bgInterval) }
                 Task { [weak self] in await self?.interestReading.refreshLatestTodos(minimumInterval: 60) }
+                Task { [weak self] in await self?.space.refresh(minimumInterval: 120) }
                 Task { [weak self] in await self?.refreshModelQuota(force: false) }
             } else if proactiveSnapshot != nil {
                 proactiveSnapshot = nil

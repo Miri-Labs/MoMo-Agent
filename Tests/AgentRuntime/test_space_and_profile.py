@@ -310,6 +310,191 @@ class SpaceStoreUnitTests(unittest.TestCase):
 
             store.db.close()
 
+    def test_binary_attachments_skip_disk_excerpt_extraction(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            store = _make_store(tmp)
+            assets = tmp / "assets"
+            assets.mkdir(exist_ok=True)
+
+            pdf_sha = conversation_store._store_deliverable_asset(
+                assets, b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\n"
+            )
+            docx_sha = conversation_store._store_deliverable_asset(
+                assets, b"PK\x03\x04\x14\x00\x00\x00[Content_Types].xml\x00binary"
+            )
+            zip_sha = conversation_store._store_deliverable_asset(
+                assets, b"PK\x03\x04\x14\x00\x00\x00archive/file.bin\x00\xff"
+            )
+            xlsx_sha = conversation_store._store_deliverable_asset(
+                assets, b"PK\x03\x04\x14\x00xl/workbook.xml\x00\x01"
+            )
+            bin_sha = conversation_store._store_deliverable_asset(
+                assets, b"\x7fELF\x02\x01\x01\x00binary-blob"
+            )
+            txt_sha = conversation_store._store_deliverable_asset(
+                assets, "纯文本备忘录：明天上午十点确认场地。".encode("utf-8")
+            )
+            json_sha = conversation_store._store_deliverable_asset(
+                assets, '{"goal":"clean_excerpt"}'.encode("utf-8")
+            )
+            readme_sha = conversation_store._store_deliverable_asset(
+                assets, "Extensionless plain text README".encode("utf-8")
+            )
+            nul_txt_sha = conversation_store._store_deliverable_asset(
+                assets, b"mislabelled\x00binary-inside-txt"
+            )
+
+            with store.db:
+                store.db.execute(
+                    "INSERT INTO messages(id, role, content, created_at, attachments_json) VALUES(?,?,?,?,?)",
+                    (
+                        "msg-binary-1",
+                        "user",
+                        "附上合同和压缩包",
+                        4000.0,
+                        json.dumps([
+                            {"id": "10000000-0000-0000-0000-000000000001", "name": "合同.pdf", "kind": "document", "media_type": "application/pdf", "byte_count": 48, "asset_sha256": pdf_sha},
+                            {"id": "10000000-0000-0000-0000-000000000002", "name": "伪装文本.pdf", "kind": "document", "media_type": "text/plain", "byte_count": 48, "asset_sha256": pdf_sha},
+                            {"id": "10000000-0000-0000-0000-000000000003", "name": "方案.docx", "kind": "document", "media_type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "byte_count": 48, "asset_sha256": docx_sha},
+                            {"id": "10000000-0000-0000-0000-000000000004", "name": "归档.zip", "kind": "document", "media_type": "application/zip", "byte_count": 48, "asset_sha256": zip_sha},
+                            {"id": "10000000-0000-0000-0000-000000000005", "name": "预算表.xlsx", "kind": "document", "media_type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "byte_count": 48, "asset_sha256": xlsx_sha},
+                            {"id": "10000000-0000-0000-0000-000000000006", "name": "payload.bin", "kind": "document", "media_type": "application/octet-stream", "byte_count": 32, "asset_sha256": bin_sha},
+                            {"id": "10000000-0000-0000-0000-000000000007", "name": "备忘.txt", "kind": "document", "media_type": "text/plain", "byte_count": 64, "asset_sha256": txt_sha},
+                            {"id": "10000000-0000-0000-0000-000000000008", "name": "配置.json", "kind": "document", "media_type": "application/json", "byte_count": 32, "asset_sha256": json_sha},
+                            {"id": "10000000-0000-0000-0000-000000000009", "name": "README", "kind": "document", "media_type": "text/plain; charset=utf-8", "byte_count": 32, "asset_sha256": readme_sha},
+                            {"id": "10000000-0000-0000-0000-00000000000a", "name": "坏文本.txt", "kind": "document", "media_type": "text/plain", "byte_count": 32, "asset_sha256": nul_txt_sha},
+                        ]),
+                    ),
+                )
+
+            space_store._ASSET_META_CACHE.clear()
+            read_shas: list[str] = []
+            orig_read = space_store._read_bounded_asset_text
+
+            def _spy_read(asset_directory, sha256, max_bytes=24_576):
+                read_shas.append(sha256)
+                return orig_read(asset_directory, sha256, max_bytes=max_bytes)
+
+            with patch("space_store._read_bounded_asset_text", side_effect=_spy_read):
+                res = space_store.list_space_items(store.db, asset_directory=assets)
+
+            items = {it["id"]: it for it in res["items"]}
+            # Binary files must NEVER even be read from disk for excerpt extraction.
+            self.assertNotIn(pdf_sha, read_shas)
+            self.assertNotIn(docx_sha, read_shas)
+            self.assertNotIn(zip_sha, read_shas)
+            self.assertNotIn(xlsx_sha, read_shas)
+            self.assertNotIn(bin_sha, read_shas)
+            self.assertEqual(set(read_shas), {txt_sha, json_sha, readme_sha, nul_txt_sha})
+
+            for suffix in ("01", "02", "03", "04", "05", "06", "0a"):
+                item = items[f"att:10000000-0000-0000-0000-0000000000{suffix}"]
+                self.assertEqual(item["excerpt"], "附上合同和压缩包")
+                self.assertNotIn("%PDF", item["excerpt"])
+                self.assertNotIn("PK", item["excerpt"])
+                self.assertNotIn("Content_Types", item["excerpt"])
+
+            self.assertIn("纯文本备忘录", items["att:10000000-0000-0000-0000-000000000007"]["excerpt"])
+            self.assertIn("clean_excerpt", items["att:10000000-0000-0000-0000-000000000008"]["excerpt"])
+            self.assertIn("Extensionless plain text README", items["att:10000000-0000-0000-0000-000000000009"]["excerpt"])
+            store.db.close()
+
+    def test_preferences_symlink_checked_before_mkdir_and_lock(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            outside_dir = tmp / "outside_dir"
+            outside_dir.mkdir()
+            data_dir = tmp / "agent_data"
+            data_dir.mkdir()
+            (data_dir / "memories").symlink_to(outside_dir)
+
+            # 1) memories symlink -> must fail BEFORE touching outside_dir or creating .notebooks.lock
+            with self.assertRaises(ValueError):
+                space_store.read_profile_preferences(data_dir)
+            with self.assertRaises(ValueError):
+                space_store.write_profile_preferences(data_dir, "# attack")
+            self.assertEqual(list(outside_dir.iterdir()), [])
+
+            # 2) broken memories symlink -> must fail before mkdir
+            (data_dir / "memories").unlink()
+            missing_target = tmp / "nonexistent_target"
+            (data_dir / "memories").symlink_to(missing_target)
+            with self.assertRaises(ValueError):
+                space_store.write_profile_preferences(data_dir, "# attack")
+            self.assertFalse(missing_target.exists())
+
+            # 3) real memories dir + .notebooks.lock symlink -> O_NOFOLLOW rejects without modifying target
+            (data_dir / "memories").unlink()
+            (data_dir / "memories").mkdir()
+            outside_file = tmp / "victim.txt"
+            outside_file.write_text("keep-me", encoding="utf-8")
+            os.chmod(outside_file, 0o644)
+            (data_dir / "memories" / ".notebooks.lock").symlink_to(outside_file)
+            with self.assertRaises(ValueError):
+                space_store.read_profile_preferences(data_dir)
+            with self.assertRaises(ValueError):
+                space_store.write_profile_preferences(data_dir, "# attack")
+            self.assertEqual(outside_file.read_text(encoding="utf-8"), "keep-me")
+            self.assertEqual(outside_file.stat().st_mode & 0o777, 0o644)
+
+            # 4) real memories dir + PROACTIVE_PREFERENCES.md symlink -> rejected BEFORE creating .notebooks.lock
+            (data_dir / "memories" / ".notebooks.lock").unlink()
+            (data_dir / "memories" / "PROACTIVE_PREFERENCES.md").symlink_to(outside_file)
+            with self.assertRaises(ValueError):
+                space_store.read_profile_preferences(data_dir)
+            with self.assertRaises(ValueError):
+                space_store.write_profile_preferences(data_dir, "# attack")
+            self.assertFalse((data_dir / "memories" / ".notebooks.lock").exists())
+            self.assertEqual(outside_file.read_text(encoding="utf-8"), "keep-me")
+
+            # 5) legitimate internal MoMoMemory layout: <data>/memories -> hermes/memories works cleanly
+            (data_dir / "memories" / "PROACTIVE_PREFERENCES.md").unlink()
+            (data_dir / "memories").rmdir()
+            hermes_mem = data_dir / "hermes" / "memories"
+            hermes_mem.mkdir(parents=True)
+            (data_dir / "memories").symlink_to("hermes/memories")
+            written_internal = space_store.write_profile_preferences(data_dir, "# 内部软链布局\n- 正常读写\n")
+            self.assertFalse(written_internal["is_default"])
+            self.assertGreaterEqual(written_internal["memory_count"], 1)
+            read_internal = space_store.read_profile_preferences(data_dir)
+            self.assertIn("内部软链布局", read_internal["content"])
+
+    def test_set_space_star_and_delete_parameter_validation(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            store = _make_store(tmp)
+            # Mismatched message_id vs item_id
+            with self.assertRaises(ValueError):
+                space_store.set_space_star(store.db, item_id="msg:abc", starred=True, message_id="xyz", content="hi")
+            # Control character / oversized message_id
+            with self.assertRaises(ValueError):
+                space_store.set_space_star(store.db, item_id="msg:abc", starred=True, message_id="abc\x07", content="hi")
+            with self.assertRaises(ValueError):
+                space_store.set_space_star(store.db, item_id="msg:abc", starred=True, message_id="a" * 300, content="hi")
+            # NUL in title or content
+            with self.assertRaises(ValueError):
+                space_store.set_space_star(store.db, item_id="msg:abc", starred=True, title="t\x00x", content="hi")
+            with self.assertRaises(ValueError):
+                space_store.set_space_star(store.db, item_id="msg:abc", starred=True, content="body\x00bad")
+            # Invalid source
+            with self.assertRaises(ValueError):
+                space_store.set_space_star(store.db, item_id="msg:abc", starred=True, content="hi", source="robot")
+            # delete_space_note rejects control chars
+            with self.assertRaises(ValueError):
+                space_store.delete_space_note(store.db, item_id="note:bad\nid")
+            # Canonical equivalent item_id & message_id succeeds
+            user_uuid = "11111111-2222-3333-4444-555555555555"
+            res = space_store.set_space_star(
+                store.db,
+                item_id=f"msg:user-{user_uuid}",
+                starred=True,
+                message_id=f"{user_uuid.upper()}:user",
+                content="Canonical match works",
+            )
+            self.assertEqual(res["item_id"], f"msg:user-{user_uuid}")
+            store.db.close()
+
 
 class SpaceAndProfileGatewayHTTPTests(unittest.IsolatedAsyncioTestCase):
     async def test_gateway_routes_and_sse_resource_changed_events(self):
@@ -414,6 +599,20 @@ class SpaceAndProfileGatewayHTTPTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(r_del.status, 200)
                 self.assertTrue((await r_del.json())["deleted"])
                 self.assertIn(("resource.changed", {"resource": "space"}), ephemeral_events)
+
+                # Star payload validation via HTTP (mismatched message_id / NUL bytes -> 400)
+                r_mismatch = await client.post(
+                    "/momo/v1/space/star",
+                    headers=auth,
+                    json={"item_id": "msg:user-a", "starred": True, "message_id": "user-b"},
+                )
+                self.assertEqual(r_mismatch.status, 400)
+                r_nul = await client.post(
+                    "/momo/v1/space/star",
+                    headers=auth,
+                    json={"item_id": "msg:user-a", "starred": True, "content": "bad\x00body"},
+                )
+                self.assertEqual(r_nul.status, 400)
 
 
 if __name__ == "__main__":

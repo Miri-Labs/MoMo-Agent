@@ -315,9 +315,7 @@ struct DesktopRoot: View {
                                     detailOpen: $memoryDetailOpen,
                                     inspectorWidth: $inspectorWidth
                                 )
-                                .navigationTitle("记忆")
                             }
-                            .sandInsetStage(cornerRadius: 16, fill: MoMoPalette.pane)
                             .transition(.opacity.combined(with: .scale(scale: 0.97)))
                             .zIndex(20)
                         }

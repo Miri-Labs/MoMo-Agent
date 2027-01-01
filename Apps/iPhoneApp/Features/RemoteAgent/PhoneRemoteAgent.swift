@@ -286,10 +286,10 @@ final class PhoneRemoteAgent {
                 if let prevConn {
                     if let dc = desktopClient {
                         interestReading.configure(client: dc, scope: prevConn.workspaceID.uuidString)
-                        space.configure(client: dc)
+                        space.configure(client: dc, scope: prevConn.workspaceID.uuidString)
                     }
                     if let bd = backendDataClient { lifeIllustrations.configure(client: bd, scope: prevConn.workspaceID.uuidString) }
-                } else { interestReading.invalidate(); space.configure(client: nil); lifeIllustrations.invalidateSupport() }
+                } else { interestReading.invalidate(); space.invalidate(); lifeIllustrations.invalidateSupport() }
                 if active, prevStore?.canContactServer == true { prevStore?.foreground(); context?.foreground(); pairingInProgress = false; connectionManager.request(.foreground) }
                 throw error
             }
@@ -689,11 +689,12 @@ final class PhoneRemoteAgent {
 
     private func refreshAncillaryConnectedContent() {
         rt.ancillaryContentRefresh?.cancel()
-        rt.ancillaryContentRefresh = Task { [weak sync = context, weak reading = interestReading] in
+        rt.ancillaryContentRefresh = Task { [weak sync = context, weak reading = interestReading, weak space = space] in
             guard !Task.isCancelled else { return }
             async let m: Void = sync?.refreshMemories() ?? ()
             async let i: Void = reading?.refresh(minimumInterval: 60) ?? ()
-            await m; await i
+            async let s: Void = space?.refresh(minimumInterval: 120) ?? ()
+            await m; await i; await s
         }
     }
 
@@ -931,7 +932,7 @@ final class PhoneRemoteAgent {
                     self.rt.contentRefresh?.cancel(); self.rt.ancillaryContentRefresh?.cancel(); self.rt.ancillaryContentRefresh = nil
                     self.cancelForegroundContextSync(); self.connectionManager.reset(authenticationRequired: true); self.rt.ancillaryStarted = false
                     self.context?.background(); self.deviceTelemetry?.background(); self.health?.background(); self.sources?.background()
-                    self.notifications.background(); self.notifications.clearAppBadge(); self.lifeIllustrations.stopPolling(); self.lifeIllustrations.invalidateSupport(); self.interestReading.invalidate(); self.space.configure(client: nil)
+                    self.notifications.background(); self.notifications.clearAppBadge(); self.lifeIllustrations.stopPolling(); self.lifeIllustrations.invalidateSupport(); self.interestReading.invalidate(); self.space.invalidate()
                 }
                 opened.onConnectionRestored = { [weak self, weak opened] in if let opened { self?.connectionConfirmed(opened) } }
                 opened.prepareSubmission = { [weak self] task in if let sync = self?.context { try await sync.prepareSubmission(input: task.input, attachments: task.attachments ?? []) } }
@@ -942,7 +943,7 @@ final class PhoneRemoteAgent {
                 tasks = opened
             }
             interestReading.configure(client: client, scope: connection.workspaceID.uuidString)
-            space.configure(client: client)
+            space.configure(client: client, scope: connection.workspaceID.uuidString)
             let sync = try PhoneContextSync(directory: directory, archive: archive, deviceID: deviceID, connection: connection, key: key, configuration: configuration, transport: explicitTransport, sharedClient: sharedDataClient, deferHeavyDiskLoad: true)
             sync.configurationFingerprint = transcriptionFingerprint
             let telemetry = try? PhoneDeviceTelemetrySync(directory: directory, deviceID: deviceID, connection: connection, key: key, transport: explicitTransport, expectedLibraryID: archive.libraryInstanceID, initialWatchStatus: rt.latestWatchStatus, sharedClient: sharedDataClient)

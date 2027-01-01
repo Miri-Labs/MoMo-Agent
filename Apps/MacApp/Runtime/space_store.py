@@ -3,12 +3,14 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from contextlib import contextmanager
+import errno
 import fcntl
 import html
 import json
 import os
 import re
 import sqlite3
+import stat
 import tempfile
 import threading
 import time
@@ -78,6 +80,12 @@ _KNOWN_EXTENSIONS = frozenset({
 _VIDEO_EXTENSIONS = frozenset({".mp4", ".mov", ".m4v", ".webm"})
 _HTML_EXTENSIONS = frozenset({".html", ".htm"})
 _MARKDOWN_EXTENSIONS = frozenset({".md", ".markdown"})
+_PLAIN_TEXT_DOC_EXTENSIONS = frozenset({".md", ".markdown", ".txt", ".csv", ".tsv", ".json"})
+_BINARY_DOC_EXTENSIONS = frozenset({
+    ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".zip",
+    ".gz", ".tar", ".tgz", ".7z", ".rar", ".dmg", ".bin", ".exe",
+    ".pages", ".numbers", ".key",
+})
 _HTML_TITLE_RE = re.compile(r"<title\b[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
 _HTML_DESC_RE = re.compile(
     r"""<meta\b[^>]*name\s*=\s*["']?description["']?[^>]*content\s*=\s*["']([^"']+)["']"""
@@ -190,11 +198,32 @@ def _read_bounded_asset_text(asset_directory: Path | None, sha256: str | None, m
         resolved = target.resolve()
         if resolved.parent != asset_directory.resolve():
             return None
-        with open(resolved, "rb") as fh:
-            raw = fh.read(max_bytes)
+        fd = os.open(resolved, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return None
+            with os.fdopen(fd, "rb") as fh:
+                fd = None
+                raw = fh.read(max_bytes)
+        finally:
+            if fd is not None:
+                os.close(fd)
+        if b"\x00" in raw:
+            return None
         return raw.decode("utf-8", errors="ignore")
     except OSError:
         return None
+
+
+def _is_plain_text_doc_attachment(att: dict[str, Any]) -> bool:
+    """Allow disk excerpt extraction only for explicit plain-text documents (never PDF/Office/ZIP)."""
+    ext = Path(str(att.get("name") or "")).suffix.lower()
+    if ext in _PLAIN_TEXT_DOC_EXTENSIONS:
+        return True
+    if ext in _BINARY_DOC_EXTENSIONS or ext in _KNOWN_EXTENSIONS:
+        return False
+    mime = str(att.get("media_type") or "").split(";", 1)[0].strip().lower()
+    return mime.startswith("text/") or "markdown" in mime or mime == "application/json"
 
 
 def _cached_asset_summary(
@@ -389,8 +418,10 @@ def build_space_snapshot(
             elif item_type == "doc":
                 if isinstance(att.get("text"), str):
                     doc_excerpt = _compact_plain_text(att["text"], limit=180)
-                else:
+                elif _is_plain_text_doc_attachment(att):
                     doc_excerpt = _cached_asset_summary(asset_directory, att.get("asset_sha256"), "doc")
+                else:
+                    doc_excerpt = None
                 if doc_excerpt:
                     excerpt = doc_excerpt
 
@@ -517,15 +548,27 @@ def set_space_star(
     clean_id = _normalize_space_item_id(item_id)
     if type(starred) is not bool:
         raise ValueError("starred must be boolean")
+    if message_id is not None:
+        if not isinstance(message_id, str) or len(message_id) > 250 or any(ord(c) < 0x20 for c in message_id):
+            raise ValueError("Invalid message_id")
+    if title is not None:
+        if not isinstance(title, str) or "\0" in title:
+            raise ValueError("Invalid title")
+    if content is not None:
+        if not isinstance(content, str) or "\0" in content:
+            raise ValueError("Invalid content")
+    if source is not None:
+        if not isinstance(source, str) or source not in ("user", "momo"):
+            raise ValueError("Invalid source")
     now = time.time()
 
     with db:
         if clean_id.startswith("msg:"):
-            raw_msg = message_id if isinstance(message_id, str) and message_id.strip() else clean_id[4:]
-            canonical_msg_id = _canonical_message_id(raw_msg)
-            if not canonical_msg_id or any(c in canonical_msg_id for c in ("\n", "\r", "\0")):
-                raise ValueError("Invalid message_id")
-            clean_id = f"msg:{canonical_msg_id}"
+            if message_id is not None and message_id.strip():
+                param_clean_id = _normalize_space_item_id(f"msg:{message_id.strip()}")
+                if param_clean_id != clean_id:
+                    raise ValueError("message_id does not match item_id")
+            canonical_msg_id = clean_id[4:]
             if starred:
                 row = db.execute("SELECT id, role, content FROM messages WHERE id=?", (canonical_msg_id,)).fetchone()
                 resolved_source = ("user" if row["role"] == "user" else "momo") if row is not None else ("momo" if source == "momo" else "user")
@@ -638,45 +681,82 @@ def delete_space_note(
     db_path: str | Path | None = None,
 ) -> dict[str, Any]:
     ensure_space_schema(db, db_path=db_path)
-    if not isinstance(item_id, str) or not item_id.strip().startswith("note:"):
+    clean_id = _normalize_space_item_id(item_id)
+    if not clean_id.startswith("note:"):
         raise ValueError("Only manual Space notes can be deleted")
-    clean_id = item_id.strip()
     with db:
         cur = db.execute("DELETE FROM space_notes WHERE id=?", (clean_id,))
         db.execute("DELETE FROM space_stars WHERE item_id=?", (clean_id,))
     return {"ok": True, "item_id": clean_id, "deleted": cur.rowcount > 0, "server_ts": time.time()}
 
 
-@contextmanager
-def _notebooks_file_lock(memories_dir: Path, *, create_dir: bool = False):
-    """Coordinate with `MoMoMemory` / `chat_feedback_store` via `memories/.notebooks.lock`."""
-    with _PROFILE_PREFS_LOCK:
-        if create_dir:
-            memories_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if not memories_dir.is_dir():
-            yield
-            return
-        lock_path = memories_dir / ".notebooks.lock"
-        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
-        try:
-            os.fchmod(fd, 0o600)
-            fcntl.flock(fd, fcntl.LOCK_EX)
-            yield
-        finally:
-            os.close(fd)
+def _validate_memories_dir(data_dir: Path) -> Path:
+    base_dir = Path(data_dir).resolve()
+    raw_memories = Path(data_dir) / "memories"
+    if raw_memories.is_symlink():
+        # MoMoMemory legitimately links `<data>/memories -> hermes/memories` or `profile/memories`.
+        # Only allow those exact internal targets; reject every other or escaping symlink before mkdir/lock.
+        allowed_internal = (base_dir / "hermes" / "memories", base_dir / "profile" / "memories")
+        resolved = raw_memories.resolve()
+        if resolved not in allowed_internal:
+            raise ValueError("memories directory cannot be a symlink")
+        if resolved.parent.is_symlink() or resolved.is_symlink():
+            raise ValueError("memories directory cannot be a symlink")
+        if os.path.lexists(resolved) and not resolved.is_dir():
+            raise ValueError("memories path is not a directory")
+        return resolved
+    if os.path.lexists(raw_memories) and not raw_memories.is_dir():
+        raise ValueError("memories path is not a directory")
+    memories_dir = raw_memories.resolve()
+    if memories_dir != base_dir / "memories":
+        raise ValueError("Invalid memories directory path")
+    return memories_dir
 
 
 def _resolve_preferences_path(data_dir: Path) -> Path:
-    raw_memories = Path(data_dir) / "memories"
-    if raw_memories.is_symlink():
-        raise ValueError("memories directory cannot be a symlink")
-    memories_dir = raw_memories.resolve()
+    memories_dir = _validate_memories_dir(data_dir)
     target = memories_dir / "PROACTIVE_PREFERENCES.md"
     if target.is_symlink():
         raise ValueError("PROACTIVE_PREFERENCES.md cannot be a symlink")
+    if os.path.lexists(target) and not target.is_file():
+        raise ValueError("PROACTIVE_PREFERENCES.md is not a regular file")
     if target.parent.resolve() != memories_dir:
         raise ValueError("Invalid preferences path")
     return target
+
+
+@contextmanager
+def _notebooks_file_lock(data_dir: Path, *, create_dir: bool = False):
+    """Coordinate with `MoMoMemory` / `chat_feedback_store` via `memories/.notebooks.lock`."""
+    with _PROFILE_PREFS_LOCK:
+        # Validate memories dir & preferences target BEFORE touching the filesystem or creating lock files.
+        target = _resolve_preferences_path(data_dir)
+        memories_dir = target.parent
+        if create_dir:
+            memories_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            target = _resolve_preferences_path(data_dir)
+            memories_dir = target.parent
+        if not memories_dir.is_dir():
+            yield target
+            return
+        lock_path = memories_dir / ".notebooks.lock"
+        if lock_path.is_symlink():
+            raise ValueError(".notebooks.lock cannot be a symlink")
+        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(lock_path, flags, 0o600)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise ValueError(".notebooks.lock cannot be a symlink") from exc
+            raise
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError(".notebooks.lock must be a regular file")
+            os.fchmod(fd, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield target
+        finally:
+            os.close(fd)
 
 
 def earliest_conversation_timestamp(db: sqlite3.Connection | None) -> float | None:
@@ -706,10 +786,13 @@ def _compute_profile_stats(
     if db_ts is not None and db_ts > 0:
         earliest = min(earliest, db_ts)
 
-    memories_dir = Path(data_dir) / "memories"
+    try:
+        memories_dir = _validate_memories_dir(data_dir)
+    except ValueError:
+        memories_dir = None
     memory_count = 0
-    if memories_dir.is_dir():
-        for root, dirs, files in os.walk(memories_dir):
+    if memories_dir is not None and memories_dir.is_dir():
+        for root, dirs, files in os.walk(memories_dir, followlinks=False):
             dirs[:] = [d for d in dirs if not d.startswith(".")]
             for fn in files:
                 if fn.startswith(".") or not fn.lower().endswith(".md"):
@@ -732,18 +815,34 @@ def read_profile_preferences(
     *,
     earliest_db_ts: float | None = None,
 ) -> dict[str, Any]:
-    memories_dir = Path(data_dir) / "memories"
     is_default = False
     updated_at: float | None = None
     content = ""
-    with _notebooks_file_lock(memories_dir, create_dir=False):
-        target = _resolve_preferences_path(data_dir)
-        if target.is_file():
+    with _notebooks_file_lock(data_dir, create_dir=False) as target:
+        fd: int | None = None
+        try:
+            fd = os.open(target, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        except FileNotFoundError:
+            fd = None
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise ValueError("PROACTIVE_PREFERENCES.md cannot be a symlink") from exc
+            fd = None
+        if fd is not None:
             try:
-                content = target.read_text(encoding="utf-8")
-                updated_at = float(target.stat().st_mtime)
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise ValueError("PROACTIVE_PREFERENCES.md must be a regular file")
+                with os.fdopen(fd, "rb") as fh:
+                    fd = None
+                    raw = fh.read()
+                content = raw.decode("utf-8", errors="replace")
+                updated_at = float(st.st_mtime)
             except OSError:
                 content = ""
+            finally:
+                if fd is not None:
+                    os.close(fd)
     if not content.strip():
         content = DEFAULT_PROFILE_PREFERENCES_MARKDOWN
         is_default = True
@@ -779,15 +878,14 @@ def write_profile_preferences(
     if not normalized.strip():
         raise ValueError("Preferences document cannot be empty")
 
-    memories_dir = Path(data_dir) / "memories"
-    with _notebooks_file_lock(memories_dir, create_dir=True):
-        target = _resolve_preferences_path(data_dir)
-        fd, tmp_name = tempfile.mkstemp(prefix=".prefs-", suffix=".tmp", dir=memories_dir)
+    with _notebooks_file_lock(data_dir, create_dir=True) as target:
+        fd, tmp_name = tempfile.mkstemp(prefix=".prefs-", suffix=".tmp", dir=target.parent)
         try:
-            os.fchmod(fd, 0o600)
             with os.fdopen(fd, "wb") as handle:
+                os.fchmod(handle.fileno(), 0o600)
                 handle.write(encoded)
                 handle.flush()
+                updated_at = float(os.fstat(handle.fileno()).st_mtime)
             os.replace(tmp_name, target)
         except BaseException:
             try:
@@ -795,7 +893,6 @@ def write_profile_preferences(
             except OSError:
                 pass
             raise
-        updated_at = float(target.stat().st_mtime)
 
     companion_days, memory_count = _compute_profile_stats(data_dir, db, earliest_db_ts=earliest_db_ts)
     return {

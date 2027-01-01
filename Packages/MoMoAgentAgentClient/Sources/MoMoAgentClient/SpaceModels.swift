@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Observation
 
@@ -305,34 +306,180 @@ public final class SpaceStore {
     public private(set) var preferencesError: String?
 
     @ObservationIgnored private var client: AgentClient?
-    @ObservationIgnored private let cacheURL: URL?
-    @ObservationIgnored private let prefsCacheURL: URL?
-    @ObservationIgnored private var lastSpaceRefreshAt: Date = .distantPast
-    @ObservationIgnored private var lastPrefsRefreshAt: Date = .distantPast
-    @ObservationIgnored private var inFlightSpaceTask: Task<Void, Never>?
-    @ObservationIgnored private var inFlightPrefsTask: Task<Void, Never>?
+    @ObservationIgnored private let baseCacheDirectory: URL?
+    @ObservationIgnored private var activeScope: String?
+    @ObservationIgnored private var scopeDirectory: URL?
+    @ObservationIgnored private var stateGeneration: UInt64 = 0
+    @ObservationIgnored private var spaceRefresh = RefreshGate()
+    @ObservationIgnored private var prefsRefresh = RefreshGate()
+    @ObservationIgnored private var starMutationTail: Task<Void, Never>?
+    @ObservationIgnored private var starTailID: UInt64 = 0
+    @ObservationIgnored private var starVersions: [String: UInt64] = [:]
+    @ObservationIgnored private var pendingStarStates: [String: Bool] = [:]
+    @ObservationIgnored private var confirmedStarStates: [String: Bool] = [:]
+    @ObservationIgnored private var removedStarSnippets: [String: (item: SpaceItem, index: Int)] = [:]
     @ObservationIgnored private var knownItemIDs: Set<String> = []
     @ObservationIgnored private let persistenceQueue = DispatchQueue(label: "com.momo.space.cache", qos: .utility)
 
-    public init(cacheDirectory: URL? = nil, client: AgentClient? = nil) {
-        self.client = client
-        if let dir = cacheDirectory {
-            self.cacheURL = dir.appendingPathComponent("space-cache-v1.json")
-            self.prefsCacheURL = dir.appendingPathComponent("profile-prefs-cache-v1.json")
-            loadCachedState()
-        } else {
-            self.cacheURL = nil
-            self.prefsCacheURL = nil
+    @MainActor
+    private final class RefreshGate {
+        var inFlight: Task<Void, Never>?
+        var taskID: UInt64 = 0
+        var startSeq: UInt64 = 0
+        var lastRefreshedAt: Date = .distantPast
+
+        func cancel() {
+            taskID &+= 1
+            inFlight?.cancel()
+            inFlight = nil
+        }
+
+        func reset() {
+            cancel()
+            lastRefreshedAt = .distantPast
         }
     }
 
-    public func configure(client: AgentClient?) {
+    private func runCoalesced<Value: Sendable>(
+        _ gate: RefreshGate,
+        minimumInterval: TimeInterval,
+        force: Bool,
+        targetURL: URL?,
+        setLoading: @escaping @MainActor (Bool) -> Void,
+        fetch: @escaping @MainActor (AgentClient) async throws -> Value,
+        apply: @escaping @MainActor (Value, URL?) -> Void,
+        onError: @escaping @MainActor (Error) -> Void
+    ) async {
+        guard client != nil else { return }
+        let initialGen = stateGeneration
+        let enteredSeq = gate.startSeq
+        if !force, minimumInterval > 0, gate.inFlight == nil,
+           Date().timeIntervalSince(gate.lastRefreshedAt) < minimumInterval {
+            return
+        }
+        while let existing = gate.inFlight {
+            await existing.value
+            guard stateGeneration == initialGen else { return }
+            if !force || gate.startSeq > enteredSeq { return }
+        }
+        guard let activeClient = client, stateGeneration == initialGen else { return }
+        if !force, minimumInterval > 0, Date().timeIntervalSince(gate.lastRefreshedAt) < minimumInterval {
+            return
+        }
+        gate.startSeq &+= 1
+        gate.taskID &+= 1
+        let myTaskID = gate.taskID
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            setLoading(true)
+            defer {
+                if gate.taskID == myTaskID {
+                    setLoading(false)
+                    gate.inFlight = nil
+                }
+            }
+            do {
+                let value = try await fetch(activeClient)
+                guard self.stateGeneration == initialGen, gate.taskID == myTaskID else { return }
+                apply(value, targetURL)
+                gate.lastRefreshedAt = Date()
+            } catch {
+                if !Task.isCancelled, self.stateGeneration == initialGen, gate.taskID == myTaskID {
+                    onError(error)
+                }
+            }
+        }
+        gate.inFlight = task
+        await task.value
+    }
+
+    private var cacheURL: URL? {
+        scopeDirectory?.appendingPathComponent("space-cache-v1.json")
+    }
+
+    private var prefsCacheURL: URL? {
+        scopeDirectory?.appendingPathComponent("profile-prefs-cache-v1.json")
+    }
+
+    public init(cacheDirectory: URL? = nil, client: AgentClient? = nil, scope: String? = nil) {
+        self.baseCacheDirectory = cacheDirectory
         self.client = client
-        if client == nil {
-            inFlightSpaceTask?.cancel()
-            inFlightSpaceTask = nil
-            inFlightPrefsTask?.cancel()
-            inFlightPrefsTask = nil
+        if let scope, !scope.isEmpty {
+            self.activeScope = scope
+            self.scopeDirectory = cacheDirectory.map { Self.scopedDirectory(base: $0, scope: scope) }
+            loadCachedState()
+        }
+    }
+
+    public func configure(client: AgentClient, scope: String) {
+        self.client = client
+        if activeScope == scope {
+            cancelRefreshTasks()
+            return
+        }
+        resetInMemoryState(clearScope: false)
+        activeScope = scope
+        scopeDirectory = baseCacheDirectory.map { Self.scopedDirectory(base: $0, scope: scope) }
+        loadCachedState()
+    }
+
+    public func invalidate() {
+        client = nil
+        resetInMemoryState(clearScope: true)
+    }
+
+    public func resetForMigration() async {
+        invalidate()
+        await withCheckedContinuation { continuation in
+            persistenceQueue.async { continuation.resume() }
+        }
+    }
+
+    private static func scopedDirectory(base: URL, scope: String) -> URL {
+        let scopeHash = SHA256.hash(data: Data(scope.utf8)).prefix(12).map { String(format: "%02x", $0) }.joined()
+        return base.appendingPathComponent(scopeHash, isDirectory: true)
+    }
+
+    private func cancelRefreshTasks() {
+        spaceRefresh.cancel()
+        prefsRefresh.cancel()
+        isLoading = false
+        isLoadingPreferences = false
+    }
+
+    private func resetInMemoryState(clearScope: Bool) {
+        stateGeneration &+= 1
+        spaceRefresh.reset()
+        prefsRefresh.reset()
+        isLoading = false
+        isLoadingPreferences = false
+        starTailID &+= 1
+        starMutationTail?.cancel()
+        starMutationTail = nil
+        starVersions.removeAll()
+        pendingStarStates.removeAll()
+        confirmedStarStates.removeAll()
+        removedStarSnippets.removeAll()
+        items = []
+        starredIDs = []
+        knownItemIDs = []
+        hasUnseenItems = false
+        lastError = nil
+        profilePreferences = nil
+        isSavingPreferences = false
+        preferencesError = nil
+        if clearScope {
+            activeScope = nil
+            scopeDirectory = nil
+        }
+    }
+
+    private func syncItemStarFlags() {
+        for idx in items.indices {
+            let shouldBeStarred = starredIDs.contains(items[idx].id)
+            if items[idx].starred != shouldBeStarred {
+                items[idx].starred = shouldBeStarred
+            }
         }
     }
 
@@ -354,92 +501,88 @@ public final class SpaceStore {
     }
 
     public func refresh(minimumInterval: TimeInterval = 0, force: Bool = false) async {
-        guard let client else { return }
-        if !force, minimumInterval > 0, Date().timeIntervalSince(lastSpaceRefreshAt) < minimumInterval {
-            return
-        }
-        if let existing = inFlightSpaceTask {
-            await existing.value
-            if !force { return }
-        }
-        let task = Task { @MainActor [weak self] in
-            guard let self else { return }
-            self.isLoading = self.items.isEmpty
-            defer {
-                self.isLoading = false
-                self.inFlightSpaceTask = nil
-            }
-            do {
-                let snapshot = try await client.fetchSpace(limit: 200)
+        await runCoalesced(
+            spaceRefresh,
+            minimumInterval: minimumInterval,
+            force: force,
+            targetURL: cacheURL,
+            setLoading: { self.isLoading = $0 && self.items.isEmpty },
+            fetch: { try await $0.fetchSpace(limit: 200) },
+            apply: { snapshot, targetURL in
+                var mergedStars = Set(snapshot.starredIDs)
+                var mergedItems = snapshot.items
+                if !self.pendingStarStates.isEmpty {
+                    for (id, desired) in self.pendingStarStates {
+                        if desired { mergedStars.insert(id) } else { mergedStars.remove(id) }
+                    }
+                    mergedItems.removeAll { $0.isChatSnippet && self.pendingStarStates[$0.id] == false }
+                }
+                for idx in mergedItems.indices {
+                    mergedItems[idx].starred = mergedStars.contains(mergedItems[idx].id)
+                }
                 let hadKnown = !self.knownItemIDs.isEmpty
-                let incomingIDs = Set(snapshot.items.map(\.id))
+                let incomingIDs = Set(mergedItems.map(\.id))
                 if hadKnown && !incomingIDs.subtracting(self.knownItemIDs).isEmpty {
                     self.hasUnseenItems = true
                 }
                 if !hadKnown {
                     self.knownItemIDs = incomingIDs
                 }
-                self.items = snapshot.items
-                self.starredIDs = Set(snapshot.starredIDs)
+                self.items = mergedItems
+                self.starredIDs = mergedStars
                 self.lastError = nil
-                self.lastSpaceRefreshAt = Date()
-                self.persistSpaceCache(snapshot)
-            } catch {
-                if !Task.isCancelled {
-                    self.lastError = error.localizedDescription
-                }
-            }
-        }
-        inFlightSpaceTask = task
-        await task.value
+                self.persistCache(
+                    SpaceSnapshot(items: mergedItems, starredIDs: Array(mergedStars).sorted(), serverTs: snapshot.serverTs),
+                    to: targetURL
+                )
+            },
+            onError: { self.lastError = $0.localizedDescription }
+        )
     }
 
     public func refreshProfilePreferences(minimumInterval: TimeInterval = 0, force: Bool = false) async {
-        guard let client else { return }
-        if !force, minimumInterval > 0, Date().timeIntervalSince(lastPrefsRefreshAt) < minimumInterval {
-            return
-        }
-        if let existing = inFlightPrefsTask {
-            await existing.value
-            if !force { return }
-        }
-        let task = Task { @MainActor [weak self] in
-            guard let self else { return }
-            self.isLoadingPreferences = self.profilePreferences == nil
-            defer {
-                self.isLoadingPreferences = false
-                self.inFlightPrefsTask = nil
-            }
-            do {
-                let doc = try await client.fetchProfilePreferences()
+        await runCoalesced(
+            prefsRefresh,
+            minimumInterval: minimumInterval,
+            force: force,
+            targetURL: prefsCacheURL,
+            setLoading: { self.isLoadingPreferences = $0 && self.profilePreferences == nil },
+            fetch: { try await $0.fetchProfilePreferences() },
+            apply: { doc, targetURL in
                 self.profilePreferences = doc
                 self.preferencesError = nil
-                self.lastPrefsRefreshAt = Date()
-                self.persistPrefsCache(doc)
-            } catch {
-                if !Task.isCancelled {
-                    self.preferencesError = error.localizedDescription
-                }
-            }
-        }
-        inFlightPrefsTask = task
-        await task.value
+                self.persistCache(doc, to: targetURL)
+            },
+            onError: { self.preferencesError = $0.localizedDescription }
+        )
     }
 
     @discardableResult
     public func saveProfilePreferences(content: String) async -> Bool {
-        guard let client else { return false }
+        guard let activeClient = client else {
+            preferencesError = String(localized: "未连接到 MoMo，请稍后重试。")
+            return false
+        }
+        let capturedGen = stateGeneration
+        let targetPrefsURL = prefsCacheURL
         isSavingPreferences = true
         preferencesError = nil
-        defer { isSavingPreferences = false }
+        defer {
+            if stateGeneration == capturedGen {
+                isSavingPreferences = false
+            }
+        }
         do {
-            let updated = try await client.saveProfilePreferences(content: content)
+            let updated = try await activeClient.saveProfilePreferences(content: content)
+            guard stateGeneration == capturedGen else { return false }
             self.profilePreferences = updated
-            self.lastPrefsRefreshAt = Date()
-            self.persistPrefsCache(updated)
+            self.prefsRefresh.lastRefreshedAt = Date()
+            self.persistCache(updated, to: targetPrefsURL)
             return true
         } catch {
-            self.preferencesError = error.localizedDescription
+            if stateGeneration == capturedGen {
+                self.preferencesError = error.localizedDescription
+            }
             return false
         }
     }
@@ -452,12 +595,21 @@ public final class SpaceStore {
         content: String? = nil,
         source: SpaceItemSource? = nil
     ) async -> Bool {
-        guard let client else { return false }
-        let nextStarred = !starredIDs.contains(itemID)
-        let prevStars = starredIDs
-        let prevItems = items
+        guard let activeClient = client else {
+            lastError = String(localized: "未连接到 MoMo，请稍后重试。")
+            return starredIDs.contains(itemID)
+        }
+        let capturedGen = stateGeneration
+        let priorStarred = starredIDs.contains(itemID)
+        let nextStarred = !priorStarred
+        if pendingStarStates[itemID] == nil {
+            confirmedStarStates[itemID] = priorStarred
+        }
+        let itemVersion = (starVersions[itemID] ?? 0) &+ 1
+        starVersions[itemID] = itemVersion
+        pendingStarStates[itemID] = nextStarred
 
-        // Optimistic update for snappy UI.
+        // Optimistic per-item update for snappy UI.
         if nextStarred {
             starredIDs.insert(itemID)
         } else {
@@ -465,72 +617,156 @@ public final class SpaceStore {
         }
         if let idx = items.firstIndex(where: { $0.id == itemID }) {
             if !nextStarred && items[idx].isChatSnippet {
+                if removedStarSnippets[itemID] == nil {
+                    removedStarSnippets[itemID] = (items[idx], idx)
+                }
                 items.remove(at: idx)
             } else {
                 items[idx].starred = nextStarred
             }
         }
 
-        do {
-            let resp = try await client.setSpaceStar(
-                itemID: itemID,
-                starred: nextStarred,
-                messageID: messageID,
-                title: title,
-                content: content,
-                source: source
-            )
-            starredIDs = Set(resp.starredIDs)
-            lastError = nil
-            // If a new chat snippet was starred, refresh list to get authoritative server item.
-            if nextStarred && itemID.hasPrefix("msg:") && !items.contains(where: { $0.id == itemID }) {
-                hasUnseenItems = true
-                await refresh(force: true)
-            } else {
-                persistSpaceCache(SpaceSnapshot(items: items, starredIDs: Array(starredIDs), serverTs: resp.serverTs))
+        let previousTail = starMutationTail
+        starTailID &+= 1
+        let myTailID = starTailID
+        let targetCacheURL = cacheURL
+        var resolvedResult = nextStarred
+        var shouldRefreshAfterStar = false
+        let opTask = Task { @MainActor [weak self] in
+            defer {
+                if let self, self.starTailID == myTailID {
+                    self.starMutationTail = nil
+                }
             }
-            return resp.starred
-        } catch {
-            starredIDs = prevStars
-            items = prevItems
-            lastError = error.localizedDescription
-            return prevStars.contains(itemID)
+            await previousTail?.value
+            guard let self, self.stateGeneration == capturedGen else { return }
+            do {
+                let resp = try await activeClient.setSpaceStar(
+                    itemID: itemID,
+                    starred: nextStarred,
+                    messageID: messageID,
+                    title: title,
+                    content: content,
+                    source: source
+                )
+                guard self.stateGeneration == capturedGen else { return }
+                self.confirmedStarStates[itemID] = resp.starred
+                if resp.starred {
+                    self.removedStarSnippets.removeValue(forKey: itemID)
+                }
+                if self.starVersions[itemID] == itemVersion {
+                    self.pendingStarStates.removeValue(forKey: itemID)
+                    self.confirmedStarStates.removeValue(forKey: itemID)
+                    self.removedStarSnippets.removeValue(forKey: itemID)
+                    if resp.itemID != itemID {
+                        self.starredIDs.remove(itemID)
+                    }
+                    if resp.starred {
+                        self.starredIDs.insert(resp.itemID)
+                    } else {
+                        self.starredIDs.remove(resp.itemID)
+                    }
+                    self.syncItemStarFlags()
+                    self.lastError = nil
+                    if nextStarred && resp.itemID.hasPrefix("msg:") && !self.items.contains(where: { $0.id == resp.itemID }) {
+                        self.hasUnseenItems = true
+                        shouldRefreshAfterStar = true
+                    } else {
+                        self.persistCache(
+                            SpaceSnapshot(items: self.items, starredIDs: Array(self.starredIDs).sorted(), serverTs: resp.serverTs),
+                            to: targetCacheURL
+                        )
+                    }
+                }
+                resolvedResult = self.starredIDs.contains(resp.itemID)
+            } catch {
+                guard self.stateGeneration == capturedGen else { return }
+                if self.starVersions[itemID] == itemVersion {
+                    let rollbackStarred = self.confirmedStarStates.removeValue(forKey: itemID) ?? priorStarred
+                    let restoredSnippet = self.removedStarSnippets.removeValue(forKey: itemID)
+                    self.pendingStarStates.removeValue(forKey: itemID)
+                    if rollbackStarred {
+                        self.starredIDs.insert(itemID)
+                        if let restored = restoredSnippet, !self.items.contains(where: { $0.id == restored.item.id }) {
+                            var snippet = restored.item
+                            snippet.starred = true
+                            self.items.insert(snippet, at: min(restored.index, self.items.count))
+                        }
+                    } else {
+                        self.starredIDs.remove(itemID)
+                    }
+                    self.syncItemStarFlags()
+                    self.lastError = error.localizedDescription
+                }
+                resolvedResult = self.starredIDs.contains(itemID)
+            }
         }
+        starMutationTail = opTask
+        await opTask.value
+        if shouldRefreshAfterStar && stateGeneration == capturedGen {
+            await refresh(force: true)
+        }
+        return resolvedResult
     }
 
     @discardableResult
     public func createNote(kind: SpaceItemType = .note, title: String, content: String) async -> SpaceItem? {
-        guard let client else { return nil }
+        guard let activeClient = client else {
+            lastError = String(localized: "未连接到 MoMo，请稍后重试。")
+            return nil
+        }
+        let capturedGen = stateGeneration
+        let targetCacheURL = cacheURL
         do {
-            let resp = try await client.createSpaceNote(kind: kind, title: title, content: content)
+            let resp = try await activeClient.createSpaceNote(kind: kind, title: title, content: content)
+            guard stateGeneration == capturedGen else { return nil }
             items.removeAll { $0.id == resp.item.id }
             items.insert(resp.item, at: 0)
             knownItemIDs.insert(resp.item.id)
             lastError = nil
-            persistSpaceCache(SpaceSnapshot(items: items, starredIDs: Array(starredIDs), serverTs: resp.serverTs))
+            persistCache(
+                SpaceSnapshot(items: items, starredIDs: Array(starredIDs).sorted(), serverTs: resp.serverTs),
+                to: targetCacheURL
+            )
             return resp.item
         } catch {
-            lastError = error.localizedDescription
+            if stateGeneration == capturedGen {
+                lastError = error.localizedDescription
+            }
             return nil
         }
     }
 
     @discardableResult
     public func deleteManualNote(itemID: String) async -> Bool {
-        guard let client, itemID.hasPrefix("note:") else { return false }
-        let prevItems = items
-        let prevStars = starredIDs
+        guard let activeClient = client, itemID.hasPrefix("note:") else { return false }
+        let capturedGen = stateGeneration
+        let targetCacheURL = cacheURL
+        let removedIdx = items.firstIndex(where: { $0.id == itemID })
+        let removedItem = removedIdx.map { items[$0] }
+        let wasStarred = starredIDs.contains(itemID)
         items.removeAll { $0.id == itemID }
         starredIDs.remove(itemID)
         do {
-            let resp = try await client.deleteSpaceNote(itemID: itemID)
+            let resp = try await activeClient.deleteSpaceNote(itemID: itemID)
+            guard stateGeneration == capturedGen else { return false }
             lastError = nil
-            persistSpaceCache(SpaceSnapshot(items: items, starredIDs: Array(starredIDs), serverTs: resp.serverTs))
+            persistCache(
+                SpaceSnapshot(items: items, starredIDs: Array(starredIDs).sorted(), serverTs: resp.serverTs),
+                to: targetCacheURL
+            )
             return resp.deleted
         } catch {
-            items = prevItems
-            starredIDs = prevStars
-            lastError = error.localizedDescription
+            if stateGeneration == capturedGen {
+                if let removedItem, let removedIdx, !items.contains(where: { $0.id == removedItem.id }) {
+                    items.insert(removedItem, at: min(removedIdx, items.count))
+                }
+                if wasStarred {
+                    starredIDs.insert(itemID)
+                }
+                syncItemStarFlags()
+                lastError = error.localizedDescription
+            }
             return false
         }
     }
@@ -540,6 +776,7 @@ public final class SpaceStore {
            let snapshot = try? JSONDecoder().decode(SpaceSnapshot.self, from: data) {
             items = snapshot.items
             starredIDs = Set(snapshot.starredIDs)
+            syncItemStarFlags()
             knownItemIDs = Set(snapshot.items.map(\.id))
         }
         if let prefsCacheURL, let data = try? Data(contentsOf: prefsCacheURL),
@@ -548,21 +785,12 @@ public final class SpaceStore {
         }
     }
 
-    private func persistSpaceCache(_ snapshot: SpaceSnapshot) {
-        guard let cacheURL else { return }
+    private func persistCache<T: Encodable & Sendable>(_ value: T, to targetURL: URL?) {
+        guard let targetURL else { return }
         persistenceQueue.async {
-            guard let data = try? JSONEncoder().encode(snapshot) else { return }
-            try? FileManager.default.createDirectory(at: cacheURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try? data.write(to: cacheURL, options: .atomic)
-        }
-    }
-
-    private func persistPrefsCache(_ doc: ProfilePreferencesDocument) {
-        guard let prefsCacheURL else { return }
-        persistenceQueue.async {
-            guard let data = try? JSONEncoder().encode(doc) else { return }
-            try? FileManager.default.createDirectory(at: prefsCacheURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try? data.write(to: prefsCacheURL, options: .atomic)
+            guard let data = try? JSONEncoder().encode(value) else { return }
+            try? FileManager.default.createDirectory(at: targetURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? data.write(to: targetURL, options: .atomic)
         }
     }
 }

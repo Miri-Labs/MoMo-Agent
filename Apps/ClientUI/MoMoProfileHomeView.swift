@@ -105,128 +105,19 @@ struct MoMoProfileHomeView<MemoryDestination: View>: View {
     }
 
     var body: some View {
-        NavigationStack(path: $navPath) {
-            ZStack(alignment: .top) {
-                MoMoPalette.canvas
-                    .ignoresSafeArea()
-                    .opacity(Double(max(0.18, 1 - pullProgress * 0.72)))
-
-                // Soft atmospheric glow behind the centered hero stage
-                RadialGradient(
-                    colors: [
-                        MoMoPalette.ink.opacity(colorScheme == .dark ? 0.11 : 0.064),
-                        MoMoPalette.ink.opacity(colorScheme == .dark ? 0.036 : 0.024),
-                        .clear
-                    ],
-                    center: .top,
-                    startRadius: 12,
-                    endRadius: 210
-                )
-                .frame(maxWidth: 360, maxHeight: 300)
-                .offset(y: 28)
-                .allowsHitTesting(false)
-                .opacity(Double(1 - pullProgress))
-
-                ScrollView {
-                    VStack(spacing: 0) {
-                        heroBlock
-                            .padding(.top, topHeroPadding)
-                            .padding(.bottom, 26)
-
-                        VStack(spacing: 14) {
-                            MoMoSilkPortalCard(
-                                variant: .preferences,
-                                title: String(localized: "性格与偏好"),
-                                subtitle: String(localized: "相处默契 · 可读可改"),
-                                stamp: preferencesStamp,
-                                symbolName: "heart.fill",
-                                animating: animateAmbient,
-                                accessibilityID: "profile.card.preferences"
-                            ) {
-                                navPath.append(.preferences)
-                            }
-                            .opacity(revealed ? 1 : 0)
-                            .offset(y: revealed ? 0 : 18)
-                            .animation(staggerAnimation(delay: 0.06), value: revealed)
-
-                            MoMoSilkPortalCard(
-                                variant: .memory,
-                                title: String(localized: "记忆"),
-                                subtitle: String(localized: "长期脉络 · 人物与活页"),
-                                stamp: memoryStamp,
-                                symbolName: "bubble.left.fill",
-                                animating: animateAmbient,
-                                accessibilityID: "profile.card.memory"
-                            ) {
-                                navPath.append(.memory)
-                            }
-                            .opacity(revealed ? 1 : 0)
-                            .offset(y: revealed ? 0 : 22)
-                            .animation(staggerAnimation(delay: 0.12), value: revealed)
-                        }
-                        .frame(maxWidth: 460)
-                        .padding(.horizontal, 18)
-
-                        #if os(iOS)
-                        Text("下拉或轻点左上返回对话")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(MoMoPalette.tertiaryInk)
-                            .padding(.top, 26)
-                            .padding(.bottom, 24)
-                            .opacity(revealed ? 1 : 0)
-                            .animation(staggerAnimation(delay: 0.16), value: revealed)
-                        #else
-                        Spacer(minLength: 28)
-                        #endif
-                    }
-                    .frame(maxWidth: .infinity)
-                }
-                .scrollIndicators(.hidden)
-                .offset(y: dragOffsetY * 0.45)
-                .scaleEffect(1 - pullProgress * 0.04)
-
-                // Floating top-left back button
-                HStack {
-                    Button(action: onDismiss) {
-                        backButtonLabel
-                    }
-                    .buttonStyle(.plain)
-                    #if os(macOS)
-                    .keyboardShortcut(.escape, modifiers: [])
-                    #endif
-                    .accessibilityLabel("返回对话")
-                    .accessibilityIdentifier("profile.back")
-                    Spacer()
-                }
-                .padding(.horizontal, 16)
-                .padding(.top, topBarPadding)
-                .opacity(revealed ? Double(1 - pullProgress * 0.8) : 0)
-                .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: revealed)
-
-                if let toastMessage {
-                    VStack {
-                        Spacer()
-                        Text(toastMessage)
-                            .font(.system(size: 12.5, weight: .medium))
-                            .foregroundStyle(MoMoPalette.toastInk)
-                            .padding(.horizontal, 15)
-                            .padding(.vertical, 9)
-                            .background(MoMoPalette.toastSurface, in: Capsule())
-                            .shadow(color: .black.opacity(0.22), radius: 12, y: 6)
-                            .padding(.bottom, 28)
-                    }
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-                    .allowsHitTesting(false)
-                }
-            }
-            #if os(iOS)
-            .toolbar(.hidden, for: .navigationBar)
-            #endif
-            .navigationDestination(for: MoMoProfileDestination.self) { dest in
-                switch dest {
+        Group {
+            #if os(macOS)
+            ZStack {
+                MoMoPalette.sidebar
+                switch navPath.last {
+                case nil:
+                    profileRootStage
+                        .sandInsetStage(cornerRadius: 16, fill: MoMoPalette.pane)
+                        .transition(.opacity)
                 case .preferences:
                     MoMoPreferencesDocumentView(
                         spaceStore: spaceStore,
+                        onBack: { popDestination() },
                         onSaved: {
                             justSavedPreferences = true
                             showToast(String(localized: "已更新性格与偏好"))
@@ -236,14 +127,49 @@ struct MoMoProfileHomeView<MemoryDestination: View>: View {
                             onTalkToAdjustPreferences()
                         }
                     )
+                    .sandInsetStage(cornerRadius: 16, fill: MoMoPalette.pane)
+                    .transition(.opacity)
                 case .memory:
-                    memoryDestination()
+                    VStack(spacing: 0) {
+                        macSecondaryTopBar(
+                            title: String(localized: "记忆"),
+                            backAccessibilityID: "profile.memory.back",
+                            onBack: { popDestination() }
+                        )
+                        memoryDestination()
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                    .transition(.opacity)
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            #else
+            NavigationStack(path: $navPath) {
+                profileRootStage
+                    .toolbar(.hidden, for: .navigationBar)
+                    .navigationDestination(for: MoMoProfileDestination.self) { dest in
+                        switch dest {
+                        case .preferences:
+                            MoMoPreferencesDocumentView(
+                                spaceStore: spaceStore,
+                                onBack: nil,
+                                onSaved: {
+                                    justSavedPreferences = true
+                                    showToast(String(localized: "已更新性格与偏好"))
+                                },
+                                onTalkToAdjust: {
+                                    onDismiss()
+                                    onTalkToAdjustPreferences()
+                                }
+                            )
+                        case .memory:
+                            memoryDestination()
+                        }
+                    }
+            }
+            .simultaneousGesture(pullDownDismissGesture)
+            #endif
         }
-        #if os(iOS)
-        .simultaneousGesture(pullDownDismissGesture)
-        #endif
         .onAppear {
             if !didApplyInitialDestination, let initialDestination {
                 didApplyInitialDestination = true
@@ -266,6 +192,163 @@ struct MoMoProfileHomeView<MemoryDestination: View>: View {
         .onDisappear {
             toastTask?.cancel()
             toastTask = nil
+        }
+    }
+
+    private func pushDestination(_ destination: MoMoProfileDestination) {
+        guard navPath.last != destination else { return }
+        navPath.append(destination)
+    }
+
+    #if os(macOS)
+    private func popDestination() {
+        guard !navPath.isEmpty else {
+            onDismiss()
+            return
+        }
+        if reduceMotion {
+            navPath.removeLast()
+        } else {
+            withAnimation(.easeOut(duration: 0.18)) {
+                navPath.removeLast()
+            }
+        }
+    }
+
+    private func macSecondaryTopBar(
+        title: String,
+        backAccessibilityID: String,
+        onBack: @escaping () -> Void
+    ) -> some View {
+        HStack(spacing: 10) {
+            MacProfileBackButton(accessibilityID: backAccessibilityID, action: onBack)
+
+            Text(title)
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundStyle(MoMoPalette.ink)
+
+            Spacer()
+        }
+        .padding(.horizontal, 4)
+        .padding(.bottom, 8)
+    }
+    #endif
+
+    private var profileRootStage: some View {
+        ZStack(alignment: .top) {
+            #if os(iOS)
+            MoMoPalette.canvas
+                .ignoresSafeArea()
+                .opacity(Double(max(0.18, 1 - pullProgress * 0.72)))
+            #endif
+
+            // Soft atmospheric glow behind the centered hero stage
+            RadialGradient(
+                colors: [
+                    MoMoPalette.ink.opacity(colorScheme == .dark ? 0.11 : 0.064),
+                    MoMoPalette.ink.opacity(colorScheme == .dark ? 0.036 : 0.024),
+                    .clear
+                ],
+                center: .top,
+                startRadius: 12,
+                endRadius: 210
+            )
+            .frame(maxWidth: 360, maxHeight: 300)
+            .offset(y: 28)
+            .allowsHitTesting(false)
+            .opacity(Double(1 - pullProgress))
+
+            ScrollView {
+                VStack(spacing: 0) {
+                    heroBlock
+                        .padding(.top, topHeroPadding)
+                        .padding(.bottom, 26)
+
+                    VStack(spacing: 14) {
+                        MoMoSilkPortalCard(
+                            variant: .preferences,
+                            title: String(localized: "性格与偏好"),
+                            subtitle: String(localized: "相处默契 · 可读可改"),
+                            stamp: preferencesStamp,
+                            symbolName: "heart.fill",
+                            animating: animateAmbient,
+                            accessibilityID: "profile.card.preferences"
+                        ) {
+                            pushDestination(.preferences)
+                        }
+                        .opacity(revealed ? 1 : 0)
+                        .offset(y: revealed ? 0 : 18)
+                        .animation(staggerAnimation(delay: 0.06), value: revealed)
+
+                        MoMoSilkPortalCard(
+                            variant: .memory,
+                            title: String(localized: "记忆"),
+                            subtitle: String(localized: "长期脉络 · 人物与活页"),
+                            stamp: memoryStamp,
+                            symbolName: "bubble.left.fill",
+                            animating: animateAmbient,
+                            accessibilityID: "profile.card.memory"
+                        ) {
+                            pushDestination(.memory)
+                        }
+                        .opacity(revealed ? 1 : 0)
+                        .offset(y: revealed ? 0 : 22)
+                        .animation(staggerAnimation(delay: 0.12), value: revealed)
+                    }
+                    .frame(maxWidth: 460)
+                    .padding(.horizontal, 18)
+
+                    #if os(iOS)
+                    Text("下拉或轻点左上返回对话")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(MoMoPalette.tertiaryInk)
+                        .padding(.top, 26)
+                        .padding(.bottom, 24)
+                        .opacity(revealed ? 1 : 0)
+                        .animation(staggerAnimation(delay: 0.16), value: revealed)
+                    #else
+                    Spacer(minLength: 28)
+                    #endif
+                }
+                .frame(maxWidth: .infinity)
+            }
+            .scrollIndicators(.hidden)
+            .offset(y: dragOffsetY * 0.45)
+            .scaleEffect(1 - pullProgress * 0.04)
+
+            // Floating top-left back button
+            HStack {
+                Button(action: onDismiss) {
+                    backButtonLabel
+                }
+                .buttonStyle(.plain)
+                #if os(macOS)
+                .keyboardShortcut(.escape, modifiers: [])
+                #endif
+                .accessibilityLabel("返回对话")
+                .accessibilityIdentifier("profile.back")
+                Spacer()
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, topBarPadding)
+            .opacity(revealed ? Double(1 - pullProgress * 0.8) : 0)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: revealed)
+
+            if let toastMessage {
+                VStack {
+                    Spacer()
+                    Text(toastMessage)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(MoMoPalette.toastInk)
+                        .padding(.horizontal, 15)
+                        .padding(.vertical, 9)
+                        .background(MoMoPalette.toastSurface, in: Capsule())
+                        .shadow(color: .black.opacity(0.22), radius: 12, y: 6)
+                        .padding(.bottom, 28)
+                }
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+                .allowsHitTesting(false)
+            }
         }
     }
 
@@ -803,6 +886,7 @@ private struct SilkPortalButtonStyle: ButtonStyle {
 
 struct MoMoPreferencesDocumentView: View {
     let spaceStore: SpaceStore
+    var onBack: (() -> Void)? = nil
     let onSaved: () -> Void
     let onTalkToAdjust: () -> Void
 
@@ -815,6 +899,23 @@ struct MoMoPreferencesDocumentView: View {
     }
 
     var body: some View {
+        #if os(macOS)
+        VStack(spacing: 0) {
+            macPreferencesHeader
+            Divider().overlay(MoMoPalette.line)
+            Group {
+                if isEditing {
+                    editorBody
+                } else {
+                    readerBody
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .task {
+            await spaceStore.refreshProfilePreferences(minimumInterval: 10)
+        }
+        #else
         Group {
             if isEditing {
                 editorBody
@@ -824,10 +925,8 @@ struct MoMoPreferencesDocumentView: View {
         }
         .background(MoMoPalette.canvas)
         .navigationTitle(isEditing ? String(localized: "编辑偏好文档") : String(localized: "性格与偏好"))
-        #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         .navigationBarBackButtonHidden(isEditing)
-        #endif
         .toolbar {
             if isEditing {
                 ToolbarItem(placement: .cancellationAction) {
@@ -835,6 +934,7 @@ struct MoMoPreferencesDocumentView: View {
                         isEditing = false
                         saveError = nil
                     }
+                    .disabled(spaceStore.isSavingPreferences)
                     .accessibilityIdentifier("profile.preferences.cancel")
                 }
                 ToolbarItem(placement: .confirmationAction) {
@@ -865,7 +965,81 @@ struct MoMoPreferencesDocumentView: View {
         .task {
             await spaceStore.refreshProfilePreferences(minimumInterval: 10)
         }
+        #endif
     }
+
+    #if os(macOS)
+    private var macPreferencesHeader: some View {
+        HStack(spacing: 10) {
+            if isEditing {
+                Button {
+                    isEditing = false
+                    saveError = nil
+                } label: {
+                    Text("取消")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(MoMoPalette.ink)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 5)
+                        .background(MoMoPalette.sheetPill, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut(.escape, modifiers: [])
+                .disabled(spaceStore.isSavingPreferences)
+                .accessibilityIdentifier("profile.preferences.cancel")
+            } else if let onBack {
+                MacProfileBackButton(accessibilityID: "profile.preferences.back", action: onBack)
+            }
+
+            Text(isEditing ? String(localized: "编辑偏好文档") : String(localized: "性格与偏好"))
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(MoMoPalette.ink)
+
+            Spacer()
+
+            if isEditing {
+                Button {
+                    Task { await commitSave() }
+                } label: {
+                    Group {
+                        if spaceStore.isSavingPreferences {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Text("保存")
+                                .font(.system(size: 13, weight: .semibold))
+                        }
+                    }
+                    .foregroundStyle(MoMoPalette.canvas)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 5)
+                    .background(MoMoPalette.ink, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut("s", modifiers: .command)
+                .disabled(spaceStore.isSavingPreferences || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .accessibilityIdentifier("profile.preferences.save")
+            } else {
+                Button {
+                    draft = documentText
+                    saveError = nil
+                    isEditing = true
+                } label: {
+                    Text("编辑")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(MoMoPalette.ink)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 5)
+                        .background(MoMoPalette.sheetPill, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(spaceStore.isLoadingPreferences && documentText.isEmpty)
+                .accessibilityIdentifier("profile.preferences.edit")
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+    }
+    #endif
 
     private var readerBody: some View {
         ScrollView {
@@ -980,3 +1154,29 @@ struct MoMoPreferencesDocumentView: View {
         }
     }
 }
+
+#if os(macOS)
+private struct MacProfileBackButton: View {
+    let accessibilityID: String
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 12.5, weight: .semibold))
+                Text("返回")
+                    .font(.system(size: 13, weight: .medium))
+            }
+            .foregroundStyle(MoMoPalette.ink)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(MoMoPalette.sheetPill, in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .keyboardShortcut(.escape, modifiers: [])
+        .accessibilityLabel("返回 MoMo 主页")
+        .accessibilityIdentifier(accessibilityID)
+    }
+}
+#endif

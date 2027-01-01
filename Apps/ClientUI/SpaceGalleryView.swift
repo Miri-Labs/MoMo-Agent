@@ -849,6 +849,7 @@ private struct SpaceQuickAddSheet: View {
     @State private var title = ""
     @State private var content = ""
     @State private var saving = false
+    @State private var saveError: String?
 
     var body: some View {
         NavigationStack {
@@ -888,6 +889,14 @@ private struct SpaceQuickAddSheet: View {
                             RoundedRectangle(cornerRadius: 12, style: .continuous)
                                 .strokeBorder(MoMoPalette.line, lineWidth: 0.5)
                         }
+                }
+
+                if let saveError {
+                    Text(saveError)
+                        .font(.footnote)
+                        .foregroundStyle(MoMoPalette.failure)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .accessibilityIdentifier("space.quickAdd.error")
                 }
 
                 Button {
@@ -931,10 +940,13 @@ private struct SpaceQuickAddSheet: View {
         let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedTitle.isEmpty else { return }
         saving = true
+        saveError = nil
         defer { saving = false }
         if await spaceStore.createNote(kind: kind, title: trimmedTitle, content: content) != nil {
             onCreated()
             dismiss()
+        } else {
+            saveError = spaceStore.lastError ?? String(localized: "保存失败，请检查连接后重试。")
         }
     }
 }

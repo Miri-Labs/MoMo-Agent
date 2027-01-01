@@ -556,6 +556,7 @@ struct ClientAttachmentPreview: View {
     @State private var exportURL: URL?
     @State private var exportURLIsTemporary = false
     @State private var exportFailed = false
+    @State private var exportErrorMessage: String?
     @State private var exportingRemoteVideo = false
     @State private var exportTask: Task<Void, Never>?
     @State private var triggeredDirectExport = false
@@ -848,7 +849,7 @@ struct ClientAttachmentPreview: View {
                         if exportingRemoteVideo {
                             ProgressView().controlSize(.small)
                         } else {
-                            Label("分享", systemImage: "square.and.arrow.up")
+                            Label(exportFailed ? "重试" : "分享", systemImage: "square.and.arrow.up")
                         }
                     }
                     .disabled(exportingRemoteVideo)
@@ -876,6 +877,36 @@ struct ClientAttachmentPreview: View {
         #else
         NavigationStack {
             VStack(spacing: 0) {
+                if showsExportErrorBanner {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 13))
+                            .foregroundStyle(MoMoPalette.failure)
+                        Text(exportErrorMessage ?? String(localized: "无法导出，请稍后重试。"))
+                            .font(.footnote)
+                            .foregroundStyle(MoMoPalette.failure)
+                            .lineLimit(2)
+                        Spacer(minLength: 4)
+                        if canExportRemoteVideoOnDemand {
+                            Button("重试") { startRemoteVideoExport() }
+                                .font(.footnote.weight(.semibold))
+                                .foregroundStyle(MoMoPalette.ink)
+                        }
+                        Button {
+                            exportFailed = false
+                            exportErrorMessage = nil
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(MoMoPalette.muted)
+                        }
+                        .accessibilityLabel("关闭提示")
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+                    .background(MoMoPalette.failureBackground)
+                    .accessibilityIdentifier("attachmentPreview.exportError")
+                }
                 content
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
@@ -914,7 +945,7 @@ struct ClientAttachmentPreview: View {
                             }
                         } else if canExportRemoteVideoOnDemand {
                             Button { startRemoteVideoExport() } label: {
-                                Label("分享 / 导出", systemImage: "square.and.arrow.up")
+                                Label(exportFailed ? "重试分享 / 导出" : "分享 / 导出", systemImage: "square.and.arrow.up")
                             }
                             .disabled(exportingRemoteVideo)
                         }
@@ -960,9 +991,14 @@ struct ClientAttachmentPreview: View {
         }
     }
 
+    private var showsExportErrorBanner: Bool {
+        let current = activeAttachment
+        return exportFailed && !remoteLoadFailed && !(current.isVideoDocument && videoSource == nil)
+    }
+
     private var canExportRemoteVideoOnDemand: Bool {
         let current = activeAttachment
-        return current.isVideoDocument && current.needsRemotePayload && resolveVideoFileURL != nil && !remoteLoadFailed && !exportFailed
+        return current.isVideoDocument && current.needsRemotePayload && resolveVideoFileURL != nil && !remoteLoadFailed
     }
 
     private func startRemoteVideoExport() {
@@ -974,6 +1010,8 @@ struct ClientAttachmentPreview: View {
     private func downloadAndExportRemoteVideo() async {
         guard !exportingRemoteVideo, let resolveVideoFileURL else { return }
         exportingRemoteVideo = true
+        exportFailed = false
+        exportErrorMessage = nil
         defer {
             exportingRemoteVideo = false
             exportTask = nil
@@ -990,7 +1028,10 @@ struct ClientAttachmentPreview: View {
             }
             presentDirectExport(url: fileURL, filename: activeAttachment.safeExportFilename)
         } catch {
-            if !Task.isCancelled { exportFailed = true }
+            if !Task.isCancelled {
+                exportFailed = true
+                exportErrorMessage = String(localized: "视频导出失败，请检查连接后重试。")
+            }
         }
     }
 
@@ -998,6 +1039,7 @@ struct ClientAttachmentPreview: View {
         guard !Task.isCancelled else { return }
         cleanupExportFile()
         exportFailed = false
+        exportErrorMessage = nil
         remoteLoadFailed = false
         videoSource = nil
         videoReady = false
