@@ -44,6 +44,11 @@ _PREF_POST = {
     '/momo/v1/memories/learned-preferences/edit',
     '/momo/v1/memories/learned-preferences/revoke',
 }
+_SPACE_POST = {
+    '/momo/v1/space/star',
+    '/momo/v1/space/notes',
+    '/momo/v1/space/notes/delete',
+}
 
 
 def _single(query, key):
@@ -78,11 +83,17 @@ def permitted_route(method, path):
             if method == 'POST' and p in _BRIEFING_TODO_POST: return p, False, False
             if (method == 'GET' and p == '/momo/v1/memories/learned-preferences') or (method == 'POST' and p in _PREF_POST):
                 return p, False, False
+            if (method in ('GET', 'POST') and p == '/momo/v1/profile/preferences') or (method == 'POST' and p in _SPACE_POST):
+                return p, False, False
             if p.startswith('/momo/v1/scheduled-tasks'):
                 suf = p.removeprefix('/momo/v1/scheduled-tasks')
                 if (suf == '' and method == 'GET') or (method == 'POST' and re.fullmatch(r'/[A-Za-z0-9_-]{4,64}/(?:toggle|delete|run)', suf)):
                     return p, False, False
                 return None
+        if p == '/momo/v1/space':
+            lim = _single(q, 'limit')
+            ok = method == 'GET' and (not q or (set(q) == {'limit'} and lim is not None and lim.isascii() and lim.isdigit() and 1 <= int(lim) <= 500))
+            return (path, False, False) if ok else None
         if p == '/momo/v1/model/quota':
             ok = method == 'GET' and (not q or (set(q) == {'refresh'} and _single(q, 'refresh') in ('0', '1', 'true', 'false')))
             return (path, False, False) if ok else None

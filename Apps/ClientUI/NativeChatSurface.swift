@@ -51,6 +51,8 @@ struct NativeChatSurface: UIViewRepresentable {
     var onReplyToMessage: ((ChatReplyReference, Bool) -> Void)? = nil
     var onOpenWorkDetail: ((String) -> Void)? = nil
     var onRequestComposerFocus: (() -> Void)? = nil
+    var spaceStore: SpaceStore? = nil
+    var onOpenSpace: (() -> Void)? = nil
     var hiddenMessageIDs: Set<String> = []
     var onReportMessage: ((String) -> Void)? = nil
     let loadOlder: (() -> Void)?
@@ -541,6 +543,8 @@ final class NativeChatCoordinator: NSObject, UICollectionViewDelegate, UIGesture
     func requestComposerFocus() {
         surface?.onRequestComposerFocus?()
     }
+    var spaceStore: SpaceStore? { surface?.spaceStore }
+    func openSpace() { surface?.onOpenSpace?() }
     private func findQuotedItemIndex(for id: String) -> Int? {
         let matchingBubbleIndex = orderedItems.firstIndex { item in
             switch item {

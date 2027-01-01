@@ -254,6 +254,20 @@ final class MuseBubbleView: UIView, UIContextMenuInteractionDelegate {
                 self.coordinator?.stageReply(ref, focusComposer: false)
             })
         }
+        if let spaceStore = coordinator?.spaceStore, !canonID.isEmpty,
+           !canonID.hasPrefix("outgoing-"), !canonID.hasPrefix("local-"), !canonID.hasSuffix(":streaming") {
+            let starItemID = SpaceItem.messageItemID(for: canonID)
+            let starred = spaceStore.isStarred(starItemID)
+            let source: SpaceItemSource = isUser ? .user : .momo
+            items.append(UIAction(
+                title: VL(starred ? "取消收藏" : "收藏"),
+                image: UIImage(systemName: starred ? "bookmark.fill" : "bookmark")
+            ) { _ in
+                Task { @MainActor in
+                    await spaceStore.toggleStar(itemID: starItemID, messageID: canonID, content: text, source: source)
+                }
+            })
+        }
         items.append(UIAction(title: VL("拷贝"), image: UIImage(systemName: "doc.on.doc")) { _ in UIPasteboard.general.string = text })
         if let code, !code.isEmpty {
             items.append(UIAction(title: VL("拷贝代码"), image: UIImage(systemName: "chevron.left.forwardslash.chevron.right")) { _ in UIPasteboard.general.string = code })
@@ -1138,7 +1152,13 @@ enum NativeHostedRows {
 
         case .assistantAttachment(let row):
             return UIHostingConfiguration {
-                NativeAttachmentCardRowView(row: row, scale: scale) { id, action in coordinator.performAttachmentAction(id: id, action: action) }
+                NativeAttachmentCardRowView(
+                    row: row,
+                    scale: scale,
+                    spaceStore: coordinator.spaceStore,
+                    onOpenSpace: { coordinator.openSpace() },
+                    onAction: { id, action in coordinator.performAttachmentAction(id: id, action: action) }
+                )
             }.margins(.all, 0)
 
         case .workRef(let row):
@@ -1173,9 +1193,29 @@ private func museSpineShape(_ position: NativeBubblePosition) -> UnevenRoundedRe
 private struct NativeAttachmentCardRowView: View {
     let row: NativeChatItem.AssistantAttachmentRow
     let scale: CGFloat
+    var spaceStore: SpaceStore? = nil
+    var onOpenSpace: (() -> Void)? = nil
     let onAction: (UUID, ChatAttachmentAction) -> Void
 
     private var item: NativeChatItem.AttachmentItem { row.item }
+
+    @ViewBuilder
+    private func spaceMenuItems(attachmentID: UUID) -> some View {
+        if let spaceStore {
+            let starID = SpaceItem.attachmentItemID(for: attachmentID)
+            let starred = spaceStore.isStarred(starID)
+            Button {
+                Task { await spaceStore.toggleStar(itemID: starID, title: item.title) }
+            } label: {
+                Label(VL(starred ? "取消收藏" : "收藏"), systemImage: starred ? "bookmark.fill" : "bookmark")
+            }
+            if let onOpenSpace {
+                Button(action: onOpenSpace) {
+                    Label(VL("去 Space 查看"), systemImage: "square.grid.2x2")
+                }
+            }
+        }
+    }
     private var shape: UnevenRoundedRectangle { museSpineShape(row.spinePosition) }
 
     var body: some View {
@@ -1212,7 +1252,15 @@ private struct NativeAttachmentCardRowView: View {
                     }.foregroundStyle(MoMoPalette.muted)
                 }
             }.frame(width: 276, height: h).background(MoMoPalette.surface)
-        }.buttonStyle(.plain).accessibilityIdentifier("assistant.card.image").accessibilityLabel(VL("预览\(item.name)"))
+        }.buttonStyle(.plain)
+            .contextMenu {
+                if let id = item.attachmentID {
+                    Button { onAction(id, .preview) } label: { Label(VL("全屏预览"), systemImage: "arrow.up.left.and.arrow.down.right") }
+                    spaceMenuItems(attachmentID: id)
+                    Button { onAction(id, .export) } label: { Label(VL("分享 / 导出"), systemImage: "square.and.arrow.up") }
+                }
+            }
+            .accessibilityIdentifier("assistant.card.image").accessibilityLabel(VL("预览\(item.name)"))
     }
 
     private var videoCard: some View {
@@ -1248,6 +1296,7 @@ private struct NativeAttachmentCardRowView: View {
         .contextMenu {
             if let id = item.attachmentID {
                 Button { onAction(id, .preview) } label: { Label(VL("播放视频"), systemImage: "play.fill") }
+                spaceMenuItems(attachmentID: id)
                 Button { onAction(id, .export) } label: { Label(VL("分享 / 导出"), systemImage: "square.and.arrow.up") }
             }
         }
@@ -1343,6 +1392,7 @@ private struct NativeAttachmentCardRowView: View {
             if let id = item.attachmentID {
                 Menu {
                     Button { onAction(id, .preview) } label: { Label(VL(isHtml ? "全屏交互预览" : "阅读全文"), systemImage: isHtml ? "arrow.up.left.and.arrow.down.right" : "doc.text") }
+                    spaceMenuItems(attachmentID: id)
                     if isHtml || item.cardKind == "markdown" {
                         Button { onAction(id, .source) } label: { Label(VL("查看源码"), systemImage: "chevron.left.forwardslash.chevron.right") }
                     }

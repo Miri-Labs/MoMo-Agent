@@ -1045,6 +1045,12 @@ class SuperAgentGateway:
         app.router.add_post("/momo/v1/memories/learned-preferences/decide", self.handle_decide_learned_preference)
         app.router.add_post("/momo/v1/memories/learned-preferences/edit", self.handle_edit_learned_preference)
         app.router.add_post("/momo/v1/memories/learned-preferences/revoke", self.handle_revoke_learned_preference)
+        app.router.add_get("/momo/v1/profile/preferences", self.handle_get_profile_preferences)
+        app.router.add_post("/momo/v1/profile/preferences", self.handle_save_profile_preferences)
+        app.router.add_get("/momo/v1/space", self.handle_get_space)
+        app.router.add_post("/momo/v1/space/star", self.handle_star_space_item)
+        app.router.add_post("/momo/v1/space/notes", self.handle_create_space_note)
+        app.router.add_post("/momo/v1/space/notes/delete", self.handle_delete_space_note)
         app.router.add_get("/momo/v1/scheduled-tasks", self.handle_list_scheduled_tasks)
         app.router.add_post("/momo/v1/scheduled-tasks", self.handle_create_scheduled_task)
         app.router.add_post("/momo/v1/scheduled-tasks/{task_id}/toggle", self.handle_toggle_scheduled_task)
@@ -7334,6 +7340,131 @@ class SuperAgentGateway:
             invalid_fields_message="Invalid preference revoke fields",
             fn=_invoke,
         )
+
+    # ── Profile Preferences & Space Gallery API ───────────────────────────────
+
+    async def handle_get_profile_preferences(self, request: web.Request) -> web.Response:
+        if (refused := self._check_bearer(request)) is not None:
+            return refused
+        import space_store
+
+        try:
+            earliest_db_ts = space_store.earliest_conversation_timestamp(self.store.db)
+            data = await asyncio.to_thread(
+                space_store.read_profile_preferences,
+                self.data,
+                earliest_db_ts=earliest_db_ts,
+            )
+            return self._wire_json(data)
+        except ValueError as exc:
+            return self._err_json("invalid_request", str(exc), status=400, wire=True)
+
+    async def handle_save_profile_preferences(self, request: web.Request) -> web.Response:
+        if (refused := self._check_bearer(request)) is not None:
+            return refused
+        import space_store
+
+        try:
+            body = await request.json()
+            if not isinstance(body, dict) or set(body) - {"content"} or "content" not in body:
+                raise ValueError("Expected JSON object with 'content'")
+            earliest_db_ts = space_store.earliest_conversation_timestamp(self.store.db)
+            result = await asyncio.to_thread(
+                space_store.write_profile_preferences,
+                self.data,
+                body["content"],
+                earliest_db_ts=earliest_db_ts,
+            )
+            self.store.events.publish_ephemeral("resource.changed", {"resource": "memories"})
+            return self._wire_json(result)
+        except (ValueError, KeyError, TypeError) as exc:
+            return self._err_json("invalid_request", str(exc), status=400, wire=True)
+
+    async def handle_get_space(self, request: web.Request) -> web.Response:
+        if (refused := self._check_bearer(request)) is not None:
+            return refused
+        import space_store
+
+        try:
+            if set(request.query) - {"limit"}:
+                raise ValueError("Invalid space query")
+            limit_raw = request.query.get("limit")
+            limit = int(limit_raw) if limit_raw not in (None, "") else space_store.DEFAULT_SPACE_LIMIT
+            if not 1 <= limit <= space_store.MAX_SPACE_LIMIT:
+                raise ValueError("Invalid limit")
+            raw = space_store.fetch_space_rows(self.store.db, limit=limit)
+            data = await asyncio.to_thread(
+                space_store.build_space_snapshot,
+                raw,
+                asset_directory=self.attachment_assets,
+                limit=limit,
+            )
+            return self._wire_json(data)
+        except (ValueError, TypeError) as exc:
+            return self._err_json("invalid_request", str(exc), status=400, wire=True)
+
+    async def handle_star_space_item(self, request: web.Request) -> web.Response:
+        if (refused := self._check_bearer(request)) is not None:
+            return refused
+        import space_store
+
+        try:
+            body = await request.json()
+            allowed = {"item_id", "starred", "message_id", "title", "content", "source"}
+            if not isinstance(body, dict) or set(body) - allowed or "item_id" not in body or "starred" not in body:
+                raise ValueError("Invalid space star payload")
+            result = space_store.set_space_star(
+                self.store.db,
+                item_id=body["item_id"],
+                starred=body["starred"],
+                message_id=body.get("message_id"),
+                title=body.get("title"),
+                content=body.get("content"),
+                source=body.get("source"),
+            )
+            self.store.events.publish_ephemeral("resource.changed", {"resource": "space"})
+            return self._wire_json(result)
+        except LookupError as exc:
+            return self._err_json("not_found", str(exc), status=404, wire=True)
+        except (ValueError, KeyError, TypeError) as exc:
+            return self._err_json("invalid_request", str(exc), status=400, wire=True)
+
+    async def handle_create_space_note(self, request: web.Request) -> web.Response:
+        if (refused := self._check_bearer(request)) is not None:
+            return refused
+        import space_store
+
+        try:
+            body = await request.json()
+            allowed = {"kind", "title", "content"}
+            if not isinstance(body, dict) or set(body) - allowed or "title" not in body:
+                raise ValueError("Invalid space note payload")
+            result = space_store.create_space_note(
+                self.store.db,
+                kind=body.get("kind", "note"),
+                title=body["title"],
+                content=body.get("content", ""),
+            )
+            self.store.events.publish_ephemeral("resource.changed", {"resource": "space"})
+            return self._wire_json(result)
+        except (ValueError, KeyError, TypeError) as exc:
+            return self._err_json("invalid_request", str(exc), status=400, wire=True)
+
+    async def handle_delete_space_note(self, request: web.Request) -> web.Response:
+        if (refused := self._check_bearer(request)) is not None:
+            return refused
+        import space_store
+
+        try:
+            body = await request.json()
+            if not isinstance(body, dict) or set(body) != {"item_id"}:
+                raise ValueError("Invalid space note delete payload")
+            result = space_store.delete_space_note(self.store.db, item_id=body["item_id"])
+            if result.get("deleted"):
+                self.store.events.publish_ephemeral("resource.changed", {"resource": "space"})
+            return self._wire_json(result)
+        except (ValueError, KeyError, TypeError) as exc:
+            return self._err_json("invalid_request", str(exc), status=400, wire=True)
 
     def _format_recording_reference_prompt(self, operation_id: str) -> str:
         return (

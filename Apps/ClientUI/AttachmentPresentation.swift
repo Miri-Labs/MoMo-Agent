@@ -515,6 +515,15 @@ struct ClientAttachmentStrip: View {
 }
 #endif
 
+struct AttachmentSpaceContext {
+    let spaceStore: SpaceStore
+    let itemID: String
+    let title: String
+    let messageID: String?
+    let onAskMoMo: (() -> Void)?
+    let onJumpToMessage: (() -> Void)?
+}
+
 struct ClientAttachmentPreview: View {
     private enum DocumentDisplayMode: String, CaseIterable, Identifiable {
         case preview
@@ -535,6 +544,7 @@ struct ClientAttachmentPreview: View {
     var cachedVideoURL: (@MainActor (AgentAttachment) async -> URL?)? = nil
     var streamVideo: (@Sendable (String, ClosedRange<Int64>?) async throws -> AgentByteStream)? = nil
     var resolveVideoFileURL: (@MainActor (AgentAttachment) async throws -> URL)? = nil
+    var spaceContext: AttachmentSpaceContext? = nil
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.openURL) private var openURL
@@ -546,6 +556,7 @@ struct ClientAttachmentPreview: View {
     @State private var exportURL: URL?
     @State private var exportURLIsTemporary = false
     @State private var exportFailed = false
+    @State private var exportErrorMessage: String?
     @State private var exportingRemoteVideo = false
     @State private var exportTask: Task<Void, Never>?
     @State private var triggeredDirectExport = false
@@ -563,7 +574,8 @@ struct ClientAttachmentPreview: View {
         loadAttachment: (@MainActor (AgentAttachment) async throws -> AgentAttachment)? = nil,
         cachedVideoURL: (@MainActor (AgentAttachment) async -> URL?)? = nil,
         streamVideo: (@Sendable (String, ClosedRange<Int64>?) async throws -> AgentByteStream)? = nil,
-        resolveVideoFileURL: (@MainActor (AgentAttachment) async throws -> URL)? = nil
+        resolveVideoFileURL: (@MainActor (AgentAttachment) async throws -> URL)? = nil,
+        spaceContext: AttachmentSpaceContext? = nil
     ) {
         self.attachment = attachment
         self.initialAction = initialAction
@@ -571,7 +583,13 @@ struct ClientAttachmentPreview: View {
         self.cachedVideoURL = cachedVideoURL
         self.streamVideo = streamVideo
         self.resolveVideoFileURL = resolveVideoFileURL
+        self.spaceContext = spaceContext
         _displayMode = State(initialValue: initialAction == .source ? .source : .preview)
+    }
+
+    private var isStarredInSpace: Bool {
+        guard let ctx = spaceContext else { return false }
+        return ctx.spaceStore.isStarred(ctx.itemID)
     }
 
     private var activeAttachment: AgentAttachment {
@@ -616,22 +634,27 @@ struct ClientAttachmentPreview: View {
                 immersiveStoryLoadingContent
             }
 
-            Button { dismiss() } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.84))
-                    .frame(width: 30, height: 30)
-                    .background(.white.opacity(0.10), in: Circle())
-                    .overlay {
-                        Circle().strokeBorder(.white.opacity(0.16), lineWidth: 0.5)
-                    }
+            HStack(spacing: 8) {
+                if let ctx = spaceContext {
+                    storyMoreMenu(ctx, darkChrome: true)
+                }
+                Button { dismiss() } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.84))
+                        .frame(width: 30, height: 30)
+                        .background(.white.opacity(0.10), in: Circle())
+                        .overlay {
+                            Circle().strokeBorder(.white.opacity(0.16), lineWidth: 0.5)
+                        }
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut(.cancelAction)
+                .accessibilityLabel("关闭")
+                .accessibilityIdentifier("attachmentPreview.storyClose")
             }
-            .buttonStyle(.plain)
-            .keyboardShortcut(.cancelAction)
             .padding(.top, 14)
             .padding(.trailing, 14)
-            .accessibilityLabel("关闭")
-            .accessibilityIdentifier("attachmentPreview.storyClose")
         }
         .frame(minWidth: 460, idealWidth: 510, minHeight: 720, idealHeight: 790)
         .preferredColorScheme(.dark)
@@ -652,21 +675,26 @@ struct ClientAttachmentPreview: View {
                 immersiveStoryLoadingContent
             }
 
-            Button { dismiss() } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.88))
-                    .frame(width: 32, height: 32)
-                    .background(.black.opacity(0.36), in: Circle())
-                    .overlay {
-                        Circle().strokeBorder(.white.opacity(0.18), lineWidth: 0.5)
-                    }
+            HStack(spacing: 10) {
+                if let ctx = spaceContext {
+                    storyMoreMenu(ctx, darkChrome: true)
+                }
+                Button { dismiss() } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.88))
+                        .frame(width: 32, height: 32)
+                        .background(.black.opacity(0.36), in: Circle())
+                        .overlay {
+                            Circle().strokeBorder(.white.opacity(0.18), lineWidth: 0.5)
+                        }
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("关闭")
+                .accessibilityIdentifier("attachmentPreview.storyClose")
             }
-            .buttonStyle(.plain)
             .padding(.top, 26)
             .padding(.trailing, 18)
-            .accessibilityLabel("关闭")
-            .accessibilityIdentifier("attachmentPreview.storyClose")
         }
         .preferredColorScheme(.dark)
         .sheet(item: $storyShareItem) { payload in
@@ -735,12 +763,68 @@ struct ClientAttachmentPreview: View {
     }
 
     @ViewBuilder
+    private func spaceMenuItems(_ ctx: AttachmentSpaceContext) -> some View {
+        let starred = ctx.spaceStore.isStarred(ctx.itemID)
+        Button {
+            Task {
+                await ctx.spaceStore.toggleStar(
+                    itemID: ctx.itemID,
+                    messageID: ctx.messageID,
+                    title: ctx.title
+                )
+            }
+        } label: {
+            Label(starred ? "取消收藏" : "收藏", systemImage: starred ? "bookmark.fill" : "bookmark")
+        }
+        if let onAskMoMo = ctx.onAskMoMo {
+            Button(action: onAskMoMo) {
+                Label("带去问 MoMo", systemImage: "bubble.left")
+            }
+        }
+        if let onJumpToMessage = ctx.onJumpToMessage {
+            Button(action: onJumpToMessage) {
+                Label("回到原对话", systemImage: "arrowshape.turn.up.left")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func storyMoreMenu(_ ctx: AttachmentSpaceContext, darkChrome: Bool) -> some View {
+        let starred = ctx.spaceStore.isStarred(ctx.itemID)
+        Menu {
+            spaceMenuItems(ctx)
+        } label: {
+            ZStack(alignment: .topTrailing) {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(darkChrome ? .white.opacity(0.88) : MoMoPalette.ink)
+                    .frame(width: darkChrome ? 32 : 30, height: darkChrome ? 32 : 30)
+                    .background(darkChrome ? Color.black.opacity(0.36) : Color.clear, in: Circle())
+                    .overlay {
+                        if darkChrome {
+                            Circle().strokeBorder(.white.opacity(0.18), lineWidth: 0.5)
+                        }
+                    }
+                if starred {
+                    Circle()
+                        .fill(darkChrome ? .white : MoMoPalette.ink)
+                        .frame(width: 5.5, height: 5.5)
+                        .offset(x: -4, y: 4)
+                }
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("更多操作")
+        .accessibilityIdentifier("attachmentPreview.more")
+    }
+
+    @ViewBuilder
     private var standardPreviewBody: some View {
         let current = activeAttachment
         #if os(macOS)
         VStack(spacing: 0) {
             HStack(spacing: 12) {
-                Text(current.name).font(.headline).lineLimit(1).truncationMode(.middle)
+                Text(current.displayTitleWithoutExtension).font(.headline).lineLimit(1).truncationMode(.middle)
                 Text(current.displaySize)
                     .font(.caption)
                     .foregroundStyle(MoMoPalette.muted)
@@ -765,13 +849,16 @@ struct ClientAttachmentPreview: View {
                         if exportingRemoteVideo {
                             ProgressView().controlSize(.small)
                         } else {
-                            Label("分享", systemImage: "square.and.arrow.up")
+                            Label(exportFailed ? "重试" : "分享", systemImage: "square.and.arrow.up")
                         }
                     }
                     .disabled(exportingRemoteVideo)
                     .accessibilityIdentifier("attachmentPreview.share")
                 } else {
                     exportStatus
+                }
+                if let ctx = spaceContext {
+                    storyMoreMenu(ctx, darkChrome: false)
                 }
                 Button("完成") { dismiss() }.keyboardShortcut(.cancelAction)
             }
@@ -790,53 +877,97 @@ struct ClientAttachmentPreview: View {
         #else
         NavigationStack {
             VStack(spacing: 0) {
-                if current.supportsRichDocumentPreview {
-                    HStack(spacing: 12) {
-                        Picker("显示方式", selection: $displayMode) {
-                            Text("预览").tag(DocumentDisplayMode.preview)
-                            Text("源码").tag(DocumentDisplayMode.source)
+                if showsExportErrorBanner {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 13))
+                            .foregroundStyle(MoMoPalette.failure)
+                        Text(exportErrorMessage ?? String(localized: "无法导出，请稍后重试。"))
+                            .font(.footnote)
+                            .foregroundStyle(MoMoPalette.failure)
+                            .lineLimit(2)
+                        Spacer(minLength: 4)
+                        if canExportRemoteVideoOnDemand {
+                            Button("重试") { startRemoteVideoExport() }
+                                .font(.footnote.weight(.semibold))
+                                .foregroundStyle(MoMoPalette.ink)
                         }
-                        .pickerStyle(.segmented)
-                        .accessibilityIdentifier("attachmentPreview.modePicker")
+                        Button {
+                            exportFailed = false
+                            exportErrorMessage = nil
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(MoMoPalette.muted)
+                        }
+                        .accessibilityLabel("关闭提示")
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 8)
-                    Divider().overlay(MoMoPalette.line)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+                    .background(MoMoPalette.failureBackground)
+                    .accessibilityIdentifier("attachmentPreview.exportError")
                 }
                 content
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             .background(MoMoPalette.canvas)
             .phoneSoftTopEdge()
-            .navigationTitle(current.name)
+            .navigationTitle(current.displayTitleWithoutExtension)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                if let exportURL {
-                    ToolbarItem(placement: .topBarLeading) {
-                        ShareLink(item: exportURL) {
-                            Image(systemName: "square.and.arrow.up")
-                        }
-                        .accessibilityLabel("分享或导出文件")
-                        .accessibilityIdentifier("attachmentPreview.share")
+                ToolbarItem(placement: .topBarLeading) {
+                    Button { dismiss() } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 14, weight: .semibold))
                     }
-                } else if canExportRemoteVideoOnDemand {
-                    ToolbarItem(placement: .topBarLeading) {
-                        Button { startRemoteVideoExport() } label: {
+                    .accessibilityLabel("关闭")
+                    .accessibilityIdentifier("attachmentPreview.close")
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Menu {
+                        if let ctx = spaceContext {
+                            spaceMenuItems(ctx)
+                            Divider()
+                        }
+                        if current.supportsRichDocumentPreview {
+                            Button {
+                                displayMode = displayMode == .preview ? .source : .preview
+                            } label: {
+                                Label(
+                                    displayMode == .preview ? "查看源码" : "返回预览",
+                                    systemImage: displayMode == .preview ? "chevron.left.forwardslash.chevron.right" : "doc.richtext"
+                                )
+                            }
+                        }
+                        if let exportURL {
+                            ShareLink(item: exportURL) {
+                                Label("分享 / 导出", systemImage: "square.and.arrow.up")
+                            }
+                        } else if canExportRemoteVideoOnDemand {
+                            Button { startRemoteVideoExport() } label: {
+                                Label(exportFailed ? "重试分享 / 导出" : "分享 / 导出", systemImage: "square.and.arrow.up")
+                            }
+                            .disabled(exportingRemoteVideo)
+                        }
+                    } label: {
+                        ZStack(alignment: .topTrailing) {
                             if exportingRemoteVideo {
                                 ProgressView().controlSize(.small)
                             } else {
-                                Image(systemName: "square.and.arrow.up")
+                                Image(systemName: "ellipsis")
+                                    .font(.system(size: 16, weight: .semibold))
+                                    .frame(width: 30, height: 30)
+                            }
+                            if isStarredInSpace {
+                                Circle()
+                                    .fill(MoMoPalette.ink)
+                                    .frame(width: 5.5, height: 5.5)
+                                    .offset(x: -2, y: 4)
                             }
                         }
-                        .disabled(exportingRemoteVideo)
-                        .accessibilityLabel("分享或导出文件")
-                        .accessibilityIdentifier("attachmentPreview.share")
                     }
-                } else {
-                    ToolbarItem(placement: .topBarLeading) { exportStatus }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") { dismiss() }
+                    .accessibilityLabel("更多操作")
+                    .accessibilityIdentifier("attachmentPreview.more")
                 }
             }
         }
@@ -860,9 +991,14 @@ struct ClientAttachmentPreview: View {
         }
     }
 
+    private var showsExportErrorBanner: Bool {
+        let current = activeAttachment
+        return exportFailed && !remoteLoadFailed && !(current.isVideoDocument && videoSource == nil)
+    }
+
     private var canExportRemoteVideoOnDemand: Bool {
         let current = activeAttachment
-        return current.isVideoDocument && current.needsRemotePayload && resolveVideoFileURL != nil && !remoteLoadFailed && !exportFailed
+        return current.isVideoDocument && current.needsRemotePayload && resolveVideoFileURL != nil && !remoteLoadFailed
     }
 
     private func startRemoteVideoExport() {
@@ -874,6 +1010,8 @@ struct ClientAttachmentPreview: View {
     private func downloadAndExportRemoteVideo() async {
         guard !exportingRemoteVideo, let resolveVideoFileURL else { return }
         exportingRemoteVideo = true
+        exportFailed = false
+        exportErrorMessage = nil
         defer {
             exportingRemoteVideo = false
             exportTask = nil
@@ -890,7 +1028,10 @@ struct ClientAttachmentPreview: View {
             }
             presentDirectExport(url: fileURL, filename: activeAttachment.safeExportFilename)
         } catch {
-            if !Task.isCancelled { exportFailed = true }
+            if !Task.isCancelled {
+                exportFailed = true
+                exportErrorMessage = String(localized: "视频导出失败，请检查连接后重试。")
+            }
         }
     }
 
@@ -898,6 +1039,7 @@ struct ClientAttachmentPreview: View {
         guard !Task.isCancelled else { return }
         cleanupExportFile()
         exportFailed = false
+        exportErrorMessage = nil
         remoteLoadFailed = false
         videoSource = nil
         videoReady = false
@@ -1051,10 +1193,7 @@ struct ClientAttachmentPreview: View {
         } else if current.isVideoDocument {
             videoPreviewContent(current)
         } else if current.kind == .image, let data = current.data ?? current.preview, let image = platformImage(from: data) {
-            GeometryReader { geometry in
-                image.resizable().scaledToFit()
-                    .frame(width: geometry.size.width, height: geometry.size.height)
-            }
+            ZoomableAttachmentImageView(image: image)
         } else if let text = current.text {
             if current.supportsRichDocumentPreview && displayMode == .preview {
                 if current.isHTMLDocument {
@@ -1183,6 +1322,79 @@ private struct StoryActivityShareSheet: UIViewControllerRepresentable {
 }
 #endif
 
+/// Full-bleed zoomable image viewer (pinch 1x–4x, double-tap 1x/2.2x, drag pan when zoomed).
+private struct ZoomableAttachmentImageView: View {
+    let image: Image
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var scale: CGFloat = 1.0
+    @State private var lastScale: CGFloat = 1.0
+    @State private var offset: CGSize = .zero
+    @State private var lastOffset: CGSize = .zero
+
+    var body: some View {
+        GeometryReader { geometry in
+            image
+                .resizable()
+                .scaledToFit()
+                .frame(width: geometry.size.width, height: geometry.size.height)
+                .scaleEffect(scale)
+                .offset(offset)
+                .contentShape(Rectangle())
+                .gesture(
+                    MagnifyGesture()
+                        .onChanged { value in
+                            let next = min(4.0, max(1.0, lastScale * value.magnification))
+                            scale = next
+                            if next <= 1.01 {
+                                offset = .zero
+                                lastOffset = .zero
+                            }
+                        }
+                        .onEnded { _ in
+                            lastScale = scale
+                            if scale <= 1.02 {
+                                withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.85)) {
+                                    scale = 1.0
+                                    lastScale = 1.0
+                                    offset = .zero
+                                    lastOffset = .zero
+                                }
+                            }
+                        }
+                )
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 8)
+                        .onChanged { value in
+                            guard scale > 1.05 else { return }
+                            let maxX = (geometry.size.width * (scale - 1)) / 2
+                            let maxY = (geometry.size.height * (scale - 1)) / 2
+                            offset = CGSize(
+                                width: min(maxX, max(-maxX, lastOffset.width + value.translation.width)),
+                                height: min(maxY, max(-maxY, lastOffset.height + value.translation.height))
+                            )
+                        }
+                        .onEnded { _ in
+                            lastOffset = offset
+                        }
+                )
+                .onTapGesture(count: 2) {
+                    withAnimation(reduceMotion ? nil : .spring(response: 0.30, dampingFraction: 0.84)) {
+                        if scale > 1.15 {
+                            scale = 1.0
+                            lastScale = 1.0
+                            offset = .zero
+                            lastOffset = .zero
+                        } else {
+                            scale = 2.2
+                            lastScale = 2.2
+                        }
+                    }
+                }
+        }
+        .clipped()
+    }
+}
+
 extension View {
     /// Presents immersive Story HTML attachments full-screen on iOS and borderless-chrome on macOS,
     /// while presenting standard documents, images, and videos in the regular preview sheet.
@@ -1190,7 +1402,8 @@ extension View {
     func clientAttachmentPreviewPresenter(
         _ attachment: Binding<AgentAttachment?>,
         initialAction: ChatAttachmentAction = .preview,
-        store: RemoteTaskStore?
+        store: RemoteTaskStore?,
+        spaceContext: AttachmentSpaceContext? = nil
     ) -> some View {
         self.clientAttachmentPreviewPresenter(
             attachment,
@@ -1211,7 +1424,8 @@ extension View {
             resolveVideoFileURL: { item in
                 guard let store else { throw URLError(.notConnectedToInternet) }
                 return try await store.resolveAttachmentFileURL(item, filename: item.safeExportFilename)
-            }
+            },
+            spaceContext: spaceContext
         )
     }
 
@@ -1222,7 +1436,8 @@ extension View {
         loadAttachment: (@MainActor (AgentAttachment) async throws -> AgentAttachment)? = nil,
         cachedVideoURL: (@MainActor (AgentAttachment) async -> URL?)? = nil,
         streamVideo: (@Sendable (String, ClosedRange<Int64>?) async throws -> AgentByteStream)? = nil,
-        resolveVideoFileURL: (@MainActor (AgentAttachment) async throws -> URL)? = nil
+        resolveVideoFileURL: (@MainActor (AgentAttachment) async throws -> URL)? = nil,
+        spaceContext: AttachmentSpaceContext? = nil
     ) -> some View {
         let makePreview: (AgentAttachment) -> ClientAttachmentPreview = { item in
             ClientAttachmentPreview(
@@ -1231,7 +1446,8 @@ extension View {
                 loadAttachment: loadAttachment,
                 cachedVideoURL: cachedVideoURL,
                 streamVideo: streamVideo,
-                resolveVideoFileURL: resolveVideoFileURL
+                resolveVideoFileURL: resolveVideoFileURL,
+                spaceContext: spaceContext
             )
         }
         #if os(iOS)

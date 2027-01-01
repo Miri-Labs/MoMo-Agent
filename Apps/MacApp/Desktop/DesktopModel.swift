@@ -246,6 +246,9 @@ final class DesktopModel {
                     case .memories:
                         self.learnedPreferencesRefreshToken &+= 1
                         await self.loadContext(silent: true)
+                        await self.space.refreshProfilePreferences(minimumInterval: 0, force: true)
+                    case .space:
+                        await self.space.refresh(minimumInterval: 0, force: true)
                     case .transcripts, .voiceprints:
                         await self.loadContext(silent: true)
                     case .chatFeedback:
@@ -280,6 +283,7 @@ final class DesktopModel {
     var contextLoading = false
     let lifeIllustrations: LifeIllustrationStore
     let interestReading: InterestReadingStore
+    let space: SpaceStore
     @ObservationIgnored private var fetchingContext = false
     @ObservationIgnored private var contextRefreshRequested = false
     @ObservationIgnored private var contextRefreshNonSilent = false
@@ -357,6 +361,7 @@ final class DesktopModel {
         dataDirectory = resolvedDataDir
         lifeIllustrations = LifeIllustrationStore(directory: dataDirectory.appendingPathComponent("life-illustrations-cache"))
         interestReading = InterestReadingStore(directory: dataDirectory.appendingPathComponent("interest-reading-cache"))
+        space = SpaceStore(cacheDirectory: dataDirectory.appendingPathComponent("space-cache"))
         tailnet = EmbeddedTailnet(directory: dataDirectory.appendingPathComponent("tailscale"), device: "mac")
         if isLivePreviewClient {
             setupStep = .completed
@@ -705,6 +710,7 @@ final class DesktopModel {
         if clearLoadedState {
             lifeIllustrations.resetForMigration()
             await interestReading.resetForMigration()
+            await space.resetForMigration()
         }
         let tailnetRef = tailnet
         let relayRef = relayCoordinator
@@ -966,7 +972,9 @@ final class DesktopModel {
             lifeIllustrations.configure(client: try dataClient(for: connection, url: url), scope: connection.workspaceID.uuidString)
         }
         if let connection {
-            interestReading.configure(client: try baseClient(for: connection), scope: connection.workspaceID.uuidString)
+            let client = try baseClient(for: connection)
+            interestReading.configure(client: client, scope: connection.workspaceID.uuidString)
+            space.configure(client: client, scope: connection.workspaceID.uuidString)
         }
         if !isLivePreviewClient {
             prepareDesktop()
@@ -1568,6 +1576,7 @@ final class DesktopModel {
             if status?.agentOnline == true {
                 Task { [weak self] in await self?.lifeIllustrations.refresh(minimumInterval: bgInterval) }
                 Task { [weak self] in await self?.interestReading.refreshLatestTodos(minimumInterval: 60) }
+                Task { [weak self] in await self?.space.refresh(minimumInterval: 120) }
                 Task { [weak self] in await self?.refreshModelQuota(force: false) }
             } else if proactiveSnapshot != nil {
                 proactiveSnapshot = nil

@@ -96,7 +96,7 @@ struct MoMoAgentMacApp: App {
                 Button("转录") { model.selection = "sources" }
                     .keyboardShortcut("3", modifiers: .command)
                     .disabled(model.setupStep != .completed)
-                Button("记忆") { model.selection = "memory" }
+                Button("Space") { model.selection = "space" }
                     .keyboardShortcut("4", modifiers: .command)
                     .disabled(model.setupStep != .completed)
             }
