@@ -741,6 +741,8 @@ struct AgentActiveTasksSheet: View {
     #endif
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Namespace private var segmentNamespace
     @ScaledMetric(relativeTo: .headline) private var sheetTitleSize: CGFloat = sheetHeaderMetrics.titleSize
     @ScaledMetric(relativeTo: .body) private var sheetBubbleSize: CGFloat = 14.5
     @State private var activeTab: PanelTab = .live
@@ -862,6 +864,17 @@ struct AgentActiveTasksSheet: View {
         activeItems.count
     }
 
+    private var topScrollFadeHeight: CGFloat {
+        #if os(iOS)
+        if #available(iOS 26, *) { return 0 }
+        #endif
+        return 12
+    }
+
+    private var headerControlHeight: CGFloat {
+        isPopover ? 30 : 34
+    }
+
     var body: some View {
         Group {
             if let work = selectedWork {
@@ -907,11 +920,12 @@ struct AgentActiveTasksSheet: View {
                 scheduledTabContent
             }
         }
+        .momoScrollEdgeFade(
+            top: topScrollFadeHeight,
+            surface: MoMoPalette.sheetBackdrop
+        )
         .phoneScrollHeader {
-            VStack(spacing: 0) {
-                headerBar
-                Rectangle().fill(MoMoPalette.borderSubtle).frame(height: 0.5)
-            }
+            headerBar
         }
         .phonePageSurface(background: MoMoPalette.sheetBackdrop)
         .task(id: store.map(ObjectIdentifier.init)) {
@@ -1147,7 +1161,7 @@ struct AgentActiveTasksSheet: View {
                                 .foregroundStyle(MoMoPalette.tertiaryInk)
                         }
                         .padding(.horizontal, 20)
-                        .padding(.top, 14)
+                        .padding(.top, 12)
                         .padding(.bottom, 7)
 
                         ScheduledGroupedCard(isPopover: isPopover) {
@@ -1306,7 +1320,7 @@ struct AgentActiveTasksSheet: View {
 
     private var headerBar: some View {
         let enabledScheduledCount = activeScheduledTasks.filter(\.enabled).count
-        return HStack(spacing: 10) {
+        return HStack(spacing: 8) {
             HStack(spacing: 2) {
                 segmentTab(
                     tab: .live,
@@ -1321,8 +1335,13 @@ struct AgentActiveTasksSheet: View {
                     id: "activeTasks.tab.scheduled"
                 )
             }
-            .padding(3)
-            .background(MoMoPalette.sheetPill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .background {
+                activeSegmentThumb
+                    .matchedGeometryEffect(id: activeTab, in: segmentNamespace, isSource: false)
+            }
+            .padding(.horizontal, 3)
+            .frame(height: headerControlHeight)
+            .background(MoMoPalette.sheetPill, in: Capsule())
 
             Spacer(minLength: 8)
 
@@ -1332,15 +1351,15 @@ struct AgentActiveTasksSheet: View {
                 } label: {
                     HStack(spacing: 4) {
                         Image(systemName: "plus")
-                            .font(.system(size: isPopover ? 11 : 12, weight: .semibold))
+                            .font(.system(size: isPopover ? 11 : 11.5, weight: .semibold))
                         Text("新建")
                             .font(.system(size: isPopover ? 12 : 12.5, weight: .medium))
                     }
                     .foregroundStyle(MoMoPalette.ink)
-                    .padding(.horizontal, isPopover ? 9 : 11)
-                    .frame(height: isPopover ? 26 : 30)
+                    .padding(.horizontal, isPopover ? 10 : 12)
+                    .frame(height: headerControlHeight)
                     .background(MoMoPalette.sheetPill, in: Capsule())
-                    .contentShape(Capsule())
+                    .contentShape(Capsule().inset(by: isPopover ? 0 : -4))
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("新建定时任务")
@@ -1353,7 +1372,7 @@ struct AgentActiveTasksSheet: View {
                     Image(systemName: "sidebar.right")
                         .font(.system(size: 13, weight: .regular))
                         .foregroundStyle(pinned ? MoMoPalette.ink : MoMoPalette.tertiaryInk)
-                        .frame(width: 26, height: 26)
+                        .frame(width: headerControlHeight, height: headerControlHeight)
                         .background(pinned ? MoMoPalette.activeFill : Color.clear, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                         .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
                 }
@@ -1366,26 +1385,47 @@ struct AgentActiveTasksSheet: View {
                     dismiss()
                 } label: {
                     Image(systemName: "xmark")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(MoMoPalette.muted)
-                        .frame(width: 30, height: 30)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(MoMoPalette.ink.opacity(0.70))
+                        .frame(width: headerControlHeight, height: headerControlHeight)
                         .background(MoMoPalette.sheetPill, in: Circle())
-                        .contentShape(Circle())
+                        .contentShape(Circle().inset(by: -4))
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("关闭")
                 .accessibilityIdentifier("activeTasks.close")
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.top, isPopover ? 10 : 10)
-        .padding(.bottom, 10)
+        .padding(.horizontal, isPopover ? 14 : 16)
+        .padding(.top, isPopover ? 10 : 18)
+        .padding(.bottom, 8)
+    }
+
+    private var activeSegmentThumb: some View {
+        let isDark = colorScheme == .dark
+        return Capsule()
+            .fill(MoMoPalette.sheetSegmentActive)
+            .shadow(
+                color: isDark ? Color.black.opacity(0.25) : Color.black.opacity(0.08),
+                radius: isDark ? 1.5 : 2.5,
+                x: 0,
+                y: 1
+            )
+            .overlay {
+                Capsule()
+                    .strokeBorder(
+                        isDark ? Color.white.opacity(0.06) : Color.black.opacity(0.03),
+                        lineWidth: 0.5
+                    )
+            }
+            .padding(.vertical, 3)
+            .allowsHitTesting(false)
     }
 
     private func segmentTab(tab: PanelTab, title: LocalizedStringKey, badge: String?, id: String) -> some View {
         let selected = activeTab == tab
         return Button {
-            withAnimation(.easeOut(duration: 0.16)) {
+            withAnimation(reduceMotion ? nil : .spring(duration: 0.24, bounce: 0.08)) {
                 activeTab = tab
             }
         } label: {
@@ -1399,24 +1439,14 @@ struct AgentActiveTasksSheet: View {
                         .foregroundStyle(selected ? MoMoPalette.muted : MoMoPalette.tertiaryInk)
                 }
             }
-            .padding(.horizontal, isPopover ? 10 : 12)
-            .padding(.vertical, isPopover ? 4.5 : 5.5)
-            .background {
-                if selected {
-                    RoundedRectangle(cornerRadius: 7.5, style: .continuous)
-                        .fill(MoMoPalette.sheetSegmentActive)
-                        .shadow(
-                            color: colorScheme == .dark ? .clear : Color.black.opacity(0.08),
-                            radius: 2,
-                            x: 0,
-                            y: 1
-                        )
-                }
-            }
-            .contentShape(RoundedRectangle(cornerRadius: 7.5, style: .continuous))
+            .padding(.horizontal, isPopover ? 10 : 13)
+            .frame(height: headerControlHeight)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
         .accessibilityIdentifier(id)
+        .matchedGeometryEffect(id: tab, in: segmentNamespace, isSource: true)
     }
 
     private var emptyState: some View {
