@@ -95,6 +95,7 @@ struct PhoneRemoteView: View {
             }
             .presentationDetents([.medium, .large], selection: $tasksSheetDetent)
             .presentationDragIndicator(.visible)
+            .presentationBackground(MoMoPalette.sheetBackdrop)
         }
         .fullScreenCover(isPresented: $reconnecting) { PhoneConnectionFlow(agent: agent, reconnecting: true, finish: { reconnecting = false }) }
         .fullScreenCover(isPresented: $showingDesktop) { PhoneDesktopView(agent: agent) }

@@ -25,17 +25,31 @@ enum MoMoPalette {
 
     private static func dynamicColor(
         light: (CGFloat, CGFloat, CGFloat),
-        dark: (CGFloat, CGFloat, CGFloat)
+        dark: (CGFloat, CGFloat, CGFloat),
+        lightAlpha: CGFloat = 1.0,
+        darkAlpha: CGFloat = 1.0
     ) -> Color {
         #if os(macOS)
         Color(nsColor: NSColor(name: nil) { appearance in
-            let c = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light
-            return NSColor(srgbRed: c.0 / 255, green: c.1 / 255, blue: c.2 / 255, alpha: 1.0)
+            let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let c = isDark ? dark : light
+            return NSColor(
+                srgbRed: c.0 / 255,
+                green: c.1 / 255,
+                blue: c.2 / 255,
+                alpha: isDark ? darkAlpha : lightAlpha
+            )
         })
         #else
         Color(uiColor: UIColor { traits in
-            let c = traits.userInterfaceStyle == .dark ? dark : light
-            return UIColor(red: c.0 / 255, green: c.1 / 255, blue: c.2 / 255, alpha: 1.0)
+            let isDark = traits.userInterfaceStyle == .dark
+            let c = isDark ? dark : light
+            return UIColor(
+                red: c.0 / 255,
+                green: c.1 / 255,
+                blue: c.2 / 255,
+                alpha: isDark ? darkAlpha : lightAlpha
+            )
         })
         #endif
     }
@@ -70,17 +84,22 @@ enum MoMoPalette {
     /// Calm live-status green micro-indicator (#267A4B Light / #58B87E Dark).
     static let liveDot = dynamicColor(light: (38, 122, 75), dark: (88, 184, 126))
 
-    /// Warm grouped sheet canvas (#F6F5F1 Light / #161615 Dark) paired with `sheetCard`.
-    static let sheetBackdrop = dynamicColor(light: (246, 245, 241), dark: (22, 22, 21))
+    /// Neutral grouped sheet canvas (#F4F4F4 Light / #121212 Dark) paired with `sheetCard`.
+    static let sheetBackdrop = dynamicColor(light: (244, 244, 244), dark: (18, 18, 18))
 
-    /// Elevated inset card fill (#FFFFFF Light / #1F1F1D Dark).
-    static let sheetCard = dynamicColor(light: (255, 255, 255), dark: (31, 31, 29))
+    /// Elevated inset card fill (#FFFFFF Light / #1C1C1E Dark).
+    static let sheetCard = dynamicColor(light: (255, 255, 255), dark: (28, 28, 30))
 
-    /// Segmented control & header action pill fill (#ECEAE3 Light / #252522 Dark).
-    static let sheetPill = dynamicColor(light: (236, 234, 227), dark: (37, 37, 34))
+    /// Neutral translucent control track & header action pill fill (`ink` 6.5% Light / 9% Dark).
+    static let sheetPill = dynamicColor(
+        light: (28, 28, 28),
+        dark: (245, 245, 245),
+        lightAlpha: 0.065,
+        darkAlpha: 0.09
+    )
 
-    /// Selected segment pill fill (#FFFFFF Light / #32322E Dark).
-    static let sheetSegmentActive = dynamicColor(light: (255, 255, 255), dark: (50, 50, 46))
+    /// Selected segment pill fill (#FFFFFF Light / #303034 Dark).
+    static let sheetSegmentActive = dynamicColor(light: (255, 255, 255), dark: (48, 48, 52))
 
     /// High-contrast inverted paper-ink switch palette (Light: charcoal track + white knob; Dark: paper track + charcoal knob).
     static let switchTrackOn = dynamicColor(light: (28, 28, 26), dark: (237, 234, 228))
