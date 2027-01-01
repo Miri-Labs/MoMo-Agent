@@ -13,8 +13,8 @@ final class PairingFlowTests: XCTestCase {
         let app = XCUIApplication()
         app.launchEnvironment["MOMO_UI_TEST_RUN_ID"] = UUID().uuidString
         app.launch()
-        XCTAssertTrue(app.buttons["welcome.skip"].waitForExistence(timeout: 30))
-        app.buttons["welcome.skip"].tap(); app.buttons["welcome.start"].tap()
+        XCTAssertTrue(app.buttons["welcome.start"].waitForExistence(timeout: 30))
+        app.buttons["welcome.start"].tap()
         XCTAssertTrue(app.buttons["remote.pickQR"].waitForExistence(timeout: 15))
         app.buttons["remote.pickQR"].tap()
         let photo = app.images.matching(identifier: "PXGGridLayout-Info").firstMatch
@@ -23,8 +23,13 @@ final class PairingFlowTests: XCTestCase {
         XCTAssertTrue(app.staticTexts["remote.pairCode"].waitForExistence(timeout: 20), app.debugDescription)
         XCTAssertFalse(app.buttons["remote.scanMac"].exists, "Pending approval is the primary step")
         capture(app, "Pairing — compare numbers before approval")
-        XCTAssertTrue(app.buttons["onboarding.finish"].waitForExistence(timeout: 40), app.debugDescription)
+        XCTAssertTrue(app.buttons["onboarding.connectNext"].waitForExistence(timeout: 40), app.debugDescription)
         capture(app, "Pairing — verified connection")
+        app.buttons["onboarding.connectNext"].tap()
+        if app.buttons["voiceprint.onboarding.skip"].waitForExistence(timeout: 10) {
+            app.buttons["voiceprint.onboarding.skip"].tap()
+        }
+        XCTAssertTrue(app.buttons["onboarding.finish"].waitForExistence(timeout: 10), app.debugDescription)
         app.buttons["onboarding.finish"].tap()
         XCTAssertTrue(app.tabBars.buttons["聊天"].waitForExistence(timeout: 10))
         XCTAssertTrue(app.tabBars.buttons["聊天"].isSelected)

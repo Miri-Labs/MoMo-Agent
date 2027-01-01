@@ -18,19 +18,52 @@ const greetingLayer = document.createElementNS('http://www.w3.org/2000/svg','g')
 greetingLayer.classList.add('avatar-greeting');
 greetingLayer.append(svg.querySelector('g'));
 svg.append(greetingLayer);
-let appearance = {active:false, reduceMotion:true, greeting:0, expression:'present'};
+let appearance = {active:false, reduceMotion:true, greeting:0, expression:'present', gesture:'', gestureToken:0};
 let completionFeedback = false;
 let destroyed = false;
 let greetingFrame = null, lastPaint = 0, pose = {lift:0,squash:1,rotation:0};
+let lastRequestedExpr = 'present';
+let pokeIndex = 0;
+const NAMED_GESTURES = {
+  welcomeWave: {
+    expr:'greeting', duration:840,
+    tracks:{lift:[[0,0],[110,0],[320,24],[620,0],[840,0]], squash:[[0,1],[110,.91],[300,1.06],[600,.95],[840,1]], rotation:[[0,0],[110,-5],[320,7],[600,-2.5],[840,0]]}
+  },
+  playfulGreet: {
+    expr:'greeting', duration:900,
+    tracks:{lift:[[0,0],[110,0],[350,44],[680,0],[900,0]], squash:[[0,1],[110,.84],[310,1.10],[680,.90],[900,1]], rotation:[[0,0],[110,-9],[350,10],[710,-3],[900,0]]}
+  },
+  curiousPeek: {
+    expr:'thinking', duration:980,
+    tracks:{lift:[[0,0],[260,12],[620,5],[980,0]], squash:[[0,1],[240,1.04],[600,.97],[980,1]], rotation:[[0,0],[260,-10],[620,7],[840,-1.5],[980,0]]}
+  },
+  eagerPerk: {
+    expr:'listening', duration:640,
+    tracks:{lift:[[0,0],[210,14],[480,0],[640,0]], squash:[[0,1],[170,1.05],[430,.97],[640,1]], rotation:[[0,0],[230,5],[490,-1.5],[640,0]]}
+  },
+  celebratePop: {
+    expr:'settled', duration:960,
+    tracks:{lift:[[0,0],[100,0],[340,36],[660,0],[820,8],[960,0]], squash:[[0,1],[100,.86],[310,1.09],[650,.91],[810,1.02],[960,1]], rotation:[[0,0],[100,-7],[340,8],[670,-3],[960,0]]}
+  },
+  warmSmile: {
+    expr:'settled', duration:880,
+    tracks:{lift:[[0,0],[150,-3],[410,22],[690,0],[880,0]], squash:[[0,1],[150,.92],[380,1.06],[680,.95],[880,1]], rotation:[[0,0],[190,6],[470,-5],[730,1.5],[880,0]]}
+  }
+};
 const canMove = () => !destroyed && appearance.active && !appearance.reduceMotion && !document.hidden;
 const isBusy = expression => ['thinking','working','speaking'].includes(expression);
 const baseExpression = () => appearance.expression === 'settled' && !completionFeedback ? 'present' : appearance.expression || 'present';
+function setExpr(expr, force = false){
+  if(force && lastRequestedExpr === expr) actor.setExpression(expr === 'present' ? 'listening' : 'present');
+  lastRequestedExpr = expr;
+  actor.setExpression(expr);
+}
 function cancelGreeting(){
   if(greetingFrame !== null) cancelAnimationFrame(greetingFrame);
   greetingFrame = null;
   pose = {lift:0,squash:1,rotation:0};
   greetingLayer.removeAttribute('transform');
-  actor.setExpression(baseExpression());
+  setExpr(baseExpression());
 }
 function runGesture(tracks, duration, onProgress){
   if(greetingFrame !== null) cancelAnimationFrame(greetingFrame);
@@ -58,19 +91,33 @@ function runGesture(tracks, duration, onProgress){
   }
   greetingFrame = requestAnimationFrame(tick);
 }
+function runNamedGesture(name){
+  const g = NAMED_GESTURES[name];
+  if(!g) return false;
+  setExpr(g.expr, true);
+  if(!canMove()) return true;
+  const from = {...pose};
+  const tracks = {};
+  for(const k of Object.keys(g.tracks)) tracks[k] = g.tracks[k].map((pt, i) => i === 0 ? [0, from[k]] : pt);
+  runGesture(tracks, g.duration);
+  return true;
+}
 function greet(){
   const busy = isBusy(baseExpression());
-  actor.setExpression(busy ? 'listening' : 'greeting');
+  if(!busy && appearance.playful){
+    const seq = ['playfulGreet','curiousPeek','warmSmile'];
+    const name = seq[pokeIndex % seq.length];
+    pokeIndex += 1;
+    runNamedGesture(name);
+    return;
+  }
+  setExpr(busy ? 'listening' : 'greeting', true);
   const from = {...pose};
-  const duration = busy ? 600 : appearance.playful ? 900 : 780;
+  const duration = busy ? 600 : 780;
   const tracks = busy ? {
     lift:[[0,from.lift],[200,7],[600,0]],
     squash:[[0,from.squash],[160,.95],[320,1.03],[600,1]],
     rotation:[[0,from.rotation],[220,5],[600,0]]
-  } : appearance.playful ? {
-    lift:[[0,from.lift],[110,0],[350,44],[680,0],[900,0]],
-    squash:[[0,from.squash],[110,.84],[310,1.10],[680,.90],[900,1]],
-    rotation:[[0,from.rotation],[110,-9],[350,10],[710,-3],[900,0]]
   } : {
     lift:[[0,from.lift],[100,0],[300,25],[610,0],[780,0]],
     squash:[[0,from.squash],[100,.89],[280,1.07],[610,.93],[780,1]],
@@ -79,7 +126,7 @@ function greet(){
   runGesture(tracks, duration);
 }
 function wakeUp(){
-  actor.setExpression('listening');
+  setExpr('listening', true);
   let settledEyes = false;
   const from = {...pose};
   runGesture({
@@ -87,7 +134,7 @@ function wakeUp(){
     squash:[[0,from.squash],[180,1.04],[440,.98],[660,1]],
     rotation:[[0,from.rotation],[660,0]]
   }, 660, elapsed => {
-    if(!settledEyes && elapsed >= 320){settledEyes = true; actor.setExpression(baseExpression());}
+    if(!settledEyes && elapsed >= 320){settledEyes = true; setExpr(baseExpression());}
   });
 }
 function sync(){
@@ -97,11 +144,12 @@ function sync(){
   actor.setAnimation(profile || (appearance.playful ? 'home' : 'listening'));
   actor.setActive(canMove());
   if(!canMove()) cancelGreeting();
-  else if(greetingFrame === null) actor.setExpression(expression);
+  else if(greetingFrame === null) setExpr(expression);
 }
 window.agentAvatar = {
   update(value){
     const changed = value.greeting !== appearance.greeting;
+    const gestureChanged = Boolean(value.gesture) && value.gestureToken !== appearance.gestureToken;
     const wokeFromConnecting = appearance.expression === 'connecting' && value.expression === 'present';
     if(value.conversationID !== appearance.conversationID || value.expression !== 'settled') completionFeedback = false;
     else if(isBusy(appearance.expression)) completionFeedback = true;
@@ -109,7 +157,8 @@ window.agentAvatar = {
     document.body.classList.toggle('dark',value.dark);
     sync();
     if(changed && canMove()) greet();
-    else if(changed && value.active && !document.hidden) actor.setExpression(isBusy(baseExpression()) ? 'listening' : 'greeting');
+    else if(changed && value.active && !document.hidden) setExpr(isBusy(baseExpression()) ? 'listening' : 'greeting', true);
+    else if(gestureChanged && canMove()) runNamedGesture(value.gesture);
     else if(wokeFromConnecting && canMove()) wakeUp();
   },
   destroy(){destroyed=true;cancelGreeting();actor.destroy()}

@@ -47,7 +47,11 @@ final class PhoneRemoteAgent {
     let pairing: PhonePairing
     let tailnet: EmbeddedTailnet
 
-    enum SetupStep: String, Codable { case welcome, connect, completed, deferred }
+    enum SetupStep: String, Codable { case welcome, connect, voice, device, completed, deferred }
+
+    var isOnboardingIncomplete: Bool {
+        setupStep != .completed && setupStep != .deferred
+    }
 
     private struct Runtime {
         var relayTransport: RelayTransport?, mainEndpoint: RoutedBackendEndpoint?, dataEndpoint: RoutedBackendEndpoint?
@@ -204,10 +208,15 @@ final class PhoneRemoteAgent {
                     connectionManager.activeRouteKind = connection.primaryRoute.kind
                     if !restored.tasks.canContactServer { connectionManager.reset(authenticationRequired: true) }
                     if let pending = pairing.pending, pending.invitation.canReuseCredential(from: connection), pending.credential == key {
-                        try? pairing.clear(); if setupStep == .connect { advanceSetup(.completed) }
+                        try? pairing.clear()
+                        if setupStep == .connect { advanceSetup(backendDataClient != nil ? .voice : .device) }
                     }
                 }
             } catch { failure = error.localizedDescription }
+        }
+        // Recover cleanly if a previous launch saved `.voice` / `.device` without an active connection/store.
+        if (setupStep == .voice || setupStep == .device), store == nil {
+            setupStep = .connect
         }
     }
 

@@ -158,7 +158,7 @@ struct SettingsView: View {
         .task { await illustrations?.refresh(minimumInterval: 3) }
         .onDisappear { versionTapCount = 0 }
         .fullScreenCover(isPresented: $previewingWelcome) {
-            WelcomeExperienceView(finishTitle: "返回设置", finish: { previewingWelcome = false }, closePreview: { previewingWelcome = false })
+            PhoneConnectionFlow(agent: remoteAgent, earphone: earphone, mode: .preview, finish: { previewingWelcome = false })
         }
     }
 

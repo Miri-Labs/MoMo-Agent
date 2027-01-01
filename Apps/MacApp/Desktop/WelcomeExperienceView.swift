@@ -232,9 +232,7 @@ struct WelcomeExperienceView: View {
     @State private var showingSafetyPolicy = false
     @State private var proactiveExpression: PersonalAgentExpression = .present
     @State private var proactiveAwakened = false
-    #if os(macOS)
     @FocusState private var stageFocused: Bool
-    #endif
 
     private let largeAvatarSize: CGFloat = 112
 
@@ -280,10 +278,6 @@ struct WelcomeExperienceView: View {
         .buttonStyle(.plain)
         .foregroundStyle(MoMoPalette.ink)
         .phonePageSurface()
-        #if os(iOS)
-        .toolbar(.hidden, for: .navigationBar)
-        #endif
-        #if os(macOS)
         .focusable()
         .focusEffectDisabled()
         .focused($stageFocused)
@@ -296,7 +290,6 @@ struct WelcomeExperienceView: View {
             goPrevious()
             return .handled
         }
-        #endif
     }
 
     @ViewBuilder
@@ -305,7 +298,6 @@ struct WelcomeExperienceView: View {
             let matched = entry?.chapter == chapter ? entry?.bounds : nil
             let bounds = matched.map { overlay[$0] } ?? .zero
             let hasBounds = matched != nil && bounds.width > 1
-            #if os(macOS)
             // macOS pools the warm WKWebView via WarmAvatarWebPool; unmounting on Acts 1-2 avoids AppKit layer bleed.
             if showsLiveAvatar, hasBounds {
                 PersonalAgentSlot(
@@ -321,25 +313,6 @@ struct WelcomeExperienceView: View {
                 .animation(reduceMotion ? nil : .spring(duration: 0.44, bounce: 0.05), value: proactiveAwakened)
                 .animation(reduceMotion ? nil : .spring(duration: 0.46, bounce: 0.05), value: chapter)
             }
-            #else
-            // Keep one live WKWebView mounted on iOS (`active: false` halts JS loop) to avoid cold-mount flashes.
-            PersonalAgentSlot(
-                size: largeAvatarSize,
-                active: scenePhase == .active && showsLiveAvatar,
-                expression: activeExpression,
-                action: greet
-            )
-            .scaleEffect(hasBounds ? max(0.25, bounds.width / largeAvatarSize) : 0.6)
-            .position(
-                x: hasBounds ? bounds.midX : overlay.size.width / 2,
-                y: hasBounds ? bounds.midY : overlay.size.height / 2
-            )
-            .opacity(showsLiveAvatar && hasBounds ? 1 : 0)
-            .allowsHitTesting(chapter == .ready && hasBounds)
-            .accessibilityHidden(chapter != .ready)
-            .animation(reduceMotion ? nil : .spring(duration: 0.44, bounce: 0.05), value: proactiveAwakened)
-            .animation(reduceMotion ? nil : .spring(duration: 0.46, bounce: 0.05), value: chapter)
-            #endif
         }
     }
 
@@ -371,16 +344,10 @@ struct WelcomeExperienceView: View {
                 .accessibilityIdentifier("welcome.preview.close")
             }
         }
-        #if os(macOS)
         .padding(.leading, 100)
         .padding(.trailing, 28)
         .frame(height: 60)
         .background(DesktopWindowDragRegion())
-        #else
-        .padding(.horizontal, 24)
-        .padding(.top, 12)
-        .padding(.bottom, 8)
-        #endif
     }
 
     // MARK: Open Paper Stage Deck
@@ -502,9 +469,7 @@ struct WelcomeExperienceView: View {
                         .background(MoMoPalette.ink, in: Capsule())
                 }
                 .buttonStyle(MoMoPressableButtonStyle(scale: 0.98))
-                #if os(macOS)
                 .keyboardShortcut(.defaultAction)
-                #endif
                 .accessibilityIdentifier("welcome.start")
 
                 if let secondaryTitle, let secondaryAction {
@@ -565,9 +530,7 @@ struct WelcomeExperienceView: View {
                         .background(MoMoPalette.ink, in: Capsule())
                     }
                     .buttonStyle(MoMoPressableButtonStyle(scale: 0.98))
-                    #if os(macOS)
                     .keyboardShortcut(.defaultAction)
-                    #endif
                     .accessibilityIdentifier("welcome.next")
                 }
             }
@@ -1377,7 +1340,6 @@ private struct WelcomeProactiveStage: View {
                         )
                 }
 
-                #if os(macOS)
                 WelcomePointerShape()
                     .fill(Color.black)
                     .overlay(WelcomePointerShape().stroke(Color.white, lineWidth: 1.4))
@@ -1386,14 +1348,6 @@ private struct WelcomeProactiveStage: View {
                     .scaleEffect(pressing ? 0.88 : 1.0, anchor: .topLeading)
                     .offset(x: delta.x + 7, y: delta.y + 9)
                     .opacity(alpha)
-                #else
-                Circle()
-                    .fill(MoMoPalette.ink.opacity(pressing ? 0.22 : 0.12))
-                    .overlay(Circle().strokeBorder(MoMoPalette.ink.opacity(0.42), lineWidth: 1.4))
-                    .frame(width: pressing ? 22 : 28, height: pressing ? 22 : 28)
-                    .offset(x: delta.x, y: delta.y)
-                    .opacity(alpha)
-                #endif
             }
             .allowsHitTesting(false)
             .accessibilityHidden(true)
@@ -1401,7 +1355,6 @@ private struct WelcomeProactiveStage: View {
     }
 }
 
-#if os(macOS)
 private struct WelcomePointerShape: Shape {
     func path(in rect: CGRect) -> Path {
         let w = rect.width
@@ -1418,7 +1371,6 @@ private struct WelcomePointerShape: Shape {
         return p
     }
 }
-#endif
 
 // MARK: - Act 4: Pure Paper Brand Lockup
 

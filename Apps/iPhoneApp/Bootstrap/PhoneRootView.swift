@@ -16,12 +16,16 @@ struct PhoneRootView: View {
 
     var body: some View {
         Group {
-            if runtime.remoteAgent.setupStep == .welcome {
-                WelcomeExperienceView(finishTitle: "开始配对", finish: { runtime.remoteAgent.advanceSetup(.connect) })
-            } else if runtime.remoteAgent.setupStep == .connect {
-                PhoneConnectionFlow(agent: runtime.remoteAgent, finish: { runtime.remoteAgent.advanceSetup(.completed) }, deferConnection: {
-                    selectedTab = .transcripts; runtime.remoteAgent.advanceSetup(.deferred)
-                })
+            if runtime.remoteAgent.isOnboardingIncomplete {
+                PhoneConnectionFlow(
+                    agent: runtime.remoteAgent,
+                    earphone: runtime.earphone,
+                    mode: .onboarding,
+                    finish: {
+                        selectedTab = .chat
+                        runtime.remoteAgent.advanceSetup(.completed)
+                    }
+                )
             } else { mainTabs }
         }
         .environment(runtime.earphone)

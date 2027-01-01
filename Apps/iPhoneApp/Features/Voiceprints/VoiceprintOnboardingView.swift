@@ -2,6 +2,78 @@ import AVFoundation
 import SwiftUI
 import MoMoAgentClient
 
+/// Shared serialized AVAudioSession & AAC recorder helper for voiceprint enrollment
+/// (used by both `PhoneConnectionFlow` and `VoiceprintOnboardingView`).
+enum VoiceprintRecordingSession {
+    private static let queue = DispatchQueue(label: "com.momoagent.ios.voiceprint-audio")
+
+    static func activate() async throws {
+        try await withCheckedThrowingContinuation { continuation in
+            queue.async {
+                do {
+                    let session = AVAudioSession.sharedInstance()
+                    try session.setCategory(.playAndRecord, mode: .measurement, options: [.defaultToSpeaker, .allowBluetoothHFP])
+                    try session.setActive(true)
+                    continuation.resume()
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    static func deactivate() async {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+                continuation.resume()
+            }
+        }
+    }
+
+    static func startRecorder(prefix: String) throws -> (recorder: AVAudioRecorder, url: URL)? {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("\(prefix)-\(UUID().uuidString).m4a")
+        let settings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatMPEG4AAC,
+            AVSampleRateKey: 16_000.0,
+            AVNumberOfChannelsKey: 1,
+            AVEncoderBitRateKey: 32_000,
+        ]
+        let rec = try AVAudioRecorder(url: url, settings: settings)
+        rec.isMeteringEnabled = true
+        guard rec.record() else {
+            try? FileManager.default.removeItem(at: url)
+            return nil
+        }
+        return (rec, url)
+    }
+
+    static func enrollSample(
+        data: Data,
+        client: AgentClient,
+        targetProfile: VoiceprintProfile? = nil
+    ) async throws -> VoiceprintSampleEnrollResponse {
+        let target: VoiceprintProfile
+        if let explicit = targetProfile {
+            target = explicit
+        } else {
+            let existing = try await client.voiceprintProfiles()
+            if let found = existing.first(where: \.isOwner) {
+                target = found
+            } else {
+                target = try await client.createVoiceprintProfile(name: "我", isOwner: true)
+            }
+        }
+        return try await client.enrollVoiceprintSample(
+            profileID: target.id,
+            audioData: data,
+            filename: "iphone-mic.m4a",
+            sourceDevice: "iphone_mic"
+        )
+    }
+}
+
 /// Minimal AI-native voice onboarding: one sentence, one pulsing mic orb, zero clutter.
 struct VoiceprintOnboardingView: View {
     let remoteAgent: PhoneRemoteAgent
@@ -10,8 +82,6 @@ struct VoiceprintOnboardingView: View {
     var releaseAudioSessionLease: ((UUID) -> Void)? = nil
     let onFinish: () -> Void
     var onSkip: (() -> Void)? = nil
-
-    private static let audioSessionQueue = DispatchQueue(label: "com.momoagent.ios.voiceprint-onboarding-audio")
 
     @Environment(EarphoneCaptureRuntime.self) private var earphone: EarphoneCaptureRuntime?
     @Environment(\.scenePhase) private var scenePhase
@@ -25,6 +95,7 @@ struct VoiceprintOnboardingView: View {
     @State private var recordingURL: URL?
     @State private var meterTask: Task<Void, Never>?
     @State private var startTask: Task<Void, Never>?
+    @State private var enrollTask: Task<Void, Never>?
     @State private var starting = false
     @State private var isDismissed = false
     @State private var audioLeaseID: UUID?
@@ -86,7 +157,7 @@ struct VoiceprintOnboardingView: View {
                 VStack(spacing: 14) {
                     Button {
                         if recording {
-                            Task { await stopAndEnroll() }
+                            triggerStopAndEnroll()
                         } else {
                             startTask?.cancel()
                             startTask = Task { await startRecording() }
@@ -225,30 +296,20 @@ struct VoiceprintOnboardingView: View {
         }
         guard await acquireLeaseIfNeeded() else { return }
         do {
-            try await Self.activateRecordingSession()
+            try await VoiceprintRecordingSession.activate()
             guard !isDismissed, !Task.isCancelled else {
-                await Self.deactivateRecordingSession()
+                await VoiceprintRecordingSession.deactivate()
                 releaseLeaseIfNeeded()
                 return
             }
-            let url = FileManager.default.temporaryDirectory
-                .appendingPathComponent("momo-owner-enroll-\(UUID().uuidString).m4a")
-            let settings: [String: Any] = [
-                AVFormatIDKey: kAudioFormatMPEG4AAC,
-                AVSampleRateKey: 16_000.0,
-                AVNumberOfChannelsKey: 1,
-                AVEncoderBitRateKey: 32_000,
-            ]
-            let rec = try AVAudioRecorder(url: url, settings: settings)
-            rec.isMeteringEnabled = true
-            guard rec.record() else {
-                await Self.deactivateRecordingSession()
+            guard let started = try VoiceprintRecordingSession.startRecorder(prefix: "momo-owner-enroll") else {
+                await VoiceprintRecordingSession.deactivate()
                 releaseLeaseIfNeeded()
                 error = String(localized: "无法启动录音，请重试。")
                 return
             }
-            self.recorder = rec
-            self.recordingURL = url
+            self.recorder = started.recorder
+            self.recordingURL = started.url
             self.elapsed = 0
             self.recording = true
             self.meterTask?.cancel()
@@ -267,33 +328,41 @@ struct VoiceprintOnboardingView: View {
                     self.level = max(0, min(1, (r.averagePower(forChannel: 0) + 50) / 50))
                     self.elapsed = r.currentTime
                     if r.currentTime >= 30.0 {
-                        await self.stopAndEnroll()
+                        self.triggerStopAndEnroll()
                         return
                     }
                 }
             }
         } catch {
-            await Self.deactivateRecordingSession()
+            await VoiceprintRecordingSession.deactivate()
             releaseLeaseIfNeeded()
             self.error = error.localizedDescription
         }
     }
 
+    private func triggerStopAndEnroll() {
+        guard enrollTask == nil, !uploading, recorder != nil || recordingURL != nil else { return }
+        enrollTask = Task { await stopAndEnroll() }
+    }
+
     private func stopAndEnroll() async {
+        defer { enrollTask = nil }
         meterTask?.cancel()
         meterTask = nil
         recorder?.stop()
         recorder = nil
         recording = false
         level = 0
+        let url = recordingURL
+        recordingURL = nil
         let leaseToRelease = audioLeaseID
         audioLeaseID = nil
-        await Self.deactivateRecordingSession()
+        await VoiceprintRecordingSession.deactivate()
         if let leaseToRelease { releaseLease(leaseToRelease) }
 
-        guard let url = recordingURL else { return }
-        recordingURL = nil
+        guard let url else { return }
         defer { try? FileManager.default.removeItem(at: url) }
+        guard !isDismissed, !Task.isCancelled else { return }
 
         guard let client = remoteAgent.backendDataClient else {
             error = String(localized: "未连接到 Mac。")
@@ -307,32 +376,26 @@ struct VoiceprintOnboardingView: View {
         uploading = true; error = nil
         defer { uploading = false }
         do {
-            let target: VoiceprintProfile
-            if let explicit = targetProfile {
-                target = explicit
-            } else {
-                let existing = try await client.voiceprintProfiles()
-                if let found = existing.first(where: \.isOwner) {
-                    target = found
-                } else {
-                    target = try await client.createVoiceprintProfile(name: "我", isOwner: true)
-                }
-            }
-            let res = try await client.enrollVoiceprintSample(
-                profileID: target.id,
-                audioData: data,
-                filename: "iphone-mic.m4a",
-                sourceDevice: "iphone_mic"
+            let res = try await VoiceprintRecordingSession.enrollSample(
+                data: data,
+                client: client,
+                targetProfile: targetProfile
             )
+            guard !isDismissed, !Task.isCancelled else { return }
+            remoteAgent.upsertCachedVoiceprintProfile(res.profile)
             completedSamples = res.profile.sampleCount
+        } catch is CancellationError {
+            return
         } catch {
-            self.error = error.localizedDescription
+            if !isDismissed { self.error = error.localizedDescription }
         }
     }
 
     private func handleUnexpectedInterruption(message: String?) {
         startTask?.cancel()
         startTask = nil
+        enrollTask?.cancel()
+        enrollTask = nil
         let wasRecording = recorder != nil
         meterTask?.cancel()
         meterTask = nil
@@ -349,13 +412,13 @@ struct VoiceprintOnboardingView: View {
         }
         // When `startRecording()` is suspended inside permission/lease/activation, let its own
         // cancellation path deactivate the session and release `audioLeaseID` in order so we never
-        // release the lease before `activateRecordingSession()` finishes and double-deactivate capture.
+        // release the lease before `activate()` finishes and double-deactivate capture.
         guard !starting else { return }
         let leaseToRelease = audioLeaseID
         audioLeaseID = nil
         if wasRecording {
             Task { @MainActor in
-                await Self.deactivateRecordingSession()
+                await VoiceprintRecordingSession.deactivate()
                 if let leaseToRelease { releaseLease(leaseToRelease) }
             }
         } else if let leaseToRelease {
@@ -366,29 +429,5 @@ struct VoiceprintOnboardingView: View {
     private func stopRecorderCleanup() {
         isDismissed = true
         handleUnexpectedInterruption(message: nil)
-    }
-
-    private static func activateRecordingSession() async throws {
-        try await withCheckedThrowingContinuation { continuation in
-            audioSessionQueue.async {
-                do {
-                    let session = AVAudioSession.sharedInstance()
-                    try session.setCategory(.playAndRecord, mode: .measurement, options: [.defaultToSpeaker, .allowBluetoothHFP])
-                    try session.setActive(true)
-                    continuation.resume()
-                } catch {
-                    continuation.resume(throwing: error)
-                }
-            }
-        }
-    }
-
-    private static func deactivateRecordingSession() async {
-        await withCheckedContinuation { continuation in
-            audioSessionQueue.async {
-                try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-                continuation.resume()
-            }
-        }
     }
 }
