@@ -101,6 +101,16 @@ enum MoMoPalette {
     /// Selected segment pill fill (#FFFFFF Light / #303034 Dark).
     static let sheetSegmentActive = dynamicColor(light: (255, 255, 255), dark: (48, 48, 52))
 
+    /// Destructive swipe action fill (#C93B32 Light / #C8453B Dark).
+    static let destructiveAction = dynamicColor(light: (201, 59, 50), dark: (200, 69, 59))
+
+    /// Neutral charcoal stop action fill for running tasks (#2C2C2E Light / #3A3A3E Dark).
+    static let stopAction = dynamicColor(light: (44, 44, 46), dark: (58, 58, 62))
+
+    /// Floating dark toast pill surface & ink (#1C1C1C Light / #2C2C2E Dark).
+    static let toastSurface = dynamicColor(light: (28, 28, 28), dark: (44, 44, 46))
+    static let toastInk = dynamicColor(light: (250, 250, 250), dark: (245, 245, 245))
+
     /// High-contrast inverted paper-ink switch palette (Light: charcoal track + white knob; Dark: paper track + charcoal knob).
     static let switchTrackOn = dynamicColor(light: (28, 28, 26), dark: (237, 234, 228))
     static let switchKnobOn = dynamicColor(light: (255, 255, 255), dark: (22, 22, 20))

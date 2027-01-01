@@ -3628,7 +3628,7 @@ def nested_def_ok(conn, key, lock):
         self.assertTrue(any("Android client route POST /momo/v1/conversation/work/10/unlisted-action" in v for v in run(android=mut_android)))
 
         # Mutation 3: removing `retry` or `message` from rtc_transport.py fails on existing Swift callers.
-        mut_rtc = rtc_src.replace("cancel|report-retry|retry|dismiss-attention|message", "cancel|report-retry", 1)
+        mut_rtc = rtc_src.replace("cancel|report-retry|retry|dismiss-attention|dismiss|restore|message", "cancel|report-retry", 1)
         rtc_violations = run(rtc=mut_rtc)
         self.assertTrue(any("/momo/v1/conversation/work/sample-id-1/retry" in v for v in rtc_violations))
         self.assertTrue(any("/momo/v1/conversation/work/sample-id-1/message" in v for v in rtc_violations))

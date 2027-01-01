@@ -1205,6 +1205,8 @@ class AgyGateway(SuperAgentGateway):
         if (trace := self._get_worker_trace(tid)) is not None:
             trace.mark_interrupted()
         self._persist_proactive_state_on_loop()
+        if stopped_any:
+            self.store.events.publish_ephemeral("resource.changed", {"resource": "works"})
         self.publish_live_state()
         return stopped_any
 
@@ -1332,6 +1334,7 @@ class AgyGateway(SuperAgentGateway):
         mandate: dict[str, Any] = {"scope": scope}
         if mandate_basis is not None:
             mandate["basis"] = mandate_basis
+        self.bridge.restore_work(ticket_id)
         self._upsert_ticket({
             "id": ticket_id, "title": title, "state": "active", "strength": strength,
             "threads": [f"momo:{thread_id}"], "createdAt": now_iso, "updatedAt": now_iso,
@@ -1364,6 +1367,9 @@ class AgyGateway(SuperAgentGateway):
     def _is_worker_live(self, ticket_id: str) -> bool:
         ev = self._active_stops.get(ticket_id)
         return ticket_id not in self._worker_closing and (ev is None or not ev.is_set()) and ticket_id in self._active_workers
+
+    def _is_work_running(self, tid: str) -> bool:
+        return self._is_worker_live(tid) or super()._is_work_running(tid)
 
     def _find_active_chat_worker_for_work(self, work_id: str) -> str | None:
         wid = str(work_id or "").strip()
@@ -3132,7 +3138,7 @@ class AgyGateway(SuperAgentGateway):
         if not content or len(content) > 12000:
             raise ValueError("Message content must be 1..12000 characters")
         op_id = self._resolve_optional_operation_id(body, header_operation_id)
-        tid = self._strip_work_prefix(ident)
+        tid = self._resolve_work_ticket_id(ident)
         if not tid:
             raise ValueError("Invalid work")
 
@@ -3170,7 +3176,9 @@ class AgyGateway(SuperAgentGateway):
                             )
                         live_trace.record_user_message(content, message_id=op_id, turn=max(1, live_trace.turn_count) + 1)
                     fq.put((None, f"[subthread_msg_id:{op_id}]\n{content}"))
+                    self.bridge.restore_work(tid)
                     self._upsert_ticket_state(tid, state="active")
+                    self.store.events.publish_ephemeral("resource.changed", {"resource": "works"})
                     self.publish_live_state()
                     log.info("agy.work_message_attached ticket_id=%s chars=%d", tid, len(content))
                     return web.json_response(
@@ -3222,6 +3230,7 @@ class AgyGateway(SuperAgentGateway):
         )
 
         self.bridge.dismiss_attention(self._dismiss_attention_keys_for(ident))
+        self.bridge.restore_work(tid)
 
         now = time.time()
         now_iso = _iso_now(now)
@@ -3334,6 +3343,7 @@ class AgyGateway(SuperAgentGateway):
         )
         self._active_workers[tid]["task"] = worker_task
         self._active_work_turns[work_id] = (run_id, worker_stop_ev, worker_task)
+        self.store.events.publish_ephemeral("resource.changed", {"resource": "works"})
         self.publish_live_state()
         log.info("agy.work_message_continued ticket_id=%s prior_status=%s deliver_to_main=%s", tid, prior_status, deliver_to_main)
         return web.json_response(
@@ -3499,6 +3509,7 @@ class AgyGateway(SuperAgentGateway):
         )
         self._active_workers[new_tid]["task"] = worker_task
         self._active_work_turns[work_id] = (run_id, worker_stop_ev, worker_task)
+        self.store.events.publish_ephemeral("resource.changed", {"resource": "works"})
         self.publish_live_state()
         return web.json_response({"id": ident, "ticket_id": new_tid, "mode": mode, "retried": True}, status=200)
 

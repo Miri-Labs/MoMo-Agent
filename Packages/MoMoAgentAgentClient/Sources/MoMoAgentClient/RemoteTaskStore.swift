@@ -160,7 +160,7 @@ public final class RemoteTaskStore {
         var cachedDisplayMessages: (revision: UInt64, items: [ConversationMessage])?
         var cachedTaskActivity: (tasksRev: UInt64, displayRev: UInt64, workRev: UInt64, waiting: Bool, active: Bool)?
         var conversationCapabilitiesProbed = false, feedbackRefreshTask: Task<Void, Never>?, feedbackRefreshPending = false
-        var feedbackMutationCounter: UInt64 = 0, pendingFeedbackMutations: [String: UInt64] = [:], pendingChoiceMutations: [String: UInt64] = [:]
+        var feedbackMutationCounter: UInt64 = 0, pendingFeedbackMutations: [String: UInt64] = [:], pendingChoiceMutations: [String: UInt64] = [:], workMutationRevision: UInt64 = 0, pendingWorkDismissals: Set<String> = []
         var cachedLearnedPreferences: (value: LearnedPreferencesResponse, fetchedAt: Date)?, learnedPreferencesGeneration: UInt64 = 0
         var adoptedLegacy = false, refreshConversationOnRecovery = false, adoptingLegacy = false
         var observationID: UUID?, eventTasks: [UUID: Task<Void, Never>] = [:], eventTaskIDs: [UUID: UUID] = [:]
@@ -1435,8 +1435,9 @@ public final class RemoteTaskStore {
 
     public func fetchWorkOverview(limit: Int = 50) async throws -> ConversationWorkOverview { guard canContactServer else { throw CancellationError() }; return try await client.workOverview(limit: limit) }
     public func refreshWorkOverview() async throws {
-        let gen = st.lifetime, overview = try await fetchWorkOverview()
-        try Task.checkCancellation(); guard gen == st.lifetime else { throw CancellationError() }
+        let gen = st.lifetime, rev = st.workMutationRevision, rawOverview = try await fetchWorkOverview()
+        try Task.checkCancellation(); guard gen == st.lifetime, rev == st.workMutationRevision else { return }
+        let overview = filteredForPendingDismissals(rawOverview)
         if attentionWork != overview.attention { attentionWork = overview.attention }
         if overview != workOverview { workOverview = overview; scheduleCheckpointSave() }
     }
@@ -1478,6 +1479,119 @@ public final class RemoteTaskStore {
             return true
         } catch {
             return false
+        }
+    }
+    private func filteredForPendingDismissals(_ overview: ConversationWorkOverview) -> ConversationWorkOverview {
+        let pending = st.pendingWorkDismissals
+        guard !pending.isEmpty else { return overview }
+        return ConversationWorkOverview(
+            attention: overview.attention.filter { !pending.contains($0.id) },
+            active: overview.active,
+            recent: overview.recent.filter { !pending.contains($0.id) },
+            skipped: overview.skipped.filter { !pending.contains($0.id) }
+        )
+    }
+
+    private static func insertingWork(_ work: ConversationWork, into list: [ConversationWork]) -> [ConversationWork] {
+        guard !list.contains(where: { $0.id == work.id }) else { return list }
+        var next = list
+        next.append(work)
+        next.sort { ($0.updatedAt ?? $0.createdAt ?? 0) > ($1.updatedAt ?? $1.createdAt ?? 0) }
+        return next
+    }
+
+    private func removeWorkLocally(id: String) {
+        attentionWork.removeAll { $0.id == id }
+        if let ov = workOverview {
+            workOverview = ConversationWorkOverview(
+                attention: ov.attention.filter { $0.id != id },
+                active: ov.active,
+                recent: ov.recent.filter { $0.id != id },
+                skipped: ov.skipped.filter { $0.id != id }
+            )
+        }
+    }
+
+    public func dismissWork(_ work: ConversationWork) async throws {
+        guard canContactServer else { throw URLError(.notConnectedToInternet) }
+        guard controlsInFlight.insert(work.id).inserted else { return }
+        st.pendingWorkDismissals.insert(work.id)
+        defer {
+            controlsInFlight.remove(work.id)
+            st.pendingWorkDismissals.remove(work.id)
+        }
+        let gen = st.lifetime
+        let prevOverview = workOverview
+        let prevAttention = attentionWork
+        let wasInAttention = attentionWork.contains(where: { $0.id == work.id }) || (workOverview?.attention.contains(where: { $0.id == work.id }) ?? false)
+        let wasInRecent = workOverview?.recent.contains(where: { $0.id == work.id }) ?? false
+        let wasInSkipped = workOverview?.skipped.contains(where: { $0.id == work.id }) ?? false
+        st.workMutationRevision &+= 1
+        let rev = st.workMutationRevision
+        removeWorkLocally(id: work.id)
+        do {
+            try await client.dismissWork(id: work.id)
+            guard gen == st.lifetime else { return }
+            scheduleCheckpointSave()
+        } catch {
+            if gen == st.lifetime {
+                st.pendingWorkDismissals.remove(work.id)
+                if st.workMutationRevision == rev {
+                    workOverview = prevOverview
+                    attentionWork = prevAttention
+                } else {
+                    st.workMutationRevision &+= 1
+                    if wasInAttention { attentionWork = Self.insertingWork(work, into: attentionWork) }
+                    if let ov = workOverview {
+                        workOverview = ConversationWorkOverview(
+                            attention: wasInAttention ? Self.insertingWork(work, into: ov.attention) : ov.attention,
+                            active: ov.active,
+                            recent: wasInRecent ? Self.insertingWork(work, into: ov.recent) : ov.recent,
+                            skipped: wasInSkipped ? Self.insertingWork(work, into: ov.skipped) : ov.skipped
+                        )
+                    }
+                    Task { @MainActor [weak self] in _ = try? await self?.refreshWorkOverview() }
+                }
+            }
+            throw error
+        }
+    }
+    public func restoreWork(_ work: ConversationWork) async throws {
+        guard canContactServer else { throw URLError(.notConnectedToInternet) }
+        guard controlsInFlight.insert(work.id).inserted else { return }
+        defer { controlsInFlight.remove(work.id) }
+        let gen = st.lifetime
+        let prevOverview = workOverview
+        let prevAttention = attentionWork
+        st.pendingWorkDismissals.remove(work.id)
+        st.workMutationRevision &+= 1
+        let rev = st.workMutationRevision
+        if let ov = workOverview {
+            let isDropped = work.state == "dropped"
+            workOverview = ConversationWorkOverview(
+                attention: ov.attention,
+                active: ov.active,
+                recent: isDropped ? ov.recent : Self.insertingWork(work, into: ov.recent),
+                skipped: isDropped ? Self.insertingWork(work, into: ov.skipped) : ov.skipped
+            )
+        }
+        do {
+            try await client.restoreWork(id: work.id)
+            guard gen == st.lifetime else { return }
+            scheduleCheckpointSave()
+            _ = try? await refreshWorkOverview()
+        } catch {
+            if gen == st.lifetime {
+                if st.workMutationRevision == rev {
+                    workOverview = prevOverview
+                    attentionWork = prevAttention
+                } else {
+                    st.workMutationRevision &+= 1
+                    removeWorkLocally(id: work.id)
+                    Task { @MainActor [weak self] in _ = try? await self?.refreshWorkOverview() }
+                }
+            }
+            throw error
         }
     }
     public func resolveCachedWork(id workID: String) -> ConversationWork {
@@ -2133,9 +2247,11 @@ public final class RemoteTaskStore {
     private func applyLiveWork(_ work: [ConversationWork], attention: [ConversationWork]? = nil, states: [String: String], notice: ProviderServiceNotice? = nil) {
         if backgroundWork != work { backgroundWork = work }
         if let attention {
-            if attentionWork != attention { attentionWork = attention }
-            if let ov = workOverview, ov.attention != attention {
-                workOverview = ConversationWorkOverview(attention: attention, active: ov.active, recent: ov.recent, skipped: ov.skipped)
+            let pending = st.pendingWorkDismissals
+            let visibleAttention = pending.isEmpty ? attention : attention.filter { !pending.contains($0.id) }
+            if attentionWork != visibleAttention { attentionWork = visibleAttention }
+            if let ov = workOverview, ov.attention != visibleAttention {
+                workOverview = ConversationWorkOverview(attention: visibleAttention, active: ov.active, recent: ov.recent, skipped: ov.skipped)
             }
         }
         if providerNotice != notice { providerNotice = notice }
@@ -2289,6 +2405,7 @@ public final class RemoteTaskStore {
                 if res == .chatFeedback { scheduleIncrementalFeedbackRefresh() }
                 else if res == .memories { invalidateLearnedPreferencesCache() }
                 else if res == .scheduledTasks, canContactServer { Task { @MainActor [weak self] in _ = try? await self?.refreshScheduledTasks() } }
+                else if res == .works, canContactServer { Task { @MainActor [weak self] in _ = try? await self?.refreshWorkOverview() } }
                 onResourceInvalidated?(res)
             }
             return

@@ -760,6 +760,11 @@ struct AgentActiveTasksSheet: View {
     @State private var togglingTaskIDs: Set<String> = []
     @State private var deletingTaskIDs: Set<String> = []
     @State private var pendingDeleteFinishedTask: ScheduledTask?
+    @State private var pendingStopItem: AgentActiveTasksSnapshot.Item?
+    @State private var lastDismissedItem: AgentActiveTasksSnapshot.Item?
+    @State private var undoToastTask: Task<Void, Never>?
+    @State private var inFlightDismissTasks: [String: Task<Bool, Never>] = [:]
+    @State private var liveActionError: String?
 
     private var activeItems: [AgentActiveTasksSnapshot.Item] {
         let overviewActive = store?.workOverview?.active ?? []
@@ -907,7 +912,15 @@ struct AgentActiveTasksSheet: View {
             }
         }
         .onChange(of: isDetailPresented) { _, isDetail in
+            if isDetail { clearUndoToast(); pendingStopItem = nil }
             onDetailPresentedChange?(isDetail)
+        }
+        .onChange(of: activeTab) { _, tab in
+            if tab != .live { clearUndoToast(); pendingStopItem = nil }
+        }
+        .onDisappear {
+            clearUndoToast()
+            pendingStopItem = nil
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("activeTasks.panel")
@@ -928,6 +941,35 @@ struct AgentActiveTasksSheet: View {
         )
         .phoneScrollHeader {
             headerBar
+        }
+        .overlay(alignment: .bottom) {
+            if activeTab == .live, let dismissed = lastDismissedItem {
+                undoToastView(for: dismissed)
+                    .padding(.horizontal, isPopover ? 12 : 16)
+                    .padding(.bottom, isPopover ? 12 : 18)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .animation(reduceMotion ? nil : .spring(duration: 0.24, bounce: 0.06), value: lastDismissedItem?.id)
+        .confirmationDialog(
+            stopConfirmTitle(for: pendingStopItem),
+            isPresented: Binding(
+                get: { pendingStopItem != nil },
+                set: { if !$0 { pendingStopItem = nil } }
+            ),
+            titleVisibility: .visible,
+            presenting: pendingStopItem
+        ) { target in
+            Button("停止任务", role: .destructive) {
+                confirmStopLiveItem(target)
+            }
+            Button("取消", role: .cancel) {}
+        } message: { _ in
+            #if os(iOS)
+            Text("停止后任务会暂停在当前进度，仍可发消息继续或左滑清理。")
+            #else
+            Text("停止后任务会暂停在当前进度，仍可发消息继续或右键清理。")
+            #endif
         }
         .phonePageSurface(background: MoMoPalette.sheetBackdrop)
         .task(id: store.map(ObjectIdentifier.init)) {
@@ -976,100 +1018,389 @@ struct AgentActiveTasksSheet: View {
         if inProgress.isEmpty && todayDone.isEmpty && earlierDone.isEmpty && skipped.isEmpty {
             emptyState
         } else {
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 0) {
-                    if !inProgress.isEmpty {
-                        liveSectionHeader(title: "进行中", count: inProgress.count, isFirst: true)
-                        ScheduledGroupedCard(isPopover: isPopover) {
-                            ForEach(Array(inProgress.enumerated()), id: \.element.id) { idx, item in
-                                if idx > 0 { cardDivider }
-                                LiveTaskCardRow(
-                                    item: item,
-                                    isPopover: isPopover,
-                                    onSelect: { selectedWork = item.work }
-                                )
-                            }
+            #if os(iOS)
+            liveTabListIOS(
+                inProgress: inProgress,
+                todayDone: todayDone,
+                earlierDone: earlierDone,
+                skipped: skipped
+            )
+            #else
+            liveTabScrollMacOS(
+                inProgress: inProgress,
+                todayDone: todayDone,
+                earlierDone: earlierDone,
+                skipped: skipped
+            )
+            #endif
+        }
+    }
+
+    #if os(iOS)
+    private func liveTabListIOS(
+        inProgress: [AgentActiveTasksSnapshot.Item],
+        todayDone: [AgentActiveTasksSnapshot.Item],
+        earlierDone: [AgentActiveTasksSnapshot.Item],
+        skipped: [AgentActiveTasksSnapshot.Item]
+    ) -> some View {
+        List {
+            if let err = liveActionError, !err.isEmpty {
+                Section {
+                    liveErrorBanner(err)
+                        .listRowInsets(EdgeInsets())
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+                }
+            }
+
+            if !inProgress.isEmpty {
+                Section {
+                    ForEach(inProgress) { item in
+                        liveRowIOS(item)
+                    }
+                } header: {
+                    liveSectionHeader(title: "进行中", count: inProgress.count, isFirst: true, inList: true)
+                        .textCase(nil)
+                        .listRowInsets(EdgeInsets())
+                }
+            }
+
+            if !todayDone.isEmpty {
+                Section {
+                    ForEach(todayDone) { item in
+                        liveRowIOS(item)
+                    }
+                } header: {
+                    liveSectionHeader(title: "今天已完成", count: todayDone.count, isFirst: inProgress.isEmpty, inList: true)
+                        .textCase(nil)
+                        .listRowInsets(EdgeInsets())
+                }
+            }
+
+            if !earlierDone.isEmpty {
+                Section {
+                    if isEarlierExpanded {
+                        ForEach(earlierDone) { item in
+                            liveRowIOS(item)
                         }
+                    }
+                } header: {
+                    quietDisclosureHeader(
+                        title: "更早 · \(earlierDone.count) 项",
+                        isExpanded: $isEarlierExpanded,
+                        id: "activeTasks.earlier",
+                        inList: true
+                    )
+                    .textCase(nil)
+                    .listRowInsets(EdgeInsets())
+                }
+            }
+
+            if !skipped.isEmpty {
+                Section {
+                    if isSkippedExpanded {
+                        ForEach(skipped) { item in
+                            iosStyledRow(for: item) { skippedRow(item) }
+                        }
+                    }
+                } header: {
+                    quietDisclosureHeader(
+                        title: "核查跳过 · \(skipped.count)",
+                        isExpanded: $isSkippedExpanded,
+                        id: "activeTasks.skippedCategory",
+                        inList: true
+                    )
+                    .textCase(nil)
+                    .listRowInsets(EdgeInsets())
+                }
+            }
+        }
+        .listStyle(.insetGrouped)
+        .scrollContentBackground(.hidden)
+        .background(MoMoPalette.sheetBackdrop)
+        .listSectionSpacing(4)
+        .contentMargins(.horizontal, 14, for: .scrollContent)
+        .contentMargins(.top, 0, for: .scrollContent)
+        .contentMargins(.bottom, lastDismissedItem != nil ? 76 : 24, for: .scrollContent)
+        .environment(\.defaultMinListRowHeight, 10)
+        .scrollBounceBehavior(.basedOnSize)
+    }
+
+    private func liveRowIOS(_ item: AgentActiveTasksSnapshot.Item) -> some View {
+        iosStyledRow(for: item) {
+            LiveTaskCardRow(
+                item: item,
+                isPopover: isPopover,
+                onSelect: { selectedWork = item.work }
+            )
+        }
+    }
+
+    private func iosStyledRow<Content: View>(
+        for item: AgentActiveTasksSnapshot.Item,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        content()
+            .listRowInsets(EdgeInsets())
+            .listRowBackground(MoMoPalette.sheetCard)
+            .listRowSeparatorTint(MoMoPalette.borderSubtle)
+            .alignmentGuide(.listRowSeparatorLeading) { _ in 14 }
+            .alignmentGuide(.listRowSeparatorTrailing) { d in d.width - 14 }
+            .modifier(liveRowActionsModifier(for: item))
+    }
+    #endif
+
+    #if !os(iOS)
+    private func liveTabScrollMacOS(
+        inProgress: [AgentActiveTasksSnapshot.Item],
+        todayDone: [AgentActiveTasksSnapshot.Item],
+        earlierDone: [AgentActiveTasksSnapshot.Item],
+        skipped: [AgentActiveTasksSnapshot.Item]
+    ) -> some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 0) {
+                if let err = liveActionError, !err.isEmpty {
+                    liveErrorBanner(err)
                         .padding(.horizontal, isPopover ? 12 : 14)
-                    }
+                        .padding(.top, 10)
+                }
 
-                    if !todayDone.isEmpty {
-                        liveSectionHeader(title: "今天已完成", count: todayDone.count, isFirst: inProgress.isEmpty)
-                        ScheduledGroupedCard(isPopover: isPopover) {
-                            ForEach(Array(todayDone.enumerated()), id: \.element.id) { idx, item in
-                                if idx > 0 { cardDivider }
-                                LiveTaskCardRow(
-                                    item: item,
-                                    isPopover: isPopover,
-                                    onSelect: { selectedWork = item.work }
-                                )
-                            }
-                        }
-                        .padding(.horizontal, isPopover ? 12 : 14)
-                    }
-
-                    if !earlierDone.isEmpty {
-                        quietDisclosureHeader(
-                            title: "更早 · \(earlierDone.count) 项",
-                            isExpanded: $isEarlierExpanded,
-                            id: "activeTasks.earlier"
-                        )
-                        if isEarlierExpanded {
-                            ScheduledGroupedCard(isPopover: isPopover) {
-                                ForEach(Array(earlierDone.enumerated()), id: \.element.id) { idx, item in
-                                    if idx > 0 { cardDivider }
-                                    LiveTaskCardRow(
-                                        item: item,
-                                        isPopover: isPopover,
-                                        onSelect: { selectedWork = item.work }
-                                    )
-                                }
-                            }
-                            .padding(.horizontal, isPopover ? 12 : 14)
-                            .transition(.opacity)
-                        }
-                    }
-
-                    if !skipped.isEmpty {
-                        quietDisclosureHeader(
-                            title: "核查跳过 · \(skipped.count)",
-                            isExpanded: $isSkippedExpanded,
-                            id: "activeTasks.skippedCategory"
-                        )
-                        if isSkippedExpanded {
-                            ScheduledGroupedCard(isPopover: isPopover) {
-                                ForEach(Array(skipped.enumerated()), id: \.element.id) { idx, item in
-                                    if idx > 0 { cardDivider }
-                                    Button {
-                                        selectedWork = item.work
-                                    } label: {
-                                        HStack(alignment: .firstTextBaseline, spacing: 10) {
-                                            Text(item.summaryPreview.map { "\(item.title) · \($0)" } ?? item.title)
-                                                .font(.system(size: isPopover ? 12 : 12.5))
-                                                .foregroundStyle(MoMoPalette.muted)
-                                                .lineLimit(1)
-                                            Spacer(minLength: 8)
-                                            if let time = item.dateBadge {
-                                                Text(time)
-                                                    .font(.system(size: isPopover ? 11 : 11.5).monospacedDigit())
-                                                    .foregroundStyle(MoMoPalette.tertiaryInk)
-                                            }
-                                        }
-                                        .padding(.horizontal, isPopover ? 13 : 14)
-                                        .padding(.vertical, isPopover ? 8.5 : 9.5)
-                                        .contentShape(Rectangle())
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                            }
-                            .padding(.horizontal, isPopover ? 12 : 14)
-                            .transition(.opacity)
-                        }
+                if !inProgress.isEmpty {
+                    liveSectionHeader(title: "进行中", count: inProgress.count, isFirst: true)
+                    macGroupedCard(items: inProgress) { item in
+                        LiveTaskCardRow(item: item, isPopover: isPopover, onSelect: { selectedWork = item.work })
                     }
                 }
-                .padding(.bottom, 18)
+
+                if !todayDone.isEmpty {
+                    liveSectionHeader(title: "今天已完成", count: todayDone.count, isFirst: inProgress.isEmpty)
+                    macGroupedCard(items: todayDone) { item in
+                        LiveTaskCardRow(item: item, isPopover: isPopover, onSelect: { selectedWork = item.work })
+                    }
+                }
+
+                if !earlierDone.isEmpty {
+                    quietDisclosureHeader(
+                        title: "更早 · \(earlierDone.count) 项",
+                        isExpanded: $isEarlierExpanded,
+                        id: "activeTasks.earlier"
+                    )
+                    if isEarlierExpanded {
+                        macGroupedCard(items: earlierDone) { item in
+                            LiveTaskCardRow(item: item, isPopover: isPopover, onSelect: { selectedWork = item.work })
+                        }
+                        .transition(.opacity)
+                    }
+                }
+
+                if !skipped.isEmpty {
+                    quietDisclosureHeader(
+                        title: "核查跳过 · \(skipped.count)",
+                        isExpanded: $isSkippedExpanded,
+                        id: "activeTasks.skippedCategory"
+                    )
+                    if isSkippedExpanded {
+                        macGroupedCard(items: skipped) { item in
+                            skippedRow(item)
+                        }
+                        .transition(.opacity)
+                    }
+                }
             }
-            .scrollBounceBehavior(.basedOnSize)
+            .padding(.bottom, lastDismissedItem != nil ? 64 : 18)
+        }
+        .scrollBounceBehavior(.basedOnSize)
+    }
+
+    private func macGroupedCard<Row: View>(
+        items: [AgentActiveTasksSnapshot.Item],
+        @ViewBuilder row: @escaping (AgentActiveTasksSnapshot.Item) -> Row
+    ) -> some View {
+        ScheduledGroupedCard(isPopover: isPopover) {
+            ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
+                if idx > 0 { cardDivider }
+                row(item).modifier(liveRowActionsModifier(for: item))
+            }
+        }
+        .padding(.horizontal, isPopover ? 12 : 14)
+    }
+    #endif
+
+    private func skippedRow(_ item: AgentActiveTasksSnapshot.Item) -> some View {
+        Button {
+            selectedWork = item.work
+        } label: {
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                Text(item.summaryPreview.map { "\(item.title) · \($0)" } ?? item.title)
+                    .font(.system(size: isPopover ? 12 : 12.5))
+                    .foregroundStyle(MoMoPalette.muted)
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                if let time = item.dateBadge {
+                    Text(time)
+                        .font(.system(size: isPopover ? 11 : 11.5).monospacedDigit())
+                        .foregroundStyle(MoMoPalette.tertiaryInk)
+                }
+            }
+            .padding(.horizontal, isPopover ? 13 : 14)
+            .padding(.vertical, isPopover ? 8.5 : 9.5)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("activeTasks.item.\(item.id)")
+    }
+
+    private func liveRowActionsModifier(for item: AgentActiveTasksSnapshot.Item) -> LiveRowActionsModifier {
+        LiveRowActionsModifier(
+            isHistorical: item.isHistorical,
+            canStop: !item.isHistorical && item.work.cancellable != false,
+            onRequestStop: { pendingStopItem = item },
+            onDismiss: { dismissLiveItem(item) }
+        )
+    }
+
+    private func liveErrorBanner(_ err: String) -> some View {
+        HStack(spacing: 8) {
+            Text(err)
+                .font(.system(size: 12))
+                .foregroundStyle(MoMoPalette.failure)
+            Spacer(minLength: 4)
+            Button("知道了") { liveActionError = nil }
+                .font(.system(size: 11, weight: .medium))
+                .buttonStyle(.plain)
+                .foregroundStyle(MoMoPalette.muted)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(
+            MoMoPalette.failureBackground,
+            in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+        )
+    }
+
+    private func undoToastView(for item: AgentActiveTasksSnapshot.Item) -> some View {
+        HStack(spacing: 12) {
+            Text("已清理「\(Self.abbreviatedTitle(item.title, maxChars: 13))」")
+                .font(.system(size: 13))
+                .foregroundStyle(MoMoPalette.toastInk)
+                .lineLimit(1)
+                .truncationMode(.tail)
+            Spacer(minLength: 4)
+            Button {
+                restoreDismissedItem(item)
+            } label: {
+                Text("撤销")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(Color.white)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 5)
+                    .background(Color.white.opacity(0.14), in: Capsule())
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("activeTasks.undoDismiss")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(MoMoPalette.toastSurface)
+                .shadow(color: Color.black.opacity(0.22), radius: 12, x: 0, y: 6)
+        )
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("activeTasks.undoToast")
+    }
+
+    private static func abbreviatedTitle(_ raw: String, maxChars: Int) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count > maxChars else { return trimmed }
+        return String(trimmed.prefix(maxChars)) + "…"
+    }
+
+    private func stopConfirmTitle(for item: AgentActiveTasksSnapshot.Item?) -> String {
+        guard let item else { return String(localized: "停止这项任务？") }
+        return String(localized: "停止「\(Self.abbreviatedTitle(item.title, maxChars: 18))」？")
+    }
+
+    private func clearUndoToast() {
+        undoToastTask?.cancel()
+        undoToastTask = nil
+        lastDismissedItem = nil
+    }
+
+    private func showUndoToast(for item: AgentActiveTasksSnapshot.Item) {
+        undoToastTask?.cancel()
+        lastDismissedItem = item
+        let tokenID = item.id
+        undoToastTask = Task { @MainActor in
+            do { try await Task.sleep(for: .milliseconds(4500)) } catch { return }
+            if lastDismissedItem?.id == tokenID {
+                lastDismissedItem = nil
+            }
+        }
+    }
+
+    private func dismissLiveItem(_ item: AgentActiveTasksSnapshot.Item) {
+        guard let store else { return }
+        liveActionError = nil
+        if selectedWork?.id == item.work.id {
+            selectedWork = nil
+        }
+        showUndoToast(for: item)
+        let workID = item.work.id
+        let task = Task<Bool, Never> { @MainActor in
+            defer { inFlightDismissTasks.removeValue(forKey: workID) }
+            do {
+                try await store.dismissWork(item.work)
+                return true
+            } catch {
+                if lastDismissedItem?.id == item.id {
+                    clearUndoToast()
+                }
+                liveActionError = ScheduledTaskPromptBuilder.userFacingError(
+                    error,
+                    notFoundMessage: String(localized: "这条任务已不存在"),
+                    fallbackMessage: String(localized: "清理未完成，请稍后重试")
+                )
+                return false
+            }
+        }
+        inFlightDismissTasks[workID] = task
+    }
+
+    private func restoreDismissedItem(_ item: AgentActiveTasksSnapshot.Item) {
+        guard let store else { return }
+        clearUndoToast()
+        liveActionError = nil
+        let pendingDismiss = inFlightDismissTasks[item.work.id]
+        Task { @MainActor in
+            if let pendingDismiss {
+                let dismissed = await pendingDismiss.value
+                guard dismissed else { return }
+            }
+            do {
+                try await store.restoreWork(item.work)
+            } catch {
+                liveActionError = ScheduledTaskPromptBuilder.userFacingError(
+                    error,
+                    notFoundMessage: String(localized: "这条任务已不存在"),
+                    fallbackMessage: String(localized: "撤销未完成，请稍后重试")
+                )
+            }
+        }
+    }
+
+    private func confirmStopLiveItem(_ item: AgentActiveTasksSnapshot.Item) {
+        guard let store else { return }
+        liveActionError = nil
+        let targetID = item.work.id
+        let gen = item.work.executionGeneration ?? 1
+        Task {
+            let err = await store.cancelBackgroundWorkByID(targetID, generation: gen)
+            if let err, !err.isEmpty {
+                liveActionError = err
+            }
+            _ = try? await store.refreshWorkOverview()
         }
     }
 
@@ -1080,7 +1411,7 @@ struct AgentActiveTasksSheet: View {
             .padding(.horizontal, isPopover ? 13 : 14)
     }
 
-    private func liveSectionHeader(title: LocalizedStringKey, count: Int, isFirst: Bool) -> some View {
+    private func liveSectionHeader(title: LocalizedStringKey, count: Int, isFirst: Bool, inList: Bool = false) -> some View {
         HStack(alignment: .firstTextBaseline) {
             Text(title)
                 .font(.system(size: isPopover ? 11.5 : 12, weight: .semibold))
@@ -1090,12 +1421,12 @@ struct AgentActiveTasksSheet: View {
                 .font(.system(size: isPopover ? 11.5 : 12, weight: .medium).monospacedDigit())
                 .foregroundStyle(MoMoPalette.tertiaryInk)
         }
-        .padding(.horizontal, isPopover ? 18 : 20)
-        .padding(.top, isFirst ? 12 : 15)
+        .padding(.horizontal, inList ? 6 : (isPopover ? 18 : 20))
+        .padding(.top, isFirst ? 10 : 12)
         .padding(.bottom, 7)
     }
 
-    private func quietDisclosureHeader(title: LocalizedStringKey, isExpanded: Binding<Bool>, id: String) -> some View {
+    private func quietDisclosureHeader(title: LocalizedStringKey, isExpanded: Binding<Bool>, id: String, inList: Bool = false) -> some View {
         Button {
             withAnimation(.easeOut(duration: 0.16)) {
                 isExpanded.wrappedValue.toggle()
@@ -1111,8 +1442,8 @@ struct AgentActiveTasksSheet: View {
                     .foregroundStyle(MoMoPalette.tertiaryInk)
                     .rotationEffect(.degrees(isExpanded.wrappedValue ? 90 : 0))
             }
-            .padding(.horizontal, isPopover ? 18 : 20)
-            .padding(.top, 14)
+            .padding(.horizontal, inList ? 6 : (isPopover ? 18 : 20))
+            .padding(.top, 12)
             .padding(.bottom, 8)
             .contentShape(Rectangle())
         }
@@ -1452,25 +1783,71 @@ struct AgentActiveTasksSheet: View {
     }
 
     private var emptyState: some View {
-        VStack(spacing: 8) {
-            if overviewFailed || store?.canContactServer != true {
-                Text("暂时无法同步")
-                    .font(.system(size: 13.5))
-                    .foregroundStyle(MoMoPalette.muted)
-            } else if store?.workOverview == nil {
-                Text("同步中…")
-                    .font(.system(size: 13.5))
-                    .foregroundStyle(MoMoPalette.muted)
-            } else {
-                Text("今天还没有任务记录")
-                    .font(.system(size: 13.5))
-                    .foregroundStyle(MoMoPalette.tertiaryInk)
+        VStack(spacing: 0) {
+            if let err = liveActionError, !err.isEmpty {
+                liveErrorBanner(err)
+                    .padding(.horizontal, isPopover ? 12 : 14)
+                    .padding(.top, 10)
             }
+            Spacer(minLength: 0)
+            VStack(spacing: 8) {
+                if overviewFailed || store?.canContactServer != true {
+                    Text("暂时无法同步")
+                        .font(.system(size: 13.5))
+                        .foregroundStyle(MoMoPalette.muted)
+                } else if store?.workOverview == nil {
+                    Text("同步中…")
+                        .font(.system(size: 13.5))
+                        .foregroundStyle(MoMoPalette.muted)
+                } else {
+                    Text("今天还没有任务记录")
+                        .font(.system(size: 13.5))
+                        .foregroundStyle(MoMoPalette.tertiaryInk)
+                }
+            }
+            .padding(28)
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier("activeTasks.empty")
+            Spacer(minLength: 0)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .padding(28)
-        .accessibilityElement(children: .combine)
-        .accessibilityIdentifier("activeTasks.empty")
+    }
+}
+
+private struct LiveRowActionsModifier: ViewModifier {
+    let isHistorical: Bool
+    let canStop: Bool
+    let onRequestStop: () -> Void
+    let onDismiss: () -> Void
+
+    func body(content: Content) -> some View {
+        content
+            #if os(iOS)
+            .swipeActions(edge: .trailing, allowsFullSwipe: isHistorical) {
+                if isHistorical {
+                    Button(action: onDismiss) {
+                        Label("删除", systemImage: "trash")
+                    }
+                    .tint(MoMoPalette.destructiveAction)
+                } else if canStop {
+                    Button(action: onRequestStop) {
+                        Label("停止", systemImage: "stop.fill")
+                    }
+                    .tint(MoMoPalette.stopAction)
+                }
+            }
+            #endif
+            .contextMenu {
+                if isHistorical {
+                    Button(role: .destructive, action: onDismiss) {
+                        Label("删除", systemImage: "trash")
+                    }
+                } else if canStop {
+                    Button(role: .destructive, action: onRequestStop) {
+                        Label("停止任务", systemImage: "stop.fill")
+                    }
+                }
+            }
     }
 }
 
