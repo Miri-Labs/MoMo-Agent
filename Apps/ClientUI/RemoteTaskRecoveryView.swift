@@ -734,7 +734,15 @@ struct AgentActiveTasksSheet: View {
     var onPrefillChat: ((String) -> Void)? = nil
     var onDetailPresentedChange: ((Bool) -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
+    #if os(iOS)
+    private static let sheetHeaderMetrics: (top: CGFloat, titleSize: CGFloat, tracking: CGFloat) = (20, 17, -0.24)
+    #else
+    private static let sheetHeaderMetrics: (top: CGFloat, titleSize: CGFloat, tracking: CGFloat) = (14, 15.5, -0.18)
+    #endif
+
     @Environment(\.colorScheme) private var colorScheme
+    @ScaledMetric(relativeTo: .headline) private var sheetTitleSize: CGFloat = sheetHeaderMetrics.titleSize
+    @ScaledMetric(relativeTo: .body) private var sheetBubbleSize: CGFloat = 14.5
     @State private var activeTab: PanelTab = .live
     @State private var selectedWork: ConversationWork?
     @State private var selectedScheduledTaskID: String?
@@ -1905,6 +1913,15 @@ struct AgentTaskDetailView: View {
     let onBack: (() -> Void)?
     let onDismissSheet: () -> Void
 
+    #if os(iOS)
+    private static let sheetHeaderMetrics: (top: CGFloat, titleSize: CGFloat, tracking: CGFloat) = (20, 17, -0.24)
+    #else
+    private static let sheetHeaderMetrics: (top: CGFloat, titleSize: CGFloat, tracking: CGFloat) = (14, 15.5, -0.18)
+    #endif
+
+    @Environment(\.colorScheme) private var colorScheme
+    @ScaledMetric(relativeTo: .headline) private var sheetTitleSize: CGFloat = sheetHeaderMetrics.titleSize
+    @ScaledMetric(relativeTo: .body) private var sheetBubbleSize: CGFloat = 14.5
     @State private var detail: ConversationWorkDetail?
     @State private var loading = true
     @State private var stopping = false
@@ -1992,6 +2009,21 @@ struct AgentTaskDetailView: View {
         isPopover ? MoMoPalette.pane : MoMoPalette.canvas
     }
 
+    private var usesNativeSoftTopEdge: Bool {
+        #if os(iOS)
+        if #available(iOS 26, *) {
+            return true
+        }
+        return false
+        #else
+        return false
+        #endif
+    }
+
+    private var closeButtonFill: Color {
+        MoMoPalette.ink.opacity(colorScheme == .dark ? 0.10 : 0.06)
+    }
+
     private var snapshot: OrcaThreadSnapshot {
         OrcaTimelineBuilder.build(
             from: detail,
@@ -2003,12 +2035,9 @@ struct AgentTaskDetailView: View {
     var body: some View {
         let snap = snapshot
         VStack(spacing: 0) {
-            threadTopBar
-            Rectangle().fill(MoMoPalette.borderSubtle).frame(height: 0.5)
-
             ScrollViewReader { proxy in
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 14) {
                         if loading && detail == nil && snap.turns.isEmpty {
                             HStack(spacing: 6) {
                                 Image(systemName: OrcaToolIcon.brain.sfSymbolName)
@@ -2086,7 +2115,7 @@ struct AgentTaskDetailView: View {
                             }
                             .padding(.horizontal, 10)
                             .padding(.vertical, 8)
-                            .background(MoMoPalette.sheetCard, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                            .background(MoMoPalette.paper, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                             .overlay {
                                 RoundedRectangle(cornerRadius: 9, style: .continuous)
                                     .strokeBorder(MoMoPalette.borderDefault, lineWidth: 0.5)
@@ -2113,10 +2142,14 @@ struct AgentTaskDetailView: View {
                             .frame(height: 1)
                             .id("orca.thread.bottom")
                     }
-                    .padding(.horizontal, isPopover ? 14 : 16)
-                    .padding(.vertical, isPopover ? 14 : 16)
+                    .padding(.horizontal, isPopover ? 14 : 20)
+                    .padding(.top, usesNativeSoftTopEdge ? (isPopover ? 10 : 8) : 12)
+                    .padding(.bottom, isPopover ? 16 : 24)
                 }
                 .scrollBounceBehavior(.basedOnSize)
+                #if os(iOS)
+                .scrollDismissesKeyboard(.interactively)
+                #endif
                 .onChange(of: snap.turns.count) { _, _ in
                     withAnimation(.easeOut(duration: 0.18)) {
                         proxy.scrollTo("orca.thread.bottom", anchor: .bottom)
@@ -2128,8 +2161,15 @@ struct AgentTaskDetailView: View {
                     }
                 }
             }
+            .momoScrollEdgeFade(
+                top: usesNativeSoftTopEdge ? 0 : 10,
+                bottom: 16,
+                surface: threadSurface
+            )
+            .phoneScrollHeader {
+                threadTopBar
+            }
 
-            Rectangle().fill(MoMoPalette.borderSubtle).frame(height: 0.5)
             subthreadComposerBar
         }
         .background(threadSurface.ignoresSafeArea())
@@ -2163,21 +2203,23 @@ struct AgentTaskDetailView: View {
     }
 
     private var threadTopBar: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 10) {
             if let onBack {
                 Button(action: onBack) {
                     Image(systemName: "chevron.left")
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(MoMoPalette.muted)
                         .frame(width: 30, height: 30)
-                        .contentShape(Circle())
+                        .contentShape(Rectangle().inset(by: -7))
                 }
                 .buttonStyle(.plain)
+                .padding(.leading, -10)
+                .padding(.trailing, -4)
                 .accessibilityLabel("返回")
                 .accessibilityIdentifier("activeTasks.detail.back")
             }
 
-            HStack(spacing: 7) {
+            HStack(spacing: 8) {
                 if isActive {
                     CalmRunningDot()
                 } else if isStopped {
@@ -2188,7 +2230,8 @@ struct AgentTaskDetailView: View {
                 }
 
                 Text(effectiveTitle)
-                    .font(.system(size: isPopover ? 14 : 15, weight: .semibold))
+                    .font(.system(size: isPopover ? 14 : sheetTitleSize, weight: .semibold))
+                    .tracking(isPopover ? 0 : Self.sheetHeaderMetrics.tracking)
                     .foregroundStyle(MoMoPalette.ink)
                     .lineLimit(1)
             }
@@ -2199,54 +2242,48 @@ struct AgentTaskDetailView: View {
                     Image(systemName: "xmark")
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(MoMoPalette.muted)
-                        .frame(width: 29, height: 29)
-                        .background(MoMoPalette.sheetPill, in: Circle())
-                        .contentShape(Circle())
+                        .frame(width: 30, height: 30)
+                        .background(closeButtonFill, in: Circle())
+                        .contentShape(Rectangle().inset(by: -7))
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("关闭")
+                .accessibilityIdentifier("activeTasks.detail.close")
             }
         }
-        .padding(.horizontal, 12)
-        .frame(height: isPopover ? 46 : 48)
-        .background(threadSurface)
+        .padding(.horizontal, isPopover ? 14 : 20)
+        .padding(.top, isPopover ? 12 : Self.sheetHeaderMetrics.top)
+        .padding(.bottom, isPopover ? 10 : 12)
     }
 
     private func userTurnBubble(_ text: String) -> some View {
-        HStack {
-            Spacer(minLength: 36)
+        let bubbleShape = UnevenRoundedRectangle(
+            topLeadingRadius: 20,
+            bottomLeadingRadius: 20,
+            bottomTrailingRadius: 6,
+            topTrailingRadius: 20,
+            style: .continuous
+        )
+        return HStack {
+            Spacer(minLength: isPopover ? 32 : 44)
             Text(text)
-                .font(.system(size: isPopover ? 14 : 15.5))
-                .lineSpacing(3)
+                .font(.system(size: isPopover ? 13.5 : sheetBubbleSize))
+                .lineSpacing(3.5)
                 .foregroundStyle(MoMoPalette.userBubbleInk)
                 .textSelection(.enabled)
-                .padding(.horizontal, isPopover ? 14 : 15)
-                .padding(.vertical, isPopover ? 9.5 : 10.5)
-                .background(
-                    MoMoPalette.userBubbleFill,
-                    in: UnevenRoundedRectangle(
-                        topLeadingRadius: 21,
-                        bottomLeadingRadius: 21,
-                        bottomTrailingRadius: 7,
-                        topTrailingRadius: 21,
-                        style: .continuous
-                    )
-                )
+                .padding(.horizontal, isPopover ? 13.5 : 14.5)
+                .padding(.vertical, 9.5)
+                .background(MoMoPalette.userBubbleFill, in: bubbleShape)
                 .overlay {
-                    UnevenRoundedRectangle(
-                        topLeadingRadius: 21,
-                        bottomLeadingRadius: 21,
-                        bottomTrailingRadius: 7,
-                        topTrailingRadius: 21,
-                        style: .continuous
-                    )
-                    .strokeBorder(MoMoPalette.borderDefault, lineWidth: 0.5)
+                    bubbleShape
+                        .strokeBorder(MoMoPalette.borderDefault, lineWidth: 0.5)
+                        .allowsHitTesting(false)
                 }
         }
     }
 
     private func assistantTurnView(_ turn: OrcaThreadTurn) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 10) {
             if let reasoning = turn.reasoning {
                 OrcaReasoningRow(
                     block: reasoning,
@@ -2267,35 +2304,12 @@ struct AgentTaskDetailView: View {
             }
 
             if !turn.text.isEmpty {
-                HStack {
-                    MarkdownReadingView(
-                        markdown: turn.text,
-                        accessibilityID: "activeTasks.detail.turn.\(turn.id)"
-                    )
-                    .padding(.horizontal, isPopover ? 14 : 15)
-                    .padding(.vertical, isPopover ? 9.5 : 10.5)
-                    .background(
-                        MoMoPalette.assistantBubbleFill,
-                        in: UnevenRoundedRectangle(
-                            topLeadingRadius: 21,
-                            bottomLeadingRadius: 7,
-                            bottomTrailingRadius: 21,
-                            topTrailingRadius: 21,
-                            style: .continuous
-                        )
-                    )
-                    .overlay {
-                        UnevenRoundedRectangle(
-                            topLeadingRadius: 21,
-                            bottomLeadingRadius: 7,
-                            bottomTrailingRadius: 21,
-                            topTrailingRadius: 21,
-                            style: .continuous
-                        )
-                        .strokeBorder(MoMoPalette.borderSubtle, lineWidth: 0.5)
-                    }
-                    Spacer(minLength: 28)
-                }
+                MarkdownReadingView(
+                    markdown: turn.text,
+                    accessibilityID: "activeTasks.detail.turn.\(turn.id)",
+                    style: .compactReport
+                )
+                .equatable()
             }
         }
     }
@@ -2331,7 +2345,7 @@ struct AgentTaskDetailView: View {
                     }
                     .padding(.horizontal, 11)
                     .padding(.vertical, 9)
-                    .background(MoMoPalette.sheetCard, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .background(MoMoPalette.paper, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     .overlay {
                         RoundedRectangle(cornerRadius: 12, style: .continuous)
                             .strokeBorder(MoMoPalette.borderDefault, lineWidth: 0.5)
@@ -2351,10 +2365,10 @@ struct AgentTaskDetailView: View {
         let showStop = !hasText && isActive && !sending && canCancel
         let actionReady = (hasText || showStop) && store?.canContactServer == true && !stopping
 
-        return HStack(alignment: .bottom, spacing: 4) {
+        return HStack(alignment: .bottom, spacing: 6) {
             composerTextField
-                .padding(.leading, 14)
-                .padding(.vertical, isPopover ? 9 : 10)
+                .padding(.leading, 15)
+                .padding(.vertical, isPopover ? 8.5 : 9.5)
 
             Button {
                 if hasText {
@@ -2365,8 +2379,8 @@ struct AgentTaskDetailView: View {
             } label: {
                 ZStack {
                     Circle()
-                        .fill(actionReady ? MoMoPalette.ink : MoMoPalette.hoverFill)
-                        .frame(width: 31, height: 31)
+                        .fill(actionReady ? MoMoPalette.ink : MoMoPalette.surface)
+                        .frame(width: 34, height: 34)
                     if showStop {
                         RoundedRectangle(cornerRadius: 2.2, style: .continuous)
                             .fill(actionReady ? MoMoPalette.canvas : MoMoPalette.tertiaryInk)
@@ -2387,13 +2401,23 @@ struct AgentTaskDetailView: View {
         }
         .padding(4)
         .frame(minHeight: 46)
-        .background(MoMoPalette.sheetCard, in: RoundedRectangle(cornerRadius: 23, style: .continuous))
+        .background {
+            RoundedRectangle(cornerRadius: 23, style: .continuous)
+                .fill(MoMoPalette.paper)
+                .shadow(
+                    color: colorScheme == .dark ? .clear : Color.black.opacity(0.025),
+                    radius: 3,
+                    x: 0,
+                    y: 1
+                )
+        }
         .overlay {
             RoundedRectangle(cornerRadius: 23, style: .continuous)
                 .strokeBorder(MoMoPalette.borderDefault, lineWidth: 0.5)
+                .allowsHitTesting(false)
         }
-        .padding(.horizontal, isPopover ? 12 : 13)
-        .padding(.top, 8)
+        .padding(.horizontal, isPopover ? 12 : 14)
+        .padding(.top, 6)
         .padding(.bottom, isPopover ? 12 : 14)
         .background(threadSurface)
     }

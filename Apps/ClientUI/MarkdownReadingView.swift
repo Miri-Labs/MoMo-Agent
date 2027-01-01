@@ -4,42 +4,47 @@ import AppKit
 #endif
 
 struct MarkdownReadingView: View, Equatable {
+    enum Style: Equatable {
+        case standard
+        case editorial
+        case compactReport
+    }
+
     let markdown: String
     let accessibilityID: String
     var handwriting: Bool = false
     var plainTextOnly: Bool = false
+    var style: Style? = nil
+
+    private var resolvedStyle: Style {
+        style ?? (handwriting ? .editorial : .standard)
+    }
 
     var body: some View {
         let document = MarkdownDocument.cached(markdown)
+        let activeStyle = resolvedStyle
         VStack(alignment: .leading, spacing: 0) {
             if plainTextOnly {
-                Text(markdown)
-                    .modifier(MarkdownReadingTypography(style: .body, handwriting: handwriting))
-                    .lineSpacing(handwriting ? 4.5 : PhoneTextStyle.body.extraLeading)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityIdentifier("\(accessibilityID).block.original")
+                plainFallbackText(for: activeStyle)
             } else {
                 switch document {
                 case .success(let document):
                     let firstID = document.blocks.first?.id
                     let lastID = document.blocks.last?.id
                     ForEach(document.blocks) { block in
-                        MarkdownBlockView(block: block,
+                        MarkdownBlockView(
+                            block: block,
                             isFirst: block.id == firstID,
                             isLast: block.id == lastID,
                             accessibilityID: "\(accessibilityID).block.\(block.id)",
-                            handwriting: handwriting)
+                            readingStyle: activeStyle
+                        )
                     }
                 case .failure:
                     Text("排版暂不可用，以下显示原文。")
                         .phoneText(.metadata).foregroundStyle(.secondary)
                         .padding(.bottom, 12)
-                    Text(markdown).modifier(MarkdownReadingTypography(style: .body, handwriting: handwriting))
-                        .lineSpacing(handwriting ? 4.5 : PhoneTextStyle.body.extraLeading)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .accessibilityIdentifier("\(accessibilityID).block.original")
+                    plainFallbackText(for: activeStyle)
                 }
             }
         }
@@ -47,6 +52,41 @@ struct MarkdownReadingView: View, Equatable {
         .textSelection(.enabled)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(accessibilityID)
+    }
+
+    private func plainFallbackText(for activeStyle: Style) -> some View {
+        Text(markdown)
+            .modifier(MarkdownReadingTypography(style: .body, readingStyle: activeStyle))
+            .lineSpacing(activeStyle == .standard ? PhoneTextStyle.body.extraLeading : 4.5)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityIdentifier("\(accessibilityID).block.original")
+    }
+
+    static func styledCompactAttributedText(
+        _ text: AttributedString,
+        headingLevel: Int?,
+        bodySize: CGFloat,
+        codeSize: CGFloat,
+        codeBackground: Color
+    ) -> AttributedString {
+        var styled = text
+        for run in text.runs {
+            guard let intent = run.inlinePresentationIntent else { continue }
+            if intent.contains(.code) {
+                let codeFont = Font.system(
+                    size: codeSize,
+                    weight: (intent.contains(.stronglyEmphasized) || headingLevel != nil) ? .medium : .regular,
+                    design: .monospaced
+                )
+                styled[run.range].font = intent.contains(.emphasized) ? codeFont.italic() : codeFont
+                styled[run.range].backgroundColor = codeBackground
+            } else if headingLevel == nil, intent.contains(.stronglyEmphasized) {
+                let boldFont = Font.system(size: bodySize, weight: .semibold)
+                styled[run.range].font = intent.contains(.emphasized) ? boldFont.italic() : boldFont
+            }
+        }
+        return styled
     }
 }
 
@@ -522,33 +562,72 @@ private struct MacMarkdownTextView: NSViewRepresentable {
 }
 #endif
 
+private enum CompactMarkdownTypography {
+    static let bodySize: CGFloat = 14.5
+    static let codeSize: CGFloat = 12.5
+
+    static func spec(for style: PhoneTextStyle) -> (size: CGFloat, relativeTo: Font.TextStyle, weight: Font.Weight, tracking: CGFloat) {
+        switch style {
+        case .heading: (16.5, .headline, .semibold, -0.22)
+        case .subheading: (15.5, .headline, .semibold, -0.18)
+        case .section: (15.0, .headline, .semibold, -0.15)
+        case .code: (codeSize, .body, .regular, 0)
+        default: (bodySize, .body, .regular, -0.05)
+        }
+    }
+}
+
 private struct MarkdownBlockView: View {
     let block: MarkdownDocument.Block
     let isFirst: Bool
     let isLast: Bool
     let accessibilityID: String
-    let handwriting: Bool
+    let readingStyle: MarkdownReadingView.Style
+    @Environment(\.colorScheme) private var colorScheme
     @ScaledMetric(relativeTo: .body) private var indent = 14.0
     @ScaledMetric(relativeTo: .body) private var paragraphSpacing = 5.0
     @ScaledMetric(relativeTo: .body) private var listSpacing = 3.0
     @ScaledMetric(relativeTo: .headline) private var headingSpacing = 3.0
+    @ScaledMetric(relativeTo: .body) private var compactBodySize = CompactMarkdownTypography.bodySize
+    @ScaledMetric(relativeTo: .body) private var compactCodeSize = CompactMarkdownTypography.codeSize
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 6) {
-            if block.listDepth > 0 {
-                Text(block.listMarker ?? "")
-                    .font(.system(size: listMarkerSize, weight: .regular))
-                    .monospacedDigit()
-                    .foregroundStyle(MoMoPalette.muted)
-                    .frame(minWidth: indent, alignment: .trailing)
+        Group {
+            if readingStyle == .compactReport, block.isCode {
+                let codeText = block.plainText.hasSuffix("\n") ? String(block.plainText.dropLast()) : block.plainText
+                Text(codeText)
+                    .font(.system(size: compactCodeSize, design: .monospaced))
+                    .foregroundStyle(MoMoPalette.ink)
+                    .lineSpacing(3.5)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 9)
+                    .background(MoMoPalette.codeSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(MoMoPalette.borderSubtle, lineWidth: 0.5)
+                            .allowsHitTesting(false)
+                    }
+                    .accessibilityIdentifier(accessibilityID)
+            } else {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    if block.listDepth > 0 {
+                        Text(block.listMarker ?? "")
+                            .font(.system(size: listMarkerSize, weight: .regular))
+                            .monospacedDigit()
+                            .foregroundStyle(readingStyle == .compactReport ? MoMoPalette.tertiaryInk : MoMoPalette.muted)
+                            .frame(minWidth: indent, alignment: .trailing)
+                    }
+                    Text(renderedText)
+                        .modifier(MarkdownReadingTypography(style: textStyle, readingStyle: readingStyle, isQuote: block.isQuote))
+                        .lineSpacing(resolvedLineSpacing)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityAddTraits(block.headingLevel == nil ? [] : .isHeader)
+                        .accessibilityIdentifier(accessibilityID)
+                }
             }
-            Text(block.text)
-                .modifier(MarkdownReadingTypography(style: textStyle, handwriting: handwriting))
-                .lineSpacing(resolvedLineSpacing)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .fixedSize(horizontal: false, vertical: true)
-                .accessibilityAddTraits(block.headingLevel == nil ? [] : .isHeader)
-                .accessibilityIdentifier(accessibilityID)
         }
         .padding(.leading, Double(max(0, block.listDepth - 1)) * indent)
         .padding(.leading, block.isQuote ? 12 : 0)
@@ -564,21 +643,39 @@ private struct MarkdownBlockView: View {
         .padding(.bottom, bottomBlockPadding)
     }
 
+    private var renderedText: AttributedString {
+        guard readingStyle == .compactReport, !block.isCode else { return block.text }
+        let codeTint = MoMoPalette.ink.opacity(colorScheme == .dark ? 0.085 : 0.048)
+        return MarkdownReadingView.styledCompactAttributedText(
+            block.text,
+            headingLevel: block.headingLevel,
+            bodySize: compactBodySize,
+            codeSize: compactCodeSize,
+            codeBackground: codeTint
+        )
+    }
+
     private var resolvedLineSpacing: CGFloat {
+        if readingStyle == .compactReport {
+            return block.headingLevel != nil ? 2.5 : 4.5
+        }
         #if os(iOS)
-        if handwriting {
+        if readingStyle == .editorial {
             return block.headingLevel != nil ? 3.5 : 6.0
         }
         return block.headingLevel == nil ? 5.5 : 2.5
         #else
-        return handwriting ? (block.headingLevel != nil ? 3.0 : 5.0) : (block.headingLevel == nil ? 5 : 2)
+        return readingStyle == .editorial ? (block.headingLevel != nil ? 3.0 : 5.0) : (block.headingLevel == nil ? 5 : 2)
         #endif
     }
 
     private var topBlockPadding: CGFloat {
         guard block.headingLevel != nil && !isFirst else { return 0 }
+        if readingStyle == .compactReport {
+            return 18
+        }
         #if os(iOS)
-        return handwriting ? headingSpacing + 14 : headingSpacing + 8
+        return readingStyle == .editorial ? headingSpacing + 14 : headingSpacing + 8
         #else
         return headingSpacing + 8
         #endif
@@ -586,8 +683,13 @@ private struct MarkdownBlockView: View {
 
     private var bottomBlockPadding: CGFloat {
         guard !isLast else { return 0 }
+        if readingStyle == .compactReport {
+            if block.headingLevel != nil { return 7 }
+            if block.listDepth > 0 { return 7 }
+            return 10
+        }
         #if os(iOS)
-        if handwriting {
+        if readingStyle == .editorial {
             if block.headingLevel != nil { return headingSpacing + 5 }
             if block.listDepth > 0 { return listSpacing + 5 }
             return paragraphSpacing + 5
@@ -597,10 +699,13 @@ private struct MarkdownBlockView: View {
     }
 
     private var listMarkerSize: CGFloat {
+        if readingStyle == .compactReport {
+            return compactBodySize
+        }
         #if os(iOS)
-        return handwriting ? 15.5 : PhoneTextStyle.body.size
+        return readingStyle == .editorial ? 15.5 : PhoneTextStyle.body.size
         #else
-        return handwriting ? 14.5 : PhoneTextStyle.body.size
+        return readingStyle == .editorial ? 14.5 : PhoneTextStyle.body.size
         #endif
     }
 
@@ -617,19 +722,36 @@ private struct MarkdownBlockView: View {
 
 private struct MarkdownReadingTypography: ViewModifier {
     let style: PhoneTextStyle
-    let handwriting: Bool
+    let readingStyle: MarkdownReadingView.Style
+    let isQuote: Bool
+    @ScaledMetric private var compactSize: CGFloat
+
+    init(style: PhoneTextStyle, readingStyle: MarkdownReadingView.Style, isQuote: Bool = false) {
+        self.style = style
+        self.readingStyle = readingStyle
+        self.isQuote = isQuote
+        let spec = CompactMarkdownTypography.spec(for: style)
+        _compactSize = ScaledMetric(wrappedValue: spec.size, relativeTo: spec.relativeTo)
+    }
 
     func body(content: Content) -> some View {
-        if handwriting {
+        switch readingStyle {
+        case .compactReport:
+            let spec = CompactMarkdownTypography.spec(for: style)
+            content
+                .font(.system(size: compactSize, weight: spec.weight, design: style == .code ? .monospaced : .default))
+                .tracking(spec.tracking)
+                .foregroundStyle(isQuote ? MoMoPalette.muted : MoMoPalette.ink)
+        case .editorial:
             if style == .code {
                 content.phoneText(.code).foregroundStyle(MoMoPalette.ink)
             } else {
                 content
-                    .font(.system(size: size, weight: editorialWeight))
+                    .font(.system(size: editorialSize, weight: editorialWeight))
                     .tracking(editorialTracking)
                     .foregroundStyle(MoMoPalette.ink)
             }
-        } else {
+        case .standard:
             content.phoneText(style)
         }
     }
@@ -650,7 +772,7 @@ private struct MarkdownReadingTypography: ViewModifier {
         }
     }
 
-    private var size: CGFloat {
+    private var editorialSize: CGFloat {
         #if os(iOS)
         switch style {
         case .heading: return 20

@@ -477,4 +477,101 @@ final class MarkdownReadingTests: XCTestCase {
             return XCTFail("Expected sun < workout < window priority order on identical timestamp")
         }
     }
+
+    func testCompactReportStylesInlineCodeAndPreservesCharactersAndEmphasis() throws {
+        let source = """
+        ### iOS / TestFlight `v1.0.13`
+
+        已触发 [`v1.0.13`](https://example.com/release)（Build 197），**审核通过**后 ***自动同步*** *`italicCode`* `versions.json`。
+
+        > 引用 `quoteCode` 与 **引用加粗**
+
+        - 列表 `listCode`
+
+        ```bash
+        swift test
+        ```
+        """
+        let document = try MarkdownDocument(source)
+        XCTAssertEqual(document.blocks.count, 5)
+
+        let codeBg = Color.black.opacity(0.048)
+
+        let headingBlock = document.blocks[0]
+        XCTAssertEqual(headingBlock.headingLevel, 3)
+        let styledHeading = MarkdownReadingView.styledCompactAttributedText(
+            headingBlock.text,
+            headingLevel: headingBlock.headingLevel,
+            bodySize: 14.5,
+            codeSize: 12.5,
+            codeBackground: codeBg
+        )
+        XCTAssertEqual(String(styledHeading.characters), headingBlock.plainText)
+        let headingCodeRuns = styledHeading.runs.filter { $0.inlinePresentationIntent?.contains(.code) == true }
+        XCTAssertEqual(headingCodeRuns.count, 1)
+        XCTAssertEqual(headingCodeRuns.first?.backgroundColor, codeBg)
+        XCTAssertEqual(headingCodeRuns.first?.font, .system(size: 12.5, weight: .medium, design: .monospaced))
+
+        let bodyBlock = document.blocks[1]
+        XCTAssertNil(bodyBlock.headingLevel)
+        let styledBody = MarkdownReadingView.styledCompactAttributedText(
+            bodyBlock.text,
+            headingLevel: nil,
+            bodySize: 14.5,
+            codeSize: 12.5,
+            codeBackground: codeBg
+        )
+        XCTAssertEqual(String(styledBody.characters), bodyBlock.plainText)
+        let bodyCodeRuns = styledBody.runs.filter { $0.inlinePresentationIntent?.contains(.code) == true }
+        XCTAssertEqual(bodyCodeRuns.count, 2)
+        for run in bodyCodeRuns {
+            XCTAssertEqual(run.backgroundColor, codeBg)
+            XCTAssertNotNil(run.font)
+        }
+        let linkRuns = styledBody.runs.filter { $0.link == URL(string: "https://example.com/release") }
+        XCTAssertEqual(linkRuns.count, 1)
+        let italicCodeRuns = bodyCodeRuns.filter { $0.inlinePresentationIntent?.contains(.emphasized) == true }
+        XCTAssertEqual(italicCodeRuns.count, 1)
+        XCTAssertEqual(italicCodeRuns.first?.font, Font.system(size: 12.5, weight: .regular, design: .monospaced).italic())
+
+        var syntheticLinkedCode = AttributedString("v1.0.13")
+        syntheticLinkedCode.inlinePresentationIntent = .code
+        syntheticLinkedCode.link = URL(string: "https://example.com/release")
+        let styledLinkedCode = MarkdownReadingView.styledCompactAttributedText(
+            syntheticLinkedCode,
+            headingLevel: nil,
+            bodySize: 14.5,
+            codeSize: 12.5,
+            codeBackground: codeBg
+        )
+        XCTAssertEqual(styledLinkedCode.runs.first?.link, URL(string: "https://example.com/release"))
+        XCTAssertEqual(styledLinkedCode.runs.first?.backgroundColor, codeBg)
+        XCTAssertEqual(styledLinkedCode.runs.first?.font, .system(size: 12.5, weight: .regular, design: .monospaced))
+
+        let plainTextRuns = styledBody.runs.filter { $0.inlinePresentationIntent?.contains(.code) != true }
+        XCTAssertTrue(plainTextRuns.allSatisfy { $0.backgroundColor == nil })
+        let boldRuns = styledBody.runs.filter {
+            let intent = $0.inlinePresentationIntent ?? []
+            return intent.contains(.stronglyEmphasized) && !intent.contains(.code)
+        }
+        XCTAssertGreaterThanOrEqual(boldRuns.count, 2)
+        XCTAssertTrue(boldRuns.allSatisfy { $0.font != nil })
+
+        for scheme in [ColorScheme.light, ColorScheme.dark] {
+            let renderer = ImageRenderer(
+                content: MarkdownReadingView(
+                    markdown: source,
+                    accessibilityID: "test.compactReport",
+                    style: .compactReport
+                )
+                .frame(width: 353)
+                .padding(.horizontal, 20)
+                .background(MoMoPalette.canvas)
+                .environment(\.colorScheme, scheme)
+                .environment(\.dynamicTypeSize, .large)
+            )
+            let image = try XCTUnwrap(renderer.uiImage)
+            XCTAssertGreaterThan(image.size.height, 80)
+        }
+    }
 }
