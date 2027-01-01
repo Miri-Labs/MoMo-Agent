@@ -13,6 +13,11 @@ struct PhoneConnectionFlow: View {
         case preview
     }
 
+    enum PendingConnMenuAction: Equatable, Sendable {
+        case loginTailscale
+        case rescanPairing
+    }
+
     @Bindable var agent: PhoneRemoteAgent
     var earphone: EarphoneCaptureRuntime? = nil
     var mode: Mode = .onboarding
@@ -54,27 +59,16 @@ struct PhoneConnectionFlow: View {
     @State private var scanning = false
     @State private var pairingRetryToken = 0
     @State private var showingConnMenu = false
+    @State private var pendingConnMenuAction: PendingConnMenuAction?
     @State private var showingTerms = false
 
     // Preview-only local step progression (never mutates real agent/device state)
     @State private var previewStage: OnboardingVisualStage = .welcome
 
     // Voice enrollment state
-    @State private var voiceRecording = false
-    @State private var voiceStarting = false
-    @State private var voiceUploading = false
+    @State private var voice = VoiceprintCaptureController()
     @State private var voiceDone = false
-    @State private var voicePermissionDenied = false
-    @State private var voiceElapsed: Double = 0
-    @State private var voiceEnergy: Double = 0
     @State private var voiceProgress: Double = 0
-    @State private var voiceError: String?
-    @State private var recorder: AVAudioRecorder?
-    @State private var recordingURL: URL?
-    @State private var meterTask: Task<Void, Never>?
-    @State private var voiceStartTask: Task<Void, Never>?
-    @State private var voiceEnrollTask: Task<Void, Never>?
-    @State private var audioLeaseID: UUID?
     @State private var isDismissed = false
 
     // Device selection state (Apple Watch default, no Bluetooth earphones)
@@ -134,10 +128,10 @@ struct PhoneConnectionFlow: View {
         case .connect:
             return currentConnectStage
         case .voice:
-            if voiceDone { return .voiceDone }
-            if voiceUploading { return .voiceUploading }
-            if voiceRecording { return .voiceListen }
-            return .voiceReady
+            return Self.resolveVoiceStage(
+                voiceDone: voiceDone,
+                phase: voice.phase
+            )
         case .device, .completed, .deferred:
             return .device
         }
@@ -196,7 +190,7 @@ struct PhoneConnectionFlow: View {
         ZStack {
             OnboardingPresenceCanvas(
                 stage: stage,
-                voiceEnergy: voiceEnergy,
+                voiceEnergy: voice.level,
                 rippleToken: rippleToken,
                 rippleUsesLiveColor: rippleUsesLiveColor,
                 tapRippleToken: tapRippleToken,
@@ -258,7 +252,7 @@ struct PhoneConnectionFlow: View {
                 onCancel: { scanning = false }
             )
         }
-        .sheet(isPresented: $showingConnMenu) {
+        .sheet(isPresented: $showingConnMenu, onDismiss: handleConnMenuDismiss) {
             connectionOptionsSheet
                 .presentationDetents([.medium])
                 .presentationDragIndicator(.visible)
@@ -278,6 +272,7 @@ struct PhoneConnectionFlow: View {
         }
         .onAppear {
             isDismissed = false
+            voice.prepareForAppear()
             if initialGeneration == nil {
                 initialGeneration = agent.pairing.completionGeneration
             }
@@ -288,24 +283,26 @@ struct PhoneConnectionFlow: View {
             handleStageEntered(newStage, isInitial: false)
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase != .active, voiceRecording || voiceStarting || audioLeaseID != nil {
-                handleVoiceInterruption(message: nil)
-            } else if phase == .active, voicePermissionDenied, AVAudioApplication.shared.recordPermission != .denied {
-                voicePermissionDenied = false
+            if phase != .active, voice.hasActiveAudio {
+                interruptVoice(message: nil)
+            } else if phase == .active, voice.permissionDenied, AVAudioApplication.shared.recordPermission != .denied {
+                voice.clearPermissionDenied()
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)) { note in
             guard let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
                   AVAudioSession.InterruptionType(rawValue: raw) == .began,
-                  voiceRecording || voiceStarting else { return }
-            handleVoiceInterruption(message: String(localized: "录音已中断，请重试。"))
+                  voice.isRecording || voice.isStarting else { return }
+            interruptVoice(message: String(localized: "录音已中断，请重试。"))
         }
         .onDisappear {
             isDismissed = true
+            pendingConnMenuAction = nil
             login.cancel()
             sparkleResetTask?.cancel()
+            voiceSparkleActive = false
             stageGestureTask?.cancel()
-            handleVoiceInterruption(message: nil)
+            voice.dismiss()
         }
     }
 
@@ -320,13 +317,13 @@ struct PhoneConnectionFlow: View {
         compact: Bool
     ) -> some View {
         let swayLift: CGFloat = (stage == .voiceListen && !reduceMotion)
-            ? CGFloat(1.2 + voiceEnergy * 8.5 + sin(voiceElapsed * 3.3) * voiceEnergy * 3.2)
+            ? CGFloat(1.2 + voice.level * 8.5 + sin(voice.elapsed * 3.3) * voice.level * 3.2)
             : 0
         let swayRot: Double = (stage == .voiceListen && !reduceMotion)
-            ? sin(voiceElapsed * 2.1) * (1.6 + voiceEnergy * 5.6)
+            ? sin(voice.elapsed * 2.1) * (1.6 + voice.level * 5.6)
             : 0
         let swayScaleY: CGFloat = (stage == .voiceListen && !reduceMotion)
-            ? CGFloat(1.0 + (0.024 + sin(voiceElapsed * 4.4) * 0.024) * voiceEnergy)
+            ? CGFloat(1.0 + (0.024 + sin(voice.elapsed * 4.4) * 0.024) * voice.level)
             : 1.0
         let anchorY = fullHeight * stage.momoAnchorYRatio(compactHeight: compact) - safeTop
         let scale = stage.momoScale(compactHeight: compact)
@@ -353,7 +350,7 @@ struct PhoneConnectionFlow: View {
         .position(x: width * 0.5, y: anchorY)
         .animation(reduceMotion ? nil : .timingCurve(0.22, 1, 0.36, 1, duration: 0.68), value: anchorY)
         .animation(reduceMotion ? nil : .timingCurve(0.22, 1, 0.36, 1, duration: 0.68), value: scale)
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.10), value: voiceEnergy)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.10), value: voice.level)
     }
 
     // MARK: - Top Whisper Bar
@@ -375,6 +372,7 @@ struct PhoneConnectionFlow: View {
                 }
                 if stage.isSearchingMac || stage.isCodeStage {
                     whisperIconButton(systemImage: "ellipsis", size: 16, label: "更多连接方式", id: "onboarding.more") {
+                        pendingConnMenuAction = nil
                         showingConnMenu = true
                     }
                 }
@@ -611,15 +609,15 @@ struct PhoneConnectionFlow: View {
             editorialLine("让我认识你的声音。", size: headlineSize, index: 0)
             editorialLine("以后会议录音里，", size: headlineSize, soft: true, index: 1)
             editorialLine("一眼认出哪句是你。", size: headlineSize, soft: true, index: 2)
-            if let voiceError {
+            if let voiceError = voice.error {
                 editorialError(voiceError, index: 3)
-            } else if voicePermissionDenied {
+            } else if voice.permissionDenied {
                 editorialMeta("请在系统设置中允许麦克风权限，或先跳过稍后在设置里录入", isError: true, index: 3)
             }
 
         case .voiceListen, .voiceUploading:
             HStack(spacing: 8) {
-                LiveVoiceEqualizerGlyph(energy: stage == .voiceListen ? voiceEnergy : 0.15)
+                LiveVoiceEqualizerGlyph(energy: stage == .voiceListen ? voice.level : 0.15)
                     .frame(width: headlineSize * 0.84, height: headlineSize * 0.72)
                 Text("跟我说说吧。")
             }
@@ -938,27 +936,26 @@ struct PhoneConnectionFlow: View {
             }
 
         case .voiceReady:
-            if voicePermissionDenied {
+            if voice.permissionDenied {
                 return CTAConfig(title: String(localized: "前往系统设置"), accessibilityID: "voiceprint.onboarding.record") {
                     if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
                 }
             }
             return CTAConfig(
-                title: voiceError != nil ? String(localized: "再说一次") : String(localized: "开始说话"),
-                disabled: voiceStarting,
-                showSpinner: voiceStarting,
+                title: voice.error != nil ? String(localized: "再说一次") : String(localized: "开始说话"),
+                disabled: voice.isStarting,
+                showSpinner: voice.isStarting,
                 accessibilityID: "voiceprint.onboarding.record"
             ) {
                 if mode == .preview {
                     previewStage = .voiceDone
                 } else {
-                    voiceStartTask?.cancel()
-                    voiceStartTask = Task { await startVoiceRecording() }
+                    startVoiceRecording()
                 }
             }
 
         case .voiceListen:
-            let canFinishEarly = voiceElapsed >= 2.2
+            let canFinishEarly = voice.elapsed >= 2.2
             return CTAConfig(
                 title: canFinishEarly ? String(localized: "说完了，记住我的声音") : String(localized: "正在听清你的声音…"),
                 tone: .listening,
@@ -1061,34 +1058,36 @@ struct PhoneConnectionFlow: View {
                 VStack(alignment: .leading, spacing: 18) {
                     VStack(spacing: 10) {
                         connOptionRow(title: String(localized: "Tailscale 私有网络"), detail: String(localized: "推荐 · 直连"), id: "onboarding.tailscale") {
-                            showingConnMenu = false
+                            var deferredAction: PendingConnMenuAction?
                             if mode == .preview {
                                 previewStage = .connectScan
                             } else {
                                 networkPrepared = false
-                                if agent.tailnet.state != "Running" { login.begin(agent.tailnet) }
+                                if agent.tailnet.state != "Running" {
+                                    deferredAction = .loginTailscale
+                                }
                             }
+                            dismissConnMenu(then: deferredAction)
                         }
                         connOptionRow(title: String(localized: "加密中继"), detail: String(localized: "端到端加密"), id: "onboarding.relay") {
-                            showingConnMenu = false
+                            dismissConnMenu()
                             if mode == .preview { previewStage = .connectScan }
                             else { login.cancel(); networkPrepared = true }
                         }
                         connOptionRow(title: String(localized: "自建服务器"), detail: String(localized: "HTTPS 直连"), id: "onboarding.otherNetwork") {
-                            showingConnMenu = false
+                            dismissConnMenu()
                             if mode == .preview { previewStage = .connectScan }
                             else { login.cancel(); networkPrepared = true }
                         }
                         if mode != .preview, agent.pairing.pending != nil {
                             connOptionRow(title: String(localized: "重新扫描配对码"), detail: String(localized: "放弃当前待核对码"), id: "onboarding.rescan") {
-                                showingConnMenu = false
                                 clearPairing()
-                                scanning = true
+                                dismissConnMenu(then: .rescanPairing)
                             }
                         }
                         if mode != .preview, agent.tailnet.state == "Running" {
                             connOptionRow(title: String(localized: "退出 Tailscale 账号"), detail: String(localized: "切换其他账号"), id: "onboarding.logoutTailscale") {
-                                showingConnMenu = false
+                                dismissConnMenu()
                                 Task {
                                     do {
                                         try await agent.tailnet.logout()
@@ -1122,7 +1121,7 @@ struct PhoneConnectionFlow: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") { showingConnMenu = false }
+                    Button("完成") { dismissConnMenu() }
                 }
             }
         }
@@ -1205,11 +1204,33 @@ struct PhoneConnectionFlow: View {
     }
 
     private func skipVoiceStep() {
-        handleVoiceInterruption(message: nil)
+        interruptVoice(message: nil)
         if mode == .preview {
             previewStage = .device
         } else {
             agent.advanceSetup(.device)
+        }
+    }
+
+    private func dismissConnMenu(then action: PendingConnMenuAction? = nil) {
+        pendingConnMenuAction = action
+        showingConnMenu = false
+    }
+
+    private func handleConnMenuDismiss() {
+        let pending = pendingConnMenuAction
+        pendingConnMenuAction = nil
+        guard let action = Self.resolveConnMenuDismissAction(
+            pending: pending,
+            isDismissed: isDismissed,
+            mode: mode,
+            tailnetState: agent.tailnet.state
+        ) else { return }
+        switch action {
+        case .loginTailscale:
+            login.begin(agent.tailnet)
+        case .rescanPairing:
+            scanning = true
         }
     }
 
@@ -1218,199 +1239,66 @@ struct PhoneConnectionFlow: View {
             finish()
             return
         }
-        if let settings = earphone?.settings {
-            settings.select(selectedDevice)
-            if selectedDevice == .phone {
-                // Keep iPhone capture ready without silently starting live recording during onboarding;
-                // tapping the Home iPhone badge starts capture cleanly on user intent.
-                settings.setEarphoneStoppedByUser(true)
-            }
-        }
+        _ = Self.applyDeviceSelection(selectedDevice: selectedDevice, earphone: earphone)
         PhoneOnboardingState.setHomeBadgeGuidePending(true)
         finish()
     }
 
     // MARK: - Real Voiceprint Recording & Mac Enrollment
 
-    private func acquireLeaseIfNeeded() async -> Bool {
-        if audioLeaseID != nil { return !isDismissed && !Task.isCancelled }
-        guard let earphone else { return !isDismissed && !Task.isCancelled }
-        let acquired = await earphone.acquireAudioSessionLease()
-        if isDismissed || Task.isCancelled {
-            earphone.releaseAudioSessionLease(acquired)
-            return false
-        }
-        audioLeaseID = acquired
-        return true
-    }
-
-    private func releaseLeaseIfNeeded() {
-        guard let leaseID = audioLeaseID else { return }
-        audioLeaseID = nil
-        earphone?.releaseAudioSessionLease(leaseID)
-    }
-
-    private func startVoiceRecording() async {
-        guard !voiceStarting, !voiceRecording, !voiceUploading, !isDismissed else { return }
-        voiceStarting = true
-        voiceError = nil
-        voicePermissionDenied = false
-        defer {
-            voiceStarting = false
-            voiceStartTask = nil
-        }
-
-        let granted = await AVAudioApplication.requestRecordPermission()
-        guard !isDismissed, !Task.isCancelled else { return }
-        guard granted else {
-            voicePermissionDenied = true
-            return
-        }
-
-        guard await acquireLeaseIfNeeded() else { return }
-        do {
-            try await VoiceprintRecordingSession.activate()
-            guard !isDismissed, !Task.isCancelled else {
-                await VoiceprintRecordingSession.deactivate()
-                releaseLeaseIfNeeded()
-                return
-            }
-            guard let started = try VoiceprintRecordingSession.startRecorder(prefix: "momo-onboarding-voice") else {
-                await VoiceprintRecordingSession.deactivate()
-                releaseLeaseIfNeeded()
-                voiceError = String(localized: "无法启动录音，请重试。")
-                return
-            }
-            recorder = started.recorder
-            recordingURL = started.url
-            voiceElapsed = 0
-            voiceEnergy = 0
-            voiceProgress = 0.12
-            voiceRecording = true
-            meterTask?.cancel()
-            meterTask = Task {
-                while !Task.isCancelled {
-                    try? await Task.sleep(for: .milliseconds(80))
-                    guard !Task.isCancelled, let r = recorder else { return }
-                    guard r.isRecording else {
-                        if voiceRecording {
-                            handleVoiceInterruption(message: String(localized: "录音已中断，请重试。"))
+    private func startVoiceRecording() {
+        guard voice.phase == .idle else { return }
+        voiceProgress = 0.12
+        voice.start(
+            prefix: "momo-onboarding-voice",
+            acquireLease: { await earphone?.acquireAudioSessionLease() },
+            releaseLease: { earphone?.releaseAudioSessionLease($0) },
+            onMeterTick: { power, elapsed in
+                let normalized = max(0.0, min(1.0, (power + 50.0) / 42.0))
+                if normalized > 0.14 {
+                    voiceProgress = min(1.0, voiceProgress + (0.014 + normalized * 0.026))
+                }
+                if normalized > 0.62 {
+                    let uptime = ProcessInfo.processInfo.systemUptime
+                    if uptime - lastSparkleUptime > 1.2 {
+                        lastSparkleUptime = uptime
+                        voiceSparkleActive = true
+                        sparkleResetTask?.cancel()
+                        sparkleResetTask = Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(420))
+                            if !Task.isCancelled { voiceSparkleActive = false }
                         }
-                        return
-                    }
-                    r.updateMeters()
-                    let power = Double(r.averagePower(forChannel: 0))
-                    let normalized = max(0.0, min(1.0, (power + 50.0) / 42.0))
-                    voiceEnergy = normalized
-                    voiceElapsed = r.currentTime
-                    if normalized > 0.14 {
-                        voiceProgress = min(1.0, voiceProgress + (0.014 + normalized * 0.026))
-                    }
-                    if normalized > 0.62 {
-                        let uptime = ProcessInfo.processInfo.systemUptime
-                        if uptime - lastSparkleUptime > 1.2 {
-                            lastSparkleUptime = uptime
-                            voiceSparkleActive = true
-                            sparkleResetTask?.cancel()
-                            sparkleResetTask = Task { @MainActor in
-                                try? await Task.sleep(for: .milliseconds(420))
-                                if !Task.isCancelled { voiceSparkleActive = false }
-                            }
-                        }
-                    }
-                    if (voiceProgress >= 1.0 && voiceElapsed >= 3.2) || voiceElapsed >= 25.0 {
-                        triggerStopAndEnrollVoice()
-                        return
                     }
                 }
+                if (voiceProgress >= 1.0 && elapsed >= 3.2) || elapsed >= 25.0 {
+                    triggerStopAndEnrollVoice()
+                }
+                return normalized
             }
-        } catch {
-            await VoiceprintRecordingSession.deactivate()
-            releaseLeaseIfNeeded()
-            voiceError = error.localizedDescription
-        }
+        )
     }
 
     private func triggerStopAndEnrollVoice() {
-        guard voiceEnrollTask == nil, !voiceUploading, recorder != nil || recordingURL != nil else { return }
-        voiceEnrollTask = Task { await stopAndEnrollVoice() }
-    }
-
-    private func stopAndEnrollVoice() async {
-        defer { voiceEnrollTask = nil }
-        meterTask?.cancel()
-        meterTask = nil
         sparkleResetTask?.cancel()
+        sparkleResetTask = nil
         voiceSparkleActive = false
-        recorder?.stop()
-        recorder = nil
-        voiceRecording = false
-        voiceEnergy = 0
-        let url = recordingURL
-        recordingURL = nil
-        let leaseToRelease = audioLeaseID
-        audioLeaseID = nil
-        await VoiceprintRecordingSession.deactivate()
-        if let leaseToRelease { earphone?.releaseAudioSessionLease(leaseToRelease) }
-
-        guard let url else { return }
-        defer { try? FileManager.default.removeItem(at: url) }
-        guard !isDismissed, !Task.isCancelled else { return }
-
-        guard let client = agent.backendDataClient else {
-            voiceError = String(localized: "未连接到 Mac。")
-            return
-        }
-        guard let data = try? Data(contentsOf: url), !data.isEmpty else {
-            voiceError = String(localized: "未录到声音，请重试。")
-            return
-        }
-
-        voiceUploading = true
-        voiceError = nil
-        defer { voiceUploading = false }
-        do {
-            let enrolled = try await VoiceprintRecordingSession.enrollSample(data: data, client: client)
-            guard !isDismissed, !Task.isCancelled else { return }
+        let enrollAction: ((Data) async throws -> VoiceprintSampleEnrollResponse)? =
+            agent.backendDataClient.map { client in
+                { data in
+                    try await VoiceprintRecordingSession.enrollSample(data: data, client: client)
+                }
+            }
+        voice.stopAndEnroll(enroll: enrollAction) { enrolled in
             agent.upsertCachedVoiceprintProfile(enrolled.profile)
             voiceDone = true
-        } catch is CancellationError {
-            return
-        } catch {
-            if !isDismissed { voiceError = error.localizedDescription }
         }
     }
 
-    private func handleVoiceInterruption(message: String?) {
-        voiceStartTask?.cancel()
-        voiceStartTask = nil
-        voiceEnrollTask?.cancel()
-        voiceEnrollTask = nil
-        let wasRecording = recorder != nil
-        meterTask?.cancel()
-        meterTask = nil
+    private func interruptVoice(message: String?) {
         sparkleResetTask?.cancel()
+        sparkleResetTask = nil
         voiceSparkleActive = false
-        recorder?.stop()
-        recorder = nil
-        voiceRecording = false
-        voiceEnergy = 0
-        if let url = recordingURL {
-            try? FileManager.default.removeItem(at: url)
-            recordingURL = nil
-        }
-        if let message { voiceError = message }
-        guard !voiceStarting else { return }
-        let leaseToRelease = audioLeaseID
-        audioLeaseID = nil
-        if wasRecording {
-            Task { @MainActor in
-                await VoiceprintRecordingSession.deactivate()
-                if let leaseToRelease { earphone?.releaseAudioSessionLease(leaseToRelease) }
-            }
-        } else if let leaseToRelease {
-            earphone?.releaseAudioSessionLease(leaseToRelease)
-        }
+        voice.interrupt(message: message)
     }
 
     // MARK: - Pure Testable Helpers
@@ -1447,6 +1335,62 @@ struct PhoneConnectionFlow: View {
         }
         if isLoginBusy { return .connectLogging }
         return canScan ? .connectScan : .connectLogin
+    }
+
+    static func resolveVoiceStage(
+        voiceDone: Bool,
+        phase: VoiceprintCaptureController.Phase
+    ) -> OnboardingVisualStage {
+        if voiceDone { return .voiceDone }
+        switch phase {
+        case .uploading: return .voiceUploading
+        case .recording: return .voiceListen
+        case .idle, .starting: return .voiceReady
+        }
+    }
+
+    static func resolveConnMenuDismissAction(
+        pending: PendingConnMenuAction?,
+        isDismissed: Bool,
+        mode: Mode,
+        tailnetState: String
+    ) -> PendingConnMenuAction? {
+        guard let pending, !isDismissed, mode != .preview else { return nil }
+        switch pending {
+        case .loginTailscale:
+            return tailnetState == "Running" ? nil : .loginTailscale
+        case .rescanPairing:
+            return .rescanPairing
+        }
+    }
+
+    @discardableResult
+    static func applyDeviceSelection(
+        selectedDevice: CaptureDevice,
+        earphone: EarphoneCaptureRuntime?
+    ) -> Task<Void, Never>? {
+        guard let earphone else { return nil }
+        switch selectedDevice {
+        case .watch:
+            if earphone.settings.device != .watch {
+                return Task { @MainActor in
+                    await earphone.select(.watch)
+                }
+            }
+            if earphone.isActive || earphone.status == .starting {
+                return Task { @MainActor in
+                    await earphone.stop()
+                }
+            }
+            return nil
+        case .phone:
+            guard !earphone.isActive, earphone.status != .starting else { return nil }
+            earphone.settings.select(.phone)
+            // Keep iPhone capture ready without silently starting live recording during onboarding;
+            // tapping the Home iPhone badge starts capture cleanly on user intent.
+            earphone.settings.setEarphoneStoppedByUser(true)
+            return nil
+        }
     }
 
     static func formattedPairingCode(_ raw: String) -> String {

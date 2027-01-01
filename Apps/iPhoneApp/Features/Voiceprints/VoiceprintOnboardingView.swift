@@ -74,6 +74,302 @@ enum VoiceprintRecordingSession {
     }
 }
 
+/// Minimal handle over `AVAudioRecorder` so capture lifecycle tests can drive real
+/// start/stop/interruption concurrency without touching hardware audio devices.
+protocol VoiceprintRecorderHandle: AnyObject {
+    var isRecording: Bool { get }
+    var currentTime: TimeInterval { get }
+    func updateMeters()
+    func averagePower(forChannel channelNumber: Int) -> Float
+    func stop()
+}
+
+extension AVAudioRecorder: VoiceprintRecorderHandle {}
+
+/// Single-phase state machine for voiceprint capture, deactivation, and Mac enrollment
+/// shared by `PhoneConnectionFlow` and `VoiceprintOnboardingView`.
+/// Enforces atomic `.recording -> .uploading` transitions before suspending on audio-session
+/// deactivation so UI stages never bounce to ready and re-entrant starts cannot race.
+@MainActor @Observable
+final class VoiceprintCaptureController {
+    enum Phase: Equatable, Sendable {
+        case idle
+        case starting
+        case recording
+        case uploading
+    }
+
+    struct ActiveRecording {
+        let recorder: any VoiceprintRecorderHandle
+        let url: URL
+    }
+
+    struct Hooks {
+        var requestPermission: @MainActor () async -> Bool = {
+            await AVAudioApplication.requestRecordPermission()
+        }
+        var activate: () async throws -> Void = {
+            try await VoiceprintRecordingSession.activate()
+        }
+        var deactivate: () async -> Void = {
+            await VoiceprintRecordingSession.deactivate()
+        }
+        var startRecorder: (String) throws -> ActiveRecording? = { prefix in
+            guard let started = try VoiceprintRecordingSession.startRecorder(prefix: prefix) else { return nil }
+            return ActiveRecording(recorder: started.recorder, url: started.url)
+        }
+        var sleep: @Sendable (Duration) async throws -> Void = {
+            try await Task.sleep(for: $0)
+        }
+    }
+
+    private(set) var phase: Phase = .idle
+    private(set) var elapsed: Double = 0
+    private(set) var level: Double = 0
+    private(set) var permissionDenied = false
+    var error: String?
+
+    var isStarting: Bool { phase == .starting }
+    var isRecording: Bool { phase == .recording }
+    var isUploading: Bool { phase == .uploading }
+    var hasActiveAudio: Bool { phase == .starting || phase == .recording || audioLeaseID != nil }
+
+    @ObservationIgnored private let hooks: Hooks
+    @ObservationIgnored private var isDismissed = false
+    @ObservationIgnored private var activeRecording: ActiveRecording?
+    @ObservationIgnored private var meterTask: Task<Void, Never>?
+    @ObservationIgnored private var activeTask: Task<Void, Never>?
+    @ObservationIgnored private var activeTaskID: UUID?
+    @ObservationIgnored private var audioLeaseID: UUID?
+    @ObservationIgnored private var leaseReleaser: (@MainActor (UUID) -> Void)?
+
+    init(hooks: Hooks = Hooks()) {
+        self.hooks = hooks
+    }
+
+    func prepareForAppear() {
+        isDismissed = false
+    }
+
+    func clearPermissionDenied() {
+        permissionDenied = false
+    }
+
+    func dismiss() {
+        isDismissed = true
+        interrupt(message: nil)
+    }
+
+    @discardableResult
+    func start(
+        prefix: String,
+        acquireLease: @escaping @MainActor () async -> UUID? = { nil },
+        releaseLease: @escaping @MainActor (UUID) -> Void = { _ in },
+        permissionDeniedMessage: String? = nil,
+        onMeterTick: @escaping @MainActor (_ powerDB: Double, _ elapsed: Double) -> Double = { _, _ in 0 }
+    ) -> Task<Void, Never>? {
+        guard phase == .idle, !isDismissed else { return nil }
+        phase = .starting
+        error = nil
+        permissionDenied = false
+        elapsed = 0
+        level = 0
+        let taskID = UUID()
+        activeTaskID = taskID
+        let hooks = self.hooks
+
+        let task = Task { @MainActor [weak self] in
+            defer {
+                if let self, self.activeTaskID == taskID {
+                    self.activeTask = nil
+                    self.activeTaskID = nil
+                    if self.phase == .starting {
+                        self.phase = .idle
+                    }
+                }
+            }
+
+            guard let self, self.activeTaskID == taskID, !self.isDismissed, !Task.isCancelled else { return }
+            let granted = await hooks.requestPermission()
+            guard self.activeTaskID == taskID, !self.isDismissed, !Task.isCancelled else { return }
+            guard granted else {
+                self.permissionDenied = true
+                if let permissionDeniedMessage { self.error = permissionDeniedMessage }
+                return
+            }
+
+            let acquired = await acquireLease()
+            guard self.activeTaskID == taskID, !self.isDismissed, !Task.isCancelled else {
+                if let acquired { releaseLease(acquired) }
+                return
+            }
+            self.audioLeaseID = acquired
+            self.leaseReleaser = releaseLease
+
+            @MainActor
+            func teardownAfterStartFailure() async {
+                await hooks.deactivate()
+                if let acquired {
+                    if self.audioLeaseID == acquired {
+                        self.audioLeaseID = nil
+                        self.leaseReleaser = nil
+                    }
+                    releaseLease(acquired)
+                }
+            }
+
+            do {
+                try await hooks.activate()
+                guard self.activeTaskID == taskID, !self.isDismissed, !Task.isCancelled else {
+                    await teardownAfterStartFailure()
+                    return
+                }
+                guard let started = try hooks.startRecorder(prefix) else {
+                    await teardownAfterStartFailure()
+                    self.error = String(localized: "无法启动录音，请重试。")
+                    return
+                }
+                self.activeRecording = started
+                self.elapsed = 0
+                self.level = 0
+                self.phase = .recording
+                self.startMetering(onMeterTick: onMeterTick)
+            } catch {
+                await teardownAfterStartFailure()
+                if self.activeTaskID == taskID, !self.isDismissed, !Task.isCancelled {
+                    self.error = error.localizedDescription
+                }
+            }
+        }
+        activeTask = task
+        return task
+    }
+
+    @discardableResult
+    func stopAndEnroll<Result>(
+        enroll: ((Data) async throws -> Result)?,
+        onSuccess: @escaping @MainActor (Result) -> Void
+    ) -> Task<Void, Never>? {
+        guard phase == .recording, let active = activeRecording else { return nil }
+        meterTask?.cancel()
+        meterTask = nil
+        activeRecording = nil
+        active.recorder.stop()
+        let leaseToRelease = audioLeaseID
+        audioLeaseID = nil
+        let releaseLease = leaseReleaser
+        leaseReleaser = nil
+
+        phase = .uploading
+        error = nil
+        level = 0
+
+        let taskID = UUID()
+        activeTaskID = taskID
+        let hooks = self.hooks
+        let task = Task { @MainActor [weak self] in
+            defer {
+                try? FileManager.default.removeItem(at: active.url)
+                if let self, self.activeTaskID == taskID {
+                    self.activeTask = nil
+                    self.activeTaskID = nil
+                    if self.phase == .uploading {
+                        self.phase = .idle
+                    }
+                }
+            }
+
+            await hooks.deactivate()
+            if let leaseToRelease { releaseLease?(leaseToRelease) }
+
+            guard let self, !self.isDismissed, !Task.isCancelled else { return }
+            guard let enroll else {
+                self.error = String(localized: "未连接到 Mac。")
+                return
+            }
+            guard let data = try? Data(contentsOf: active.url), !data.isEmpty else {
+                self.error = String(localized: "未录到声音，请重试。")
+                return
+            }
+
+            do {
+                let enrolled = try await enroll(data)
+                guard !self.isDismissed, !Task.isCancelled else { return }
+                onSuccess(enrolled)
+            } catch is CancellationError {
+                return
+            } catch {
+                if !self.isDismissed, !Task.isCancelled {
+                    self.error = error.localizedDescription
+                }
+            }
+        }
+        activeTask = task
+        return task
+    }
+
+    func interrupt(message: String?) {
+        let wasLifecycleTaskActive = phase == .starting || phase == .uploading
+        activeTask?.cancel()
+        meterTask?.cancel()
+        meterTask = nil
+        level = 0
+
+        let stopped = activeRecording
+        activeRecording = nil
+        stopped?.recorder.stop()
+        if let url = stopped?.url {
+            try? FileManager.default.removeItem(at: url)
+        }
+        if let message { error = message }
+
+        // When `start` or `stopAndEnroll` is suspended inside permission/lease/activation/deactivation,
+        // let its own cancellation unwind deactivate the audio session, release any lease, and reset
+        // `phase` to `.idle` in order so a new recording never races an in-flight teardown.
+        guard !wasLifecycleTaskActive else { return }
+
+        phase = .idle
+        let leaseToRelease = audioLeaseID
+        audioLeaseID = nil
+        let releaseLease = leaseReleaser
+        leaseReleaser = nil
+        if stopped != nil {
+            let hooks = self.hooks
+            Task { @MainActor in
+                await hooks.deactivate()
+                if let leaseToRelease { releaseLease?(leaseToRelease) }
+            }
+        } else if let leaseToRelease {
+            releaseLease?(leaseToRelease)
+        }
+    }
+
+    private func startMetering(
+        onMeterTick: @escaping @MainActor (_ powerDB: Double, _ elapsed: Double) -> Double
+    ) {
+        meterTask?.cancel()
+        let hooks = self.hooks
+        meterTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await hooks.sleep(.milliseconds(80))
+                guard !Task.isCancelled, let self, let recorder = self.activeRecording?.recorder else { return }
+                guard recorder.isRecording else {
+                    if self.phase == .recording {
+                        self.interrupt(message: String(localized: "录音已中断，请重试。"))
+                    }
+                    return
+                }
+                recorder.updateMeters()
+                let power = Double(recorder.averagePower(forChannel: 0))
+                self.elapsed = recorder.currentTime
+                let nextLevel = onMeterTick(power, recorder.currentTime)
+                guard self.phase == .recording else { return }
+                self.level = nextLevel
+            }
+        }
+    }
+}
+
 /// Minimal AI-native voice onboarding: one sentence, one pulsing mic orb, zero clutter.
 struct VoiceprintOnboardingView: View {
     let remoteAgent: PhoneRemoteAgent
@@ -85,20 +381,8 @@ struct VoiceprintOnboardingView: View {
 
     @Environment(EarphoneCaptureRuntime.self) private var earphone: EarphoneCaptureRuntime?
     @Environment(\.scenePhase) private var scenePhase
-    @State private var recording = false
-    @State private var elapsed: Double = 0
-    @State private var level: Float = 0
-    @State private var uploading = false
+    @State private var voice = VoiceprintCaptureController()
     @State private var completedSamples = 0
-    @State private var error: String?
-    @State private var recorder: AVAudioRecorder?
-    @State private var recordingURL: URL?
-    @State private var meterTask: Task<Void, Never>?
-    @State private var startTask: Task<Void, Never>?
-    @State private var enrollTask: Task<Void, Never>?
-    @State private var starting = false
-    @State private var isDismissed = false
-    @State private var audioLeaseID: UUID?
 
     private var isForOtherPerson: Bool {
         if let targetProfile, !targetProfile.isOwner { return true }
@@ -156,25 +440,24 @@ struct VoiceprintOnboardingView: View {
                 // Pulsing live voice orb
                 VStack(spacing: 14) {
                     Button {
-                        if recording {
+                        if voice.isRecording {
                             triggerStopAndEnroll()
                         } else {
-                            startTask?.cancel()
-                            startTask = Task { await startRecording() }
+                            startRecording()
                         }
                     } label: {
                         ZStack {
                             Circle()
-                                .fill((recording ? MoMoPalette.failure : (completedSamples > 0 ? MoMoPalette.success : MoMoPalette.ink)).opacity(recording ? 0.14 : 0.06))
-                                .frame(width: 92 + CGFloat(level) * 44, height: 92 + CGFloat(level) * 44)
-                                .animation(.easeOut(duration: 0.1), value: level)
+                                .fill((voice.isRecording ? MoMoPalette.failure : (completedSamples > 0 ? MoMoPalette.success : MoMoPalette.ink)).opacity(voice.isRecording ? 0.14 : 0.06))
+                                .frame(width: 92 + CGFloat(voice.level) * 44, height: 92 + CGFloat(voice.level) * 44)
+                                .animation(.easeOut(duration: 0.1), value: voice.level)
                             Circle()
-                                .fill(recording ? MoMoPalette.failure : (completedSamples > 0 ? MoMoPalette.success : MoMoPalette.ink))
+                                .fill(voice.isRecording ? MoMoPalette.failure : (completedSamples > 0 ? MoMoPalette.success : MoMoPalette.ink))
                                 .frame(width: 76, height: 76)
-                            if uploading {
+                            if voice.isUploading {
                                 ProgressView().tint(.white)
                             } else {
-                                Image(systemName: recording ? "stop.fill" : (completedSamples > 0 ? "checkmark" : "mic.fill"))
+                                Image(systemName: voice.isRecording ? "stop.fill" : (completedSamples > 0 ? "checkmark" : "mic.fill"))
                                     .font(.system(size: 26, weight: .semibold))
                                     .foregroundStyle(.white)
                             }
@@ -183,19 +466,19 @@ struct VoiceprintOnboardingView: View {
                         .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
-                    .disabled(uploading || starting || (recording && elapsed < 2.2))
-                    .accessibilityLabel(recording ? "停止录音" : "开始录音")
-                    .accessibilityIdentifier(recording ? "voiceprint.onboarding.stop" : "voiceprint.onboarding.record")
+                    .disabled(voice.isUploading || voice.isStarting || (voice.isRecording && voice.elapsed < 2.2))
+                    .accessibilityLabel(voice.isRecording ? "停止录音" : "开始录音")
+                    .accessibilityIdentifier(voice.isRecording ? "voiceprint.onboarding.stop" : "voiceprint.onboarding.record")
 
-                    if recording {
-                        Text(String(format: "%.1fs", elapsed))
+                    if voice.isRecording {
+                        Text(String(format: "%.1fs", voice.elapsed))
                             .font(.footnote.monospacedDigit())
                             .foregroundStyle(MoMoPalette.muted)
-                    } else if uploading {
+                    } else if voice.isUploading {
                         Text("学习声纹中…")
                             .font(.footnote)
                             .foregroundStyle(MoMoPalette.muted)
-                    } else if let error {
+                    } else if let error = voice.error {
                         Text(error)
                             .font(.footnote)
                             .foregroundStyle(MoMoPalette.failure)
@@ -218,7 +501,7 @@ struct VoiceprintOnboardingView: View {
                         .accessibilityIdentifier("voiceprint.onboarding.done")
                 } else if let onSkip {
                     Button("跳过") {
-                        stopRecorderCleanup()
+                        voice.dismiss()
                         onSkip()
                     }
                     .buttonStyle(.plain)
@@ -233,201 +516,56 @@ struct VoiceprintOnboardingView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .phonePageSurface()
-        .onAppear { isDismissed = false }
-        .onDisappear { stopRecorderCleanup() }
+        .onAppear { voice.prepareForAppear() }
+        .onDisappear { voice.dismiss() }
         .onChange(of: scenePhase) { _, phase in
-            if phase != .active, recording || starting || audioLeaseID != nil {
-                handleUnexpectedInterruption(message: nil)
+            if phase != .active, voice.hasActiveAudio {
+                voice.interrupt(message: nil)
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)) { note in
             guard let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
                   AVAudioSession.InterruptionType(rawValue: raw) == .began,
-                  recording || starting else { return }
-            handleUnexpectedInterruption(message: String(localized: "录音已中断，请重试。"))
+                  voice.isRecording || voice.isStarting else { return }
+            voice.interrupt(message: String(localized: "录音已中断，请重试。"))
         }
     }
 
-    private func acquireLeaseIfNeeded() async -> Bool {
-        if audioLeaseID != nil { return !isDismissed && !Task.isCancelled }
-        let acquired: UUID?
-        if let acquireAudioSessionLease {
-            acquired = await acquireAudioSessionLease()
-        } else if let earphone {
-            acquired = await earphone.acquireAudioSessionLease()
-        } else {
-            acquired = nil
-        }
-        if isDismissed || Task.isCancelled {
-            if let acquired { releaseLease(acquired) }
-            return false
-        }
-        audioLeaseID = acquired
-        return true
-    }
-
-    private func releaseLease(_ leaseID: UUID) {
-        if let releaseAudioSessionLease {
-            releaseAudioSessionLease(leaseID)
-        } else {
-            earphone?.releaseAudioSessionLease(leaseID)
-        }
-    }
-
-    private func releaseLeaseIfNeeded() {
-        guard let leaseID = audioLeaseID else { return }
-        audioLeaseID = nil
-        releaseLease(leaseID)
-    }
-
-    private func startRecording() async {
-        guard !starting, !recording, !isDismissed else { return }
-        starting = true
-        defer {
-            starting = false
-            startTask = nil
-        }
-        error = nil
-        let granted = await AVAudioApplication.requestRecordPermission()
-        guard !isDismissed, !Task.isCancelled else { return }
-        guard granted else {
-            error = String(localized: "请在系统设置中允许麦克风权限。")
-            return
-        }
-        guard await acquireLeaseIfNeeded() else { return }
-        do {
-            try await VoiceprintRecordingSession.activate()
-            guard !isDismissed, !Task.isCancelled else {
-                await VoiceprintRecordingSession.deactivate()
-                releaseLeaseIfNeeded()
-                return
-            }
-            guard let started = try VoiceprintRecordingSession.startRecorder(prefix: "momo-owner-enroll") else {
-                await VoiceprintRecordingSession.deactivate()
-                releaseLeaseIfNeeded()
-                error = String(localized: "无法启动录音，请重试。")
-                return
-            }
-            self.recorder = started.recorder
-            self.recordingURL = started.url
-            self.elapsed = 0
-            self.recording = true
-            self.meterTask?.cancel()
-            self.meterTask = Task {
-                while !Task.isCancelled {
-                    try? await Task.sleep(for: .milliseconds(80))
-                    guard !Task.isCancelled else { return }
-                    guard let r = self.recorder else { return }
-                    guard r.isRecording else {
-                        if self.recording {
-                            self.handleUnexpectedInterruption(message: String(localized: "录音已中断，请重试。"))
-                        }
-                        return
-                    }
-                    r.updateMeters()
-                    self.level = max(0, min(1, (r.averagePower(forChannel: 0) + 50) / 50))
-                    self.elapsed = r.currentTime
-                    if r.currentTime >= 30.0 {
-                        self.triggerStopAndEnroll()
-                        return
-                    }
+    private func startRecording() {
+        voice.start(
+            prefix: "momo-owner-enroll",
+            acquireLease: {
+                if let acquireAudioSessionLease { return await acquireAudioSessionLease() }
+                return await earphone?.acquireAudioSessionLease()
+            },
+            releaseLease: { leaseID in
+                if let releaseAudioSessionLease { releaseAudioSessionLease(leaseID) }
+                else { earphone?.releaseAudioSessionLease(leaseID) }
+            },
+            permissionDeniedMessage: String(localized: "请在系统设置中允许麦克风权限。"),
+            onMeterTick: { power, elapsed in
+                if elapsed >= 30.0 {
+                    triggerStopAndEnroll()
                 }
+                return max(0.0, min(1.0, (power + 50.0) / 50.0))
             }
-        } catch {
-            await VoiceprintRecordingSession.deactivate()
-            releaseLeaseIfNeeded()
-            self.error = error.localizedDescription
-        }
+        )
     }
 
     private func triggerStopAndEnroll() {
-        guard enrollTask == nil, !uploading, recorder != nil || recordingURL != nil else { return }
-        enrollTask = Task { await stopAndEnroll() }
-    }
-
-    private func stopAndEnroll() async {
-        defer { enrollTask = nil }
-        meterTask?.cancel()
-        meterTask = nil
-        recorder?.stop()
-        recorder = nil
-        recording = false
-        level = 0
-        let url = recordingURL
-        recordingURL = nil
-        let leaseToRelease = audioLeaseID
-        audioLeaseID = nil
-        await VoiceprintRecordingSession.deactivate()
-        if let leaseToRelease { releaseLease(leaseToRelease) }
-
-        guard let url else { return }
-        defer { try? FileManager.default.removeItem(at: url) }
-        guard !isDismissed, !Task.isCancelled else { return }
-
-        guard let client = remoteAgent.backendDataClient else {
-            error = String(localized: "未连接到 Mac。")
-            return
-        }
-        guard let data = try? Data(contentsOf: url), !data.isEmpty else {
-            error = String(localized: "未录到声音，请重试。")
-            return
-        }
-
-        uploading = true; error = nil
-        defer { uploading = false }
-        do {
-            let res = try await VoiceprintRecordingSession.enrollSample(
-                data: data,
-                client: client,
-                targetProfile: targetProfile
-            )
-            guard !isDismissed, !Task.isCancelled else { return }
+        let enrollAction: ((Data) async throws -> VoiceprintSampleEnrollResponse)? =
+            remoteAgent.backendDataClient.map { client in
+                { data in
+                    try await VoiceprintRecordingSession.enrollSample(
+                        data: data,
+                        client: client,
+                        targetProfile: targetProfile
+                    )
+                }
+            }
+        voice.stopAndEnroll(enroll: enrollAction) { res in
             remoteAgent.upsertCachedVoiceprintProfile(res.profile)
             completedSamples = res.profile.sampleCount
-        } catch is CancellationError {
-            return
-        } catch {
-            if !isDismissed { self.error = error.localizedDescription }
         }
-    }
-
-    private func handleUnexpectedInterruption(message: String?) {
-        startTask?.cancel()
-        startTask = nil
-        enrollTask?.cancel()
-        enrollTask = nil
-        let wasRecording = recorder != nil
-        meterTask?.cancel()
-        meterTask = nil
-        recorder?.stop()
-        recorder = nil
-        recording = false
-        level = 0
-        if let url = recordingURL {
-            try? FileManager.default.removeItem(at: url)
-            recordingURL = nil
-        }
-        if let message {
-            error = message
-        }
-        // When `startRecording()` is suspended inside permission/lease/activation, let its own
-        // cancellation path deactivate the session and release `audioLeaseID` in order so we never
-        // release the lease before `activate()` finishes and double-deactivate capture.
-        guard !starting else { return }
-        let leaseToRelease = audioLeaseID
-        audioLeaseID = nil
-        if wasRecording {
-            Task { @MainActor in
-                await VoiceprintRecordingSession.deactivate()
-                if let leaseToRelease { releaseLease(leaseToRelease) }
-            }
-        } else if let leaseToRelease {
-            releaseLease(leaseToRelease)
-        }
-    }
-
-    private func stopRecorderCleanup() {
-        isDismissed = true
-        handleUnexpectedInterruption(message: nil)
     }
 }
