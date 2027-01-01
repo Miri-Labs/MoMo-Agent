@@ -8,9 +8,15 @@ final class RemoteExecutionTests: XCTestCase {
         app.launchEnvironment["MOMO_UI_TEST_RUN_ID"] = "F33D4EAE-9622-40DE-B23F-A6FDE416A074"
         app.launchEnvironment["MOMO_UI_TEST_TIMELINE_FIXTURE"] = "remote"
         app.launch()
-        if app.buttons["welcome.skip"].waitForExistence(timeout: 5) {
-            app.buttons["welcome.skip"].tap(); app.buttons["welcome.start"].tap()
-            XCTAssertTrue(app.buttons["onboarding.finish"].waitForExistence(timeout: 25), app.debugDescription)
+        if app.buttons["welcome.start"].waitForExistence(timeout: 5) {
+            app.buttons["welcome.start"].tap()
+            if app.buttons["onboarding.connectNext"].waitForExistence(timeout: 25) {
+                app.buttons["onboarding.connectNext"].tap()
+            }
+            if app.buttons["voiceprint.onboarding.skip"].waitForExistence(timeout: 10) {
+                app.buttons["voiceprint.onboarding.skip"].tap()
+            }
+            XCTAssertTrue(app.buttons["onboarding.finish"].waitForExistence(timeout: 15), app.debugDescription)
             app.buttons["onboarding.finish"].tap()
         }
         let input = app.textViews["remote.input"]

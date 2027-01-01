@@ -37,10 +37,16 @@ final class NetworkSettingsTests: XCTestCase {
         app.launchEnvironment["MOMO_UI_TEST_RUN_ID"] = "F33D4EAE-9622-40DE-B23F-A6FDE416A074"
         app.launchEnvironment["MOMO_UI_TEST_TIMELINE_FIXTURE"] = "remote"
         app.launch()
-        if app.buttons["welcome.skip"].waitForExistence(timeout: 5) {
-            app.buttons["welcome.skip"].tap(); app.buttons["welcome.start"].tap()
+        if app.buttons["welcome.start"].waitForExistence(timeout: 5) {
+            app.buttons["welcome.start"].tap()
         }
-        if app.buttons["onboarding.finish"].waitForExistence(timeout: 30) {
+        if app.buttons["onboarding.connectNext"].waitForExistence(timeout: 30) {
+            app.buttons["onboarding.connectNext"].tap()
+        }
+        if app.buttons["voiceprint.onboarding.skip"].waitForExistence(timeout: 10) {
+            app.buttons["voiceprint.onboarding.skip"].tap()
+        }
+        if app.buttons["onboarding.finish"].waitForExistence(timeout: 15) {
             app.buttons["onboarding.finish"].tap()
         }
         XCTAssertTrue(app.buttons["remote.settings"].waitForExistence(timeout: 30), app.debugDescription)

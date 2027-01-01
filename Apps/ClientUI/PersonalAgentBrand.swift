@@ -213,12 +213,19 @@ enum PersonalAgentExpression: String, CaseIterable {
     case present, listening, thinking, working, speaking, settled, concerned, greeting, connecting
 }
 
+enum PersonalAgentGesture: String, Sendable {
+    case welcomeWave, playfulGreet, curiousPeek, eagerPerk, celebratePop, warmSmile
+}
+
 /// One live actor keeps its identity as the parent moves it between home and conversation.
 struct PersonalAgentSlot: View {
     let size: CGFloat
     let active: Bool
     var playful = false
     var expression: PersonalAgentExpression = .present
+    var gesture: PersonalAgentGesture? = nil
+    var gestureToken: Int = 0
+    var showsConnectingOrbit = true
     var conversationID: UUID?
     var deferColdMount = false
     var action: () -> Void = {}
@@ -231,7 +238,9 @@ struct PersonalAgentSlot: View {
         ZStack {
             // UIKit-backed live content must not be rendered as a Button label snapshot.
             PersonalAgentActor(size: size, active: (active || greetingPulse) && visible, greeting: greeting, playful: playful,
-                               expression: expression, conversationID: conversationID, deferColdMount: deferColdMount)
+                               expression: expression, gesture: gesture, gestureToken: gestureToken,
+                               showsConnectingOrbit: showsConnectingOrbit,
+                               conversationID: conversationID, deferColdMount: deferColdMount)
                 .allowsHitTesting(false)
             Button {
                 greeting += 1
@@ -269,6 +278,9 @@ struct PersonalAgentActor: View {
     let greeting: Int
     var playful = false
     var expression: PersonalAgentExpression = .present
+    var gesture: PersonalAgentGesture? = nil
+    var gestureToken: Int = 0
+    var showsConnectingOrbit = true
     var conversationID: UUID?
     var deferColdMount = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -284,8 +296,8 @@ struct PersonalAgentActor: View {
         ZStack {
             ConnectingOrbitRing(
                 size: size,
-                visible: expression == .connecting,
-                animating: expression == .connecting && active && !reduceMotion && scenePhase == .active
+                visible: showsConnectingOrbit && expression == .connecting,
+                animating: showsConnectingOrbit && expression == .connecting && active && !reduceMotion && scenePhase == .active
             )
             Image("MoMoStill").renderingMode(.template).resizable().scaledToFit()
                 .foregroundStyle(MoMoPalette.ink).frame(width: size, height: size)
@@ -294,7 +306,9 @@ struct PersonalAgentActor: View {
             if !deferColdMount || didColdMountSettle {
                 PersonalAgentWebSurface(dark: colorScheme == .dark, reduceMotion: reduceMotion,
                                         active: active && scenePhase == .active, greeting: greeting,
-                                        playful: playful, expression: expression, conversationID: conversationID,
+                                        playful: playful, expression: expression,
+                                        gesture: gesture, gestureToken: gestureToken,
+                                        conversationID: conversationID,
                                         lowPower: lowPower || size <= 96, availability: { loaded = $0 })
                     // Extra transparent viewport lets the SVG jump without clipping its ears.
                     .frame(width: size * 1.5, height: size * 1.5)
@@ -303,7 +317,9 @@ struct PersonalAgentActor: View {
             #else
             PersonalAgentWebSurface(dark: colorScheme == .dark, reduceMotion: reduceMotion,
                                     active: active && scenePhase == .active, greeting: greeting,
-                                    playful: playful, expression: expression, conversationID: conversationID,
+                                    playful: playful, expression: expression,
+                                    gesture: gesture, gestureToken: gestureToken,
+                                    conversationID: conversationID,
                                     lowPower: lowPower || size <= 96, availability: { loaded = $0 })
                 // Extra transparent viewport lets the SVG jump without clipping its ears.
                 .frame(width: size * 1.5, height: size * 1.5)
@@ -650,6 +666,8 @@ private struct PersonalAgentWebSurface: AgentWebRepresentable {
     let greeting: Int
     let playful: Bool
     let expression: PersonalAgentExpression
+    let gesture: PersonalAgentGesture?
+    let gestureToken: Int
     let conversationID: UUID?
     let lowPower: Bool
     let availability: (Bool) -> Void
@@ -723,7 +741,8 @@ private struct PersonalAgentWebSurface: AgentWebRepresentable {
     private func updateWebView(_ web: WKWebView, context: Context) {
         context.coordinator.availability = availability
         context.coordinator.update(.init(dark: dark, reduceMotion: reduceMotion, active: active, greeting: greeting,
-                                         playful: playful, expression: expression, conversationID: conversationID, lowPower: lowPower))
+                                         playful: playful, expression: expression, gesture: gesture, gestureToken: gestureToken,
+                                         conversationID: conversationID, lowPower: lowPower))
     }
     private static func dismantleWebView(_ web: WKWebView, coordinator: Coordinator) {
         #if os(macOS)
@@ -749,11 +768,15 @@ private struct PersonalAgentWebSurface: AgentWebRepresentable {
             let greeting: Int
             let playful: Bool
             let expression: PersonalAgentExpression
+            let gesture: PersonalAgentGesture?
+            let gestureToken: Int
             let conversationID: UUID?
             let lowPower: Bool
             var arguments: [String: Any] {
                 ["dark": dark, "reduceMotion": reduceMotion, "active": active, "greeting": greeting,
-                 "playful": playful, "expression": expression.rawValue, "conversationID": conversationID?.uuidString ?? "",
+                 "playful": playful, "expression": expression.rawValue,
+                 "gesture": gesture?.rawValue ?? "", "gestureToken": gestureToken,
+                 "conversationID": conversationID?.uuidString ?? "",
                  "lowPower": lowPower]
             }
         }
@@ -789,6 +812,8 @@ private struct PersonalAgentWebSurface: AgentWebRepresentable {
                     greeting: base.greeting,
                     playful: base.playful,
                     expression: base.expression,
+                    gesture: base.gesture,
+                    gestureToken: base.gestureToken,
                     conversationID: base.conversationID,
                     lowPower: base.lowPower
                 )

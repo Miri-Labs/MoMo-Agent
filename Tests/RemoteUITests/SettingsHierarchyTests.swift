@@ -211,15 +211,15 @@ final class VoiceprintUIJourneyTests: XCTestCase {
         app.launch()
         defer { app.terminate() }
 
-        if app.buttons["welcome.skip"].waitForExistence(timeout: 5) { app.buttons["welcome.skip"].tap() }
         if app.buttons["welcome.start"].waitForExistence(timeout: 5) { app.buttons["welcome.start"].tap() }
-        if app.buttons["onboarding.voiceprint"].waitForExistence(timeout: 15) {
-            snap(app, "ios_01_pairing_voiceprint_prompt")
-            app.buttons["onboarding.voiceprint"].tap()
+        if app.buttons["onboarding.connectNext"].waitForExistence(timeout: 15) {
+            snap(app, "ios_01_pairing_connected")
+            app.buttons["onboarding.connectNext"].tap()
             XCTAssertTrue(app.buttons["voiceprint.onboarding.record"].waitForExistence(timeout: 8), app.debugDescription)
             snap(app, "ios_02_voiceprint_onboarding")
             app.buttons["voiceprint.onboarding.skip"].tap()
-        } else if app.buttons["onboarding.finish"].waitForExistence(timeout: 15) {
+        }
+        if app.buttons["onboarding.finish"].waitForExistence(timeout: 15) {
             app.buttons["onboarding.finish"].tap()
         }
 

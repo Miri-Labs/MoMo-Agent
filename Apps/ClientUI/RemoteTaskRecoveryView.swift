@@ -3095,7 +3095,8 @@ private struct ScheduledTaskDetailView: View {
         tint: Color,
         @ViewBuilder content: () -> Content
     ) -> some View {
-        ScheduledGroupedCard(isPopover: isPopover) {
+        let cardContent = content()
+        return ScheduledGroupedCard(isPopover: isPopover) {
             VStack(alignment: .leading, spacing: 9) {
                 HStack(spacing: 6) {
                     Image(systemName: icon)
@@ -3106,7 +3107,7 @@ private struct ScheduledTaskDetailView: View {
                         .foregroundStyle(MoMoPalette.muted)
                     Spacer()
                 }
-                content()
+                cardContent
             }
             .padding(14)
         }

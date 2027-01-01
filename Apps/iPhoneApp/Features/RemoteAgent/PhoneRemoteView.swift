@@ -580,9 +580,24 @@ private struct RemoteIdentityHeader: View {
     let watchStatus: WatchStatusObservation?
     let requestWatchStatus: ((Bool) -> Void)?
     let openLibrary: () -> Void
+    @Environment(EarphoneCaptureRuntime.self) private var earphone: EarphoneCaptureRuntime?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var badgeGuidePending = PhoneOnboardingState.isHomeBadgeGuidePending()
 
     private var avatarExpression: PersonalAgentExpression {
         store.hasActiveTask ? .working : .present
+    }
+
+    private var showsBadgeGuide: Bool {
+        isEmpty && badgeGuidePending
+    }
+
+    private func dismissBadgeGuide() {
+        guard badgeGuidePending else { return }
+        PhoneOnboardingState.setHomeBadgeGuidePending(false)
+        withAnimation(reduceMotion ? nil : .timingCurve(0.22, 1, 0.36, 1, duration: 0.36)) {
+            badgeGuidePending = false
+        }
     }
 
     var body: some View {
@@ -592,14 +607,24 @@ private struct RemoteIdentityHeader: View {
         let avatarActive = active && !editingState.isEditing
         VStack(spacing: 6) {
             RemoteAvatar(size: isEmpty ? 144 : 84, active: avatarActive, expression: avatarExpression,
-                deferColdMount: true,
+                deferColdMount: true, highlightBadge: showsBadgeGuide, onBadgeTap: dismissBadgeGuide,
                 library: library, watchStatus: watchStatus, requestWatchStatus: requestWatchStatus, openLibrary: openLibrary)
             PhoneBrandWordmark(.momo, size: isEmpty ? 22 : 14)
                 .accessibilityIdentifier("personalAgent.name")
+            if showsBadgeGuide {
+                HomeBadgeGuideView(
+                    usesPhoneCapture: earphone?.settings.device.capturesOnPhone == true,
+                    onDismiss: dismissBadgeGuide
+                )
+                .transition(.opacity.combined(with: .offset(y: -6)))
+            }
         }
         .frame(maxWidth: .infinity)
         .frame(maxHeight: isEmpty ? .infinity : nil)
         .padding(.bottom, isEmpty ? 0 : 8)
+        .onChange(of: isEmpty, initial: true) { _, empty in
+            if !empty { dismissBadgeGuide() }
+        }
     }
 }
 
@@ -788,20 +813,22 @@ private struct RemoteAvatar: View {
     let active: Bool
     var expression: PersonalAgentExpression = .present
     var deferColdMount = false
+    var highlightBadge = false
+    var onBadgeTap: () -> Void = {}
     let library: LibraryModel?
     let watchStatus: WatchStatusObservation?
     let requestWatchStatus: ((Bool) -> Void)?
     let openLibrary: () -> Void
     @Environment(EarphoneCaptureRuntime.self) private var earphone: EarphoneCaptureRuntime?
     var body: some View {
-        PersonalAgentSlot(size: size, active: active, expression: expression, deferColdMount: deferColdMount)
+        PersonalAgentSlot(size: size, active: active, playful: size >= 120, expression: expression, deferColdMount: deferColdMount)
             .watchStatusRefresh(requestWatchStatus, active: active, initialViewing: false, continuousViewing: false, intervalSeconds: 6)
             .frame(height: size * (72.0 / 84.0), alignment: .top)
             .overlay(alignment: .bottomTrailing) {
                 if let earphone, earphone.settings.device.capturesOnPhone {
-                    RemoteEarphoneBadgeHost(earphone: earphone, openLibrary: openLibrary)
+                    RemoteEarphoneBadgeHost(earphone: earphone, highlightAttention: highlightBadge, onTap: onBadgeTap, openLibrary: openLibrary)
                 } else {
-                    RemoteWatchBadgeHost(active: active, library: library, fallbackWatchStatus: watchStatus,
+                    RemoteWatchBadgeHost(active: active, highlightAttention: highlightBadge, onTap: onBadgeTap, library: library, fallbackWatchStatus: watchStatus,
                                          requestWatchStatus: requestWatchStatus, openLibrary: openLibrary)
                 }
             }
@@ -811,19 +838,27 @@ private struct RemoteAvatar: View {
 /// Leaf view isolating EarphoneCaptureRuntime state updates from the Avatar and Chat hierarchy.
 private struct RemoteEarphoneBadgeHost: View {
     let earphone: EarphoneCaptureRuntime
+    var highlightAttention = false
+    var onTap: () -> Void = {}
     let openLibrary: () -> Void
     @State private var showingStatus = false
 
     var body: some View {
         let status = EarphoneStatusPresentation(earphone)
-        Button { showingStatus.toggle() } label: {
-            HStack(spacing: 2) {
-                Image(systemName: status.device.symbol).font(.system(size: 11, weight: .medium))
-                Circle().fill(status.indicatorColor).frame(width: 5, height: 5)
-            }.foregroundStyle(MoMoPalette.ink).padding(4)
-                .background(MoMoPalette.paper, in: Capsule())
-                .overlay { Capsule().strokeBorder(MoMoPalette.line, lineWidth: 1) }
-                .frame(width: 44, height: 44).contentShape(Rectangle())
+        Button {
+            onTap()
+            showingStatus.toggle()
+        } label: {
+            ZStack {
+                BadgeAttentionPulseRing(active: highlightAttention)
+                HStack(spacing: 2) {
+                    Image(systemName: status.device.symbol).font(.system(size: 11, weight: .medium))
+                    Circle().fill(status.indicatorColor).frame(width: 5, height: 5)
+                }.foregroundStyle(MoMoPalette.ink).padding(4)
+                    .background(MoMoPalette.paper, in: Capsule())
+                    .overlay { Capsule().strokeBorder(MoMoPalette.line, lineWidth: 1) }
+            }
+            .frame(width: 44, height: 44).contentShape(Rectangle())
         }.buttonStyle(.plain)
             .accessibilityLabel(status.title).accessibilityValue(status.indicator.title)
             .accessibilityHint(String(localized: "查看 iPhone 录音状态"))
@@ -839,6 +874,8 @@ private struct RemoteEarphoneBadgeHost: View {
 /// Leaf view isolating 5-second WatchStatusObservation ticks from PhoneRootView, Chat, and Avatar WKWebView.
 private struct RemoteWatchBadgeHost: View {
     let active: Bool
+    var highlightAttention = false
+    var onTap: () -> Void = {}
     let library: LibraryModel?
     let fallbackWatchStatus: WatchStatusObservation?
     let requestWatchStatus: ((Bool) -> Void)?
@@ -853,14 +890,20 @@ private struct RemoteWatchBadgeHost: View {
         let observation = currentWatchStatus
         TimelineView(.periodic(from: .now, by: active ? 5 : 3600)) { clock in
             let status = WatchStatusPresentation(observation: observation, now: clock.date)
-            Button { showingStatus.toggle() } label: {
-                HStack(spacing: 2) {
-                    Image(systemName: "applewatch").font(.system(size: 11, weight: .medium))
-                    Circle().fill(status.indicatorColor).frame(width: 5, height: 5)
-                }.foregroundStyle(MoMoPalette.ink).padding(4)
-                    .background(MoMoPalette.paper, in: Capsule())
-                    .overlay { Capsule().strokeBorder(MoMoPalette.line, lineWidth: 1) }
-                    .frame(width: 44, height: 44).contentShape(Rectangle())
+            Button {
+                onTap()
+                showingStatus.toggle()
+            } label: {
+                ZStack {
+                    BadgeAttentionPulseRing(active: highlightAttention)
+                    HStack(spacing: 2) {
+                        Image(systemName: "applewatch").font(.system(size: 11, weight: .medium))
+                        Circle().fill(status.indicatorColor).frame(width: 5, height: 5)
+                    }.foregroundStyle(MoMoPalette.ink).padding(4)
+                        .background(MoMoPalette.paper, in: Capsule())
+                        .overlay { Capsule().strokeBorder(MoMoPalette.line, lineWidth: 1) }
+                }
+                .frame(width: 44, height: 44).contentShape(Rectangle())
             }.buttonStyle(.plain)
                 .accessibilityLabel(status.title).accessibilityValue(status.indicator.title)
                 .accessibilityHint("查看录音与同步状态").accessibilityIdentifier("assistant.watchStatus")

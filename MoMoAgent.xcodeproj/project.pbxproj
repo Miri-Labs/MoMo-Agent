@@ -93,7 +93,6 @@
 		419FCB5695A54506A9B0E114 /* PhoneSettingsChrome.swift in Sources */ = {isa = PBXBuildFile; fileRef = ECE609D478B0B548829BDD88 /* PhoneSettingsChrome.swift */; };
 		41EA139CDC6BA4A12D667005 /* ModelQuotaView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 79F1A26531D461B52602AC31 /* ModelQuotaView.swift */; };
 		4488B8D863600D0D5000A581 /* CameraImageGeometryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B80B9B43C449AFDC8C58D129 /* CameraImageGeometryTests.swift */; };
-		454FE740E5BE0AF897E6C39B /* WelcomeExperienceView.swift in Sources */ = {isa = PBXBuildFile; fileRef = CAFCCC902F5395E75D7D79DB /* WelcomeExperienceView.swift */; };
 		465C92A1D3E84F70A1B4620B /* ContentSafetyUI.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1F4A8905E7D41B2936E024D /* ContentSafetyUI.swift */; };
 		45A5528240F8F0DCAA94DC9B /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 4DA3C8C08DF27AE3068663B1 /* PrivacyInfo.xcprivacy */; };
 		45EC351A7620C27CD14CA8D1 /* PhonePairingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C98E8EC5C2313B8F6EAC5A3B /* PhonePairingView.swift */; };
@@ -206,6 +205,9 @@
 		9DF1CD3879E95DB35C33F6F5 /* ChatAttachmentImporter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 68F5387823E6081591479E62 /* ChatAttachmentImporter.swift */; };
 		9E2E6791BDF20AFA4F25646A /* ArchiveShareSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = EDEE1EDF13B37180C978C506 /* ArchiveShareSheet.swift */; };
 		9E5BA781AA2C2ED94E995618 /* PhoneConnectionFlow.swift in Sources */ = {isa = PBXBuildFile; fileRef = BDB2CEDDDC08EAD3405BBD10 /* PhoneConnectionFlow.swift */; };
+		A1B2C3D4E5F6001122334402 /* OnboardingPresenceCanvas.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F6001122334401 /* OnboardingPresenceCanvas.swift */; };
+		A1B2C3D4E5F6001122334404 /* HomeBadgeGuideView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F6001122334403 /* HomeBadgeGuideView.swift */; };
+		A1B2C3D4E5F6001122334406 /* OnboardingFlowTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F6001122334405 /* OnboardingFlowTests.swift */; };
 		9EE79697D6C14A2CD823838C /* InterestReadingViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6518E8581723EEA1C342129C /* InterestReadingViews.swift */; };
 		9F09A45CAFD0CA8D6C4DE763 /* PairingFlowTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BBE3F28E5400A8D84465E299 /* PairingFlowTests.swift */; };
 		9F1738E73FAF0476442B288F /* LifeIllustrationMapSurface.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5E26E68F699B59FCBE358499 /* LifeIllustrationMapSurface.swift */; };
@@ -664,6 +666,9 @@
 		BD47AD83F58AE3494D08F171 /* PhoneConnectionOnboardingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneConnectionOnboardingTests.swift; sourceTree = "<group>"; };
 		BD8C71E39029142B24898B4F /* WatchMicrophoneGateTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchMicrophoneGateTests.swift; sourceTree = "<group>"; };
 		BDB2CEDDDC08EAD3405BBD10 /* PhoneConnectionFlow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneConnectionFlow.swift; sourceTree = "<group>"; };
+		A1B2C3D4E5F6001122334401 /* OnboardingPresenceCanvas.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OnboardingPresenceCanvas.swift; sourceTree = "<group>"; };
+		A1B2C3D4E5F6001122334403 /* HomeBadgeGuideView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomeBadgeGuideView.swift; sourceTree = "<group>"; };
+		A1B2C3D4E5F6001122334405 /* OnboardingFlowTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OnboardingFlowTests.swift; sourceTree = "<group>"; };
 		BEAD203425C79A9F1AB78096 /* README.md */ = {isa = PBXFileReference; lastKnownFileType = net.daringfireball.markdown; path = README.md; sourceTree = "<group>"; };
 		BFC5309D44377EF2C454DE66 /* RecordingDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecordingDetailView.swift; sourceTree = "<group>"; };
 		C28DBD2BB8B4F4A37C7848B0 /* WatchApplicationDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchApplicationDelegate.swift; sourceTree = "<group>"; };
@@ -852,6 +857,7 @@
 				66A3BFE3730CBCC365395191 /* DesktopNotchLayout.swift */,
 				F3F76F1FD6043C77A898EA64 /* DesktopNotchSurface.swift */,
 				48F5DAA22918ED9C2963F989 /* DesktopOnboarding.swift */,
+				CAFCCC902F5395E75D7D79DB /* WelcomeExperienceView.swift */,
 				2E816FDE8DED5885B7E48949 /* DesktopOnboardingPairing.swift */,
 				8E5852B94CFA7899145136DC /* DesktopPermissions.swift */,
 				599076D90137EF795AA2C3FC /* DesktopPermissionsController.swift */,
@@ -968,7 +974,6 @@
 				A655C3AA85D4BC7264EB664C /* TranscriptComponents.swift */,
 				FD6404DE4EDBD7A77BB2CEF5 /* TranscriptDetailComponents.swift */,
 				C1F4A8905E7D41B2936E024D /* ContentSafetyUI.swift */,
-				CAFCCC902F5395E75D7D79DB /* WelcomeExperienceView.swift */,
 				82A625F757377FD74D8B76C7 /* Network */,
 			);
 			name = ClientUI;
@@ -1112,6 +1117,8 @@
 			children = (
 				13BC0A4B064309E142AD922B /* MemoryOrbitGraphView.swift */,
 				BDB2CEDDDC08EAD3405BBD10 /* PhoneConnectionFlow.swift */,
+				A1B2C3D4E5F6001122334401 /* OnboardingPresenceCanvas.swift */,
+				A1B2C3D4E5F6001122334403 /* HomeBadgeGuideView.swift */,
 				06A6D259DBBFB760583A19A8 /* PhoneContextDelivery.swift */,
 				643B0D1D7941D25FE7EFFFE4 /* PhoneContextSync.swift */,
 				FA5EE2AF750F069F9A5B2A3F /* PhoneDesktopCanvas.swift */,
@@ -1195,6 +1202,7 @@
 				ADFFFD16B0030094EEF43B3B /* TimelineDateNavigationTests.swift */,
 				A838F92B98C8E87C017A4F9B /* TimelineReadingIntegrationTests.swift */,
 				B6F48F0AAA6AFFCE895A74A9 /* WatchStatusPresentationTests.swift */,
+				A1B2C3D4E5F6001122334405 /* OnboardingFlowTests.swift */,
 			);
 			name = iPhoneIntegrationTests;
 			path = Tests/iPhoneIntegrationTests;
@@ -2003,6 +2011,8 @@
 				846FA8997B03E73439CEADE0 /* PhoneAppDelegate.swift in Sources */,
 				5784F132DD424C43117E413C /* PhoneComposition.swift in Sources */,
 				9E5BA781AA2C2ED94E995618 /* PhoneConnectionFlow.swift in Sources */,
+				A1B2C3D4E5F6001122334402 /* OnboardingPresenceCanvas.swift in Sources */,
+				A1B2C3D4E5F6001122334404 /* HomeBadgeGuideView.swift in Sources */,
 				1FBD2EC5939F7A186417E7A7 /* PhoneConnectorsView.swift in Sources */,
 				5667A0A977926F31D35F5065 /* PhoneContextDelivery.swift in Sources */,
 				3BFABC4F7D4C60589110054A /* PhoneContextSync.swift in Sources */,
@@ -2062,7 +2072,6 @@
 				7D83DD77DDD733CA2AB0A4A0 /* VoiceprintOnboardingView.swift in Sources */,
 				FB02B441D0A33A4C76020C7D /* WatchStatusView.swift in Sources */,
 				465C92A1D3E84F70A1B4620B /* ContentSafetyUI.swift in Sources */,
-				454FE740E5BE0AF897E6C39B /* WelcomeExperienceView.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -2222,6 +2231,7 @@
 				941D1B3AAB83F140579E5B14 /* TimelineDateNavigationTests.swift in Sources */,
 				C8EA107DD90104D470A3D1D9 /* TimelineReadingIntegrationTests.swift in Sources */,
 				64F64033A49096155866D1F0 /* WatchStatusPresentationTests.swift in Sources */,
+				A1B2C3D4E5F6001122334406 /* OnboardingFlowTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
