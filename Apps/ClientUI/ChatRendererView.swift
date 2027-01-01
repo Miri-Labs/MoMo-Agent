@@ -68,6 +68,7 @@ struct ChatRendererView: View {
     var onSystemAction: (UUID) -> Void = { _ in }
     var onAttachment: (UUID) -> Void = { _ in }
     var onAttachmentAction: ((UUID, ChatAttachmentAction) -> Void)? = nil
+    var onCancelAttachmentUpload: (UUID) -> Void = { _ in }
     var onRetryMessage: (UUID) -> Void = { _ in }
     var onQuickReply: (String) -> Void = { _ in }
     var onMessageFeedback: (String, String?) -> Void = { _, _ in }
@@ -110,6 +111,7 @@ struct ChatRendererView: View {
             systemAction: onSystemAction,
             attachment: onAttachment,
             attachmentAction: onAttachmentAction,
+            cancelAttachmentUpload: onCancelAttachmentUpload,
             retryMessage: onRetryMessage,
             quickReply: onQuickReply,
             messageFeedback: onMessageFeedback,
@@ -152,7 +154,8 @@ struct ChatRendererView: View {
                         recovering: { rendererReady = false; nativeEntryPlaced = false },
                         open: { openURL($0) }, regenerate: onRegenerate,
                         readingPosition: onReadingPosition, systemAction: onSystemAction,
-                        attachment: onAttachment, attachmentAction: onAttachmentAction, retryMessage: onRetryMessage,
+                        attachment: onAttachment, attachmentAction: onAttachmentAction,
+                        cancelAttachmentUpload: onCancelAttachmentUpload, retryMessage: onRetryMessage,
                         quickReply: onQuickReply, messageFeedback: onMessageFeedback,
                         choiceDecision: onChoiceDecision,
                         onReplyToMessage: onReplyToMessage,
@@ -428,6 +431,7 @@ private struct ChatWebSurface: NSViewRepresentable {
     let systemAction: (UUID) -> Void
     let attachment: (UUID) -> Void
     let attachmentAction: ((UUID, ChatAttachmentAction) -> Void)?
+    let cancelAttachmentUpload: (UUID) -> Void
     let retryMessage: (UUID) -> Void
     let quickReply: (String) -> Void
     let messageFeedback: (String, String?) -> Void
@@ -446,6 +450,7 @@ private struct ChatWebSurface: NSViewRepresentable {
         coordinator.systemAction = systemAction
         coordinator.attachment = attachment
         coordinator.attachmentAction = attachmentAction
+        coordinator.cancelAttachmentUpload = cancelAttachmentUpload
         coordinator.retryMessage = retryMessage
         coordinator.quickReply = quickReply
         coordinator.onMessageFeedback = messageFeedback
@@ -569,6 +574,7 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
     var systemAction: (UUID) -> Void
     var attachment: (UUID) -> Void = { _ in }
     var attachmentAction: ((UUID, ChatAttachmentAction) -> Void)? = nil
+    var cancelAttachmentUpload: (UUID) -> Void = { _ in }
     var retryMessage: (UUID) -> Void = { _ in }
     var quickReply: (String) -> Void = { _ in }
     var onMessageFeedback: (String, String?) -> Void = { _, _ in }
@@ -846,9 +852,15 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
         case "ready": ready = true; applyBottomInsetIfNeeded(); flush()
         case "retryMessage":
             if let value = body["value"] as? [String: String], let raw = value["turnID"], let id = UUID(uuidString: raw),
-               let snapshot = pending?.snapshot, value["sessionID"] == snapshot.sessionID,
+               let snapshot = pending?.snapshot ?? sent?.snapshot, value["sessionID"] == snapshot.sessionID,
                snapshot.messages.contains(where: { $0.role == "user" && $0.turnID == raw && $0.delivery == "failed" }) {
                 retryMessage(id)
+            }
+        case "cancelAttachmentUpload":
+            if let value = body["value"] as? [String: String], let raw = value["attachmentID"], let id = UUID(uuidString: raw),
+               let snapshot = pending?.snapshot ?? sent?.snapshot, value["sessionID"] == snapshot.sessionID,
+               snapshot.messages.flatMap(\.blocks).contains(where: { $0.type == "attachment" && $0.attachmentID == raw && $0.uploadState == "uploading" }) {
+                cancelAttachmentUpload(id)
             }
         case "regenerate":
             if let value = body["value"] as? [String: String] { requestRegeneration(value) }

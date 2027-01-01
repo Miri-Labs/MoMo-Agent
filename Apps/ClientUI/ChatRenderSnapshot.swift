@@ -46,8 +46,17 @@ struct ChatRenderSnapshot: Encodable, Equatable, Sendable {
             var aspectRatio: Double?
             var htmlPreview: HTMLPreview?
             var isGenerating: Bool?
+            var uploadState: String? = nil
+            var uploadProgress: Double? = nil
+            var uploadError: String? = nil
 
-            static func attachmentBlock(id: String, item: AgentAttachment) -> Self {
+            static func attachmentBlock(
+                id: String,
+                item: AgentAttachment,
+                uploadState: String? = nil,
+                uploadProgress: Double? = nil,
+                uploadError: String? = nil
+            ) -> Self {
                 let previewAsset = AttachmentPreviewDataURLCache.resolve(for: item)
                 let htmlMeta: HTMLPreview? = if item.isHTMLDocument, let stage = item.htmlStageMeta {
                     HTMLPreview(
@@ -76,7 +85,10 @@ struct ChatRenderSnapshot: Encodable, Equatable, Sendable {
                     excerpt: item.boundedSummaryExcerpt,
                     duration: item.displayDuration,
                     aspectRatio: previewAsset.aspectRatio,
-                    htmlPreview: htmlMeta
+                    htmlPreview: htmlMeta,
+                    uploadState: uploadState,
+                    uploadProgress: uploadProgress,
+                    uploadError: uploadError
                 )
             }
         }
@@ -297,20 +309,63 @@ struct ChatRenderSnapshot: Encodable, Equatable, Sendable {
                 let deliveryAction: String? = switch task.deliveryFailure {
                 case .macUpgradeRequired: String(localized: "更新后重试", bundle: AppLanguage.resourceBundle)
                 case .recordingReferenceChanged: String(localized: "重新选择录音", bundle: AppLanguage.resourceBundle)
-                case nil: nil
+                case .uploadCancelled, nil: nil
                 }
+                var hasFailedVideoUpload = false
+                var failedVideoPercent = 0
                 var blocks: [Message.Block] = (task.attachments ?? []).map { item in
-                    .attachmentBlock(id: turn + ":attachment:\(item.id.uuidString)", item: item)
+                    var state: String? = nil
+                    var progress: Double? = nil
+                    var uploadErr: String? = nil
+                    if task.run == nil, item.isVideoDocument, item.data != nil, item.assetSHA256 == nil {
+                        if let live = store.attachmentUploadStates[item.id] {
+                            state = live.phase.rawValue
+                            progress = (live.fraction * 100).rounded() / 100
+                            uploadErr = live.errorMessage
+                        } else if task.deliveryFailed || task.lastError != nil {
+                            state = AttachmentUploadProgress.Phase.failed.rawValue
+                            progress = 0
+                            uploadErr = task.lastError
+                        } else {
+                            state = AttachmentUploadProgress.Phase.uploading.rawValue
+                            progress = 0
+                        }
+                        if state == AttachmentUploadProgress.Phase.failed.rawValue {
+                            hasFailedVideoUpload = true
+                            failedVideoPercent = max(failedVideoPercent, Int(((progress ?? 0) * 100).rounded()))
+                        }
+                    }
+                    return .attachmentBlock(
+                        id: turn + ":attachment:\(item.id.uuidString)",
+                        item: item,
+                        uploadState: state,
+                        uploadProgress: progress,
+                        uploadError: uploadErr
+                    )
                 }
                 if !task.input.isEmpty || blocks.isEmpty {
                     blocks.append(.init(id: turn + ":input", type: "text", text: task.input))
+                }
+                let effectiveFailed = task.deliveryFailed || hasFailedVideoUpload
+                let effectiveDeliveryError: String? = if task.deliveryFailure == .uploadCancelled {
+                    failedVideoPercent > 0
+                        ? String(localized: "已取消（已传 \(failedVideoPercent)%）", bundle: AppLanguage.resourceBundle)
+                        : String(localized: "已取消上传", bundle: AppLanguage.resourceBundle)
+                } else if hasFailedVideoUpload {
+                    failedVideoPercent > 0
+                        ? String(localized: "上传中断（已传 \(failedVideoPercent)%）", bundle: AppLanguage.resourceBundle)
+                        : (task.lastError ?? String(localized: "上传中断", bundle: AppLanguage.resourceBundle))
+                } else {
+                    task.lastError
                 }
                 rows.append((task.createdAt, Message(id: turn + ":user", turnID: turn, role: "user", state: "complete",
                 blocks: blocks,
                 canonicalMessageID: "user-" + task.id.uuidString.lowercased(),
                 replyTo: task.replyTo,
                 sentAtMs: taskCreatedAtMs,
-                delivery: task.deliveryFailed ? "failed" : receipt(runID: task.run?.runID, operationID: task.id), deliveryError: task.lastError, deliveryAction: deliveryAction)))
+                delivery: effectiveFailed ? "failed" : receipt(runID: task.run?.runID, operationID: task.id),
+                deliveryError: effectiveDeliveryError,
+                deliveryAction: deliveryAction)))
             }
             for (index, text) in (task.reply?.messages ?? []).enumerated() {
                 let date = task.replyReceivedAt.flatMap { index < $0.count ? $0[index] : nil } ?? task.createdAt

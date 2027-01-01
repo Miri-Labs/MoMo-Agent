@@ -117,6 +117,9 @@ enum NativeChatItem: Equatable, Sendable {
         var aspectRatio: Double? { block.aspectRatio }
         var htmlPreview: ChatRenderSnapshot.Message.Block.HTMLPreview? { block.htmlPreview }
         var isGenerating: Bool { block.isGenerating == true }
+        var uploadState: String? { block.uploadState }
+        var uploadProgress: Double? { block.uploadProgress }
+        var uploadError: String? { block.uploadError }
     }
 
     struct UserTurnRow: Equatable, Sendable {

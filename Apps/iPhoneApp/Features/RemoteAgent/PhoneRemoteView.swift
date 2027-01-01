@@ -664,6 +664,7 @@ private struct PhoneTranscriptHost: View {
             onReadingPosition: agent.rememberReadingPosition,
             onAttachment: { id in onPreviewAttachment(store.attachment(id: id), .preview) },
             onAttachmentAction: { id, action in onPreviewAttachment(store.attachment(id: id), action) },
+            onCancelAttachmentUpload: { id in _ = store.cancelAttachmentUpload(attachmentID: id) },
             onRetryMessage: { id in
                 do {
                     if try store.reselectRecording(id: id) {

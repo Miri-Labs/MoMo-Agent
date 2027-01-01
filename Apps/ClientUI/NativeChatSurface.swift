@@ -43,6 +43,7 @@ struct NativeChatSurface: UIViewRepresentable {
     let systemAction: (UUID) -> Void
     let attachment: (UUID) -> Void
     var attachmentAction: ((UUID, ChatAttachmentAction) -> Void)? = nil
+    var cancelAttachmentUpload: (UUID) -> Void = { _ in }
     let retryMessage: (UUID) -> Void
     let quickReply: (String) -> Void
     let messageFeedback: (String, String?) -> Void
@@ -525,6 +526,8 @@ final class NativeChatCoordinator: NSObject, UICollectionViewDelegate, UIGesture
         surface?.regenerate(messageID)
     }
     func retryMessage(turnID: UUID) { surface?.retryMessage(turnID) }
+    func cancelAttachmentUpload(id: UUID) { surface?.cancelAttachmentUpload(id) }
+    var reduceMotion: Bool { lastAppearance?.reduceMotion ?? false }
     func performAttachmentAction(id: UUID, action: ChatAttachmentAction) {
         if let fn = surface?.attachmentAction { fn(id, action) } else { surface?.attachment(id) }
     }

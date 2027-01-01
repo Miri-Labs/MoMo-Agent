@@ -193,15 +193,18 @@ public struct AgentClient: Sendable {
     public func uploadConversationAttachment(_ data: Data, mediaType: String, filename: String, operationID: UUID,
                                              timeout: TimeInterval? = nil, resumable: Bool = false,
                                              probeServerOffsetFirst: Bool = false,
-                                             chunkSize: Int = AgentClient.resumableAttachmentChunkBytes) async throws -> UploadedAttachmentReceipt {
+                                             chunkSize: Int = AgentClient.resumableAttachmentChunkBytes,
+                                             onProgress: (@Sendable (_ receivedBytes: Int, _ totalBytes: Int) -> Void)? = nil) async throws -> UploadedAttachmentReceipt {
         guard !data.isEmpty, data.count <= Self.maxAttachmentUploadBytes,
               !mediaType.isEmpty, !mediaType.unicodeScalars.contains(where: { $0.value < 32 }) else { throw AgentClientError.invalidInput }
         let safe = String((filename.replacingOccurrences(of: "\r", with: "").replacingOccurrences(of: "\n", with: "")
             .addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? "attachment").prefix(256))
         if resumable {
             return try await uploadResumable(data, mediaType: mediaType, safeFilename: safe, operationID: operationID,
-                                             timeout: timeout, probeServerOffsetFirst: probeServerOffsetFirst, chunkSize: chunkSize)
+                                             timeout: timeout, probeServerOffsetFirst: probeServerOffsetFirst, chunkSize: chunkSize,
+                                             onProgress: onProgress)
         }
+        onProgress?(0, data.count)
         let resolvedTimeout = timeout ?? min(300, max(60, 30 + TimeInterval(data.count) / (64 * 1024)))
         let resp = try await rawRequest(path: ["momo", "v1", "conversation", "attachments"], method: "POST", body: data, contentType: mediaType,
                                         extraHeaders: ["Idempotency-Key": operationID.uuidString.lowercased(), "X-MoMo-Filename": safe], timeout: resolvedTimeout, bypassDataChannel: true)
@@ -209,17 +212,20 @@ public struct AgentClient: Sendable {
         guard receipt.assetSHA256.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil, receipt.byteCount == data.count else {
             throw AgentClientError.invalidResponse
         }
+        onProgress?(data.count, data.count)
         return receipt
     }
 
     private func uploadResumable(_ data: Data, mediaType: String, safeFilename: String, operationID: UUID,
-                                 timeout: TimeInterval?, probeServerOffsetFirst: Bool, chunkSize: Int) async throws -> UploadedAttachmentReceipt {
+                                 timeout: TimeInterval?, probeServerOffsetFirst: Bool, chunkSize: Int,
+                                 onProgress: (@Sendable (_ receivedBytes: Int, _ totalBytes: Int) -> Void)?) async throws -> UploadedAttachmentReceipt {
         let sha = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
         let step = max(16 * 1024, min(chunkSize, 4 * 1024 * 1024))
         let chunkTimeout = timeout ?? min(90, max(35, 20 + TimeInterval(step) / (16 * 1024)))
         let total = data.count, cached = endpoint.attachmentUploadOffsets.entry(for: sha)
         var offset = min(cached.offset, total), needsProbe = cached.needsProbe || (probeServerOffsetFirst && offset == 0 && total > step)
         var conflictSeeks = 0, digestRetries = 0
+        if offset > 0 { onProgress?(offset, total) }
 
         while true {
             try Task.checkCancellation()
@@ -244,12 +250,14 @@ public struct AgentClient: Sendable {
                 let r = try JSONDecoder().decode(UploadedAttachmentReceipt.self, from: res.data)
                 guard r.assetSHA256 == sha, r.byteCount == total else { throw AgentClientError.invalidResponse }
                 endpoint.attachmentUploadOffsets.remove(sha)
+                onProgress?(total, total)
                 return r
             case 202:
                 let p = try JSONDecoder().decode(ResumableUploadProgress.self, from: res.data)
                 guard p.receivedBytes >= (probe ? 0 : offset + 1), p.receivedBytes < total else { throw AgentClientError.invalidResponse }
                 offset = p.receivedBytes; needsProbe = false; if !probe { conflictSeeks = 0 }
                 endpoint.attachmentUploadOffsets.set(offset: offset, needsProbe: false, for: sha)
+                onProgress?(offset, total)
             case 409:
                 guard let p = try? JSONDecoder().decode(ResumableUploadProgress.self, from: res.data),
                       (0...total).contains(p.receivedBytes), conflictSeeks < 4 else {
@@ -257,11 +265,16 @@ public struct AgentClient: Sendable {
                 }
                 conflictSeeks += 1; offset = p.receivedBytes; needsProbe = (offset >= total)
                 endpoint.attachmentUploadOffsets.set(offset: min(offset, total), needsProbe: needsProbe, for: sha)
+                onProgress?(min(offset, total), total)
             default:
                 let err = Self.httpError(status: res.status, data: res.data, retryAfter: res.retryAfter)
                 if case AgentClientError.http(400, "digest_mismatch", _, _) = err {
                     endpoint.attachmentUploadOffsets.remove(sha)
-                    if digestRetries < 1 { digestRetries += 1; offset = 0; needsProbe = false; conflictSeeks = 0; continue }
+                    if digestRetries < 1 {
+                        digestRetries += 1; offset = 0; needsProbe = false; conflictSeeks = 0
+                        onProgress?(0, total)
+                        continue
+                    }
                 }
                 throw err
             }
