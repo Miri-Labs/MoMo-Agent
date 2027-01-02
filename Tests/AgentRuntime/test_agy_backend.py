@@ -7462,6 +7462,383 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
             gw._client_factory = orig_factory
             await gw.on_cleanup(app)
 
+    async def test_chat_router_inline_original_images_guards_fault_tolerance_and_excerpt(self) -> None:
+        """Foreground Chat Router passes original image bytes/MIME directly as ACP image blocks,
+        enforces 20MB/30MB ACP guards, tolerates non-image/missing files, includes blind-state
+        anti-mis-attach prompt rules, and preserves empty-body image placeholders in history excerpt.
+        """
+        import base64
+        import hashlib
+        from unittest import mock
+        from aiohttp import web
+        import backends.agy.gateway as agy_gateway_mod
+        from backends.agy.acp_client import AcpTurnResult
+        from backends.agy.gateway import AGY_MAX_INLINE_IMAGE_BYTES, AGY_MAX_INLINE_MEDIA_BYTES
+
+        self.assertEqual(AGY_MAX_INLINE_IMAGE_BYTES, 20_000_000)
+        self.assertEqual(AGY_MAX_INLINE_MEDIA_BYTES, 30_000_000)
+
+        gw = AgyGateway(
+            self.data,
+            self.connection,
+            python_executable=Path(sys.executable),
+            base_env={},
+            client_factory=self._client_factory,
+            manage_acp=False,
+        )
+        self.addCleanup(gw.bridge.close)
+        self.addCleanup(gw.store.db.close)
+        app = web.Application()
+        await gw.on_startup(app)
+        orig_factory = gw._client_factory
+        try:
+            captured_prompts: list[Any] = []
+
+            class _CapturingRouterClient:
+                alive = True
+                def start(self, **kw): pass
+                def new_session(self, **kw): return "img-router-sid"
+                def set_model(self, sid, model_id, **kw): pass
+                def prompt(self, sid, content, **kw):
+                    captured_prompts.append(content)
+                    return AcpTurnResult(text="看清啦")
+                def close_session(self, sid, **kw): pass
+                def close(self): self.alive = False
+
+            gw._client_factory = lambda _cwd: _CapturingRouterClient()
+
+            def _put_asset(payload: bytes) -> str:
+                digest = hashlib.sha256(payload).hexdigest()
+                gw.attachment_assets.mkdir(parents=True, exist_ok=True)
+                (gw.attachment_assets / digest).write_bytes(payload)
+                return digest
+
+            def _put_sparse_asset(size: int, tag: str) -> str:
+                digest = hashlib.sha256(f"sparse:{tag}:{size}".encode()).hexdigest()
+                gw.attachment_assets.mkdir(parents=True, exist_ok=True)
+                with (gw.attachment_assets / digest).open("wb") as fh:
+                    fh.write(b"\x89PNG\r\n\x1a\n")
+                    fh.truncate(size)
+                return digest
+
+            async def _admit_and_dispatch(content: str, attachments: list[dict[str, Any]] | None = None) -> tuple[str, Any]:
+                op_id = str(uuid.uuid4())
+                payload: dict[str, Any] = {"operation_id": op_id, "content": content}
+                if attachments is not None:
+                    payload["attachments"] = attachments
+                gw._admit_user_message(payload)
+                run_row = gw.bridge.db.execute("SELECT * FROM chat_runs WHERE operation_id=?", (op_id,)).fetchone()
+                assert run_row is not None
+                trig_row = gw.bridge.db.execute("SELECT * FROM triggers WHERE id=?", (run_row["trigger_id"],)).fetchone()
+                assert trig_row is not None
+                before = len(captured_prompts)
+                await gw._dispatch_chat_trigger(dict(trig_row), dict(run_row), stop_ev=threading.Event())
+                self.assertEqual(len(captured_prompts), before + 1)
+                return str(run_row["run_id"]), captured_prompts[-1]
+
+            # 1. Image-only message with uploaded PNG + HEIC assets -> exact original bytes & original MIME blocks (fresh session).
+            png_bytes = b"\x89PNG\r\n\x1a\n" + b"png-raw-pixel-data-0123456789"
+            heic_bytes = b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00heicraw-bytes"
+            png_sha = _put_asset(png_bytes)
+            heic_sha = _put_asset(heic_bytes)
+            run1, sent1 = await _admit_and_dispatch(
+                "",
+                [
+                    {"id": str(uuid.uuid4()), "name": "shot.png", "kind": "image", "media_type": "image/png", "byte_count": len(png_bytes), "asset_sha256": png_sha},
+                    {"id": str(uuid.uuid4()), "name": "photo.heic", "kind": "image", "media_type": "image/heic", "byte_count": len(heic_bytes), "asset_sha256": heic_sha},
+                ],
+            )
+            self.assertIsInstance(sent1, list)
+            self.assertEqual(len(sent1), 3)
+            self.assertEqual(sent1[0]["type"], "text")
+            self.assertIn("[用户附带图片: shot.png", sent1[0]["text"])
+            self.assertIn("[用户附带图片: photo.heic", sent1[0]["text"])
+            self.assertEqual(sent1[1], {"type": "image", "data": base64.b64encode(png_bytes).decode("ascii"), "mimeType": "image/png"})
+            self.assertEqual(sent1[2], {"type": "image", "data": base64.b64encode(heic_bytes).decode("ascii"), "mimeType": "image/heic"})
+
+            # 2. Inline base64 image + text -> exact original bytes & MIME (reused session).
+            jpeg_bytes = b"\xff\xd8\xff\xe0jpeg-inline-bytes"
+            jpeg_b64 = base64.b64encode(jpeg_bytes).decode("ascii")
+            _, sent2 = await _admit_and_dispatch(
+                "帮我看看这张图",
+                [{"id": str(uuid.uuid4()), "name": "inline.jpg", "kind": "image", "media_type": "image/jpeg", "byte_count": len(jpeg_bytes), "data": jpeg_b64}],
+            )
+            self.assertIsInstance(sent2, list)
+            self.assertEqual(len(sent2), 2)
+            self.assertIn("帮我看看这张图", sent2[0]["text"])
+            self.assertEqual(sent2[1], {"type": "image", "data": jpeg_b64, "mimeType": "image/jpeg"})
+
+            # 3. Non-image document only -> stays plain str (no image blocks).
+            pdf_bytes = b"%PDF-1.7\nhello"
+            pdf_sha = _put_asset(pdf_bytes)
+            _, sent3 = await _admit_and_dispatch(
+                "",
+                [{"id": str(uuid.uuid4()), "name": "spec.pdf", "kind": "document", "media_type": "application/pdf", "byte_count": len(pdf_bytes), "asset_sha256": pdf_sha}],
+            )
+            self.assertIsInstance(sent3, str)
+            self.assertIn("[附件文件: spec.pdf", sent3)
+
+            # 4. Real default 20,000,001 B sparse asset is skipped by stat() without reading body,
+            #    and exact single/total byte guards + partial-skip end-to-end flow behave cleanly.
+            huge_sha = _put_sparse_asset(AGY_MAX_INLINE_IMAGE_BYTES + 1, "over20m")
+            blocks_over20m, skipped_over20m = gw._build_router_image_blocks(json.dumps([
+                {"kind": "image", "name": "huge.png", "media_type": "image/png", "asset_sha256": huge_sha},
+            ]))
+            self.assertEqual(blocks_over20m, [])
+            self.assertEqual(skipped_over20m, ["huge.png"])
+
+            b200 = b"\x89PNG\r\n\x1a\n" + (b"\x01" * (200 - 8))
+            b201 = b"\x89PNG\r\n\x1a\n" + (b"\x02" * (201 - 8))
+            b150a = b"\x89PNG\r\n\x1a\n" + (b"\x03" * (150 - 8))
+            b150b = b"\x89PNG\r\n\x1a\n" + (b"\x04" * (150 - 8))
+            b151 = b"\x89PNG\r\n\x1a\n" + (b"\x05" * (151 - 8))
+            b180 = b"\x89PNG\r\n\x1a\n" + (b"\x06" * (180 - 8))
+            b100 = b"\x89PNG\r\n\x1a\n" + (b"\x07" * (100 - 8))
+            sha200, sha201 = _put_asset(b200), _put_asset(b201)
+            sha150a, sha150b, sha151 = _put_asset(b150a), _put_asset(b150b), _put_asset(b151)
+            sha180, sha100 = _put_asset(b180), _put_asset(b100)
+
+            with mock.patch.multiple(agy_gateway_mod, AGY_MAX_INLINE_IMAGE_BYTES=200, AGY_MAX_INLINE_MEDIA_BYTES=300):
+                # End-to-end: all skipped stays str with local path + skip notice; partial skip keeps valid block + skip notice.
+                _, sent_all_skip = await _admit_and_dispatch(
+                    "看看这张大图",
+                    [{"id": str(uuid.uuid4()), "name": "huge.png", "kind": "image", "media_type": "image/png", "byte_count": len(b201), "asset_sha256": sha201}],
+                )
+                self.assertIsInstance(sent_all_skip, str)
+                self.assertIn("[用户附带图片: huge.png (本地路径:", sent_all_skip)
+                self.assertIn("未内联附带画面（huge.png）", sent_all_skip)
+
+                _, sent_partial = await _admit_and_dispatch(
+                    "两张对比下",
+                    [
+                        {"id": str(uuid.uuid4()), "name": "ok.png", "kind": "image", "media_type": "image/png", "byte_count": len(b180), "asset_sha256": sha180},
+                        {"id": str(uuid.uuid4()), "name": "too_big.png", "kind": "image", "media_type": "image/png", "byte_count": len(b150a), "asset_sha256": sha150a},
+                    ],
+                )
+                self.assertIsInstance(sent_partial, list)
+                self.assertEqual(len(sent_partial), 2)
+                self.assertIn("未内联附带画面（too_big.png）", sent_partial[0]["text"])
+                self.assertIn("[用户附带图片: too_big.png (本地路径:", sent_partial[0]["text"])
+                self.assertEqual(sent_partial[1]["data"], base64.b64encode(b180).decode("ascii"))
+
+                # Exact single-image & cumulative boundaries + zero-remaining-budget short-circuit + oversized inline b64 guard.
+                self.assertEqual(len(gw._build_router_image_blocks(json.dumps([
+                    {"kind": "image", "name": "eq.png", "media_type": "image/png", "asset_sha256": sha200},
+                ]))[0]), 1)
+                self.assertEqual(gw._build_router_image_blocks(json.dumps([
+                    {"kind": "image", "name": "a.png", "media_type": "image/png", "asset_sha256": sha150a},
+                    {"kind": "image", "name": "b.png", "media_type": "image/png", "asset_sha256": sha150b},
+                    {"kind": "image", "name": "c.png", "media_type": "image/png", "asset_sha256": png_sha},
+                ]))[1], ["c.png"])
+                self.assertEqual(gw._build_router_image_blocks(json.dumps([
+                    {"kind": "image", "name": "a.png", "media_type": "image/png", "asset_sha256": sha150a},
+                    {"kind": "image", "name": "over.png", "media_type": "image/png", "asset_sha256": sha151},
+                ]))[1], ["over.png"])
+                blocks_mix, skipped_mix = gw._build_router_image_blocks(json.dumps([
+                    {"kind": "image", "name": "i180.png", "media_type": "image/png", "asset_sha256": sha180},
+                    {"kind": "image", "name": "i150.png", "media_type": "image/png", "asset_sha256": sha150a},
+                    {"kind": "image", "name": "i100.png", "media_type": "image/png", "asset_sha256": sha100},
+                ]))
+                self.assertEqual(len(blocks_mix), 2)
+                self.assertEqual(skipped_mix, ["i150.png"])
+                self.assertEqual(gw._build_router_image_blocks(json.dumps([
+                    {"kind": "image", "name": "big_b64.png", "media_type": "image/png", "data": base64.b64encode(b201).decode("ascii")},
+                ])), ([], ["big_b64.png"]))
+
+            # 5. Fault tolerance: missing asset, invalid digest, corrupt base64, malformed MIME ("image/"),
+            #    MIME with params, sniffed MIME correction (mislabeled JPEG as PNG, PDF disguised as PNG,
+            #    unknown magic bytes keeping declared image/*), malformed JSON.
+            jpeg_sha = _put_asset(jpeg_bytes)
+            bmp_bytes = b"BM\x36\x00\x00\x00\x00\x00\x00\x00bmp-payload"
+            bmp_sha = _put_asset(bmp_bytes)
+            blocks_ft, skipped_ft = gw._build_router_image_blocks(json.dumps([
+                {"kind": "document", "name": "doc.pdf", "media_type": "application/pdf", "asset_sha256": pdf_sha},
+                {"kind": "image", "name": "missing.png", "media_type": "image/png", "asset_sha256": "0" * 64},
+                {"kind": "image", "name": "bad_digest.png", "media_type": "image/png", "asset_sha256": "../etc/passwd"},
+                {"kind": "image", "name": "bad_b64.png", "media_type": "image/png", "data": "not-valid-base64!!!"},
+                {"kind": "image", "name": "empty_sub.png", "media_type": "image/", "data": jpeg_b64},
+                {"kind": "image", "name": "param.png", "media_type": "Image/PNG; charset=binary", "asset_sha256": png_sha},
+                {"kind": "image", "name": "sniffed.png", "media_type": "", "asset_sha256": png_sha},
+                {"kind": "image", "name": "mislabeled_jpg.png", "media_type": "image/png", "asset_sha256": jpeg_sha},
+                {"kind": "image", "name": "custom.bmp", "media_type": "image/bmp", "asset_sha256": bmp_sha},
+                {"kind": "image", "name": "fake_img.pdf", "media_type": "", "asset_sha256": pdf_sha},
+                {"kind": "image", "name": "spoofed_pdf.png", "media_type": "image/png", "asset_sha256": pdf_sha},
+            ]))
+            self.assertEqual([b["mimeType"] for b in blocks_ft], ["image/png", "image/png", "image/jpeg", "image/bmp"])
+            self.assertEqual(blocks_ft[0]["data"], base64.b64encode(png_bytes).decode("ascii"))
+            self.assertEqual(blocks_ft[2]["data"], jpeg_b64)
+            self.assertEqual(
+                skipped_ft,
+                ["missing.png", "bad_digest.png", "bad_b64.png", "empty_sub.png", "fake_img.pdf", "spoofed_pdf.png"],
+            )
+            self.assertEqual(gw._build_router_image_blocks("{not-json"), ([], []))
+
+            # 6. System prompt includes blind-state anti-mis-attach rule, and long prompts preserve video marker.
+            sys_prompt = gw._build_main_chat_system_prompt(memory_snapshot="")
+            self.assertIn("盲态", sys_prompt)
+            self.assertIn("严禁盲目 `momo_attach_worker`", sys_prompt)
+            long_video_prompt = ("很长的说明" * 500) + "\n\n[用户附带视频: demo.mp4 (本地路径: /tmp/demo.mp4)]"
+            self.assertIn("[用户附带视频: demo.mp4", AgyGateway._summarize_prompt_for_router(long_video_prompt))
+
+            # 7. _recent_conversation_excerpt & _unseen_assistant_messages_since preserve empty-body placeholders.
+            last_seq = gw._latest_message_seq()
+            gw.store.append_assistant(
+                "worker:img-only", "", time.time(),
+                attachments=[{"id": str(uuid.uuid4()), "name": "chart.png", "kind": "image", "media_type": "image/png", "byte_count": len(png_bytes), "asset_sha256": png_sha}],
+            )
+            excerpt = gw._recent_conversation_excerpt(limit=12)
+            self.assertIn("[主人] [图片: shot.png] [图片: photo.heic]", excerpt)
+            self.assertIn("[主人] 帮我看看这张图", excerpt)
+            self.assertIn("[主人] [附件: spec.pdf]", excerpt)
+            self.assertIn("[Momo] [图片: chart.png]", excerpt)
+            self.assertNotIn("[图片: shot.png]", gw._recent_conversation_excerpt(limit=12, exclude_run_id=run1))
+            unseen_text, _ = gw._unseen_assistant_messages_since(last_seq)
+            self.assertIn("[Momo 后台/主动回复] [图片: chart.png]", unseen_text)
+            from conversation_store import format_attachment_placeholders
+            self.assertEqual(format_attachment_placeholders(json.dumps([{"kind": "image", "name": ""}, {"kind": "document"}])), "[图片] [附件]")
+            self.assertEqual(format_attachment_placeholders("{bad"), "")
+
+            # 8. ACP / upstream rejection of inline images (AcpRpcError before any output/tool call)
+            #    gracefully falls back to text-only retry with a single blind-state notice and preserves warm session;
+            #    mid-turn AcpRpcError after streamed output/tool activity or repeated AcpRpcError does NOT loop.
+            from backends.agy.acp_client import AcpRpcError
+
+            reject_calls: list[Any] = []
+            reject_mode = {"kind": "reject_image_once"}
+
+            class _RejectingImageClient:
+                alive = True
+                def start(self, **kw): pass
+                def new_session(self, **kw): return "fallback-sid"
+                def set_model(self, sid, model_id, **kw): pass
+                def prompt(self, sid, content, *, on_update=None, **kw):
+                    reject_calls.append(content)
+                    mode = reject_mode["kind"]
+                    if mode == "reject_image_once" and isinstance(content, list):
+                        raise AcpRpcError(-32602, "unsupported image mimeType: image/heic")
+                    if mode == "reject_image_once_segmented":
+                        if isinstance(content, list):
+                            raise AcpRpcError(-32602, "unsupported image mimeType: image/heic")
+                        if on_update is not None:
+                            on_update({"sessionUpdate": "agent_message_chunk", "content": {"text": "第一段<message_break/>第二段"}})
+                        return AcpTurnResult(text="第一段<message_break/>第二段")
+                    if mode == "fail_after_stream" and isinstance(content, list):
+                        if on_update is not None:
+                            on_update({"sessionUpdate": "agent_message_chunk", "content": {"text": "先看一半<message_break/>"}})
+                        raise AcpRpcError(-32603, "mid-turn upstream error")
+                    if mode == "fail_after_tool" and isinstance(content, list):
+                        if on_update is not None:
+                            on_update({"sessionUpdate": "tool_call", "toolCallId": "tc-1", "status": "in_progress"})
+                        raise AcpRpcError(-32603, "mid-tool upstream error")
+                    if mode == "always_fail":
+                        raise AcpRpcError(-32603, "backend unavailable")
+                    return AcpTurnResult(text="已走纯文本降级")
+                def close_session(self, sid, **kw): pass
+                def close(self): self.alive = False
+
+            gw._reset_warm_chat_client(drop_session=True)
+            gw._client_factory = lambda _cwd: _RejectingImageClient()
+
+            async def _run_once(content: str, attachments: list[dict[str, Any]]) -> dict[str, Any]:
+                op_id = str(uuid.uuid4())
+                gw._admit_user_message({"operation_id": op_id, "content": content, "attachments": attachments})
+                run_row = gw.bridge.db.execute("SELECT * FROM chat_runs WHERE operation_id=?", (op_id,)).fetchone()
+                assert run_row is not None
+                trig_row = gw.bridge.db.execute("SELECT * FROM triggers WHERE id=?", (run_row["trigger_id"],)).fetchone()
+                assert trig_row is not None
+                await gw._dispatch_chat_trigger(dict(trig_row), dict(run_row), stop_ev=threading.Event())
+                final_row = gw.bridge.db.execute("SELECT * FROM chat_runs WHERE run_id=?", (run_row["run_id"],)).fetchone()
+                assert final_row is not None
+                return dict(final_row)
+
+            # Fallback succeeds when HEIC inlined + huge.png skipped -> single unified blind-state notice with both names.
+            with mock.patch.multiple(agy_gateway_mod, AGY_MAX_INLINE_IMAGE_BYTES=200, AGY_MAX_INLINE_MEDIA_BYTES=300):
+                fb_row = await _run_once(
+                    "帮我看下这两张",
+                    [
+                        {"id": str(uuid.uuid4()), "name": "photo.heic", "kind": "image", "media_type": "image/heic", "byte_count": len(heic_bytes), "asset_sha256": heic_sha},
+                        {"id": str(uuid.uuid4()), "name": "huge.png", "kind": "image", "media_type": "image/png", "byte_count": len(b201), "asset_sha256": sha201},
+                    ],
+                )
+            self.assertEqual(fb_row["status"], "completed")
+            self.assertEqual(gw._main_chat_session_id, "fallback-sid")
+            self.assertEqual(len(reject_calls), 2)
+            self.assertIsInstance(reject_calls[0], list)
+            self.assertIsInstance(reject_calls[1], str)
+            self.assertIn("未接受内联图片画面（photo.heic、huge.png）", reject_calls[1])
+            self.assertNotIn("因超过直传上限或暂不可读", reject_calls[1])
+            self.assertIn("[用户附带图片: photo.heic (本地路径:", reject_calls[1])
+            self.assertIn("[用户附带图片: huge.png (本地路径:", reject_calls[1])
+
+            # Mid-turn failure after streamed text must NOT retry.
+            reject_calls.clear()
+            reject_mode["kind"] = "fail_after_stream"
+            mid_row = await _run_once(
+                "再看一张",
+                [{"id": str(uuid.uuid4()), "name": "shot.png", "kind": "image", "media_type": "image/png", "byte_count": len(png_bytes), "asset_sha256": png_sha}],
+            )
+            self.assertEqual(mid_row["status"], "failed")
+            self.assertEqual(len(reject_calls), 1)
+
+            # Mid-turn failure after tool_call must NOT retry.
+            reject_calls.clear()
+            reject_mode["kind"] = "fail_after_tool"
+            tool_row = await _run_once(
+                "再看一张",
+                [{"id": str(uuid.uuid4()), "name": "shot.png", "kind": "image", "media_type": "image/png", "byte_count": len(png_bytes), "asset_sha256": png_sha}],
+            )
+            self.assertEqual(tool_row["status"], "failed")
+            self.assertEqual(len(reject_calls), 1)
+
+            # Persistent AcpRpcError retries at most once then fails cleanly.
+            reject_calls.clear()
+            reject_mode["kind"] = "always_fail"
+            fail_row = await _run_once(
+                "再看一张",
+                [{"id": str(uuid.uuid4()), "name": "shot.png", "kind": "image", "media_type": "image/png", "byte_count": len(png_bytes), "asset_sha256": png_sha}],
+            )
+            self.assertEqual(fail_row["status"], "failed")
+            self.assertEqual(len(reject_calls), 2)
+            self.assertIsInstance(reject_calls[0], list)
+            self.assertIsInstance(reject_calls[1], str)
+
+            # Segmented mode: immediate AcpRpcError falls back and streams both bubbles; mid-stream error does NOT retry.
+            from backends.agy.segmented_reply import SegmentedReplyConfig
+            orig_seg_cfg, orig_seg_enabled = gw._segmented_reply_config, gw._segmented_reply_enabled
+            try:
+                gw._segmented_reply_config = SegmentedReplyConfig(enabled=True, min_delay_s=0.0, max_delay_s=0.0, jitter_s=0.0, delay_scale=0.0)
+                gw._segmented_reply_enabled = True
+
+                reject_calls.clear()
+                reject_mode["kind"] = "reject_image_once_segmented"
+                seg_fb_row = await _run_once(
+                    "分段看下",
+                    [{"id": str(uuid.uuid4()), "name": "photo.heic", "kind": "image", "media_type": "image/heic", "byte_count": len(heic_bytes), "asset_sha256": heic_sha}],
+                )
+                self.assertEqual(seg_fb_row["status"], "completed")
+                self.assertEqual(gw._main_chat_session_id, "fallback-sid")
+                self.assertEqual(len(reject_calls), 2)
+                seg_bubbles = [
+                    r["content"]
+                    for r in gw.store.db.execute("SELECT content FROM messages WHERE run_id=? AND role='assistant' ORDER BY seq", (seg_fb_row["run_id"],)).fetchall()
+                ]
+                self.assertEqual(seg_bubbles, ["第一段", "第二段"])
+
+                reject_calls.clear()
+                reject_mode["kind"] = "fail_after_stream"
+                seg_mid_row = await _run_once(
+                    "分段中途报错",
+                    [{"id": str(uuid.uuid4()), "name": "shot.png", "kind": "image", "media_type": "image/png", "byte_count": len(png_bytes), "asset_sha256": png_sha}],
+                )
+                self.assertEqual(seg_mid_row["status"], "failed")
+                self.assertEqual(len(reject_calls), 1)
+            finally:
+                gw._segmented_reply_config = orig_seg_cfg
+                gw._segmented_reply_enabled = orig_seg_enabled
+        finally:
+            gw._client_factory = orig_factory
+            await gw.on_cleanup(app)
+
 
 if __name__ == "__main__":
     unittest.main()

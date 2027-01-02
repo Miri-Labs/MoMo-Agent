@@ -47,7 +47,7 @@ from momo_agent import profile_directory
 from memory_review import InvalidReviewReceipt, STALLED_REVIEW, outcome as verify_review_receipt
 from apple_pim import ApplePIM
 from context_store import Conflict as ContextConflict, ContextStore, logical_local_date, read_day_start_hour
-from conversation_store import ConversationConflictError, ProductStore, collect_deliverable_attachments, sniff_attachment_media_type, strip_delivery_directives
+from conversation_store import ConversationConflictError, ProductStore, collect_deliverable_attachments, format_attachment_placeholders, sniff_attachment_media_type, strip_delivery_directives
 from confirmation import active_attention, confirmation_message, ticket_strength
 from provider_notice import (
     canonical_provider,
@@ -4911,8 +4911,17 @@ class SuperAgentGateway:
                 clauses.append("created_at <= ?"); params.append(until_ts)
             where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
             with closing(memory_review.readonly(conv_path)) as db:
-                rows = db.execute(f"SELECT seq,role,substr(content, 1, 1200) AS content,created_at FROM ({memory_review.eligible_chat_messages(db)}) {where_sql} ORDER BY seq DESC LIMIT ?", [*params, lim]).fetchall()
-            return {"messages": [{**dict(r), **({"created_at_local": time.strftime("%Y-%m-%d %H:%M", time.localtime(float(r["created_at"])))} if r["created_at"] else {})} for r in reversed(rows)]}
+                rows = db.execute(f"SELECT seq,role,substr(content, 1, 1200) AS content,attachments_json,created_at FROM ({memory_review.eligible_chat_messages(db)}) {where_sql} ORDER BY seq DESC LIMIT ?", [*params, lim]).fetchall()
+            return {"messages": [
+                {
+                    "seq": r["seq"],
+                    "role": r["role"],
+                    "content": r["content"] if str(r["content"] or "").strip() else format_attachment_placeholders(r["attachments_json"])[:1200],
+                    "created_at": r["created_at"],
+                    **({"created_at_local": time.strftime("%Y-%m-%d %H:%M", time.localtime(float(r["created_at"])))} if r["created_at"] else {}),
+                }
+                for r in reversed(rows)
+            ]}
 
         with closing(ContextStore(self.data / "context")) as store:
             if op == "exclude_recording_speaker":
@@ -8235,10 +8244,20 @@ class SuperAgentGateway:
                 else:
                     await _enrich_proactive(body_obj, [m["text"] for m in messages[-6:] if m.get("text")], sid=sid, include_sit=True, recall_limit=5, max_chars=1800)
             return web.json_response({"messages": messages, "body": body_obj, **({"next": next_cursor} if next_cursor else {})})
-        rows = self.store.db.execute("SELECT id, role, content, created_at FROM messages ORDER BY seq DESC LIMIT 30").fetchall()
-        messages = [{"id": r["id"], "from": "assistant" if r["role"] == "assistant" else "owner", "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(r["created_at"])), "text": r["content"], **({"bot": True} if r["role"] == "assistant" else {})} for r in reversed(rows)]
+        rows = self.store.db.execute("SELECT id, role, content, attachments_json, created_at FROM messages ORDER BY seq DESC LIMIT 30").fetchall()
+        messages = [
+            {
+                "id": r["id"],
+                "from": "assistant" if r["role"] == "assistant" else "owner",
+                "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(r["created_at"])),
+                "text": r["content"] if str(r["content"] or "").strip() else format_attachment_placeholders(r["attachments_json"]),
+                **({"bot": True} if r["role"] == "assistant" else {}),
+            }
+            for r in reversed(rows)
+        ]
         chat_body: dict = {"thread_id": thread_id}
-        if include_body and (lc := await asyncio.to_thread(build_life_context_pack, self.data, texts=[m["text"] for m in messages if m.get("from") == "owner" and m.get("text")][-4:], include_core_memory=False, include_situation=True, recall_limit=6, max_recall_chars=2000)):
+        owner_recall_texts = [r["content"] for r in reversed(rows) if r["role"] != "assistant" and isinstance(r["content"], str) and r["content"].strip()][-4:]
+        if include_body and (lc := await asyncio.to_thread(build_life_context_pack, self.data, texts=owner_recall_texts, include_core_memory=False, include_situation=True, recall_limit=6, max_recall_chars=2000)):
             chat_body["life_context"] = lc
         return web.json_response({"messages": messages, "body": chat_body})
 

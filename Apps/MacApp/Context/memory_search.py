@@ -9,6 +9,7 @@ import json
 from pathlib import Path
 import re
 import sqlite3
+import sys
 import unicodedata
 
 from context_store import ContextStore, Conflict, canonical, digest
@@ -275,9 +276,18 @@ class MemorySearch:
         if chat_path.is_file():
             with closing(readonly(chat_path)) as chat:
                 rows = chat.execute(eligible_chat_messages(chat)).fetchall()
+            placeholder_fn = None
             for row in rows:
                 identity = "chat:" + str(row["seq"])
-                doc = _document(identity, "chat", row["content"],
+                text = row["content"]
+                if (not isinstance(text, str) or not text.strip()) and row["attachments_json"]:
+                    if placeholder_fn is None:
+                        runtime_dir = str(Path(__file__).resolve().parents[1] / "Runtime")
+                        if runtime_dir not in sys.path:
+                            sys.path.insert(0, runtime_dir)
+                        from conversation_store import format_attachment_placeholders as placeholder_fn
+                    text = placeholder_fn(row["attachments_json"])
+                doc = _document(identity, "chat", text,
                                 {"seq": row["seq"], "role": row["role"], "created_at": row["created_at"],
                                  "basis": "user_statement" if row["role"] == "user" else "assistant_statement"})
                 sync(identity, doc[-1], lambda doc=doc: [doc])

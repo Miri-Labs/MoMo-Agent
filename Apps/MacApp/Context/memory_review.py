@@ -224,10 +224,11 @@ def chat_idle(data, now, idle_seconds=CHAT_IDLE_SECONDS):
 
 
 def eligible_chat_messages(db):
-    """Shared SELECT for Dream evidence, including profiles predating source_key."""
+    """Shared SELECT for Dream evidence, including profiles predating source_key/attachments_json."""
     columns = {r[1] for r in db.execute("PRAGMA table_info(messages)")}
     source_filter = "AND COALESCE(m.source_key, '') NOT LIKE 'dream-briefing:%'" if "source_key" in columns else ""
-    return f"""SELECT m.seq, m.role, m.content, m.created_at FROM messages m
+    att_col = "m.attachments_json" if "attachments_json" in columns else "NULL AS attachments_json"
+    return f"""SELECT m.seq, m.role, m.content, {att_col}, m.created_at FROM messages m
         LEFT JOIN inputs i ON i.operation_id=m.operation_id
         WHERE m.role IN ('user','assistant')
           AND COALESCE(m.operation_id, '') NOT LIKE 'dream-briefing:%' {source_filter}

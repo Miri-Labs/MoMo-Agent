@@ -3,6 +3,7 @@ import base64, hashlib, io, json, math, os, re, shutil, sqlite3, struct, subproc
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Any
 from aiohttp import web
 from conversation_events import ConversationEvents
 from momo_choices_parser import (
@@ -336,6 +337,23 @@ def _generate_image_preview_jpeg(source_path: Path, max_bytes: int = 64_000) -> 
     except Exception:
         return None
     return None
+
+
+def parse_attachment_list(raw: str | None) -> list[dict[str, Any]]:
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+    except (ValueError, TypeError):
+        return []
+    return [x for x in parsed if isinstance(x, dict)] if isinstance(parsed, list) else []
+
+
+def format_attachment_placeholders(attachments_json: str | None) -> str:
+    return " ".join(
+        f"[{'图片' if item.get('kind') == 'image' else '附件'}{f': {name}' if (name := ' '.join(str(item.get('name') or '').split())) else ''}]"
+        for item in parse_attachment_list(attachments_json)
+    )
 
 
 def sniff_attachment_media_type(source_path: Path) -> str:
@@ -1091,12 +1109,7 @@ class ProductStore:
                 raise ValueError('Cannot reply to system message')
             body = _sanitize_reply_prompt_body(row['content'] or '', strip_choices=True, limit=1200)
             if not body and row['attachments_json']:
-                try:
-                    atts = json.loads(row['attachments_json'])
-                    if isinstance(atts, list):
-                        body = ', '.join(str(a.get('name', '')).strip() for a in atts if isinstance(a, dict) and a.get('name'))[:1200].strip()
-                except ValueError:
-                    pass
+                body = ', '.join(name for a in parse_attachment_list(row['attachments_json']) if (name := str(a.get('name') or '').strip()))[:1200].strip()
             ex = _compact_reply_excerpt(body, strip_choices=False, limit=200)
             if not ex:
                 raise ValueError('Referenced message has no replyable content')
@@ -1129,16 +1142,18 @@ class ProductStore:
             atts_json = json.dumps(attachments, ensure_ascii=False) if attachments else None
             if target is None:
                 work_id = 'work-' + operation
-                rows = self.db.execute("""SELECT m.seq,m.role,m.content FROM messages m LEFT JOIN inputs i ON i.operation_id=m.operation_id
+                rows = self.db.execute("""SELECT m.seq,m.role,m.content,m.attachments_json FROM messages m LEFT JOIN inputs i ON i.operation_id=m.operation_id
                     WHERE m.role IN ('user','assistant') AND (i.intent IS NULL OR i.intent!='steer' OR i.delivery_state='applied') ORDER BY m.seq DESC LIMIT 40""").fetchall()
                 hist, sz = [], 0
                 for r in rows:
-                    if not r['content']:
+                    raw_body = str(r['content'] or '')
+                    body = raw_body if raw_body.strip() else format_attachment_placeholders(r['attachments_json'])
+                    if not body:
                         continue
-                    sz += len(r['content'].encode())
+                    sz += len(body.encode())
                     if sz > 24576:
                         break
-                    hist.append({'role': r['role'], 'content': r['content']})
+                    hist.append({'role': r['role'], 'content': body})
                 title = ' '.join(content.split())[:64] or (attachments[0]['name'][:64] if attachments else '任务')
                 self.db.execute('INSERT INTO works(id,native_root,origin_run_id,title,created_at,context_through_seq,context_json) VALUES(?,?,?,?,?,?,?)',
                                 (work_id, 'momo-work-' + operation, run, title, time.time(), rows[0]['seq'] if rows else 0, json.dumps(hist[::-1], ensure_ascii=False)))
