@@ -90,20 +90,23 @@ final class SettingsHierarchyTests: XCTestCase {
             capture(app, "通知")
             back(app)
         }
-        let contextRow = app.buttons["settings.phoneContext"]
-        for _ in 0..<5 where !contextRow.isHittable { app.swipeUp() }
-        XCTAssertTrue(contextRow.isHittable, "phoneContext")
-        contextRow.tap()
-        XCTAssertTrue(app.navigationBars["手机上下文"].waitForExistence(timeout: 10))
-        capture(app, "手机上下文")
-        for (identifier, title) in [("health", "健康数据"), ("visits", "到访地点"), ("calendar", "日历"), ("reminders", "提醒事项")] {
-            let row = app.buttons["settings." + identifier]
+        XCTAssertFalse(app.buttons["settings.phoneContext"].exists)
+        let connectorsRow = app.buttons["settings.connectors"]
+        for _ in 0..<5 where !connectorsRow.isHittable { app.swipeUp() }
+        XCTAssertTrue(connectorsRow.isHittable, "connectors")
+        connectorsRow.tap()
+        XCTAssertTrue(app.navigationBars["连接器"].waitForExistence(timeout: 10))
+        XCTAssertFalse(app.switches["connectors.filter.connectedOnly"].exists)
+        capture(app, "连接器")
+        for (identifier, title) in [("calendar", "日历"), ("reminders", "提醒事项"), ("health", "健康"), ("visits", "到访地点"), ("motion", "运动与出行"), ("telemetry", "设备电量与状态")] {
+            let row = app.buttons["connectors.device." + identifier]
             for _ in 0..<5 where !row.isHittable { app.swipeUp() }
             XCTAssertTrue(row.isHittable, identifier)
             row.tap()
             XCTAssertTrue(app.navigationBars[title].waitForExistence(timeout: 10), title)
             capture(app, title)
-            back(app)
+            app.navigationBars[title].buttons["完成"].tap()
+            XCTAssertTrue(app.navigationBars["连接器"].waitForExistence(timeout: 5), "dismiss \(title)")
         }
         back(app)
         for (identifier, title) in [("speech.mac", "转录设置"), ("speakers", "人物声纹"), ("storage", "储存空间")] {

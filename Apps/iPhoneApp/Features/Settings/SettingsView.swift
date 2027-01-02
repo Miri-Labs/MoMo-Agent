@@ -42,14 +42,9 @@ struct SettingsView: View {
             || remoteAgent.sourcesFailure != nil
     }
 
-    private var phoneContextRowValue: String {
-        var enabledCount = 0
-        if remoteAgent.deviceTelemetry?.enabled == true { enabledCount += 1 }
-        if remoteAgent.health?.enabled == true { enabledCount += 1 }
-        if let sources = remoteAgent.sources {
-            enabledCount += PhoneSourceKind.allCases.filter { sources.preference($0).enabled }.count
-        }
-        return enabledCount > 0 ? String(localized: "已开启 \(enabledCount) 项") : String(localized: "未开启")
+    private var connectorsRowValue: String {
+        let count = remoteAgent.connectedConnectorCount
+        return count > 0 ? String(localized: "已连接 \(count) 项") : String(localized: "未连接")
     }
 
     private var macConnectionRowValue: String {
@@ -77,15 +72,8 @@ struct SettingsView: View {
             }
             if remoteAgent.connection != nil || hasPhoneContextSources {
                 Section("数据来源") {
-                    if remoteAgent.connection != nil {
-                        settingsLink("连接器", symbol: "link", value: "邮箱与飞书", id: "settings.connectors") {
-                            PhoneConnectorsView(remoteAgent: remoteAgent)
-                        }
-                    }
-                    if hasPhoneContextSources {
-                        settingsLink("手机上下文", symbol: "iphone", value: phoneContextRowValue, id: "settings.phoneContext") {
-                            PhoneContextSettingsView(remoteAgent: remoteAgent)
-                        }
+                    settingsLink("连接器", symbol: "link", value: connectorsRowValue, id: "settings.connectors") {
+                        PhoneConnectorsView(remoteAgent: remoteAgent)
                     }
                 }
             }
@@ -156,6 +144,9 @@ struct SettingsView: View {
         .navigationTitle("设置")
         .navigationBarTitleDisplayMode(.large)
         .task { await illustrations?.refresh(minimumInterval: 3) }
+        .task(id: "\(remoteAgent.desktopClientID.uuidString)-\(remoteAgent.connectionManager.state == .ready)") {
+            await remoteAgent.refreshConnectorsSnapshot()
+        }
         .onDisappear { versionTapCount = 0 }
         .fullScreenCover(isPresented: $previewingWelcome) {
             PhoneConnectionFlow(agent: remoteAgent, earphone: earphone, mode: .preview, finish: { previewingWelcome = false })
@@ -211,68 +202,6 @@ struct SettingsView: View {
             } label: {
                 Label {
                     Text(title)
-                } icon: {
-                    Image(systemName: symbol).symbolVariant(.none).foregroundStyle(.secondary)
-                }
-            }
-        }
-        .accessibilityIdentifier(id)
-    }
-}
-
-private struct PhoneContextSettingsView: View {
-    let remoteAgent: PhoneRemoteAgent
-
-    var body: some View {
-        List {
-            Section {
-                if let telemetry = remoteAgent.deviceTelemetry {
-                    contextLink("设备电量与状态", symbol: "battery.100percent", value: telemetry.enabled ? "已开启" : "未开启", id: "settings.deviceTelemetry") {
-                        PhoneDeviceTelemetrySettingsView(telemetry: telemetry)
-                    }
-                }
-                if let health = remoteAgent.health {
-                    contextLink("健康数据", symbol: "heart", value: health.enabled ? "已开启" : "未开启", id: "settings.health") {
-                        PhoneHealthSettingsView(health: health)
-                    }
-                }
-                if let sources = remoteAgent.sources {
-                    ForEach(PhoneSourceKind.allCases, id: \.rawValue) { kind in
-                        contextLink(
-                            kind.title,
-                            symbol: kind.symbol,
-                            value: sources.preference(kind).enabled ? "已开启" : "未开启",
-                            id: "settings.\(kind.rawValue)"
-                        ) {
-                            PhoneSourcesSettingsView(sources: sources, kind: kind)
-                        }
-                    }
-                }
-            } footer: {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("仅在你开启后同步到本机 Mac，用于对话问答与主动提醒。")
-                    if let failure = remoteAgent.sourcesFailure {
-                        Text(verbatim: failure).foregroundStyle(MoMoPalette.failure)
-                    }
-                }
-            }
-        }
-        .listStyle(.insetGrouped)
-        .navigationTitle("手机上下文")
-        .navigationBarTitleDisplayMode(.inline)
-        .accessibilityIdentifier("settings.phoneContext.page")
-    }
-
-    private func contextLink<Destination: View>(
-        _ title: String, symbol: String, value: String, id: String,
-        @ViewBuilder destination: () -> Destination
-    ) -> some View {
-        NavigationLink(destination: destination()) {
-            LabeledContent {
-                Text(LocalizedStringKey(value)).multilineTextAlignment(.trailing)
-            } label: {
-                Label {
-                    Text(LocalizedStringKey(title))
                 } icon: {
                     Image(systemName: symbol).symbolVariant(.none).foregroundStyle(.secondary)
                 }

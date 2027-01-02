@@ -114,6 +114,7 @@ final class PhoneSourcesSync {
     func canPromptAuthorization(_ kind: PhoneSourceKind) -> Bool { _ = authorizationRevision; return reader.canPromptAuthorization(kind) }
     func canPromptBackgroundVisits() -> Bool { _ = authorizationRevision; return reader.canPromptBackgroundVisits() }
     func authorization(_ kind: PhoneSourceKind) -> String { _ = authorizationRevision; return reader.authorization(kind) }
+    func refreshAuthorizationState() { authorizationRevision &+= 1 }
     func requestBackgroundVisits() { reader.requestBackgroundVisits(); authorizationRevision &+= 1 }
 
     private func authorizeKind(_ kind: PhoneSourceKind, markEnabled: Bool) async {

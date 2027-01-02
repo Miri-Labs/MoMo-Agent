@@ -31,6 +31,7 @@ final class PhoneRemoteAgent {
     private(set) var health: PhoneHealthSync?
     private(set) var sources: PhoneSourcesSync?
     private(set) var sourcesFailure: String?
+    private(set) var connectorsSnapshot: ConnectorsStatusSnapshot?
     private(set) var store: RemoteTaskStore?
     private(set) var desktopClient: AgentClient?
     private(set) var backendDataClient: AgentClient?
@@ -107,6 +108,26 @@ final class PhoneRemoteAgent {
     func cachedRecordingSummariesByFingerprint(_ fingerprints: [String]) -> [String: String] { context?.recordingSummaries?.cachedSummaries(forFingerprints: fingerprints) ?? [:] }
     func cachedRecordingSummary(for window: TimelineWindow, revision: String, fingerprint: String) -> TimelineCachedSummary? { context?.recordingSummaries?.cachedSummary(for: window, revision: revision, fingerprint: fingerprint) }
     func summarizeRecordings(_ windows: [TimelineWindow]) async throws -> [String: String] { try await context?.recordingSummaries?.summaries(for: windows) ?? [:] }
+
+    var connectedConnectorCount: Int {
+        PhoneConnectorsSummary.connectedCount(
+            deviceTelemetryEnabled: deviceTelemetry?.enabled == true,
+            healthEnabled: health?.enabled == true,
+            enabledSourceCount: sources.map { s in PhoneSourceKind.allCases.filter { s.preference($0).enabled }.count } ?? 0,
+            remoteSnapshot: connectorsSnapshot
+        )
+    }
+
+    func updateConnectorsSnapshot(_ snapshot: ConnectorsStatusSnapshot?) {
+        connectorsSnapshot = snapshot
+    }
+
+    func refreshConnectorsSnapshot() async {
+        guard let client = backendDataClient else { return }
+        if let fresh = try? await client.connectorsStatus() {
+            connectorsSnapshot = fresh
+        }
+    }
 
     func updateWatchStatus(_ observation: WatchStatusObservation?) {
         rt.latestWatchStatus = observation
@@ -297,7 +318,7 @@ final class PhoneRemoteAgent {
             guard let restored = built else { return false }
             prevStore?.retire()
             let prevRelay = relayTransport; Task { await prevRelay?.suspend() }
-            connection = proposed; applyBuiltServices(restored.tasks, restored.services); failure = nil; rt.pendingBetterRoute = nil
+            connection = proposed; connectorsSnapshot = nil; applyBuiltServices(restored.tasks, restored.services); failure = nil; rt.pendingBetterRoute = nil
             rt.routeCatalog = ConnectionRouteCatalog(primary: proposed.primaryRoute, alternates: proposed.alternateRoutes ?? [])
             connectionManager.activeRouteKind = proposed.primaryRoute.kind; desktopClientID = UUID()
             notifications.start(); pairingInProgress = false
