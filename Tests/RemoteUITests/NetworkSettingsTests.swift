@@ -12,7 +12,7 @@ final class NetworkSettingsTests: XCTestCase {
         XCTAssertTrue(app.buttons["稍后配对"].waitForExistence(timeout: 15))
         app.buttons["稍后配对"].tap()
         app.tabBars.buttons["聊天"].tap()
-        app.buttons["remote.settings"].tap()
+        app.openSettingsFromDrawer(timeout: 15)
         let deviceEntry = app.buttons["settings.mac"]
         XCTAssertTrue(deviceEntry.waitForExistence(timeout: 10))
         XCTAssertTrue(deviceEntry.label.contains("配对"))
@@ -49,8 +49,7 @@ final class NetworkSettingsTests: XCTestCase {
         if app.buttons["onboarding.finish"].waitForExistence(timeout: 15) {
             app.buttons["onboarding.finish"].tap()
         }
-        XCTAssertTrue(app.buttons["remote.settings"].waitForExistence(timeout: 30), app.debugDescription)
-        app.buttons["remote.settings"].tap()
+        app.openSettingsFromDrawer(timeout: 30)
         app.buttons["settings.mac"].tap()
         XCTAssertTrue(app.descendants(matching: .any)["remote.deviceState"].waitForExistence(timeout: 10))
         XCTAssertTrue(app.buttons["重新配对"].exists)

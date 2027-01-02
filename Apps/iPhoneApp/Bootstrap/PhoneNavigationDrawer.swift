@@ -73,14 +73,13 @@ struct PhoneNavigationDrawerContainer<Drawer: View, Content: View>: View {
     var body: some View {
         let currentProgress = progress
         let isDisplaced = currentProgress > 0.001
+        let shouldMountDrawer = isDrawerMounted || isOpen || isDisplaced
 
         ZStack(alignment: .leading) {
-            if isDrawerMounted || isDisplaced {
+            if shouldMountDrawer {
                 MoMoPalette.sidebar
                     .ignoresSafeArea()
-            }
 
-            if isDrawerMounted {
                 drawer(drawerWidth)
                     .frame(width: drawerWidth)
                     .frame(maxHeight: .infinity)
@@ -888,7 +887,11 @@ struct PhoneNavigationDrawerPanel: View {
             return
         }
         isSearchingTranscripts = true
-        defer { isSearchingTranscripts = false }
+        defer {
+            if !Task.isCancelled {
+                isSearchingTranscripts = false
+            }
+        }
         do {
             try await Task.sleep(for: .milliseconds(220))
         } catch {

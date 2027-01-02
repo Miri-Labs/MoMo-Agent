@@ -172,8 +172,7 @@ final class PhoneTimelineJourneyTests: XCTestCase {
         known.tap()
         XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", name), object: speaker)], timeout: 8), .completed)
         app.tabBars.buttons["聊天"].tap()
-        XCTAssertTrue(app.buttons["remote.settings"].waitForExistence(timeout: 10))
-        app.buttons["remote.settings"].tap()
+        app.openSettingsFromDrawer(timeout: 10)
         let profiles = app.buttons["settings.speakers"]
         for _ in 0..<4 where !profiles.isHittable { app.swipeUp() }
         profiles.tap()

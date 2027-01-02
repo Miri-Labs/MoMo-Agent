@@ -44,6 +44,7 @@ struct PhoneRootView: View {
                     earphone: runtime.earphone,
                     mode: .onboarding,
                     finish: {
+                        dismissAllOverlays()
                         selectedTab = .chat
                         runtime.remoteAgent.advanceSetup(.completed)
                     }
@@ -52,13 +53,7 @@ struct PhoneRootView: View {
         }
         .environment(runtime.earphone)
         .onChange(of: runtime.remoteAgent.notifications.navigationRevision) { _, _ in
-            drawerFollowUpTask?.cancel()
-            drawerFollowUpTask = nil
-            showingDrawer = false
-            showingSpace = false
-            showingConnectors = false
-            showingSettings = false
-            showingProfile = false
+            dismissAllOverlays()
             selectedTab = .chat
         }
         .background {
@@ -106,12 +101,8 @@ struct PhoneRootView: View {
             }
             #endif
             if runtime.remoteAgent.notifications.route.pending != nil {
+                dismissAllOverlays()
                 selectedTab = .chat
-                showingDrawer = false
-                showingSpace = false
-                showingConnectors = false
-                showingSettings = false
-                showingProfile = false
             }
             runtime.setActiveTabIsChat(isChatSurfaceVisible)
             updateChatVisibility()
@@ -120,10 +111,8 @@ struct PhoneRootView: View {
     }
 
     private func setDrawerOpen(_ open: Bool) {
-        if open {
-            drawerFollowUpTask?.cancel()
-            drawerFollowUpTask = nil
-        }
+        drawerFollowUpTask?.cancel()
+        drawerFollowUpTask = nil
         if reduceMotion {
             showingDrawer = open
         } else {
@@ -134,9 +123,9 @@ struct PhoneRootView: View {
     }
 
     private func closeDrawerAndPresent(_ present: @escaping @MainActor () -> Void) {
-        drawerFollowUpTask?.cancel()
-        drawerFollowUpTask = nil
         guard showingDrawer else {
+            drawerFollowUpTask?.cancel()
+            drawerFollowUpTask = nil
             present()
             return
         }
@@ -153,6 +142,21 @@ struct PhoneRootView: View {
         }
     }
 
+    private func dismissAllOverlays() {
+        drawerFollowUpTask?.cancel()
+        drawerFollowUpTask = nil
+        showingDrawer = false
+        showingSpace = false
+        spaceInitialSegment = .files
+        spaceInitialSearchQuery = ""
+        showingConnectors = false
+        showingSettings = false
+        showingProfile = false
+        profileInitialDestination = nil
+        profileUsesZoomTransition = false
+        notebookTarget = nil
+    }
+
     private func openSpaceModal(segment: SpaceContentSegment? = nil, searchQuery: String = "") {
         closeDrawerAndPresent {
             spaceInitialSegment = segment ?? .files
@@ -161,8 +165,9 @@ struct PhoneRootView: View {
         }
     }
 
-    private func openMoMoProfile(destination: MoMoProfileDestination? = nil) {
+    private func openMoMoProfile(destination: MoMoProfileDestination? = nil, notebookTarget targetID: String? = nil) {
         closeDrawerAndPresent {
+            notebookTarget = targetID
             profileInitialDestination = destination
             profileUsesZoomTransition = (selectedTab == .chat && destination == nil && !reduceMotion)
             if let memories = runtime.remoteAgent.context?.memories, !memories.isEmpty {
@@ -197,8 +202,6 @@ struct PhoneRootView: View {
                 runtime: runtime,
                 selectedTab: $selectedTab,
                 onSelectTab: { tab in
-                    drawerFollowUpTask?.cancel()
-                    drawerFollowUpTask = nil
                     selectedTab = tab
                     setDrawerOpen(false)
                 },
@@ -212,26 +215,19 @@ struct PhoneRootView: View {
                     closeDrawerAndPresent { showingSettings = true }
                 },
                 onJumpToChatMessage: { msgID in
-                    drawerFollowUpTask?.cancel()
-                    drawerFollowUpTask = nil
                     setDrawerOpen(false)
                     selectedTab = .chat
                     runtime.remoteAgent.store?.requestMessageFocus(msgID)
                 },
                 onOpenMemory: { memoryID in
-                    notebookTarget = memoryID
-                    openMoMoProfile(destination: .memory)
+                    openMoMoProfile(destination: .memory, notebookTarget: memoryID)
                 },
                 onOpenLocalTranscript: { source in
-                    drawerFollowUpTask?.cancel()
-                    drawerFollowUpTask = nil
                     setDrawerOpen(false)
                     selectedTab = .transcripts
                     pendingTranscriptSource = source
                 },
                 onOpenRemoteTranscript: { hit in
-                    drawerFollowUpTask?.cancel()
-                    drawerFollowUpTask = nil
                     setDrawerOpen(false)
                     selectedTab = .transcripts
                     pendingRemoteTranscriptHit = hit
@@ -262,6 +258,7 @@ struct PhoneRootView: View {
         .fullScreenCover(isPresented: $showingProfile, onDismiss: {
             profileInitialDestination = nil
             profileUsesZoomTransition = false
+            notebookTarget = nil
         }) {
             let profileView = MoMoProfileHomeView(
                 spaceStore: runtime.remoteAgent.space,
@@ -284,6 +281,10 @@ struct PhoneRootView: View {
                     onOpenChat: {
                         closeMoMoProfile()
                         selectedTab = .chat
+                    },
+                    onConnectMac: {
+                        dismissAllOverlays()
+                        runtime.remoteAgent.advanceSetup(.connect)
                     }
                 )
             }
@@ -319,6 +320,10 @@ struct PhoneRootView: View {
                         showingSpace = false
                         selectedTab = .chat
                         runtime.remoteAgent.store?.requestMessageFocus(msgID)
+                    },
+                    onConnectMac: {
+                        dismissAllOverlays()
+                        runtime.remoteAgent.advanceSetup(.connect)
                     }
                 )
                 .toolbar {
@@ -375,8 +380,7 @@ struct PhoneRootView: View {
                     openLibrary: { selectedTab = .transcripts },
                     openToday: { selectedTab = .today },
                     openMemory: { id in
-                        notebookTarget = id
-                        openMoMoProfile(destination: .memory)
+                        openMoMoProfile(destination: .memory, notebookTarget: id)
                     },
                     openSpace: { openSpaceModal() },
                     openProfile: { openMoMoProfile(destination: nil) },
@@ -400,8 +404,7 @@ struct PhoneRootView: View {
                         onOpenChat: { selectedTab = .chat },
                         onFocusComposer: { focusComposerSoon() },
                         onOpenMemory: { targetID in
-                            if let targetID { notebookTarget = targetID }
-                            openMoMoProfile(destination: .memory)
+                            openMoMoProfile(destination: .memory, notebookTarget: targetID)
                         }
                     )
                 }
@@ -561,6 +564,7 @@ private struct PhoneSpaceTabHost: View {
     var initialSearchQuery: String = ""
     let onAskMoMo: (SpaceItem) -> Void
     let onJumpToMessage: (String) -> Void
+    let onConnectMac: () -> Void
 
     var body: some View {
         if runtime.remoteAgent.connection != nil {
@@ -582,7 +586,7 @@ private struct PhoneSpaceTabHost: View {
                 systemImage: "rectangle.stack",
                 description: "配对并连接 Mac 后，对话里的网页、文档、图片和视频会自动收纳在这里。"
             ) {
-                runtime.remoteAgent.advanceSetup(.connect)
+                onConnectMac()
             }
         }
     }
@@ -593,6 +597,7 @@ private struct PhoneMemoryTabHost: View {
     let runtime: PhoneRuntime
     @Binding var notebookTarget: String?
     let onOpenChat: () -> Void
+    let onConnectMac: () -> Void
 
     var body: some View {
         if let sync = runtime.remoteAgent.context {
@@ -620,7 +625,7 @@ private struct PhoneMemoryTabHost: View {
                 systemImage: "book.closed",
                 description: "配对并连接 Mac 后，即可在这里查看和管理长期记忆。"
             ) {
-                runtime.remoteAgent.advanceSetup(.connect)
+                onConnectMac()
             }
         }
     }

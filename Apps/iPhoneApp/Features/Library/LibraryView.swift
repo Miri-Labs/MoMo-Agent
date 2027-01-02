@@ -274,6 +274,7 @@ struct LibraryView: View {
                 await timeline.load(window.id.day)
                 guard !Task.isCancelled else { return }
                 select(window.id.day)
+                recordingID = nil
                 selectedWindow = TimelineDestination(windowID: window.id, spanID: source.spanID, revealInTimeline: true)
             } else if let fallbackRemoteHit {
                 remoteSelection = fallbackRemoteHit

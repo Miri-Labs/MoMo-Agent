@@ -4,11 +4,11 @@ import XCTest
 final class PhoneLocalizationTests: XCTestCase {
     func testFourLanguagesAcrossTabsAndSettings() {
         continueAfterFailure = false
-        for (language, region, chat, today, transcripts, memory, settings, general, speech) in [
-            ("zh-Hans", "zh_CN", "聊天", "今日", "转录", "记忆", "设置", "通用", "转录设置"),
-            ("en", "en_US", "Chat", "Today", "Transcripts", "Memories", "Settings", "General", "Transcription"),
-            ("ja", "ja_JP", "チャット", "今日", "文字起こし", "記憶", "設定", "一般", "文字起こし設定"),
-            ("ko", "ko_KR", "채팅", "오늘", "음성 기록", "기억", "설정", "일반", "전사 설정")
+        for (language, region, chat, today, transcripts, settings, general, speech) in [
+            ("zh-Hans", "zh_CN", "聊天", "今日", "转录", "设置", "通用", "转录设置"),
+            ("en", "en_US", "Chat", "Today", "Transcripts", "Settings", "General", "Transcription"),
+            ("ja", "ja_JP", "チャット", "今日", "文字起こし", "設定", "一般", "文字起こし設定"),
+            ("ko", "ko_KR", "채팅", "오늘", "음성 기록", "설정", "일반", "전사 설정")
         ] {
             let app = XCUIApplication()
             app.launchEnvironment["MOMO_UI_TEST_RUN_ID"] = UUID().uuidString
@@ -18,11 +18,8 @@ final class PhoneLocalizationTests: XCTestCase {
             XCTAssertTrue(app.tabBars.buttons[chat].waitForExistence(timeout: 20), language)
             XCTAssertTrue(app.tabBars.buttons[today].exists, language)
             XCTAssertTrue(app.tabBars.buttons[transcripts].exists, language)
-            XCTAssertTrue(app.tabBars.buttons[memory].exists, language)
             attach(app, name: "phone-\(language)-chat")
-            let settingsButton = app.buttons["remote.settings"]
-            XCTAssertTrue(settingsButton.waitForExistence(timeout: 10), language)
-            settingsButton.tap()
+            app.openSettingsFromDrawer(timeout: 10)
             XCTAssertTrue(app.navigationBars[settings].waitForExistence(timeout: 10)
                           || app.staticTexts[settings].waitForExistence(timeout: 2), language)
             XCTAssertTrue(app.buttons["settings.general"].label.contains(general)

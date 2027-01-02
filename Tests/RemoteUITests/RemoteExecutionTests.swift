@@ -21,7 +21,7 @@ final class RemoteExecutionTests: XCTestCase {
         }
         let input = app.textViews["remote.input"]
         XCTAssertTrue(input.waitForExistence(timeout: 45), app.debugDescription)
-        app.buttons["remote.settings"].tap()
+        app.openSettingsFromDrawer(timeout: 15)
         app.buttons["settings.mac"].tap()
         app.buttons["remote.connectionDetails"].tap()
         let route = app.descendants(matching: .any)["remote.networkRoute"].firstMatch

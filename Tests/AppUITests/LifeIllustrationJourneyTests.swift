@@ -138,9 +138,7 @@ final class LifeIllustrationJourneyTests: XCTestCase {
         let chatTab = app.tabBars.buttons["聊天"]
         XCTAssertTrue(chatTab.waitForExistence(timeout: 5))
         chatTab.tap()
-        let settings = app.buttons["remote.settings"]
-        XCTAssertTrue(settings.waitForExistence(timeout: 10))
-        settings.tap()
+        app.openSettingsFromDrawer(timeout: 10)
         let generalRow = app.buttons["settings.general"]
         if generalRow.waitForExistence(timeout: 3) {
             generalRow.tap()
