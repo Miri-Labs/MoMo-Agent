@@ -6042,6 +6042,66 @@ def _find_remote_route_allowlist_and_prefix_observability_violations(
     return violations
 
 
+def _find_summary_icon_whitelist_parity_violations(
+    recording_summary_src: str,
+    transcript_components_src: str,
+) -> list[str]:
+    """Ensure the 37 concrete SF Symbols whitelist & 6 color families + chat fallback stay in 1:1 parity
+    between Mac Python (`recording_summary.py`) and Apple ClientUI (`TranscriptComponents.swift`)."""
+    violations: list[str] = []
+    try:
+        rs_tree = ast.parse(recording_summary_src, filename="recording_summary.py")
+    except SyntaxError as exc:
+        return [f"recording_summary.py syntax error: {exc}"]
+
+    py_groups: list[tuple[str, tuple[str, ...]]] = []
+    for node in rs_tree.body:
+        target_name = None
+        value_node = None
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            target_name = node.target.id
+            value_node = node.value
+        elif isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            target_name = node.targets[0].id
+            value_node = node.value
+        if target_name == "SUMMARY_ICON_GROUPS" and value_node is not None:
+            try:
+                raw = ast.literal_eval(value_node)
+                py_groups = [(str(g), tuple(str(s) for s in syms)) for g, syms in raw]
+            except Exception as exc:
+                violations.append(f"recording_summary.py: failed to evaluate SUMMARY_ICON_GROUPS: {exc}")
+            break
+    if not py_groups:
+        return ["recording_summary.py: missing SUMMARY_ICON_GROUPS"]
+
+    swift_block = re.search(
+        r"static\s+let\s+groupedSymbols\s*:[^=]+=\s*\[(.*?)\n\s*\]",
+        transcript_components_src,
+        re.DOTALL,
+    )
+    if not swift_block:
+        return ["TranscriptComponents.swift: missing TranscriptIconCatalog.groupedSymbols"]
+    swift_groups: list[tuple[str, tuple[str, ...]]] = []
+    for m in re.finditer(r"\(\.([a-z]+)\s*,\s*\[([^\]]*)\]\)", swift_block.group(1)):
+        grp = m.group(1)
+        syms = tuple(re.findall(r'"([^"]+)"', m.group(2)))
+        swift_groups.append((grp, syms))
+
+    if py_groups != swift_groups:
+        violations.append(
+            f"Summary icon whitelist mismatch between Python ({py_groups}) and Swift ({swift_groups})"
+        )
+    all_syms = [s for _, syms in py_groups for s in syms]
+    if len(all_syms) != 37 or len(set(all_syms)) != 37:
+        violations.append(f"Expected exactly 37 unique concrete SF Symbols, got {len(all_syms)} ({len(set(all_syms))} unique)")
+    if "bubble.left" not in all_syms:
+        violations.append("Summary icon whitelist must include neutral fallback `bubble.left`")
+    forbidden = [s for s in all_syms if s == "sparkles" or s.startswith("figure.")]
+    if forbidden:
+        violations.append(f"Summary icon whitelist must exclude sparkles and stick-figure icons: {forbidden}")
+    return violations
+
+
 def main() -> int:
     # 1. HTTP/1.1 keep-alive & explicit Content-Length on 416 in context_server.py
     ctx = read("Apps/MacApp/Context/context_server.py")
@@ -8572,6 +8632,14 @@ def main() -> int:
         diag,
     ):
         FAILURES.append(f"Remote route allowlist & prefix observability parity: {violation}")
+
+    # 75. Recording summary 37 concrete SF Symbols whitelist parity (Python <-> Swift ClientUI)
+    transcript_components_swift = read("Apps/ClientUI/TranscriptComponents.swift")
+    for violation in _find_summary_icon_whitelist_parity_violations(
+        rec_summary_py,
+        transcript_components_swift,
+    ):
+        FAILURES.append(f"Recording summary icon whitelist parity: {violation}")
 
     if FAILURES:
         print(f"FAIL: {len(FAILURES)} architecture invariant(s) violated:", file=sys.stderr)

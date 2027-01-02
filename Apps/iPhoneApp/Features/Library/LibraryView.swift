@@ -851,6 +851,7 @@ private struct TimelineDayPage: View {
             TimelineRow(
                 window: window,
                 summary: timeline.displaySummary(for: window),
+                summaryIcon: timeline.displaySummaryIcon(for: window),
                 status: TimelinePresentation.status(window),
                 connected: connected,
                 continuesFromPrevious: continuesFromPrevious,
@@ -859,7 +860,7 @@ private struct TimelineDayPage: View {
                 now: now
             )
         }
-        .buttonStyle(.plain)
+        .buttonStyle(TimelineCardPressableStyle())
         .accessibilityIdentifier("timeline.window.\(window.id.key)")
         .id(TimelineScrollItemID.window(window.id))
     }
@@ -904,6 +905,7 @@ private struct TimelineDayPage: View {
                 datePickerAccessibilityID: isSelectedDay ? "timeline.datePicker" : nil,
                 onPickDate: openDatePicker
             )
+            .padding(.horizontal, 4)
             .background(MoMoPalette.canvas)
             .zIndex(1)
 
@@ -957,7 +959,7 @@ private struct TimelineDayPage: View {
                                 repeatedClockRanges: repeatedClockRanges,
                                 now: now
                             )
-                        case .alertPendingGroup(let groupID, let alertWindows, let timeLabel, let endTimeLabel, let statusLabel, let trailingLabel, _):
+                        case .alertPendingGroup(let groupID, let alertWindows, let timeLabel, _, let statusLabel, let trailingLabel, _):
                             let isGroupExpanded = alertWindows.count > 1 && expandedAlertGroupIDs.contains(groupID)
                             Button {
                                 if alertWindows.count <= 1, let only = alertWindows.first {
@@ -970,19 +972,17 @@ private struct TimelineDayPage: View {
                             } label: {
                                 TimelineTranscriptSpineRow(
                                     timeLabel: timeLabel,
-                                    endTimeLabel: endTimeLabel,
                                     title: nil,
                                     lead: "",
                                     statusLabel: statusLabel,
                                     statusTone: .alert,
                                     trailingLabel: trailingLabel,
                                     isStatusTrailing: false,
-                                    speakersText: nil,
                                     markCount: 0,
                                     connected: connected || isGroupExpanded,
                                     continuesFromPrevious: continues,
                                     canvasColor: MoMoPalette.canvas,
-                                    bottomSpacing: isGroupExpanded ? 12 : 22
+                                    bottomSpacing: isGroupExpanded ? 8 : 10
                                 )
                             }
                             .buttonStyle(.plain)
@@ -1103,8 +1103,8 @@ private struct TimelineDayPage: View {
         }
         // Keep the gutter outside the scrollable coordinate space. When archive
         // regrouping replaces a row ID, scrollTo(id:) can otherwise align that
-        // inset target horizontally and consume the 24pt page margin.
-        .padding(.horizontal, 24)
+        // inset target horizontally and consume the 16pt page margin.
+        .padding(.horizontal, 16)
         .observeSunTransitions(sun: dayContext?.sun, renderedCount: renderedSunCount) {
             sunClockTick &+= 1
         }

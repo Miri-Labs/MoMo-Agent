@@ -278,9 +278,10 @@ def prompt_language_directive(lang: str | None = None, *, data_dir: str | Path |
     if scope == "recording_summary":
         return (
             f"\n\n[Output Language Requirement]\n"
-            f"The user's interface language is {name}. Output the Markdown recording summary in concise, "
-            f"natural {name} (overriding the Chinese output instruction above). Keep proper nouns, product/code "
-            f"identifiers, and verbatim quotes intact."
+            f"The user's interface language is {name}. Keep the first line `ICON: <sf_symbol>` in exact ASCII "
+            f"using one whitelisted SF Symbol name from above, and write the Markdown recording summary body "
+            f"in concise, natural {name} (overriding the Chinese output instruction above). Keep proper nouns, "
+            f"product/code identifiers, and verbatim quotes intact."
         )
     if scope == "today_todos":
         return (

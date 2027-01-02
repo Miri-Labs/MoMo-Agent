@@ -861,5 +861,121 @@ class RecordingSummaryTests(unittest.TestCase):
         self.assertIsNotNone(picked)
         self.assertEqual(picked['id'], r_split['id'])
 
+    def test_icon_whitelist_extraction_persistence_and_legacy_fallback(self):
+        self.assertEqual(len(summary.SUMMARY_ICON_WHITELIST), 37)
+        self.assertEqual(len(summary.SUMMARY_ICON_SET), 37)
+        self.assertIn('bubble.left', summary.SUMMARY_ICON_SET)
+        self.assertNotIn('sparkles', summary.SUMMARY_ICON_SET)
+        self.assertFalse(any(sym.startswith('figure.') for sym in summary.SUMMARY_ICON_SET))
+
+        # 1. Valid ICON header is extracted and stripped cleanly from stored Markdown.
+        icon, body = summary.parse_summary_output('ICON: cup.and.saucer\n## 首尔咖啡馆闲聊\n\n聊了下一站行程。')
+        self.assertEqual(icon, 'cup.and.saucer')
+        self.assertEqual(body, '## 首尔咖啡馆闲聊\n\n聊了下一站行程。')
+
+        # Tolerates backticks, casing, bolding, parenthetical glosses, and HTML comment form.
+        icon2, body2 = summary.parse_summary_output('<!-- icon: `Fork.Knife` -->\n## 汉南洞烤肉聚餐\n\n晚上一起吃烤肉。')
+        self.assertEqual(icon2, 'fork.knife')
+        self.assertEqual(body2, '## 汉南洞烤肉聚餐\n\n晚上一起吃烤肉。')
+        icon3, body3 = summary.parse_summary_output('ICON: bag(逛街买包)\n## 逛街看包\n\n试背了三款通勤包。')
+        self.assertEqual(icon3, 'bag')
+        self.assertEqual(body3, '## 逛街看包\n\n试背了三款通勤包。')
+        icon4, body4 = summary.parse_summary_output('**ICON: `LaptopComputer`**\n## 架构评审\n\n对齐了接口字段。')
+        self.assertEqual(icon4, 'laptopcomputer')
+        self.assertEqual(body4, '## 架构评审\n\n对齐了接口字段。')
+
+        # 2. Invalid / hallucinated icons (sparkles, figure.*, Chinese fallback word) are stripped cleanly.
+        bad_icon, clean_body = summary.parse_summary_output('ICON: sparkles\n## 晚间复盘\n\n整理了待办。')
+        self.assertIsNone(bad_icon)
+        self.assertEqual(clean_body, '## 晚间复盘\n\n整理了待办。')
+        bad_fig, clean_fig_body = summary.parse_summary_output('ICON: figure.walk\n## 散步聊天\n\n沿着江边走了半小时。')
+        self.assertIsNone(bad_fig)
+        self.assertEqual(clean_fig_body, '## 散步聊天\n\n沿着江边走了半小时。')
+        bad_zh, clean_zh_body = summary.parse_summary_output('ICON: 无\n## 随口聊聊\n\n简单聊了几句。')
+        self.assertIsNone(bad_zh)
+        self.assertEqual(clean_zh_body, '## 随口聊聊\n\n简单聊了几句。')
+
+        # Icon-only output without Markdown body is rejected by accept_result.
+        r_empty = summary.enqueue(self.store, dict(self.body, revision=digest('icon-only-empty'), text='一段只输出了图标行的异常返回。'))
+        job_empty = summary.next_job(self.store)
+        with self.assertRaises(Conflict):
+            summary.accept_result(self.store, job_empty, 'ICON: bag\n')
+        self.store.db.execute("UPDATE recording_summaries SET state='superseded' WHERE id=?", (r_empty['id'],))
+
+        # Multi-part map-reduce strips intermediate ICON lines and persists final reduced icon.
+        long_text = ('讨论首尔黑胶唱片店路线和买唱片预算。' * 1_100)
+        r_multi = summary.enqueue(self.store, dict(self.body, revision=digest('multi-part-icon'), text=long_text))
+        part_job = summary.next_job(self.store)
+        parts_count = len(json.loads(part_job['parts']))
+        self.assertGreater(parts_count, 1)
+        for idx in range(parts_count):
+            cur = summary.next_job(self.store)
+            summary.accept_result(self.store, cur, f'ICON: map\n## 分段 {idx + 1}\n\n记录了部分行程。')
+        reduce_job = summary.next_job(self.store)
+        self.assertEqual(reduce_job['stage'], 1)
+        reduce_parts = json.loads(reduce_job['parts'])
+        self.assertEqual(len(reduce_parts), 1)
+        self.assertNotIn('ICON:', reduce_parts[0])
+        summary.accept_result(self.store, reduce_job, 'ICON: opticaldisc\n## 首尔黑胶探店\n\n整理了七家唱片店营业时间。')
+        multi_read = summary.read(self.store, r_multi['id'])
+        self.assertEqual(multi_read['state'], 'done')
+        self.assertEqual(multi_read['icon'], 'opticaldisc')
+        self.assertNotIn('ICON:', multi_read['text'])
+
+        # 3. End-to-end DB storage, read(), completed_summaries(), list_completed_summaries(), and dedup copy.
+        class IconNativeRuns(NativeRuns):
+            def __init__(self, outputs):
+                super().__init__()
+                self.outputs = list(outputs)
+
+            def __call__(self, path, body=None, operation=None):
+                if path == '/v1/runs' and operation not in self.runs:
+                    self.inputs.append(body['input'])
+                    out = self.outputs.pop(0)
+                    self.runs[operation] = dict(run_id=operation, session_id=body['session_id'], status='completed', output=out)
+                    return {'run_id': operation, 'status': 'completed', 'replayed': False}
+                return super().__call__(path, body, operation)
+
+        native = IconNativeRuns([
+            'ICON: bag\n## 狎鸥亭逛街看包\n\n逛了几家买手店并比较了不同包型。',
+            '## 历史无图标摘要\n\n没有带图标前缀的传统总结。',
+        ])
+
+        r1 = summary.enqueue(self.store, dict(self.body, revision=digest('with-icon'), text='去狎鸥亭买手店逛街看包。'))
+        summary.advance(self.store, summary.next_job(self.store), native)
+        read1 = summary.read(self.store, r1['id'])
+        self.assertEqual(read1['icon'], 'bag')
+        self.assertEqual(read1['text'], '## 狎鸥亭逛街看包\n\n逛了几家买手店并比较了不同包型。')
+        self.assertNotIn('ICON:', read1['text'])
+
+        # Deduplicating same content under a second revision copies `icon` too.
+        r1_dup = summary.enqueue(self.store, dict(self.body, revision=digest('with-icon-dup'), text='去狎鸥亭买手店逛街看包。'))
+        self.assertEqual(r1_dup['state'], 'done')
+        self.assertEqual(r1_dup['icon'], 'bag')
+
+        # Legacy output without ICON line stores clean text and omits `icon` key in API payloads.
+        r2 = summary.enqueue(self.store, dict(self.body, revision=digest('legacy-no-icon'), text='普通日常对话内容，没有图标行。'))
+        summary.advance(self.store, summary.next_job(self.store), native)
+        read2 = summary.read(self.store, r2['id'])
+        self.assertNotIn('icon', read2)
+        self.assertEqual(read2['text'], '## 历史无图标摘要\n\n没有带图标前缀的传统总结。')
+
+        # Lookup & incremental completed feed expose `icon` when present and omit when absent.
+        fp1 = summary.content_fingerprint('去狎鸥亭买手店逛街看包。')
+        fp2 = summary.content_fingerprint('普通日常对话内容，没有图标行。')
+        lookup = summary.completed_summaries(self.store, self.body['library_id'], {digest('k1'): fp1, digest('k2'): fp2})
+        self.assertEqual(lookup[fp1]['icon'], 'bag')
+        self.assertNotIn('icon', lookup[fp2])
+
+        feed = summary.list_completed_summaries(self.store, limit=20)
+        by_fp = {item['fingerprint']: item for item in feed['items']}
+        self.assertEqual(by_fp[fp1]['icon'], 'bag')
+        self.assertNotIn('icon', by_fp[fp2])
+
+        # Non-zh-Hans language prompt preserves exact ASCII ICON line directive.
+        en_prompt = summary.prompt(dict(parts='["hello"]', stage=0, part=0), language='en')
+        self.assertIn('ICON: <sf_symbol>', en_prompt)
+        self.assertIn('cup.and.saucer', en_prompt)
+
 
 if __name__ == '__main__': unittest.main()

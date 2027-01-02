@@ -6,7 +6,14 @@ import MoMoContracts
 
 struct TimelineCachedSummary: Equatable, Sendable {
     let text: String
+    let icon: String?
     let isCurrent: Bool
+
+    init(text: String, icon: String? = nil, isCurrent: Bool) {
+        self.text = text
+        self.icon = icon
+        self.isCurrent = isCurrent
+    }
 }
 
 @MainActor @Observable
@@ -108,11 +115,13 @@ final class TimelineModel {
         let day: TimelineDay
         let snapshot: TimelineDaySnapshot
         let summaries: [String: String]?
+        let summaryIcons: [String: String]?
 
-        init(day: TimelineDay, snapshot: TimelineDaySnapshot, summaries: [String: String]? = nil) {
+        init(day: TimelineDay, snapshot: TimelineDaySnapshot, summaries: [String: String]? = nil, summaryIcons: [String: String]? = nil) {
             self.day = day
             self.snapshot = snapshot
             self.summaries = summaries
+            self.summaryIcons = summaryIcons
         }
     }
 
@@ -137,6 +146,7 @@ final class TimelineModel {
     struct Summary {
         let revision: String
         let text: String
+        let icon: String?
     }
 
     private struct LoadedDay: Sendable {
@@ -395,7 +405,7 @@ final class TimelineModel {
                 for window in windows where window.canSummarize {
                     let rev = summaryRevision(for: window)
                     if let text = cachedDaySummaries[rev], !text.isEmpty {
-                        summaries[window.id] = Summary(revision: rev, text: text)
+                        summaries[window.id] = Summary(revision: rev, text: text, icon: entry.summaryIcons?[rev])
                     }
                 }
             }
@@ -417,16 +427,21 @@ final class TimelineModel {
             guard let windows = snapshots[day] else { return nil }
             let progress = processingProgress[day] ?? TimelineDayProgress(received: 0, processed: nil, unavailable: 0, awaitingSync: 0)
             var daySummaries: [String: String] = [:]
+            var daySummaryIcons: [String: String] = [:]
             for window in windows where window.canSummarize {
                 let rev = summaryRevision(for: window)
                 if let entry = summaries[window.id], entry.revision == rev, !entry.text.isEmpty {
                     daySummaries[rev] = entry.text
+                    if let icon = entry.icon, !icon.isEmpty {
+                        daySummaryIcons[rev] = icon
+                    }
                 }
             }
             return DiskCacheDay(
                 day: day,
                 snapshot: TimelineDaySnapshot(windows: windows, progress: progress),
-                summaries: daySummaries.isEmpty ? nil : daySummaries
+                summaries: daySummaries.isEmpty ? nil : daySummaries,
+                summaryIcons: daySummaryIcons.isEmpty ? nil : daySummaryIcons
             )
         }
         let rootPath = archive.rootURL.path
@@ -528,32 +543,43 @@ final class TimelineModel {
         return id
     }
 
-    private func resolvedSummary(for window: TimelineWindow, allowStale: Bool) -> String? {
+    private func resolvedSummaryEntry(for window: TimelineWindow, allowStale: Bool) -> (text: String, icon: String?)? {
         guard window.canSummarize else { return nil }
         let identity = summaryIdentity(for: window)
-        if let value = summaries[window.id], value.revision == identity.summary { return value.text }
+        if let value = summaries[window.id], value.revision == identity.summary {
+            if value.icon != nil {
+                return (value.text, value.icon)
+            }
+            let cachedIcon = cachedSummaryForWindow?(window, identity.summary, identity.contentFingerprint)?.icon
+            return (value.text, cachedIcon)
+        }
         if let cachedSummaryForWindow {
             guard let hit = cachedSummaryForWindow(window, identity.summary, identity.contentFingerprint),
                   !hit.text.isEmpty,
                   allowStale || hit.isCurrent else {
                 return nil
             }
-            return hit.text
+            return (hit.text, hit.icon)
         }
-        if let text = cachedSummaries?([identity.summary])[identity.summary], !text.isEmpty { return text }
-        if let text = cachedSummariesByFingerprint?([identity.contentFingerprint])[identity.contentFingerprint], !text.isEmpty { return text }
+        if let text = cachedSummaries?([identity.summary])[identity.summary], !text.isEmpty { return (text, nil) }
+        if let text = cachedSummariesByFingerprint?([identity.contentFingerprint])[identity.contentFingerprint], !text.isEmpty { return (text, nil) }
         return nil
     }
 
     func summary(for window: TimelineWindow) -> String? {
-        resolvedSummary(for: window, allowStale: false)
+        resolvedSummaryEntry(for: window, allowStale: false)?.text
     }
 
     /// Display summary bound by stable Mac event ID (`(session_id, first_span_id)` + `window_end_at` guard).
     /// Naturally upgrades as a live window grows and rejects pre-split summaries when a window shrinks.
     func displaySummary(for window: TimelineWindow) -> String? {
         _ = summaryCacheRevision
-        return resolvedSummary(for: window, allowStale: true)
+        return resolvedSummaryEntry(for: window, allowStale: true)?.text
+    }
+
+    func displaySummaryIcon(for window: TimelineWindow) -> String? {
+        _ = summaryCacheRevision
+        return resolvedSummaryEntry(for: window, allowStale: true)?.icon
     }
 
     @discardableResult
@@ -573,19 +599,26 @@ final class TimelineModel {
                 continue
             }
             let identity = summaryIdentity(for: window)
-            if summaries[window.id]?.revision != identity.summary {
-                if summaries.removeValue(forKey: window.id) != nil {
+            if let existing = summaries[window.id], existing.revision == identity.summary {
+                if let hit = cachedSummaryForWindow?(window, identity.summary, identity.contentFingerprint),
+                   hit.isCurrent, !hit.text.isEmpty,
+                   (hit.text != existing.text || (hit.icon != nil && hit.icon != existing.icon)) {
+                    summaries[window.id] = Summary(revision: identity.summary, text: hit.text, icon: hit.icon ?? existing.icon)
                     changed = true
                 }
-                if let cachedSummaryForWindow {
-                    if let hit = cachedSummaryForWindow(window, identity.summary, identity.contentFingerprint),
-                       hit.isCurrent, !hit.text.isEmpty {
-                        summaries[window.id] = Summary(revision: identity.summary, text: hit.text)
-                        changed = true
-                    }
-                } else {
-                    missing.append((window.id, identity.summary, identity.contentFingerprint))
+                continue
+            }
+            if summaries.removeValue(forKey: window.id) != nil {
+                changed = true
+            }
+            if let cachedSummaryForWindow {
+                if let hit = cachedSummaryForWindow(window, identity.summary, identity.contentFingerprint),
+                   hit.isCurrent, !hit.text.isEmpty {
+                    summaries[window.id] = Summary(revision: identity.summary, text: hit.text, icon: hit.icon)
+                    changed = true
                 }
+            } else {
+                missing.append((window.id, identity.summary, identity.contentFingerprint))
             }
         }
         guard !missing.isEmpty else { return changed }
@@ -594,7 +627,7 @@ final class TimelineModel {
             let resolved = cachedSummaries(missing.map(\.revision))
             for item in missing {
                 if let text = resolved[item.revision], !text.isEmpty {
-                    summaries[item.id] = Summary(revision: item.revision, text: text)
+                    summaries[item.id] = Summary(revision: item.revision, text: text, icon: nil)
                     changed = true
                 } else {
                     unresolved.append(item)
@@ -607,7 +640,7 @@ final class TimelineModel {
             let resolved = cachedSummariesByFingerprint(unresolved.map(\.fingerprint))
             for item in unresolved {
                 if let text = resolved[item.fingerprint], !text.isEmpty {
-                    summaries[item.id] = Summary(revision: item.revision, text: text)
+                    summaries[item.id] = Summary(revision: item.revision, text: text, icon: nil)
                     changed = true
                 }
             }
@@ -793,7 +826,9 @@ final class TimelineModel {
                         guard let current, current.canSummarize, summaryRevision(for: current) == revision else { continue }
                         // A cache miss is not a content revision; keep the already admitted summary.
                         if let text = texts[revision] {
-                            summaries[window.id] = Summary(revision: revision, text: text)
+                            let identity = summaryIdentity(for: current)
+                            let icon = cachedSummaryForWindow?(current, identity.summary, identity.contentFingerprint)?.icon
+                            summaries[window.id] = Summary(revision: revision, text: text, icon: icon)
                             updatedAnySummary = true
                         }
                     }

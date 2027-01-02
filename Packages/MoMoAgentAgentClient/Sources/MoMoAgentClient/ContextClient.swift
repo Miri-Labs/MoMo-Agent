@@ -85,21 +85,21 @@ public struct ContextEventWindow: Codable, Sendable, Equatable {
 }
 public struct ContextSourceWindow: Decodable, Sendable, Identifiable, Equatable {
     public let id, sourceId, sourceRevision: String, recordedAt, endAt: Double?, offset, end, totalCharacters: Int
-    public let summary, preview, naturalDay: String?, timezoneOffset: Int?, dateEvidence, scene: String?, chapters: [ContextEventChapter]?
+    public let summary, summaryIcon, preview, naturalDay: String?, timezoneOffset: Int?, dateEvidence, scene: String?, chapters: [ContextEventChapter]?
     public init(id: String, sourceId: String, sourceRevision: String, recordedAt: Double?, endAt: Double?,
-                offset: Int, end: Int, totalCharacters: Int, summary: String?, preview: String?,
+                offset: Int, end: Int, totalCharacters: Int, summary: String?, summaryIcon: String? = nil, preview: String?,
                 naturalDay: String? = nil, timezoneOffset: Int? = nil, dateEvidence: String? = nil,
                 scene: String? = nil, chapters: [ContextEventChapter]? = nil) {
         self.id = id; self.sourceId = sourceId; self.sourceRevision = sourceRevision; self.recordedAt = recordedAt
         self.endAt = endAt; self.offset = offset; self.end = end; self.totalCharacters = totalCharacters
-        self.summary = summary; self.preview = preview; self.naturalDay = naturalDay
+        self.summary = summary; self.summaryIcon = summaryIcon; self.preview = preview; self.naturalDay = naturalDay
         self.timezoneOffset = timezoneOffset; self.dateEvidence = dateEvidence; self.scene = scene; self.chapters = chapters
     }
 }
 public struct ContextSource: Decodable, Sendable, Identifiable, Equatable {
     public struct Organization: Decodable, Sendable, Equatable { public let state: String, error: String? }
     public let id, revision: String, eventsHash: String?, recordedAt: Double?, totalCharacters: Int
-    public let summary, preview: String?, organization: Organization?, windows: [ContextSourceWindow]?
+    public let summary, summaryIcon, preview: String?, organization: Organization?, windows: [ContextSourceWindow]?
 }
 public struct SourcePage: Decodable, Sendable { public let items: [ContextSource], nextCursor: String? }
 public struct RecordingSearchMatch: Decodable, Identifiable, Sendable {

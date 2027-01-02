@@ -160,13 +160,17 @@ class ContextTests(unittest.TestCase):
         # Auto-background summaries process newest settled windows first, then earlier windows.
         newest_job = recording_summary.next_job(self.store)
         self.assertIsNotNone(newest_job)
-        recording_summary.accept_result(self.store, newest_job, '总结：梳理客户反馈与移动端同步体验优化。')
+        recording_summary.accept_result(self.store, newest_job, 'ICON: laptopcomputer\n总结：梳理客户反馈与移动端同步体验优化。')
         older_job = recording_summary.next_job(self.store)
         self.assertIsNotNone(older_job)
         recording_summary.accept_result(self.store, older_job, '总结：确认晚上发布安排与告警阈值。')
-        refreshed = self.store.list_sources()['items'][0]['windows']
+        refreshed_item = self.store.list_sources()['items'][0]
+        refreshed = refreshed_item['windows']
         self.assertEqual('总结：确认晚上发布安排与告警阈值。', refreshed[0]['summary'])
+        self.assertNotIn('summary_icon', refreshed[0])
         self.assertEqual('总结：梳理客户反馈与移动端同步体验优化。', refreshed[1]['summary'])
+        self.assertEqual('laptopcomputer', refreshed[1]['summary_icon'])
+        self.assertEqual('laptopcomputer', refreshed_item['summary_icon'])
         page = self.store.read_source(receipt['source_id'], receipt['source_revision'], refreshed[0]['offset'], refreshed[0]['end'] - refreshed[0]['offset'])
         self.assertEqual([spans[0]['text'], spans[1]['text']], [s['text'] for s in page['spans']])
 

@@ -1051,14 +1051,91 @@ final class TimelineDateNavigationTests: XCTestCase {
         let travelFitted = travelPendingHost.sizeThatFits(in: CGSize(width: 345, height: CGFloat.greatestFiniteMagnitude))
         XCTAssertLessThanOrEqual(travelFitted.height, 52, "Travel-day pure-pending row must stay status-only compact.")
 
+        // All 37 curated SF Symbols must resolve natively on iOS and invalid/legacy icons fall back safely.
+        XCTAssertEqual(TranscriptIconCatalog.orderedSymbols.count, 37)
+        for sym in TranscriptIconCatalog.orderedSymbols {
+            XCTAssertNotNil(UIImage(systemName: sym), "Whitelisted SF Symbol \(sym) must exist natively on iOS")
+            XCTAssertEqual(TranscriptIconCatalog.resolve(sym).symbolName, sym)
+        }
+        XCTAssertEqual(TranscriptIconCatalog.resolve("`Cup.And.Saucer`"), TranscriptIconCatalog.ResolvedIcon(symbolName: "cup.and.saucer", group: .food))
+        XCTAssertEqual(TranscriptIconCatalog.resolve("sparkles"), .fallback)
+        XCTAssertEqual(TranscriptIconCatalog.resolve("figure.run"), .fallback)
+        XCTAssertEqual(TranscriptIconCatalog.resolve(nil), .fallback)
+
+        // Two-density card classification + whisper:
+        // >=10m with title+lead -> .summary; <10m or headingless -> .compact; <30s & <=24 chars unsummarized -> .whisper.
+        let shortSummarized = makeWindow(
+            start: baseStart.addingTimeInterval(25 * 60),
+            span: 6 * 60,
+            paragraphs: [
+                makeParagraph(at: baseStart.addingTimeInterval(25 * 60), text: "确认了帽子颜色和穿搭搭配。", speaker: "我"),
+            ],
+            speech: 3 * 60
+        )
+        let shortSummary = "## 穿搭造型与帽子试戴交流\n\n试戴了几款不同帽型并确认配色。"
+        let whisperClip = makeWindow(
+            start: baseStart.addingTimeInterval(32 * 60),
+            span: 12,
+            paragraphs: [
+                makeParagraph(at: baseStart.addingTimeInterval(32 * 60), text: "好，马上下来", speaker: "我"),
+            ],
+            speech: 4
+        )
+        XCTAssertEqual(
+            TimelinePresentation.cardDensity(
+                for: completedLong,
+                summary: completedSummary,
+                digest: TimelinePresentation.digest(completedLong, summary: completedSummary),
+                status: nil
+            ),
+            .summary
+        )
+        XCTAssertEqual(
+            TimelinePresentation.cardDensity(
+                for: completedLong,
+                summary: nil,
+                digest: TimelinePresentation.digest(completedLong, summary: nil),
+                status: nil
+            ),
+            .compact,
+            "Long unsummarized window without a heading must resolve to .compact to match rendered card density."
+        )
+        XCTAssertEqual(
+            TimelinePresentation.cardDensity(
+                for: shortSummarized,
+                summary: shortSummary,
+                digest: TimelinePresentation.digest(shortSummarized, summary: shortSummary),
+                status: nil
+            ),
+            .compact
+        )
+        XCTAssertEqual(
+            TimelinePresentation.cardDensity(
+                for: whisperClip,
+                summary: nil,
+                digest: TimelinePresentation.digest(whisperClip, summary: nil),
+                status: nil
+            ),
+            .whisper
+        )
+
         let timelineStack = ScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 TimelineRow(
                     window: completedLong,
                     summary: completedSummary,
+                    summaryIcon: "tshirt",
                     status: TimelinePresentation.status(completedLong),
                     connected: true,
                     continuesFromPrevious: false
+                )
+                TimelineRow(
+                    window: shortSummarized,
+                    summary: shortSummary,
+                    summaryIcon: "bag",
+                    status: TimelinePresentation.status(shortSummarized),
+                    connected: true,
+                    continuesFromPrevious: true
                 )
                 TimelineRow(
                     window: shortPending,
@@ -1070,14 +1147,12 @@ final class TimelineDateNavigationTests: XCTestCase {
                 )
                 TimelineTranscriptSpineRow(
                     timeLabel: "21:52",
-                    endTimeLabel: "00:00",
                     title: nil,
                     lead: "",
                     statusLabel: String(localized: "Mac 未连接 · 待转录"),
                     statusTone: .alert,
                     trailingLabel: "2h08m",
                     isStatusTrailing: false,
-                    speakersText: nil,
                     markCount: 0,
                     connected: true,
                     continuesFromPrevious: true
@@ -1088,7 +1163,6 @@ final class TimelineDateNavigationTests: XCTestCase {
                     lead: "",
                     trailingLabel: "42s",
                     isStatusTrailing: false,
-                    speakersText: nil,
                     markCount: 0,
                     connected: true,
                     continuesFromPrevious: true
@@ -1144,7 +1218,9 @@ final class TimelineDateNavigationTests: XCTestCase {
                 let liveObs = try XCTUnwrap(find("整理中").first, "Missing 整理中 in OCR: \(allOCR)")
                 let alertObs = try XCTUnwrap(find("待转录").first, "Missing 待转录 in OCR: \(allOCR)")
                 let titleObs = try XCTUnwrap(find("居家试衣闲聊").first, "Missing title in OCR: \(allOCR)")
+                let compactTitleObs = try XCTUnwrap(find("穿搭造型与帽子试戴交流").first, "Missing compact card title in OCR: \(allOCR)")
                 let completedDurObs = try XCTUnwrap(find("20m").first, "Missing 20m in OCR: \(allOCR)")
+                let compactDurObs = try XCTUnwrap(find("6m").first, "Missing 6m in OCR: \(allOCR)")
                 let shortDurObs = try XCTUnwrap(find("2m").first, "Missing 2m in OCR: \(allOCR)")
                 let longDurObs = try XCTUnwrap(
                     find("2h08m").first ?? find("2ho8m").first ?? find("2hO8m").first,
@@ -1152,23 +1228,26 @@ final class TimelineDateNavigationTests: XCTestCase {
                 )
                 let fallbackTrailingObs = try XCTUnwrap(find("42s").first, "Missing 42s in OCR: \(allOCR)")
                 let startClockObs = try XCTUnwrap(find("21:32").first, "Missing 21:32 in OCR: \(allOCR)")
-                let endClockObs = try XCTUnwrap(find("21:52").first, "Missing 21:52 in OCR: \(allOCR)")
 
                 XCTAssertTrue(find("至").isEmpty,
                               "Timeline rows must not render '至 HH:mm' end-time spans.")
-                XCTAssertEqual(startClockObs.boundingBox.midX, endClockObs.boundingBox.midX, accuracy: 0.02,
-                               "V2 micro-tick start and end clocks must share the same vertical center axis.")
+                XCTAssertTrue(find("试戴了几款不同帽型").isEmpty,
+                              "Compact (<10m) cards must hide summary lead on the list row.")
+                XCTAssertLessThan(startClockObs.boundingBox.maxX, 0.25,
+                                  "Left rail start clock must stay in the leading rail column.")
                 XCTAssertGreaterThan(completedDurObs.boundingBox.minX, 0.70,
                                      "Completed long row duration must stay pinned to the trailing edge.")
                 XCTAssertEqual(titleObs.boundingBox.midY, completedDurObs.boundingBox.midY, accuracy: 0.025,
                                "Completed long row title and duration must align on the first baseline.")
+                XCTAssertEqual(compactTitleObs.boundingBox.midY, compactDurObs.boundingBox.midY, accuracy: 0.025,
+                               "Compact card title and duration must align on the single row baseline.")
                 for obs in [liveObs, alertObs] {
                     let text = (obs.topCandidates(1).first?.string ?? "").replacingOccurrences(of: " ", with: "")
                     XCTAssertFalse(text.contains("2h08m"),
                                    "Trailing duration must be separated on the right edge instead of concatenated with status.")
-                    XCTAssertGreaterThanOrEqual(obs.boundingBox.minX, titleObs.boundingBox.minX - 0.02,
+                    XCTAssertGreaterThanOrEqual(obs.boundingBox.minX, titleObs.boundingBox.minX - 0.06,
                                                 "Pending status row must stay within the timeline content column.")
-                    XCTAssertLessThan(obs.boundingBox.minX, 0.35,
+                    XCTAssertLessThan(obs.boundingBox.minX, 0.42,
                                       "Pending status label must stay anchored on the leading content column.")
                 }
                 XCTAssertGreaterThan(shortDurObs.boundingBox.minX, 0.70,

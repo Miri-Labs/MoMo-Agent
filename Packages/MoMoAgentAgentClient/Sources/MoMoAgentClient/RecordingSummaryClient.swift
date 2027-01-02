@@ -1,30 +1,32 @@
 import Foundation
 
 public struct RemoteSummaryReceipt: Codable, Sendable, Equatable {
-    public let id, revision, state: String, text, error: String?, retry_at: TimeInterval?
-    public init(id: String, revision: String, text: String) {
-        self.id = id; self.revision = revision; self.state = "done"; self.text = text; self.error = nil; self.retry_at = nil
+    public let id, revision, state: String, text, icon, error: String?, retry_at: TimeInterval?
+    public init(id: String, revision: String, text: String, icon: String? = nil) {
+        self.id = id; self.revision = revision; self.state = "done"; self.text = text; self.icon = icon; self.error = nil; self.retry_at = nil
     }
 }
 public struct CompletedRecordingSummary: Decodable, Sendable {
     public let id, text: String
+    public let icon: String?
     public let finished, windowEndAt: TimeInterval?
     public let sessionID, firstSpanID, windowID: String?
     private enum CodingKeys: String, CodingKey {
-        case id, text, finished, sessionID = "session_id", firstSpanID = "first_span_id", windowID = "window_id", windowEndAt = "window_end_at"
+        case id, text, icon, finished, sessionID = "session_id", firstSpanID = "first_span_id", windowID = "window_id", windowEndAt = "window_end_at"
     }
 }
 
 public struct CompletedRecordingSummaryFeedItem: Codable, Sendable, Equatable {
     public let id, fingerprint, text: String
+    public let icon: String?
     public let finished, windowEndAt: TimeInterval?
     public let sessionID, firstSpanID, windowID: String?
     private enum CodingKeys: String, CodingKey {
-        case id, fingerprint, text, finished, sessionID = "session_id", firstSpanID = "first_span_id", windowID = "window_id", windowEndAt = "window_end_at"
+        case id, fingerprint, text, icon, finished, sessionID = "session_id", firstSpanID = "first_span_id", windowID = "window_id", windowEndAt = "window_end_at"
     }
-    public init(id: String, fingerprint: String, text: String, finished: TimeInterval? = nil,
+    public init(id: String, fingerprint: String, text: String, icon: String? = nil, finished: TimeInterval? = nil,
                 sessionID: String? = nil, firstSpanID: String? = nil, windowID: String? = nil, windowEndAt: TimeInterval? = nil) {
-        self.id = id; self.fingerprint = fingerprint; self.text = text; self.finished = finished
+        self.id = id; self.fingerprint = fingerprint; self.text = text; self.icon = icon; self.finished = finished
         self.sessionID = sessionID; self.firstSpanID = firstSpanID; self.windowID = windowID; self.windowEndAt = windowEndAt
     }
 }
