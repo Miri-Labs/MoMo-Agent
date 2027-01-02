@@ -3638,8 +3638,16 @@ def nested_def_ok(conn, key, lock):
         self.assertTrue(any("failed to parse Python AST" in v for v in run(access="def broken(:\n")))
 
         # Mutation 5: one-sided dynamic prefix drop or dynamic reassignment in access_server.py / TailnetDiagnostics.swift fails.
-        mut_access = access_src.replace("'/momo/v1/conversation/work/'", "", 1).replace(", )", ")")
-        self.assertTrue(any("Dynamic prefix observability mismatch" in v for v in run(access=mut_access)))
+        access_prefixes = INV._ast_extract_module_string_sets(ast.parse(access_src), {"_LOGGED_PREFIXES"})["_LOGGED_PREFIXES"]
+        assert access_prefixes is not None
+        self.assertGreaterEqual(len(access_prefixes), 4)
+        dropped_prefix = sorted(access_prefixes)[0]
+        mut_access = f"{access_src}\n_LOGGED_PREFIXES = {tuple(sorted(access_prefixes - {dropped_prefix}))!r}\n"
+        mut_access_violations = run(access=mut_access)
+        self.assertTrue(
+            any("Dynamic prefix observability mismatch" in v and dropped_prefix in v for v in mut_access_violations),
+            f"unexpected violations: {mut_access_violations}",
+        )
         mut_access_dyn = access_src + "\n_LOGGED_PREFIXES = tuple(extra_prefixes)\n"
         self.assertTrue(any("dynamically reassigned _LOGGED_PREFIXES" in v for v in run(access=mut_access_dyn)))
         mut_diag = diag_src.replace('if p.hasPrefix("/momo/v1/conversation/work/") { return "work-action" }', "", 1)
@@ -3651,7 +3659,7 @@ def nested_def_ok(conn, key, lock):
             'isApproval ? "approval" : "clarify"', 'isApproval ? "approval" : "bogus-clarify"', 1
         )
         self.assertTrue(any("/v1/runs/sample-id-1/bogus-clarify" in v for v in run(swift=mut_swift_ternary)))
-        mut_rtc_no_post_mode = rtc_src.replace("'/mode', ", "", 1)
+        mut_rtc_no_post_mode = f"{rtc_src}\n_CONV_POST = {{p for p in _CONV_POST if p != '/mode'}}\n"
         self.assertTrue(any("Swift client route POST /momo/v1/conversation/mode" in v for v in run(rtc=mut_rtc_no_post_mode)))
         mut_swift_todo = dict(swift_sources)
         mut_swift_todo["InterestReadingClient.swift"] = swift_sources["InterestReadingClient.swift"].replace(
