@@ -64,7 +64,15 @@ class _FakeSpeechBridge:
         self.segments = segments or []
         self.vad_calls: list[dict] = []
 
-    def vad(self, audio_path: str, threshold: float = 0.45, *, analyze_acoustic: bool = True, acoustic_engine: str | None = None) -> dict:
+    def vad(
+        self,
+        audio_path: str,
+        threshold: float = 0.45,
+        *,
+        analyze_acoustic: bool = True,
+        acoustic_engine: str | None = None,
+        **_kwargs,
+    ) -> dict:
         self.vad_calls.append({"path": audio_path, "threshold": threshold, "analyze_acoustic": analyze_acoustic})
         for key, resp in self.vad_by_name.items():
             if key in audio_path:

@@ -246,7 +246,12 @@ public final class MacSpeechHTTPServer: @unchecked Sendable {
                     } else {
                         acoustic = nil
                     }
-                    let resp = VADWithAcousticResponse(vad: res, acoustic: acoustic)
+                    let audioQuality = AudioTriageAnalyzer.analyze(
+                        samples: decoded.samples,
+                        sourceKind: req.sourceKind ?? "watch",
+                        astMusicRatio: acoustic?.musicRatio ?? 0.0
+                    )
+                    let resp = VADWithAcousticResponse(vad: res, acoustic: acoustic, audioQuality: audioQuality)
                     self.sendEncodable(conn: conn, status: 200, value: resp)
                 } catch {
                     self.handleRequestError(conn: conn, method: method, path: path, error: error)
@@ -320,7 +325,22 @@ public final class MacSpeechHTTPServer: @unchecked Sendable {
                     if cancelToken.isCancelled {
                         throw SpeechEngineError.cancelled
                     }
-                    let normalized = AudioDecoder.applyGentleGainNormalization(decoded.samples)
+                    let triageMode = req.audioTriageMode.flatMap(AudioTriageMode.init(rawValue:)) ?? .observe
+                    let assessment: AudioTriageAssessment? = (triageMode == .off) ? nil : AudioTriageAnalyzer.analyze(
+                        samples: decoded.samples,
+                        sourceKind: req.sourceKind ?? "watch",
+                        astMusicRatio: req.astMusicRatio ?? 0.0
+                    )
+                    let surgicalOut: AudioSurgicalProcessor.ProcessOutput? = assessment.map {
+                        AudioSurgicalProcessor.process(samples: decoded.samples, assessment: $0, mode: triageMode)
+                    }
+                    let appliedAction = surgicalOut?.appliedAction ?? "pass_raw"
+                    let surgicalProcessingMs = surgicalOut?.processingMs ?? 0.0
+                    let didModifyAudio = appliedAction != "pass_raw"
+                    let rawNormalized = AudioDecoder.applyGentleGainNormalization(decoded.samples)
+                    let primaryNormalized = didModifyAudio
+                        ? AudioDecoder.applyGentleGainNormalization(surgicalOut!.samples)
+                        : rawNormalized
 
                     try self.enqueueInference(
                         conn: conn,
@@ -330,9 +350,9 @@ public final class MacSpeechHTTPServer: @unchecked Sendable {
                         cancelToken: cancelToken
                     ) { [weak self] in
                         guard let self else { return }
-                        let tx = try self.runMOSSWithSelfHealing(cancelToken: cancelToken) { moss in
+                        let primaryTx = try self.runMOSSWithSelfHealing(cancelToken: cancelToken) { moss in
                             try moss.transcribe(
-                                samples: normalized,
+                                samples: primaryNormalized,
                                 hotwords: req.hotwords ?? [],
                                 languageHint: req.languageHint,
                                 allowBisectRetry: req.allowBisectRetry ?? true,
@@ -343,10 +363,55 @@ public final class MacSpeechHTTPServer: @unchecked Sendable {
                             throw SpeechEngineError.cancelled
                         }
 
+                        var finalSegments = primaryTx.segments
+                        var finalRawText = primaryTx.rawText
+                        var rescuedCount = 0
+                        var totalSec = primaryTx.totalSec
+                        var encodeSec = primaryTx.encodeSec
+                        var decodeSec = primaryTx.decodeSec
+
+                        // Route D1: When surgical DSP ran on a triggered window (~5%), run a RAW
+                        // verification pass and splice any dropped RAW utterances chronologically.
+                        if didModifyAudio && !cancelToken.isCancelled {
+                            do {
+                                let rawTx = try self.runMOSSWithSelfHealing(cancelToken: cancelToken) { moss in
+                                    try moss.transcribe(
+                                        samples: rawNormalized,
+                                        hotwords: req.hotwords ?? [],
+                                        languageHint: req.languageHint,
+                                        allowBisectRetry: req.allowBisectRetry ?? true,
+                                        cancelToken: cancelToken
+                                    )
+                                }
+                                let fused = DualPathTranscriptRescue.fuse(
+                                    rawSegments: rawTx.segments,
+                                    enhancedSegments: primaryTx.segments
+                                )
+                                finalSegments = fused.segments
+                                rescuedCount = fused.rescuedCount
+                                if rescuedCount > 0 {
+                                    finalRawText = finalSegments.map {
+                                        String(format: "[%.2f][%@]%@[%.2f]", $0.startSec, $0.speakerTag, $0.text, $0.endSec)
+                                    }.joined()
+                                }
+                                totalSec += rawTx.totalSec
+                                encodeSec += rawTx.encodeSec
+                                decodeSec += rawTx.decodeSec
+                            } catch SpeechEngineError.cancelled {
+                                throw SpeechEngineError.cancelled
+                            } catch {
+                                Self.logError("Route D1 RAW verification pass failed (keeping surgical transcript): \(error.localizedDescription)")
+                            }
+                        }
+                        if cancelToken.isCancelled {
+                            throw SpeechEngineError.cancelled
+                        }
+
+                        // Stage 0 Invariant: speaker embeddings ALWAYS extract from RAW `decoded.samples`.
                         var speakerEmbeddings: [SpeakerClusterEmbedding] = []
-                        if (req.extractSpeakerEmbeddings ?? true) && self.bundleManager.redimnetAvailable && !tx.segments.isEmpty {
+                        if (req.extractSpeakerEmbeddings ?? true) && self.bundleManager.redimnetAvailable && !finalSegments.isEmpty {
                             if let encoder = try? self.bundleManager.getReDimNet() {
-                                let segInputs = tx.segments.map {
+                                let segInputs = finalSegments.map {
                                     SpeakerSegmentInput(speakerTag: $0.speakerTag, startSec: $0.startSec, endSec: $0.endSec)
                                 }
                                 speakerEmbeddings = encoder.extractPerSpeakerEmbeddings(
@@ -360,18 +425,30 @@ public final class MacSpeechHTTPServer: @unchecked Sendable {
                             throw SpeechEngineError.cancelled
                         }
 
+                        let triageReport: TranscribeWindowTriageReport? = assessment.map { assess in
+                            TranscribeWindowTriageReport(
+                                mode: triageMode,
+                                route: assess.route,
+                                appliedAction: appliedAction,
+                                rescuedSpans: rescuedCount,
+                                processingMs: surgicalProcessingMs,
+                                assessment: assess
+                            )
+                        }
+
                         let resp = TranscribeWindowResponse(
-                            segments: tx.segments,
+                            segments: finalSegments,
                             speakerEmbeddings: speakerEmbeddings,
-                            rawText: tx.rawText,
-                            durationSec: tx.durationSec,
-                            encodeSec: tx.encodeSec,
-                            decodeSec: tx.decodeSec,
-                            totalSec: tx.totalSec,
-                            generatedTokens: tx.generatedTokens,
-                            possiblyTruncated: tx.possiblyTruncated,
-                            retriedWithBisection: tx.retriedWithBisection,
-                            acceleratorMask: tx.acceleratorMask
+                            rawText: finalRawText,
+                            durationSec: primaryTx.durationSec,
+                            encodeSec: encodeSec,
+                            decodeSec: decodeSec,
+                            totalSec: totalSec,
+                            generatedTokens: primaryTx.generatedTokens,
+                            possiblyTruncated: primaryTx.possiblyTruncated,
+                            retriedWithBisection: primaryTx.retriedWithBisection,
+                            acceleratorMask: primaryTx.acceleratorMask,
+                            triage: triageReport
                         )
                         self.sendEncodable(conn: conn, status: 200, value: resp)
                     }
@@ -790,6 +867,7 @@ private struct VADRequest: Decodable {
     let minSilenceSec: Double?
     let analyzeAcoustic: Bool?
     let acousticEngine: String?
+    let sourceKind: String?
 }
 
 private struct VADWithAcousticResponse: Encodable {
@@ -801,8 +879,9 @@ private struct VADWithAcousticResponse: Encodable {
     let snrDb: Double
     let engine: String
     let acoustic: AcousticAnalysisResult?
+    let audioQuality: AudioTriageAssessment?
 
-    init(vad: VADResult, acoustic: AcousticAnalysisResult?) {
+    init(vad: VADResult, acoustic: AcousticAnalysisResult?, audioQuality: AudioTriageAssessment? = nil) {
         self.durationSec = vad.durationSec
         self.speechSeconds = vad.speechSeconds
         self.intervals = vad.intervals
@@ -811,6 +890,7 @@ private struct VADWithAcousticResponse: Encodable {
         self.snrDb = vad.snrDb
         self.engine = vad.engine
         self.acoustic = acoustic
+        self.audioQuality = audioQuality
     }
 }
 
@@ -826,6 +906,9 @@ private struct TranscribeWindowRequest: Decodable {
     let extractSpeakerEmbeddings: Bool?
     let allowBisectRetry: Bool?
     let lane: String?
+    let sourceKind: String?
+    let astMusicRatio: Double?
+    let audioTriageMode: String?
 }
 
 private struct TranscribeWindowResponse: Encodable {
@@ -840,6 +923,7 @@ private struct TranscribeWindowResponse: Encodable {
     let possiblyTruncated: Bool
     let retriedWithBisection: Bool
     let acceleratorMask: Int32
+    let triage: TranscribeWindowTriageReport?
 }
 
 private struct EmbedRequest: Decodable {
