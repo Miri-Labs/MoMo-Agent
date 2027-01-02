@@ -46,7 +46,6 @@ struct SpaceGalleryView: View {
     @State private var onlyStarred = false
     @State private var showingSearch: Bool
     @State private var searchQuery: String
-    @State private var showingAddSheet = false
     @State private var previewAttachment: AgentAttachment?
     @State private var previewSourceItem: SpaceItem?
     @State private var previewNoteItem: SpaceItem?
@@ -124,15 +123,6 @@ struct SpaceGalleryView: View {
                         }
                         .accessibilityLabel("搜索资源库")
                         .accessibilityIdentifier("space.search.toggle")
-
-                        Button {
-                            showingAddSheet = true
-                        } label: {
-                            Image(systemName: "plus")
-                                .font(.system(size: 16, weight: .medium))
-                        }
-                        .accessibilityLabel("新建笔记到资源库")
-                        .accessibilityIdentifier("space.add")
                     }
                 }
             #endif
@@ -199,17 +189,6 @@ struct SpaceGalleryView: View {
                     }
                 }
             )
-        }
-        .sheet(isPresented: $showingAddSheet) {
-            SpaceQuickAddSheet(spaceStore: spaceStore) {
-                onlyStarred = false
-                segment = .files
-            }
-            #if os(iOS)
-            .presentationDetents([.medium])
-            .presentationDragIndicator(.visible)
-            .presentationBackground(MoMoPalette.sheetBackdrop)
-            #endif
         }
     }
 
@@ -326,19 +305,6 @@ struct SpaceGalleryView: View {
             .buttonStyle(.plain)
             .help(onlyStarred ? "查看全部" : "只看收藏")
             .accessibilityIdentifier("space.scope.starred")
-
-            Button {
-                showingAddSheet = true
-            } label: {
-                Image(systemName: "plus")
-                    .font(.system(size: 14, weight: .medium))
-                    .foregroundStyle(MoMoPalette.ink)
-                    .frame(width: 32, height: 32)
-                    .background(MoMoPalette.sheetPill, in: Circle())
-            }
-            .buttonStyle(.plain)
-            .help("新建笔记到资源库")
-            .accessibilityIdentifier("space.add")
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 12)
@@ -1168,117 +1134,6 @@ struct SpaceNoteDirectViewer: View {
         #if os(macOS)
         .frame(minWidth: 520, minHeight: 420)
         #endif
-    }
-}
-
-// MARK: - Quick Add Note Sheet
-
-private struct SpaceQuickAddSheet: View {
-    let spaceStore: SpaceStore
-    let onCreated: () -> Void
-
-    @Environment(\.dismiss) private var dismiss
-    @State private var title = ""
-    @State private var content = ""
-    @State private var kind: SpaceItemType = .note
-    @State private var isSaving = false
-    @State private var errorMessage: String?
-
-    var body: some View {
-        NavigationStack {
-            VStack(spacing: 14) {
-                HStack(spacing: 8) {
-                    ForEach([SpaceItemType.note, SpaceItemType.doc], id: \.self) { option in
-                        let selected = kind == option
-                        Button {
-                            kind = option
-                        } label: {
-                            Text(option == .doc ? "文档" : "笔记")
-                                .font(.system(size: 13, weight: selected ? .semibold : .medium))
-                                .foregroundStyle(selected ? MoMoPalette.canvas : MoMoPalette.muted)
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 6)
-                                .background(selected ? MoMoPalette.ink : MoMoPalette.surface, in: Capsule())
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    Spacer()
-                }
-
-                TextField("标题", text: $title)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(MoMoPalette.ink)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 11)
-                    .background(MoMoPalette.paper, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .strokeBorder(MoMoPalette.line, lineWidth: 0.5)
-                    }
-                    .accessibilityIdentifier("space.add.title")
-
-                TextEditor(text: $content)
-                    .font(.system(size: 14))
-                    .foregroundStyle(MoMoPalette.ink)
-                    .scrollContentBackground(.hidden)
-                    .padding(10)
-                    .frame(minHeight: 140)
-                    .background(MoMoPalette.paper, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .strokeBorder(MoMoPalette.line, lineWidth: 0.5)
-                    }
-                    .accessibilityIdentifier("space.add.content")
-
-                if let errorMessage {
-                    Text(errorMessage)
-                        .font(.footnote)
-                        .foregroundStyle(MoMoPalette.failure)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-
-                Spacer(minLength: 0)
-            }
-            .padding(16)
-            .background(MoMoPalette.canvas)
-            .navigationTitle("新建到资源库")
-            #if os(iOS)
-            .navigationBarTitleDisplayMode(.inline)
-            #endif
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { dismiss() }
-                        .disabled(isSaving)
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("保存") {
-                        Task { await submit() }
-                    }
-                    .fontWeight(.semibold)
-                    .disabled(isSaving || title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    .accessibilityIdentifier("space.add.save")
-                }
-            }
-        }
-        #if os(macOS)
-        .frame(minWidth: 440, minHeight: 360)
-        #endif
-    }
-
-    private func submit() async {
-        let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedTitle.isEmpty else { return }
-        isSaving = true
-        errorMessage = nil
-        let created = await spaceStore.createNote(kind: kind, title: trimmedTitle, content: content)
-        isSaving = false
-        if created != nil {
-            onCreated()
-            dismiss()
-        } else {
-            errorMessage = spaceStore.lastError ?? String(localized: "保存失败，请检查连接后重试。")
-        }
     }
 }
 
