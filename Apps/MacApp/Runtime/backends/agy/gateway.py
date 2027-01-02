@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 from collections import OrderedDict, deque
 from collections.abc import Callable
 from contextlib import suppress
@@ -23,7 +24,7 @@ import uuid
 from aiohttp import web
 
 from backends.registry import read_configured_model
-from conversation_store import ConversationConflictError, strip_delivery_directives
+from conversation_store import ConversationConflictError, sniff_attachment_media_type, strip_delivery_directives
 from momo_choices_parser import extract_momo_choices_blocks, strip_momo_choices_blocks
 from runtime_engine import PROACTIVE_MODES, read_engine_config, write_engine_config
 from runtime_logging import build_startup_banner, configure_runtime_logging
@@ -95,6 +96,9 @@ DEFAULT_WARM_PROACTIVE_IDLE_SECONDS = 300.0
 WARM_CLIENT_REAP_INTERVAL_SECONDS = 15.0
 THREAD_WINDOW_MAX_CHUNKS = 4
 THREAD_WINDOW_MAX_CHARS = 2400
+AGY_MAX_INLINE_IMAGE_BYTES = 20_000_000
+AGY_MAX_INLINE_MEDIA_BYTES = 30_000_000
+_IMAGE_MIME_RE = re.compile(r"^image/[a-z0-9][a-z0-9.+-]*$")
 _THREAD_ROTATION_SUFFIX_RE = re.compile(r":r\d+$")
 _TERMINAL_TOOL_STATUSES = frozenset({"completed", "done", "success", "failed", "error", "denied", "rejected", "cancelled"})
 
@@ -504,7 +508,7 @@ class AgyGateway(SuperAgentGateway):
             "  - 查阅或搜索个人录音（含消息里附带 `[用户选中的录音转录...]`）、记忆活页、飞书/邮件动态或近期对话历史；\n"
             "  - 读取或增删改「今日待办」、Apple 提醒事项/日历/备忘录、定时任务，或记录长期偏好（`USER.md`/`MEMORY.md`/`PROACTIVE_PREFERENCES.md`）；\n"
             "  - 查阅本机仓库/代码、GitHub PR/CI、联网搜索资料、运行测试/脚本、修改代码，或产出产品/UI/架构 `.html` 交互预览、`.md` 清单、`.pdf`、视频（`.mp4`/`.mov`）等交付产物；\n"
-            "  - 主人发送了 `[附件文件: ...]`、`[用户附带图片: ...]` 或 `[用户附带视频: ...]` 需要细读分析（宿主会自动把完整附件原件与录音引用转交给后台 Worker，你只需立刻派单）；\n"
+            "  - 主人发送了 `[附件文件: ...]`、`[用户附带视频: ...]`，或附带图片需要进一步查证、改代码、写待办/日程或深度分析时，须派发后台 Worker（宿主会自动把完整附件原件与录音引用转交给后台 Worker）；若本轮已直接附带图片画面，先依据看到的画面内容判断归属，仅需看图简答时可直接作答；\n"
             "  - 涉及对外发消息/发邮件、`git push` 等不可逆操作前需要后台先查实前提并呈报确认卡。\n"
             "- **严禁口头空承诺结案**：绝不能在不调用 `momo_dispatch_worker` / `momo_attach_worker` 的情况下，直接回复“我去查一下 / 稍后看看 / 马上帮你办”；只要需要查或办，必须通过工具派单，把“我去查…”写在 `acknowledgement` 参数里。\n"
             "- **禁止调用非 MCP 内置工具**：严禁调用本机 shell、文件读写或内置搜索工具；你唯一允许调用的工具是下方 3 个 `momo` MCP 编排工具。\n\n"
@@ -520,7 +524,7 @@ class AgyGateway(SuperAgentGateway):
             "   - `ticket_id` (string, 必填)：来自「当前正在运行的后台任务」看板的精确 `id`\n"
             "   - `acknowledgement` (string, 必填)：一句温暖简短的中文回执，告知主人已把新要求同步进正在跑的任务\n"
             "   - `note` (string, 可选)：对补充/纠偏要点的简明概括\n"
-            "   （仅当主人明确指向正在运行的同一任务时使用；若返回该任务已结束，立刻改调 `momo_dispatch_worker` 续办。）\n"
+            "   （仅当主人文字或已看清的图片内容明确指向正在运行的同一任务时使用；若处于盲态——即附带了不可见附件如 PDF/视频/超限未内联原图且文字未明确指定归属——严禁盲目 `momo_attach_worker` 并入无关运行中任务，一律优先调用 `momo_dispatch_worker` 新派任务；若返回该任务已结束，立刻改调 `momo_dispatch_worker` 续办。）\n"
             "3. **`momo_manage_worker`**（查进度、查今日账本或停任务）：\n"
             "   参数为 JSON 对象：\n"
             "   - `op` (string, 必填)：`'inspect'`（查实时进度/步骤）、`'digest'`（查持久化任务账本：进行中、待拍板/失败中断与近期已完成）或 `'stop'`（取消运行中的任务）\n"
@@ -1406,14 +1410,70 @@ class AgyGateway(SuperAgentGateway):
                     return f"{head}…\n\n{choices_block}" if head else choices_block
         return text[:max_chars]
 
+    @staticmethod
+    def _parse_attachment_list(raw: str | None) -> list[dict[str, Any]]:
+        if not raw:
+            return []
+        try:
+            parsed = json.loads(raw)
+        except (ValueError, TypeError):
+            return []
+        return [x for x in parsed if isinstance(x, dict)] if isinstance(parsed, list) else []
+
+    @classmethod
+    def _format_attachment_placeholders(cls, attachments_json: str | None) -> str:
+        return " ".join(
+            f"[{'图片' if item.get('kind') == 'image' else '附件'}{f': {name}' if (name := ' '.join(str(item.get('name') or '').split())) else ''}]"
+            for item in cls._parse_attachment_list(attachments_json)
+        )
+
+    def _build_router_image_blocks(self, attachments_json: str | None) -> tuple[list[dict[str, Any]], list[str]]:
+        blocks: list[dict[str, Any]] = []
+        skipped: list[str] = []
+        total_bytes = 0
+        for item in self._parse_attachment_list(attachments_json):
+            if item.get("kind") != "image":
+                continue
+            name = " ".join(str(item.get("name") or "").split()) or "image"
+            mime = str(item.get("media_type") or item.get("mediaType") or "").split(";", 1)[0].strip().lower()
+            max_bytes = min(AGY_MAX_INLINE_IMAGE_BYTES, AGY_MAX_INLINE_MEDIA_BYTES - total_bytes)
+            raw_bytes: bytes | None = None
+            if max_bytes > 0:
+                try:
+                    if asset_sha256 := (item.get("asset_sha256") or item.get("assetSHA256")):
+                        asset_path = self._resolve_attachment_asset(str(asset_sha256))
+                        if 0 < asset_path.stat().st_size <= max_bytes:
+                            if not _IMAGE_MIME_RE.match(mime):
+                                mime = sniff_attachment_media_type(asset_path)
+                            if _IMAGE_MIME_RE.match(mime):
+                                with asset_path.open("rb") as fh:
+                                    raw_bytes = fh.read(max_bytes + 1)
+                    elif isinstance(inline_b64 := item.get("data"), str) and inline_b64:
+                        if _IMAGE_MIME_RE.match(mime) and len(inline_b64) <= ((max_bytes + 2) // 3) * 4:
+                            raw_bytes = base64.b64decode(inline_b64, validate=True)
+                except Exception as exc:
+                    log.debug("AGY skipping unreadable image attachment %s: %s", name, exc)
+            if not raw_bytes or len(raw_bytes) > max_bytes or not _IMAGE_MIME_RE.match(mime):
+                skipped.append(name)
+                continue
+            total_bytes += len(raw_bytes)
+            blocks.append({"type": "image", "data": base64.b64encode(raw_bytes).decode("ascii"), "mimeType": mime})
+        return blocks, skipped
+
     def _recent_conversation_excerpt(self, *, limit: int = 6, exclude_run_id: str = "") -> str:
         try:
             fetch_limit = max(6, int(limit) * max(4, int(self._segmented_reply_config.max_bubbles)) + 4)
-            rows = self.store.db.execute("SELECT role, content, run_id FROM messages WHERE role IN ('user', 'assistant') ORDER BY seq DESC LIMIT ?", (fetch_limit,)).fetchall()
+            rows = self.store.db.execute(
+                "SELECT role, content, run_id, attachments_json FROM messages WHERE role IN ('user', 'assistant') ORDER BY seq DESC LIMIT ?",
+                (fetch_limit,),
+            ).fetchall()
         except Exception as exc:
             log.debug("AGY failed reading recent conversation excerpt: %s", exc)
             return ""
-        stitched = stitch_assistant_turns(({"role": r["role"], "content": r["content"], "run_id": r["run_id"]} for r in reversed(rows)), exclude_run_id=exclude_run_id)
+        stitched = stitch_assistant_turns(
+            ({"role": r["role"], "content": str(r["content"] or "").strip() or self._format_attachment_placeholders(r["attachments_json"]), "run_id": r["run_id"]} for r in reversed(rows)),
+            exclude_run_id=exclude_run_id,
+        )
         lines = [
             f"[{'主人' if item['role'] == 'user' else 'Momo'}] {self._clip_with_choices_tail(item['content'], 600 if item['role'] == 'assistant' else 360)}"
             for item in stitched
@@ -1424,7 +1484,7 @@ class AgyGateway(SuperAgentGateway):
         try:
             fetch_limit = max(6, 6 * max(4, int(self._segmented_reply_config.max_bubbles)) + 4)
             rows = self.store.db.execute(
-                """SELECT seq, content, run_id FROM messages WHERE role='assistant' AND seq > ?
+                """SELECT seq, content, run_id, attachments_json FROM messages WHERE role='assistant' AND seq > ?
                    AND (source_key IS NULL OR (source_key NOT LIKE 'superagent:agy-ack-%' AND source_key NOT LIKE 'superagent:agy-router-%'))
                    ORDER BY seq DESC LIMIT ?""",
                 (max(0, int(after_seq)), fetch_limit),
@@ -1435,7 +1495,9 @@ class AgyGateway(SuperAgentGateway):
         if not rows:
             return "", max(0, int(after_seq))
         max_seq = max(int(r["seq"]) for r in rows)
-        stitched = stitch_assistant_turns(({"role": "assistant", "content": r["content"], "run_id": r["run_id"]} for r in reversed(rows)))[-6:]
+        stitched = stitch_assistant_turns(
+            ({"role": "assistant", "content": str(r["content"] or "").strip() or self._format_attachment_placeholders(r["attachments_json"]), "run_id": r["run_id"]} for r in reversed(rows))
+        )[-6:]
         lines, budget = [], 3600
         for item in stitched:
             body = str(item.get("content") or "").strip()
@@ -2120,6 +2182,10 @@ class AgyGateway(SuperAgentGateway):
                 system_prompt = self._build_main_chat_system_prompt(memory_snapshot=mem_snapshot, chat_mode=chat_mode, language=current_chat_lang)
                 mcp_servers = self._mcp_servers(router_only=True)
                 desired_model = self.model_name
+                raw_attachments_json: str | None = None
+                with suppress(Exception):
+                    if att_row := self.store.db.execute("SELECT attachments_json FROM inputs WHERE run_id=?", (run_id,)).fetchone():
+                        raw_attachments_json = att_row["attachments_json"] or None
 
                 router_turn_ctx = {
                     "run_id": run_id, "work_id": work_id, "thread_id": thread_id, "message_id": message_id,
@@ -2321,9 +2387,19 @@ class AgyGateway(SuperAgentGateway):
                             self._reset_warm_chat_client(drop_session=False),
                         ),
                     )
+                    image_blocks, skipped_image_names = self._build_router_image_blocks(raw_attachments_json)
+                    if image_blocks or skipped_image_names:
+                        log.info("agy.chat_inline_images run_id=%s attached=%d skipped=%d", run_id, len(image_blocks), len(skipped_image_names))
+                    active_prompt_text = prompt_text if reused else fresh_prompt_text
+                    if skipped_image_names:
+                        active_prompt_text += (
+                            f"\n\n[系统提示：以下图片因超过直传上限或暂不可读未内联附带画面（{'、'.join(skipped_image_names)}），"
+                            "请勿凭空猜测内容；如需查看请派发后台 Worker 读取原图路径。]"
+                        )
+                    prompt_payload: str | list[dict[str, Any]] = [{"type": "text", "text": active_prompt_text}, *image_blocks] if image_blocks else active_prompt_text
                     prompt_started = True
                     turn = client.prompt(
-                        active_sid, prompt_text if reused else fresh_prompt_text,
+                        active_sid, prompt_payload,
                         policy=router_policy,
                         timeout=self._chat_total_timeout, idle_timeout=self._chat_idle_timeout,
                         stop=stop_ev, on_update=_on_router_update if use_segmented else None,
