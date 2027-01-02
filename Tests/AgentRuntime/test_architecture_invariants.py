@@ -397,8 +397,10 @@ final class Bridge {
             (root / ".github/workflows").mkdir(parents=True)
             (root / "Tests/Support").mkdir(parents=True)
             (root / "Tests/AgentRuntime").mkdir(parents=True)
+            (root / "Tests/Python").mkdir(parents=True)
             (root / "Tests/AgentRuntime/test_download_progress.py").write_text("", encoding="utf-8")
             (root / "Tests/AgentRuntime/test_superagent_runtime.py").write_text("", encoding="utf-8")
+            (root / "Tests/Python/test_mac_audio_transfer_robustness.py").write_text("", encoding="utf-8")
 
             good_ci = (
                 "steps:\n"
@@ -412,10 +414,11 @@ final class Bridge {
             )
             good_runner = (
                 "from pathlib import Path\n"
+                "CORE_TEST_DIRS = ('Tests/AgentRuntime', 'Tests/Python')\n"
                 "NON_CI_TEST_FILES = {'Tests/AgentRuntime/test_download_progress.py': 'requires uv'}\n"
                 "REQUIRED_TEST_MODULES = ('aiohttp', 'mcp', 'psutil')\n"
                 "def discover_core_test_files(root):\n"
-                "    return tuple(sorted(p.name for p in (root / 'Tests/AgentRuntime').glob('test_*.py')))\n"
+                "    return tuple(p.name for d in CORE_TEST_DIRS for p in sorted((root / d).glob('test_*.py')))\n"
                 "CORE_TEST_FILES = discover_core_test_files(Path('.'))\n"
             )
             (root / ".github/workflows/ci.yml").write_text(good_ci, encoding="utf-8")
@@ -446,16 +449,17 @@ final class Bridge {
             self.assertTrue(any("stale NON_CI_TEST_FILES" in msg for msg in v2), v2)
             self.assertTrue(any("non-empty justification" in msg for msg in v2), v2)
 
-            # Mutation 3: excluding a critical suite must fail
+            # Mutation 3: excluding a critical suite (AgentRuntime or Python) must fail
             (root / "Tests/Support/run-agent-runtime-tests.py").write_text(
                 good_runner.replace(
                     "{'Tests/AgentRuntime/test_download_progress.py': 'requires uv'}",
-                    "{'Tests/AgentRuntime/test_superagent_runtime.py': 'too slow'}",
+                    "{'Tests/AgentRuntime/test_superagent_runtime.py': 'too slow', 'Tests/Python/test_mac_audio_transfer_robustness.py': 'slow'}",
                 ),
                 encoding="utf-8",
             )
             v3 = INV._find_agent_runtime_test_runner_violations(root)
-            self.assertTrue(any("critical suite" in msg for msg in v3), v3)
+            self.assertTrue(any("test_superagent_runtime.py" in msg and "critical suite" in msg for msg in v3), v3)
+            self.assertTrue(any("test_mac_audio_transfer_robustness.py" in msg and "critical suite" in msg for msg in v3), v3)
 
             # Mutation 4: CI missing a declared REQUIRED_TEST_MODULES dependency must fail
             (root / "Tests/Support/run-agent-runtime-tests.py").write_text(good_runner, encoding="utf-8")
@@ -476,6 +480,60 @@ final class Bridge {
             )
             v5 = INV._find_agent_runtime_test_runner_violations(root)
             self.assertTrue(any("Tests/Support/*.test.cjs" in msg for msg in v5), v5)
+
+            # Mutation 6: dropping Tests/Python from CORE_TEST_DIRS must flag dark Tests/Python suites
+            (root / ".github/workflows/ci.yml").write_text(good_ci, encoding="utf-8")
+            (root / "Tests/Support/run-agent-runtime-tests.py").write_text(
+                good_runner.replace("('Tests/AgentRuntime', 'Tests/Python')", "('Tests/AgentRuntime',)"),
+                encoding="utf-8",
+            )
+            v6 = INV._find_agent_runtime_test_runner_violations(root)
+            self.assertTrue(any("uncovered Python test suite 'Tests/Python/test_mac_audio_transfer_robustness.py'" in msg for msg in v6), v6)
+
+            # Mutation 7: adding a brand-new uncovered Tests/<subdir>/test_*.py must fail until covered or justified
+            (root / "Tests/Support/run-agent-runtime-tests.py").write_text(good_runner, encoding="utf-8")
+            (root / "Tests/Speech").mkdir(parents=True)
+            (root / "Tests/Speech/test_dark_triage.py").write_text("", encoding="utf-8")
+            v7 = INV._find_agent_runtime_test_runner_violations(root)
+            self.assertTrue(any("uncovered Python test suite 'Tests/Speech/test_dark_triage.py'" in msg for msg in v7), v7)
+            (root / "Tests/Speech/test_dark_triage.py").unlink()
+
+            # Mutation 8: discover_core_test_files no-op reference or slice bypasses must fail
+            for bypass in (
+                "    _ = CORE_TEST_DIRS\n    return tuple(p.name for p in sorted((root / 'Tests/AgentRuntime').glob('test_*.py')))",
+                "    return tuple(p.name for d in CORE_TEST_DIRS[:1] for p in sorted((root / d).glob('test_*.py')))",
+            ):
+                (root / "Tests/Support/run-agent-runtime-tests.py").write_text(
+                    good_runner.replace(
+                        "    return tuple(p.name for d in CORE_TEST_DIRS for p in sorted((root / d).glob('test_*.py')))",
+                        bypass,
+                    ),
+                    encoding="utf-8",
+                )
+                v8 = INV._find_agent_runtime_test_runner_violations(root)
+                self.assertTrue(any("must iterate CORE_TEST_DIRS directly" in msg for msg in v8), v8)
+
+            # Mutation 9: non-call CORE_TEST_FILES (e.g. set()), duplicate CORE_TEST_DIRS, and non-canonical NON_CI_TEST_FILES must fail;
+            # directories named test_*.py must be ignored.
+            (root / "Tests/Support/run-agent-runtime-tests.py").write_text(
+                good_runner
+                .replace("CORE_TEST_FILES = discover_core_test_files(Path('.'))", "CORE_TEST_FILES = set()")
+                .replace("('Tests/AgentRuntime', 'Tests/Python')", "('Tests/AgentRuntime', 'Tests/Python', 'Tests/Python')")
+                .replace(
+                    "{'Tests/AgentRuntime/test_download_progress.py': 'requires uv'}",
+                    "{'Tests/AgentRuntime/./test_superagent_runtime.py': 'bypass'}",
+                ),
+                encoding="utf-8",
+            )
+            v9 = INV._find_agent_runtime_test_runner_violations(root)
+            self.assertTrue(any("must call discover_core_test_files()" in msg for msg in v9), v9)
+            self.assertTrue(any("duplicate CORE_TEST_DIRS entry 'Tests/Python'" in msg for msg in v9), v9)
+            self.assertTrue(any("canonical path" in msg for msg in v9), v9)
+            self.assertTrue(any("test_superagent_runtime.py" in msg and "critical suite" in msg for msg in v9), v9)
+
+            (root / "Tests/Support/run-agent-runtime-tests.py").write_text(good_runner, encoding="utf-8")
+            (root / "Tests/Speech/test_dir.py").mkdir(parents=True)
+            self.assertEqual(INV._find_agent_runtime_test_runner_violations(root), [])
 
     def test_uncached_per_request_sqlite_ddl_sweep_catches_direct_and_delegated_ddl(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -21,25 +21,36 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[2]
 
-# Auto-discover all Tests/AgentRuntime/test_*.py suites by default so newly added tests
+# Auto-discover all Python unittest suites in CORE_TEST_DIRS by default so newly added tests
 # never silently rot outside CI and concurrent PRs never collide on an append-only list.
 # Exclude ONLY host-toolchain or live-network suites that cannot run on headless Linux CI.
+CORE_TEST_DIRS: tuple[str, ...] = (
+    "Tests/AgentRuntime",
+    "Tests/Python",
+)
+
 NON_CI_TEST_FILES: dict[str, str] = {
     "Tests/AgentRuntime/test_relay_server_e2e.py": "requires Go toolchain (go build on Deploy/relay)",
+    "Tests/Python/test_mac_speech_voiceprint_e2e.py": "requires macOS say, ffmpeg, and compiled MoMoMacSpeech CoreML models",
 }
 
-REQUIRED_TEST_MODULES: tuple[str, ...] = ("aiohttp", "anthropic", "httpx")
+REQUIRED_TEST_MODULES: tuple[str, ...] = ("aiohttp", "aiortc", "anthropic", "httpx")
 
 
 def discover_core_test_files(root: Path = ROOT) -> tuple[str, ...]:
-    test_dir = root / "Tests/AgentRuntime"
-    if not test_dir.is_dir():
-        return ()
     discovered: list[str] = []
-    for path in sorted(test_dir.glob("test_*.py")):
-        rel = path.relative_to(root).as_posix()
-        if rel not in NON_CI_TEST_FILES:
-            discovered.append(rel)
+    seen: set[str] = set()
+    for rel_dir in CORE_TEST_DIRS:
+        test_dir = root / rel_dir
+        if not test_dir.is_dir():
+            continue
+        for path in sorted(test_dir.glob("test_*.py")):
+            if not path.is_file():
+                continue
+            rel = path.relative_to(root).as_posix()
+            if rel not in NON_CI_TEST_FILES and rel not in seen:
+                seen.add(rel)
+                discovered.append(rel)
     return tuple(discovered)
 
 
