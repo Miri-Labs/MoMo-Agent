@@ -1252,6 +1252,29 @@ final class PhoneReceiveStatusTests: XCTestCase {
         XCTAssertEqual(modernSummary["watch_outstanding_files"], "2")
         XCTAssertEqual(modernSummary["watch_fallback_stalled"], "true")
         XCTAssertEqual(modernSummary["watch_has_local_sync"], "true")
+
+        // Verify PhoneDeviceTelemetrySync maps WatchStatusObservation into WatchTelemetry with all sync diagnostic fields.
+        let legacyTelemetry = PhoneDeviceTelemetrySync.watchTelemetry(
+            from: WatchStatusObservation(snapshot: legacySnapshot, observedAt: now.addingTimeInterval(-10), restored: false),
+            expectedLibraryID: fixture.archive.libraryInstanceID
+        )
+        XCTAssertEqual(legacyTelemetry?.sourceBuild, "196")
+        XCTAssertNil(legacyTelemetry?.syncRoute)
+        XCTAssertNil(legacyTelemetry?.wcReachable)
+        XCTAssertNil(legacyTelemetry?.outstandingFiles)
+        XCTAssertNil(legacyTelemetry?.fallbackStalled)
+        XCTAssertNil(legacyTelemetry?.hasLocalSync)
+
+        let modernTelemetry = PhoneDeviceTelemetrySync.watchTelemetry(
+            from: WatchStatusObservation(snapshot: modernSnapshot, observedAt: now.addingTimeInterval(-5), restored: false),
+            expectedLibraryID: fixture.archive.libraryInstanceID
+        )
+        XCTAssertEqual(modernTelemetry?.sourceBuild, "197")
+        XCTAssertEqual(modernTelemetry?.syncRoute, "localSync")
+        XCTAssertEqual(modernTelemetry?.wcReachable, false)
+        XCTAssertEqual(modernTelemetry?.outstandingFiles, 2)
+        XCTAssertEqual(modernTelemetry?.fallbackStalled, true)
+        XCTAssertEqual(modernTelemetry?.hasLocalSync, true)
     }
 }
 

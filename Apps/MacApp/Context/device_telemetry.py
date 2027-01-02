@@ -12,6 +12,8 @@ import time
 import uuid
 
 BATTERY_STATES = ("unknown", "unplugged", "charging", "full")
+WATCH_PEER_STATES = ("available", "not_paired", "companion_not_installed")
+SYNC_ROUTE_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
 MAC_PROBE_CACHE_TTL_SECONDS = 15.0
 
 _MAC_CACHE_LOCK = threading.Lock()
@@ -114,7 +116,7 @@ def _validate_watch(watch) -> dict | None:
     if type(thermal_state) is not int or not 0 <= thermal_state <= 3:
         raise ValueError("Invalid watch.thermal_state")
     free_storage_bytes = _validate_free_storage(watch.get("free_storage_bytes"))
-    return {
+    normalized_watch = {
         "device_id": watch_device,
         "sampled_at": sampled_at,
         "activity": activity,
@@ -126,6 +128,28 @@ def _validate_watch(watch) -> dict | None:
         "thermal_state": thermal_state,
         "free_storage_bytes": free_storage_bytes,
     }
+    source_build = watch.get("source_build")
+    if source_build is not None:
+        if not isinstance(source_build, str) or not source_build.strip() or len(source_build.encode("utf-8")) > 256:
+            raise ValueError("Invalid watch.source_build")
+        normalized_watch["source_build"] = source_build
+    sync_route = watch.get("sync_route")
+    if sync_route is not None:
+        if not isinstance(sync_route, str) or not SYNC_ROUTE_RE.fullmatch(sync_route):
+            raise ValueError("Invalid watch.sync_route")
+        normalized_watch["sync_route"] = sync_route
+    outstanding_files = watch.get("outstanding_files")
+    if outstanding_files is not None:
+        if type(outstanding_files) is not int or outstanding_files < 0:
+            raise ValueError("Invalid watch.outstanding_files")
+        normalized_watch["outstanding_files"] = outstanding_files
+    for bool_key in ("wc_reachable", "fallback_stalled", "has_local_sync"):
+        val = watch.get(bool_key)
+        if val is not None:
+            if type(val) is not bool:
+                raise ValueError(f"Invalid watch.{bool_key}")
+            normalized_watch[bool_key] = val
+    return normalized_watch
 
 
 def sync_device_telemetry(store, payload: dict) -> dict:
@@ -146,8 +170,13 @@ def sync_device_telemetry(store, payload: dict) -> dict:
         raise ValueError("Invalid timezone")
     raw_phone = payload.get("phone")
     raw_watch = payload.get("watch")
-    if state == "disabled" and (raw_phone is not None or raw_watch is not None):
+    raw_watch_peer_state = payload.get("watch_peer_state")
+    if state == "disabled" and (
+        raw_phone is not None or raw_watch is not None or raw_watch_peer_state is not None
+    ):
         raise ValueError("Disabled device telemetry snapshot must omit phone and watch data")
+    if raw_watch_peer_state is not None and raw_watch_peer_state not in WATCH_PEER_STATES:
+        raise ValueError("Invalid watch_peer_state")
     phone = _validate_phone(raw_phone)
     watch = _validate_watch(raw_watch)
     normalized = {
@@ -159,6 +188,8 @@ def sync_device_telemetry(store, payload: dict) -> dict:
         "phone": phone,
         "watch": watch,
     }
+    if raw_watch_peer_state is not None:
+        normalized["watch_peer_state"] = raw_watch_peer_state
     encoded = json.dumps(normalized, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     with store.write():
         saved = store.db.execute(

@@ -183,7 +183,7 @@ final class WatchRuntime {
     @ObservationIgnored private var boundReceiver: (deviceID: UUID, libraryInstanceID: UUID)?
     @ObservationIgnored private var pendingLivePhoneStatuses: [StatusSnapshot] = []
     private var hasBoundReceiver: Bool { boundReceiver != nil }
-    private static let stalledBackgroundTransferThreshold: TimeInterval = FileAttemptLedger.lease
+    private static let stalledBackgroundTransferThreshold: TimeInterval = FileAttemptLedger.stallThreshold
     @ObservationIgnored private var synchronizationTask: Task<Void, Never>?
     @ObservationIgnored private let logger = Logger(subsystem: "com.momoagent.ios.watchkitapp", category: "ArchiveRecovery")
     @ObservationIgnored private var completedSeconds: Double = 0
@@ -621,7 +621,7 @@ final class WatchRuntime {
             }
         }
         if recoveryTask != nil {
-            // Preempt a long sleep (e.g. 30m/60m fallback rotation) when a shorter retry deadline arrives.
+            // Preempt a long sleep (e.g. 10m/20m fallback rotation) when a shorter retry deadline arrives.
             guard let fireAt = recoveryTaskFireAt, now + delay + 1 < fireAt else { return }
             recoveryTask?.cancel()
             recoveryTask = nil
@@ -2201,7 +2201,8 @@ final class WatchRuntime {
             queuedFileCount: queuedFileCount,
             hasActiveDirectTransfer: hasActiveDirectTransfer,
             hasStalledBackgroundFiles: transport.hasStalledBackgroundFiles(
-                olderThan: Self.stalledBackgroundTransferThreshold),
+                olderThan: Self.stalledBackgroundTransferThreshold)
+                || (transport.hasCancellingBackgroundFiles && transport.activeOutstandingFileCount == 0),
             hasSyncFailureOrRetryableTransport: syncFailure != nil
                 || transport.hasRetryableControls
                 || transport.hasRetryableFiles,
@@ -2277,7 +2278,7 @@ final class WatchRuntime {
         let timing = WatchTransportPolicy.reconciliationTiming(
             baseGraceInterval: Self.reconciliationGraceInterval
         )
-        let allPendingInFlightOnBLE = !transport.isReachable && transport.outstandingFileCount >= pendingChunkCount
+        let allPendingInFlightOnBLE = !transport.isReachable && transport.activeOutstandingFileCount >= pendingChunkCount
         if hasAdmittedAudio, !allPendingInFlightOnBLE,
            timing.isDue(now: nowUptime, lastRoundAt: lastReconciliationRoundAt,
                         oldestSubmissionAt: pendingAudioSubmissionTimes.values.min()) {
@@ -2494,7 +2495,7 @@ final class WatchRuntime {
         try transport.refreshFileQueue()
         if transport.isStalledBackgroundFileRotationDue(),
            try transport.rotateStalledBackgroundFileIfDue() != nil {
-            fileScanCursor.noteNewAdmission()
+            fileScanCursor.reset()
         }
         guard !transport.isFileChannelCoolingDown, transport.canAdmitMoreFiles else { return }
         let pageSize = connectivityGrant ? 16 : 32

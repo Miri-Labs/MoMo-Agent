@@ -58,10 +58,12 @@ public struct TransportFailure: Error, Sendable, Equatable {
 public struct LinkSubmissionState: Sendable {
     public static let maximumOutstandingFiles = 4
     public static let fallbackMaximumOutstandingFiles = 2
+    public static let fallbackMaximumTotalOutstandingFiles = 4
     public static let bulkMaximumOutstandingFiles = 6
     public static let initialReceiptWaitDelay: TimeInterval = 900
     public static let maximumReceiptWaitDelay: TimeInterval = 3_600
     public let maximumOutstandingCount: Int
+    public let maximumTotalOutstandingCount: Int
     public private(set) var activation: LinkActivation = .inactive
     public private(set) var isReachable = false
     private var outstanding: [UUID: (hash: String, count: Int)] = [:]
@@ -118,8 +120,25 @@ public struct LinkSubmissionState: Sendable {
         return [retry, wait, channelOnly].compactMap { $0 }.min()
     }
 
-    public init(maximumOutstandingFiles: Int = Self.maximumOutstandingFiles) {
-        self.maximumOutstandingCount = max(1, maximumOutstandingFiles)
+    public init(
+        maximumOutstandingFiles: Int = Self.maximumOutstandingFiles,
+        maximumTotalOutstandingFiles: Int? = nil
+    ) {
+        let activeLimit = max(1, maximumOutstandingFiles)
+        self.maximumOutstandingCount = activeLimit
+        self.maximumTotalOutstandingCount = max(activeLimit, maximumTotalOutstandingFiles ?? (activeLimit * 2))
+    }
+
+    /// Count of live (non-retiring) outstanding system transfers occupying active slots.
+    public var activeOutstandingCount: Int {
+        outstanding.reduce(0) { sum, entry in
+            retiring.contains(entry.key) ? sum : sum + entry.value.count
+        }
+    }
+
+    /// Total system transfers still present in `WCSession.outstandingFileTransfers`, including retiring zombies.
+    public var totalOutstandingCount: Int {
+        outstanding.values.reduce(0) { $0 + $1.count }
     }
     /// Durable stores choose when a new activation, foreground pass, or explicit missing result permits replay.
     public mutating func allowFileReplay() { submitted.removeAll() }
@@ -193,6 +212,7 @@ public struct LinkSubmissionState: Sendable {
                 if finishedProbe { recoverChannel() }
             }
         }
+        retiring = retiring.intersection(result.keys)
     }
 
     public mutating func shouldSubmit(_ envelope: ManifestEnvelope, now: TimeInterval = ProcessInfo.processInfo.systemUptime) throws -> Bool {
@@ -217,7 +237,8 @@ public struct LinkSubmissionState: Sendable {
         if let retryAt = channelRetryNotBefore, now < retryAt { return .deferred }
         if channelRetryNotBefore != nil, let probe = channelProbeID, probe != id { return .deferred }
         if let retryAt = retryNotBefore[id], now < retryAt { return .retryLater }
-        guard outstanding.values.reduce(0, { $0 + $1.count }) < maximumOutstandingCount else { return .deferred }
+        guard activeOutstandingCount < maximumOutstandingCount,
+              totalOutstandingCount < maximumTotalOutstandingCount else { return .deferred }
         return nil
     }
 
@@ -225,6 +246,7 @@ public struct LinkSubmissionState: Sendable {
         if let blocked = try precheckReservation(envelope, now: now) { return blocked }
         let id = envelope.manifest.chunkID
         // Reachability applies to interactive messages, not the background file queue.
+        retiring.remove(id)
         outstanding[id] = (envelope.manifestSHA256, 1)
         submitted[id] = envelope.manifestSHA256
         if channelRetryNotBefore != nil { channelProbeID = id }

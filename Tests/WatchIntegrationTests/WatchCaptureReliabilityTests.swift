@@ -392,19 +392,23 @@ final class WatchCaptureReliabilityTests: XCTestCase {
         XCTAssertEqual(WatchTransportPolicy.fileBacklogRecheckDelay(
             hasActionableAudio: true, hasAdmittedAudio: true,
             outstandingFileCount: full, peerAvailable: true, isReachable: false, fallbackQueueStalled: false), 300)
-        // Unreachable stalled fallback queue schedules bounded single-slot rotation rechecks (30m -> 60m)
-        // or a 300s safety check while a cancelled transfer is still exiting wcd; nil only if no rotation is pending.
+        // Unreachable stalled fallback queue schedules bounded single-slot rotation rechecks (5m -> 10m -> 20m)
+        // or a <=300s safety check while a cancelled transfer is still exiting wcd; nil only if no rotation is pending.
         XCTAssertNil(WatchTransportPolicy.fileBacklogRecheckDelay(
             hasActionableAudio: true, hasAdmittedAudio: true,
             outstandingFileCount: full, peerAvailable: true, isReachable: false, fallbackQueueStalled: true))
         XCTAssertEqual(WatchTransportPolicy.fileBacklogRecheckDelay(
             hasActionableAudio: true, hasAdmittedAudio: true,
             outstandingFileCount: full, peerAvailable: true, isReachable: false, fallbackQueueStalled: true,
-            fallbackRotationDelay: 1800), 1800)
+            fallbackRotationDelay: 600), 600)
         XCTAssertEqual(WatchTransportPolicy.fileBacklogRecheckDelay(
             hasActionableAudio: true, hasAdmittedAudio: true,
             outstandingFileCount: full, peerAvailable: true, isReachable: false, fallbackQueueStalled: true,
             fallbackRotationDelay: nil, hasCancellingFallback: true), 300)
+        XCTAssertEqual(WatchTransportPolicy.fileBacklogRecheckDelay(
+            hasActionableAudio: true, hasAdmittedAudio: true,
+            outstandingFileCount: full, peerAvailable: true, isReachable: false, fallbackQueueStalled: true,
+            fallbackRotationDelay: 120, hasCancellingFallback: true), 120)
         XCTAssertNil(WatchTransportPolicy.fileBacklogRecheckDelay(
             hasActionableAudio: false, hasAdmittedAudio: false,
             outstandingFileCount: full, peerAvailable: false, isReachable: false, fallbackQueueStalled: false))

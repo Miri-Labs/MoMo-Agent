@@ -324,6 +324,7 @@ final class PhoneDeviceTelemetrySync {
     @ObservationIgnored private var writeGeneration: UInt64 = 0
     @ObservationIgnored private var expectedLibraryID: UUID?
     @ObservationIgnored private var latestWatchStatus: WatchStatusObservation?
+    @ObservationIgnored private var watchPeerStateProvider: (@MainActor () -> String?)?
     @ObservationIgnored private var polling: Task<Void, Never>?
     @ObservationIgnored private var active = false
     @ObservationIgnored nonisolated(unsafe) private var notificationTasks: [Task<Void, Never>] = []
@@ -340,9 +341,11 @@ final class PhoneDeviceTelemetrySync {
     var deletionPending: Bool { state.pending?.state == "disabled" }
 
     init(directory: URL, deviceID: UUID, connection: AgentConnection, key: String, transport: (any AgentTransport)?,
-         expectedLibraryID: UUID? = nil, initialWatchStatus: WatchStatusObservation? = nil, sharedClient: AgentClient? = nil) throws {
+         expectedLibraryID: UUID? = nil, initialWatchStatus: WatchStatusObservation? = nil,
+         watchPeerStateProvider: (@MainActor () -> String?)? = nil, sharedClient: AgentClient? = nil) throws {
         self.directory = directory; self.file = directory.appendingPathComponent("device-telemetry.json")
         self.deviceID = deviceID; self.expectedLibraryID = expectedLibraryID; self.latestWatchStatus = initialWatchStatus
+        self.watchPeerStateProvider = watchPeerStateProvider
         if let sharedClient { self.client = sharedClient }
         else {
             guard let endpoint = connection.dataURL else { throw AgentClientError.invalidEndpoint }
@@ -371,10 +374,13 @@ final class PhoneDeviceTelemetrySync {
     deinit { notificationTasks.forEach { $0.cancel() } }
 
     func updateWatchStatus(_ observation: WatchStatusObservation?, expectedLibraryID: UUID) {
-        let prev = Self.watchTelemetry(from: latestWatchStatus, expectedLibraryID: self.expectedLibraryID)?.batteryState
+        let prev = Self.watchTelemetry(from: latestWatchStatus, expectedLibraryID: self.expectedLibraryID)
         self.expectedLibraryID = expectedLibraryID; self.latestWatchStatus = observation
-        let next = Self.watchTelemetry(from: observation, expectedLibraryID: expectedLibraryID)?.batteryState
-        if active, state.enabled, prev != next { Task(priority: .utility) { await refresh() } }
+        let next = Self.watchTelemetry(from: observation, expectedLibraryID: expectedLibraryID)
+        if active, state.enabled,
+           prev?.batteryState != next?.batteryState || prev?.fallbackStalled != next?.fallbackStalled {
+            Task(priority: .utility) { await refresh() }
+        }
     }
 
     func shouldRefreshOpportunistically(minimumInterval: TimeInterval = 5 * 60) -> Bool {
@@ -402,19 +408,23 @@ final class PhoneDeviceTelemetrySync {
 
     private func makeTelemetrySnapshot(revision: Int64, state status: String, observedAt: Date = Date(),
                                        phone: DeviceTelemetrySnapshot.PhoneTelemetry? = nil,
-                                       watch: DeviceTelemetrySnapshot.WatchTelemetry? = nil) -> DeviceTelemetrySnapshot {
+                                       watch: DeviceTelemetrySnapshot.WatchTelemetry? = nil,
+                                       watchPeerState: String? = nil) -> DeviceTelemetrySnapshot {
         DeviceTelemetrySnapshot(device: deviceID, revision: revision, state: status, observedAt: observedAt,
-                                timezone: TimeZone.current.identifier, phone: phone, watch: watch)
+                                timezone: TimeZone.current.identifier, phone: phone, watch: watch,
+                                watchPeerState: watchPeerState)
     }
 
     private func deliverWithConflictRetry(state status: String, observedAt: Date = Date(),
                                           phone: DeviceTelemetrySnapshot.PhoneTelemetry? = nil,
-                                          watch: DeviceTelemetrySnapshot.WatchTelemetry? = nil) async throws {
+                                          watch: DeviceTelemetrySnapshot.WatchTelemetry? = nil,
+                                          watchPeerState: String? = nil) async throws {
         do { try await deliverPending() }
         catch let AgentClientError.http(code, _, _, _) where code == 409 {
             var bumped = state
             bumped.revision = max(bumped.revision + 1, Int64(Date().timeIntervalSince1970))
-            bumped.pending = makeTelemetrySnapshot(revision: bumped.revision, state: status, observedAt: observedAt, phone: phone, watch: watch)
+            bumped.pending = makeTelemetrySnapshot(revision: bumped.revision, state: status, observedAt: observedAt,
+                                                   phone: phone, watch: watch, watchPeerState: watchPeerState)
             try await commit(bumped); try await deliverPending()
         }
     }
@@ -455,10 +465,13 @@ final class PhoneDeviceTelemetrySync {
                 if state.enabled {
                     let now = Date(), phone = Self.readPhoneTelemetry(near: directory)
                     let watch = Self.watchTelemetry(from: latestWatchStatus, expectedLibraryID: expectedLibraryID)
+                    let peerState = watchPeerStateProvider?()
                     var next = state; next.revision += 1
-                    next.pending = makeTelemetrySnapshot(revision: next.revision, state: "enabled", observedAt: now, phone: phone, watch: watch)
+                    next.pending = makeTelemetrySnapshot(revision: next.revision, state: "enabled", observedAt: now,
+                                                         phone: phone, watch: watch, watchPeerState: peerState)
                     try await commit(next)
-                    try await deliverWithConflictRetry(state: "enabled", observedAt: now, phone: phone, watch: watch)
+                    try await deliverWithConflictRetry(state: "enabled", observedAt: now, phone: phone, watch: watch,
+                                                       watchPeerState: peerState)
                 }
                 failure = nil
             } catch is CancellationError { pendingRefresh = false; return }
@@ -512,7 +525,7 @@ final class PhoneDeviceTelemetrySync {
         )
     }
 
-    private static func watchTelemetry(from observation: WatchStatusObservation?, expectedLibraryID: UUID?) -> DeviceTelemetrySnapshot.WatchTelemetry? {
+    static func watchTelemetry(from observation: WatchStatusObservation?, expectedLibraryID: UUID?) -> DeviceTelemetrySnapshot.WatchTelemetry? {
         guard let observation, let expectedLibraryID, case .watch(let r) = observation.snapshot.payload,
               r.receiverLibraryInstanceID == expectedLibraryID else { return nil }
         return DeviceTelemetrySnapshot.WatchTelemetry(
@@ -520,7 +533,13 @@ final class PhoneDeviceTelemetrySync {
             sampledAt: observation.snapshot.sampledAt.timeIntervalSince1970, activity: r.activity.rawValue,
             pendingChunkCount: r.pendingChunkCount, pendingBytes: r.pendingBytes, batteryLevel: r.batteryLevel,
             batteryState: r.batteryState ?? "unknown", lowPowerMode: r.lowPowerMode ?? false,
-            thermalState: r.thermalState ?? 0, freeStorageBytes: r.freeStorageBytes
+            thermalState: r.thermalState ?? 0, freeStorageBytes: r.freeStorageBytes,
+            sourceBuild: observation.snapshot.sourceBuild,
+            syncRoute: r.syncRoute,
+            wcReachable: r.wcReachable,
+            outstandingFiles: r.outstandingFileCount,
+            fallbackStalled: r.fallbackQueueStalled,
+            hasLocalSync: r.hasLocalSyncEndpoint
         )
     }
 }

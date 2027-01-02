@@ -124,7 +124,7 @@ public enum WatchSyncPlanner {
     /// Direct Wi-Fi LocalSync (>=6 chunks or >=32 receipts) runs independently of WCSession.isReachable so screen-off
     /// audio sessions still drain over shared Wi-Fi. Reachable peers fall through to AudioBlock and never enqueue new
     /// transferFile copies (except legacy peers). Unreachable peers use 1–2 slot transferFile fallback with bounded
-    /// single-slot rotation (15m -> 30m -> 60m) when `wcd` stalls at 0 bytes.
+    /// single-slot rotation (5m -> 10m -> 20m) when `wcd` stalls at 0 bytes.
     public static func selectRoute(_ input: WatchSyncRouteInput) -> WatchSyncRoute {
         if input.localSyncActive { return .localSync }
         if input.audioBlockActive { return .audioBlock }
@@ -195,8 +195,7 @@ public enum WatchSyncPlanner {
         guard hasAdmittedAudio, !isReachable, outstandingFileCount > 0 else {
             return nil
         }
-        if fallbackQueueStalled {
-            if hasCancellingFallback { return fallbackRecheckInterval }
+        if fallbackQueueStalled && !hasCancellingFallback {
             guard let fallbackRotationDelay, fallbackRotationDelay > 0 else { return nil }
             return max(1, fallbackRotationDelay.rounded(.up))
         }

@@ -116,7 +116,7 @@ struct WatchSyncRouteTests {
         noWiFi.canAdmitMoreFallbackFiles = true
         #expect(WatchSyncPlanner.selectRoute(noWiFi) == .backgroundFileFallback)
 
-        // Once 2 fallback slots are full and still healthy, stop admitting more and recheck every 300s (or earlier if 15m nears).
+        // Once 2 fallback slots are full and still healthy, stop admitting more and recheck every 300s (or earlier if 5m nears).
         var slotsFull = noWiFi
         slotsFull.canAdmitMoreFallbackFiles = false
         #expect(WatchSyncPlanner.selectRoute(slotsFull) == .idle)
@@ -132,8 +132,8 @@ struct WatchSyncRouteTests {
             fallbackRotationDelay: 120
         ) == 120)
 
-        // Once the fallback queue stalls (0-byte >= 15m) with 2/2 slots full:
-        // - Between rotation windows, route is .idle and recheck schedules the bounded backoff delay (30m -> 60m), never nil deadlock.
+        // Once the fallback queue stalls (0-byte >= 5m) with 2/2 slots full:
+        // - Between rotation windows, route is .idle and recheck schedules the bounded backoff delay (10m -> 20m), never nil deadlock.
         var stalledWaiting = slotsFull
         stalledWaiting.fallbackQueueStalled = true
         stalledWaiting.fallbackRotationDue = false
@@ -142,20 +142,38 @@ struct WatchSyncRouteTests {
             hasActionableAudio: true, hasAdmittedAudio: true,
             outstandingFileCount: LinkSubmissionState.fallbackMaximumOutstandingFiles,
             peerAvailable: true, isReachable: false, fallbackQueueStalled: true,
-            fallbackRotationDelay: 30 * 60
-        ) == 1_800)
+            fallbackRotationDelay: 10 * 60
+        ) == 600)
         #expect(WatchSyncPlanner.fileBacklogRecheckDelay(
             hasActionableAudio: true, hasAdmittedAudio: true,
             outstandingFileCount: LinkSubmissionState.fallbackMaximumOutstandingFiles,
             peerAvailable: true, isReachable: false, fallbackQueueStalled: true,
-            fallbackRotationDelay: 60 * 60
-        ) == 3_600)
-        // While a rotated slot's cancel is still exiting wcd, keep a 300s safety recheck.
+            fallbackRotationDelay: 20 * 60
+        ) == 1_200)
+        // While a rotated slot's cancel is still exiting wcd, keep a <=300s safety recheck without oversleeping earlier rotation.
         #expect(WatchSyncPlanner.fileBacklogRecheckDelay(
             hasActionableAudio: true, hasAdmittedAudio: true,
             outstandingFileCount: LinkSubmissionState.fallbackMaximumOutstandingFiles,
             peerAvailable: true, isReachable: false, fallbackQueueStalled: true,
             fallbackRotationDelay: nil, hasCancellingFallback: true
+        ) == 300)
+        #expect(WatchSyncPlanner.fileBacklogRecheckDelay(
+            hasActionableAudio: true, hasAdmittedAudio: true,
+            outstandingFileCount: LinkSubmissionState.fallbackMaximumOutstandingFiles,
+            peerAvailable: true, isReachable: false, fallbackQueueStalled: true,
+            fallbackRotationDelay: 0, hasCancellingFallback: true
+        ) == 300)
+        #expect(WatchSyncPlanner.fileBacklogRecheckDelay(
+            hasActionableAudio: true, hasAdmittedAudio: true,
+            outstandingFileCount: LinkSubmissionState.fallbackMaximumOutstandingFiles,
+            peerAvailable: true, isReachable: false, fallbackQueueStalled: true,
+            fallbackRotationDelay: 120, hasCancellingFallback: true
+        ) == 120)
+        #expect(WatchSyncPlanner.fileBacklogRecheckDelay(
+            hasActionableAudio: true, hasAdmittedAudio: true,
+            outstandingFileCount: LinkSubmissionState.fallbackMaximumOutstandingFiles,
+            peerAvailable: true, isReachable: false, fallbackQueueStalled: true,
+            fallbackRotationDelay: 600, hasCancellingFallback: true
         ) == 300)
 
         // When a bounded single-slot rotation window matures, selectRoute enters .backgroundFileFallback even with 2/2 full.
@@ -176,16 +194,57 @@ struct WatchSyncRouteTests {
         recovered.hasLocalSyncEndpoint = false
         #expect(WatchSyncPlanner.selectRoute(recovered) == .audioBlock)
 
-        // Verify fallback slot cap is strictly 2.
+        // Verify fallback active slot cap is 2 while total hard cap (including cancelling zombies) is 4.
         #expect(LinkSubmissionState.fallbackMaximumOutstandingFiles == 2)
-        var state = LinkSubmissionState(maximumOutstandingFiles: LinkSubmissionState.fallbackMaximumOutstandingFiles)
+        #expect(LinkSubmissionState.fallbackMaximumTotalOutstandingFiles == 4)
+        var state = LinkSubmissionState(
+            maximumOutstandingFiles: LinkSubmissionState.fallbackMaximumOutstandingFiles,
+            maximumTotalOutstandingFiles: LinkSubmissionState.fallbackMaximumTotalOutstandingFiles
+        )
         state.update(activation: .activated, isReachable: false)
         let e1 = try makeEnvelope()
         let e2 = try makeEnvelope()
         let e3 = try makeEnvelope()
+        let e4 = try makeEnvelope()
+        let e5 = try makeEnvelope()
         #expect(try state.reserve(e1, now: 0) == .submitted)
         #expect(try state.reserve(e2, now: 1) == .submitted)
         #expect(try state.reserve(e3, now: 2) == .deferred)
+
+        // Retiring e1 while wcd keeps e1 in outstandingFileTransfers frees 1 active slot immediately!
+        state.retireFileAttempt(chunkID: e1.manifest.chunkID)
+        try state.reconcile([e1, e2], now: 300)
+        #expect(state.activeOutstandingCount == 1)
+        #expect(state.totalOutstandingCount == 2)
+        #expect(try state.precheckReservation(e1, now: 301) == .alreadySubmitted)
+        #expect(try state.reserve(e3, now: 301) == .submitted)
+        #expect(state.activeOutstandingCount == 2)
+        #expect(state.totalOutstandingCount == 3)
+        #expect(try state.reserve(e4, now: 302) == .deferred)
+
+        // Retiring e2 while both e1 and e2 remain zombies admits e4 up to total hard cap 4.
+        state.retireFileAttempt(chunkID: e2.manifest.chunkID)
+        try state.reconcile([e1, e2, e3], now: 900)
+        #expect(state.activeOutstandingCount == 1)
+        #expect(state.totalOutstandingCount == 3)
+        #expect(try state.reserve(e4, now: 901) == .submitted)
+        #expect(state.activeOutstandingCount == 2)
+        #expect(state.totalOutstandingCount == 4)
+
+        // Even if e3 is retired, total hard cap (4) prevents unbounded wcd queue growth until wcd evicts a zombie.
+        state.retireFileAttempt(chunkID: e3.manifest.chunkID)
+        try state.reconcile([e1, e2, e3, e4], now: 2_100)
+        #expect(state.activeOutstandingCount == 1)
+        #expect(state.totalOutstandingCount == 4)
+        #expect(try state.reserve(e5, now: 2_101) == .deferred)
+
+        // The moment wcd drops zombie e1 (total 3 < 4), e5 is admitted cleanly and e1 is pruned from retiring.
+        try state.reconcile([e2, e3, e4], now: 2_200)
+        #expect(state.activeOutstandingCount == 1)
+        #expect(state.totalOutstandingCount == 3)
+        #expect(try state.reserve(e5, now: 2_201) == .submitted)
+        #expect(state.activeOutstandingCount == 2)
+        #expect(state.totalOutstandingCount == 4)
     }
 
     @Test func unattendedBatteryBatchingAndLegacyPeerCompatibilityArePreservedWithoutUIGates() {

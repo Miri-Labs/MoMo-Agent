@@ -964,7 +964,7 @@ final class PhoneRemoteAgent {
             space.configure(client: client, scope: connection.workspaceID.uuidString)
             let sync = try PhoneContextSync(directory: directory, archive: archive, deviceID: deviceID, connection: connection, key: key, configuration: configuration, transport: explicitTransport, sharedClient: sharedDataClient, deferHeavyDiskLoad: true)
             sync.configurationFingerprint = transcriptionFingerprint
-            let telemetry = try? PhoneDeviceTelemetrySync(directory: directory, deviceID: deviceID, connection: connection, key: key, transport: explicitTransport, expectedLibraryID: archive.libraryInstanceID, initialWatchStatus: rt.latestWatchStatus, sharedClient: sharedDataClient)
+            let telemetry = try? PhoneDeviceTelemetrySync(directory: directory, deviceID: deviceID, connection: connection, key: key, transport: explicitTransport, expectedLibraryID: archive.libraryInstanceID, initialWatchStatus: rt.latestWatchStatus, watchPeerStateProvider: { [weak self] in self?.watchPeerStateLabel?() }, sharedClient: sharedDataClient)
             let health = try? PhoneHealthSync(directory: directory, deviceID: deviceID, connection: connection, key: key, transport: explicitTransport, sharedClient: sharedDataClient)
             let sources: PhoneSourcesSync?
             do {
