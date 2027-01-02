@@ -231,6 +231,7 @@ public final class MOSSTranscriber: @unchecked Sendable {
             languageHint: languageHint,
             bisectDepth: allowBisectRetry ? 1 : 0,
             preSplitDepth: 3,
+            isDictation: false,
             cancelToken: cancelToken
         )
     }
@@ -241,6 +242,7 @@ public final class MOSSTranscriber: @unchecked Sendable {
         languageHint: String?,
         bisectDepth: Int,
         preSplitDepth: Int,
+        isDictation: Bool,
         cancelToken: CancellationToken?
     ) throws -> MOSSTranscriptionResult {
         if cancelToken?.isCancelled == true {
@@ -265,14 +267,16 @@ public final class MOSSTranscriber: @unchecked Sendable {
                 languageHint: languageHint,
                 remainingDepth: bisectDepth,
                 remainingPreSplitDepth: preSplitDepth - 1,
+                isDictation: isDictation,
                 cancelToken: cancelToken
             )
         }
 
-        let (first, emptyTagLoop) = try transcribeSinglePass(
+        let (first, emptyTagLoop, repetitionAnomaly) = try transcribeSinglePass(
             samples: samples,
             hotwords: hotwords,
             languageHint: languageHint,
+            isDictation: isDictation,
             cancelToken: cancelToken
         )
         if cancelToken?.isCancelled == true {
@@ -282,13 +286,14 @@ public final class MOSSTranscriber: @unchecked Sendable {
         if emptyTagLoop && first.segments.isEmpty && dur <= 65.0 {
             return first
         }
-        if bisectDepth > 0 && dur >= 25.0 && (first.possiblyTruncated || detectRepetitionAnomaly(first.rawText, segments: first.segments)) {
+        if bisectDepth > 0 && dur >= 25.0 && (first.possiblyTruncated || repetitionAnomaly) {
             return try transcribeBisected(
                 samples: samples,
                 hotwords: hotwords,
                 languageHint: languageHint,
                 remainingDepth: bisectDepth - 1,
                 remainingPreSplitDepth: 0,
+                isDictation: isDictation,
                 cancelToken: cancelToken
             )
         }
@@ -307,18 +312,21 @@ public final class MOSSTranscriber: @unchecked Sendable {
         cancelToken: CancellationToken? = nil
     ) throws -> (text: String, durationSec: Double, elapsedSec: Double) {
         let dur = Double(samples.count) / Double(config.sampleRate)
-        let res = try transcribe(
+        let res = try transcribeInternal(
             samples: samples,
             hotwords: hotwords,
             languageHint: languageHint,
-            allowBisectRetry: dur > maxSinglePassSec,
+            bisectDepth: dur > maxSinglePassSec ? 1 : 0,
+            preSplitDepth: 3,
+            isDictation: true,
             cancelToken: cancelToken
         )
         let joined: String
         if !res.segments.isEmpty {
             joined = res.segments.map(\.text).filter { !$0.isEmpty }.joined(separator: " ")
         } else {
-            joined = Self.stripTags(res.rawText)
+            let stripped = Self.stripTags(res.rawText)
+            joined = Self.stripHotwordPromptEcho(stripped, hotwords: hotwords)
         }
         return (joined.trimmingCharacters(in: .whitespacesAndNewlines), res.durationSec, res.totalSec)
     }
@@ -341,8 +349,9 @@ public final class MOSSTranscriber: @unchecked Sendable {
         samples: [Float],
         hotwords: [String],
         languageHint: String?,
+        isDictation: Bool,
         cancelToken: CancellationToken?
-    ) throws -> (result: MOSSTranscriptionResult, emptyTagLoop: Bool) {
+    ) throws -> (result: MOSSTranscriptionResult, emptyTagLoop: Bool, repetitionAnomaly: Bool) {
         lock.lock()
         defer { lock.unlock() }
         guard let h = handle else {
@@ -468,8 +477,20 @@ public final class MOSSTranscriber: @unchecked Sendable {
         let tEnd = CFAbsoluteTimeGetCurrent()
         let actualIds = Array(outIds.prefix(Int(genCount)))
         let rawText = tokenizer.decode(actualIds, skipSpecialTokens: true).trimmingCharacters(in: .whitespacesAndNewlines)
-        let segments = Self.parseSegments(rawText, clipDurationSec: duration)
+        let parsedSegments = Self.parseSegments(rawText, clipDurationSec: duration)
+        let segments = Self.filterHotwordArtifacts(
+            parsedSegments,
+            samples: samples,
+            sampleRate: config.sampleRate,
+            hotwords: hotwords,
+            isDictation: isDictation
+        )
         let emptyTagLoop = (truncated == 2) || Self.hasEmptyTagLoop(rawText)
+        let repetitionAnomaly = Self.detectRepetitionAnomaly(
+            rawText,
+            segments: segments,
+            parsedEmpty: parsedSegments.isEmpty
+        )
 
         let res = MOSSTranscriptionResult(
             segments: segments,
@@ -483,7 +504,7 @@ public final class MOSSTranscriber: @unchecked Sendable {
             retriedWithBisection: false,
             acceleratorMask: MoMoMOSSAcceleratorMask(h)
         )
-        return (res, emptyTagLoop)
+        return (res, emptyTagLoop, repetitionAnomaly)
     }
 
     private func transcribeBisected(
@@ -492,6 +513,7 @@ public final class MOSSTranscriber: @unchecked Sendable {
         languageHint: String?,
         remainingDepth: Int,
         remainingPreSplitDepth: Int,
+        isDictation: Bool,
         cancelToken: CancellationToken?
     ) throws -> MOSSTranscriptionResult {
         if cancelToken?.isCancelled == true {
@@ -508,6 +530,7 @@ public final class MOSSTranscriber: @unchecked Sendable {
             languageHint: languageHint,
             bisectDepth: remainingDepth,
             preSplitDepth: remainingPreSplitDepth,
+            isDictation: isDictation,
             cancelToken: cancelToken
         )
         let right = try transcribeInternal(
@@ -516,6 +539,7 @@ public final class MOSSTranscriber: @unchecked Sendable {
             languageHint: languageHint,
             bisectDepth: remainingDepth,
             preSplitDepth: remainingPreSplitDepth,
+            isDictation: isDictation,
             cancelToken: cancelToken
         )
 
@@ -692,6 +716,211 @@ public final class MOSSTranscriber: @unchecked Sendable {
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    // MARK: - Hotword Prompt-Echo & Hallucination Filtering
+
+    private static let hotwordListSeparators: Set<Character> = [" ", "\t", ",", "，", "、", ";", "；", "/", "|", "｜"]
+    private static let danglingJoinPunctuation: Set<Character> = [" ", "\t", ",", "，", "、", ":", "：", ";", "；", "-", "—"]
+
+    private static func compiledHotwordUnits(_ hotwords: [String]) -> [[String]] {
+        var seen = Set<String>()
+        var normalized: [String] = []
+        for raw in hotwords {
+            let key = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !key.isEmpty && seen.insert(key).inserted { normalized.append(key) }
+        }
+        return normalized.sorted { $0.count > $1.count }.map { Array($0).map { String($0) } }
+    }
+
+    private static func isIgnorableSeparator(_ ch: Character) -> Bool {
+        ch.unicodeScalars.allSatisfy {
+            CharacterSet.whitespacesAndNewlines.contains($0)
+                || CharacterSet.punctuationCharacters.contains($0)
+                || CharacterSet.symbols.contains($0)
+        }
+    }
+
+    private static func isASCIIAlphaNum(_ ch: Character) -> Bool {
+        guard let s = ch.unicodeScalars.first, ch.unicodeScalars.count == 1 else { return false }
+        return (s.value >= 0x30 && s.value <= 0x39)
+            || (s.value >= 0x41 && s.value <= 0x5A)
+            || (s.value >= 0x61 && s.value <= 0x7A)
+    }
+
+    /// Longest-first prefix match at `index`, enforcing both leading and trailing ASCII word boundaries.
+    private static func matchHotwordLength(
+        at index: Int,
+        chars: [Character],
+        lower: [String],
+        units: [[String]]
+    ) -> Int? {
+        if index > 0 && isASCIIAlphaNum(chars[index - 1]) && isASCIIAlphaNum(chars[index]) { return nil }
+        for unit in units {
+            let len = unit.count
+            guard index + len <= lower.count else { continue }
+            var ok = true
+            for k in 0..<len where lower[index + k] != unit[k] {
+                ok = false
+                break
+            }
+            guard ok else { continue }
+            if isASCIIAlphaNum(chars[index + len - 1]),
+               index + len < chars.count, isASCIIAlphaNum(chars[index + len]) { continue }
+            return len
+        }
+        return nil
+    }
+
+    /// Strips literal `热词提示：<hotword>, <hotword>...` prompt echoes without greedily eating
+    /// genuine spoken text that immediately follows the leaked hotword tokens.
+    public static func stripHotwordPromptEcho(_ text: String, hotwords: [String]) -> String {
+        stripHotwordPromptEcho(text, units: compiledHotwordUnits(hotwords))
+    }
+
+    private static func stripHotwordPromptEcho(_ text: String, units: [[String]]) -> String {
+        guard !units.isEmpty, text.contains("热词提示") else { return text }
+
+        let chars = Array(text)
+        let lower = chars.map { String($0).lowercased() }
+        var output: [Character] = []
+        output.reserveCapacity(chars.count)
+
+        var idx = 0
+        while idx < chars.count {
+            if chars[idx] == "热", idx + 4 < chars.count,
+               chars[idx + 1] == "词", chars[idx + 2] == "提", chars[idx + 3] == "示" {
+                var probe = idx + 4
+                while probe < chars.count && chars[probe].isWhitespace { probe += 1 }
+                if probe < chars.count && (chars[probe] == "：" || chars[probe] == ":") {
+                    var cursor = probe + 1
+                    var matchedCount = 0
+                    while cursor < chars.count {
+                        var scan = cursor
+                        while scan < chars.count && hotwordListSeparators.contains(chars[scan]) { scan += 1 }
+                        guard scan < chars.count,
+                              let len = matchHotwordLength(at: scan, chars: chars, lower: lower, units: units) else {
+                            break
+                        }
+                        matchedCount += 1
+                        cursor = scan + len
+                    }
+                    if matchedCount > 0 {
+                        while cursor < chars.count && isIgnorableSeparator(chars[cursor]) { cursor += 1 }
+                        if cursor == chars.count {
+                            while let last = output.last, danglingJoinPunctuation.contains(last) {
+                                output.removeLast()
+                            }
+                        } else if let last = output.last, isASCIIAlphaNum(last), isASCIIAlphaNum(chars[cursor]) {
+                            output.append(" ")
+                        }
+                        idx = cursor
+                        continue
+                    }
+                }
+            }
+            output.append(chars[idx])
+            idx += 1
+        }
+        return String(output).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Returns matched hotword count iff `text` consists EXCLUSIVELY of injected hotwords
+    /// plus punctuation/whitespace; returns `nil` if any non-hotword speech is present.
+    private static func countPureHotwords(_ text: String, units: [[String]]) -> Int? {
+        guard !units.isEmpty else { return nil }
+        let chars = Array(text)
+        let lower = chars.map { String($0).lowercased() }
+        var count = 0
+        var idx = 0
+        while idx < chars.count {
+            if isIgnorableSeparator(chars[idx]) {
+                idx += 1
+                continue
+            }
+            guard let len = matchHotwordLength(at: idx, chars: chars, lower: lower, units: units) else {
+                return nil
+            }
+            count += 1
+            idx += len
+        }
+        return count > 0 ? count : nil
+    }
+
+    /// Conservative post-decode hygiene when hotwords are supplied to MOSS:
+    /// 1. Strips literal `热词提示：<hotword>...` echoes (always, preserving trailing real speech).
+    /// 2. In continuous recording mode (`isDictation == false`), drops:
+    ///    - Single-segment roll-calls (`>= 3` pure hotwords with no surrounding speech);
+    ///    - Multi-segment hotword runs (`>= 3` consecutive short pure-hotword segments, gap <= 12s);
+    ///    - Standalone short pure-hotword artifacts buried in silence or a verified P15 noise floor.
+    public static func filterHotwordArtifacts(
+        _ segments: [MOSSSegment],
+        samples: [Float],
+        sampleRate: Int = 16_000,
+        hotwords: [String],
+        isDictation: Bool = false
+    ) -> [MOSSSegment] {
+        let units = compiledHotwordUnits(hotwords)
+        guard !units.isEmpty, !segments.isEmpty else { return segments }
+
+        // Pass 1: strip literal `热词提示：` prompt echoes
+        let cleaned: [MOSSSegment] = segments.compactMap { seg in
+            let text = stripHotwordPromptEcho(seg.text, units: units)
+            guard !text.isEmpty else { return nil }
+            return text == seg.text ? seg : MOSSSegment(
+                startSec: seg.startSec, endSec: seg.endSec, speakerTag: seg.speakerTag, text: text
+            )
+        }
+        guard !isDictation, !cleaned.isEmpty else { return cleaned }
+
+        // Pass 2: identify pure-hotword segments
+        let pureCounts = cleaned.map { countPureHotwords($0.text, units: units) }
+        var drop = pureCounts.map { ($0 ?? 0) >= 3 } // 2a: single-segment roll-call
+
+        // 2b: multi-segment hotword run (`>= 3` consecutive short pure-hotword segments)
+        var i = 0
+        while i < cleaned.count {
+            guard pureCounts[i] != nil, (cleaned[i].endSec - cleaned[i].startSec) <= 3.0 else {
+                i += 1
+                continue
+            }
+            var j = i + 1
+            while j < cleaned.count {
+                let dur = cleaned[j].endSec - cleaned[j].startSec
+                let gap = cleaned[j].startSec - cleaned[j - 1].endSec
+                guard pureCounts[j] != nil, dur <= 3.0, gap >= -0.5, gap <= 12.0 else { break }
+                j += 1
+            }
+            if (j - i) >= 3 { for k in i..<j { drop[k] = true } }
+            i = j
+        }
+
+        // 2c: isolated short pure-hotword hallucinations in silence or a verified P15 noise floor
+        if samples.count >= sampleRate / 10 {
+            let clipDurationSec = Double(samples.count) / Double(max(1, sampleRate))
+            let clipLevels = AudioDecoder.frameLevelPercentilesDb(samples, sampleRate: sampleRate)
+            // Only treat P15 as an acoustic noise floor when the clip is long enough to contain background
+            // and P15 itself is genuinely quiet (never continuous foreground speech on short/dense clips).
+            let hasReliableNoiseFloor = clipDurationSec >= 5.0
+                && clipLevels.p15Db <= -36.0
+                && ((clipLevels.p90Db - clipLevels.p15Db) >= 10.0 || clipLevels.p90Db <= -36.0)
+            for idx in 0..<cleaned.count where !drop[idx] && pureCounts[idx] != nil {
+                let seg = cleaned[idx]
+                guard (seg.endSec - seg.startSec) <= 2.5 else { continue }
+                let slice = AudioDecoder.slice(samples, startSec: seg.startSec, endSec: seg.endSec, sampleRate: sampleRate)
+                guard slice.count >= 320 else { continue }
+                let segLevels = AudioDecoder.frameLevelPercentilesDb(slice, sampleRate: sampleRate)
+                if segLevels.rmsDb <= -52.0 || (
+                    hasReliableNoiseFloor
+                        && segLevels.rmsDb <= clipLevels.p15Db + 3.0
+                        && segLevels.p90Db <= clipLevels.p15Db + 6.0
+                ) {
+                    drop[idx] = true
+                }
+            }
+        }
+
+        return cleaned.enumerated().compactMap { drop[$0.offset] ? nil : $0.element }
+    }
+
     /// Detects incrementing-timestamp empty-tag hallucination loops such as:
     /// `[2.91][S01][3.13][3.81][S01][4.03]...` or `[2.91][S01]\n[3.81][S01]...`
     public static func hasEmptyTagLoop(_ text: String, threshold: Int = 6) -> Bool {
@@ -781,7 +1010,11 @@ public final class MOSSTranscriber: @unchecked Sendable {
         return trimmed
     }
 
-    private func detectRepetitionAnomaly(_ rawText: String, segments: [MOSSSegment]) -> Bool {
+    internal static func detectRepetitionAnomaly(
+        _ rawText: String,
+        segments: [MOSSSegment],
+        parsedEmpty: Bool = false
+    ) -> Bool {
         if segments.count >= 6 {
             // Check 4+ consecutive identical short utterances (classic decoder loop)
             var streak = 1
@@ -794,7 +1027,7 @@ public final class MOSSTranscriber: @unchecked Sendable {
                 }
             }
         }
-        if rawText.count >= 240 && segments.isEmpty && !Self.hasEmptyTagLoop(rawText) {
+        if rawText.count >= 240 && parsedEmpty && !Self.hasEmptyTagLoop(rawText) {
             return true
         }
         return false

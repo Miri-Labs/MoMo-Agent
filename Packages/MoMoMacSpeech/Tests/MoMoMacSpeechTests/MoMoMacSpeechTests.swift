@@ -49,6 +49,188 @@ final class MoMoMacSpeechTests: XCTestCase {
         XCTAssertEqual(MOSSTranscriber.stripTrailingRepetitionLoop("正常前半句，可以可以可以可以"), "正常前半句，可以")
     }
 
+    func testMOSSHotwordPromptEchoAndHallucinationFiltering() {
+        let hotwords = ["子然", "周子然", "傅晨熙", "戴佳辰", "MoMo", "Tapien"]
+
+        // 1. Prompt echo stripping removes only leaked hotwords and preserves trailing real speech.
+        XCTAssertEqual(
+            MOSSTranscriber.stripHotwordPromptEcho("热词提示：MoMo, Tapien", hotwords: hotwords),
+            ""
+        )
+        XCTAssertEqual(
+            MOSSTranscriber.stripHotwordPromptEcho("热词提示：MoMo, Tapien。今天聊聊架构", hotwords: hotwords),
+            "今天聊聊架构"
+        )
+        XCTAssertEqual(
+            MOSSTranscriber.stripHotwordPromptEcho("热词提示：这不是热词的正常说话", hotwords: hotwords),
+            "热词提示：这不是热词的正常说话"
+        )
+        XCTAssertEqual(
+            MOSSTranscriber.stripHotwordPromptEcho("我们在讨论热词提示怎么改", hotwords: hotwords),
+            "我们在讨论热词提示怎么改"
+        )
+
+        // 2. Single-segment roll-call, multi-segment hotword run, and noise-floor isolated artifact are dropped,
+        // while genuine mentions, short normal speech, far-field real voice above P15 noise floor, and dictation survive.
+        let sr = 16_000
+        let totalSamples = sr * 30
+        // Base clip with low room floor (-60 dBFS) + loud close-mic speech at 0..4s (-12 dBFS)
+        // + quiet far-field real speech at 18..19.2s (-36 dBFS, +24 dB above P15 floor)
+        // + near-floor noise at 22..23s (-58 dBFS, within +2 dB of P15 floor).
+        var samples = (0..<totalSamples).map { i -> Float in
+            Float(sin(Double(i) * 0.05)) * 0.001 // ~ -63 dBFS floor
+        }
+        for i in (sr * 0)..<(sr * 4) {
+            samples[i] = Float(sin(Double(i) * 0.12)) * 0.35 // loud close-mic speech
+        }
+        for i in (sr * 18)..<(sr * 19 + sr / 5) {
+            samples[i] = Float(sin(Double(i) * 0.15)) * 0.022 // quiet far-field voice (-36 dBFS)
+        }
+        for i in (sr * 22)..<(sr * 23) {
+            samples[i] = Float(sin(Double(i) * 0.07)) * 0.0012 // buried in noise floor
+        }
+
+        let input: [MOSSSegment] = [
+            MOSSSegment(startSec: 0.2, endSec: 2.0, speakerTag: "S01", text: "热词提示：MoMo, Tapien 今天开会"),
+            MOSSSegment(startSec: 2.2, endSec: 3.8, speakerTag: "S01", text: "子然、周子然、傅晨熙、戴佳辰"),
+            MOSSSegment(startSec: 5.0, endSec: 5.6, speakerTag: "S02", text: "戴佳辰"),
+            MOSSSegment(startSec: 6.2, endSec: 6.8, speakerTag: "S02", text: "戴佳辰"),
+            MOSSSegment(startSec: 7.4, endSec: 8.0, speakerTag: "S02", text: "戴佳辰"),
+            MOSSSegment(startSec: 10.0, endSec: 11.2, speakerTag: "S01", text: "子然帮忙测一下"),
+            MOSSSegment(startSec: 18.0, endSec: 19.2, speakerTag: "S02", text: "子然"),
+            MOSSSegment(startSec: 22.0, endSec: 22.9, speakerTag: "S02", text: "子然"),
+            MOSSSegment(startSec: 25.0, endSec: 25.6, speakerTag: "S01", text: "好的"),
+        ]
+
+        let filtered = MOSSTranscriber.filterHotwordArtifacts(
+            input,
+            samples: samples,
+            sampleRate: sr,
+            hotwords: hotwords,
+            isDictation: false
+        )
+        XCTAssertEqual(filtered.map(\.text), ["今天开会", "子然帮忙测一下", "子然", "好的"])
+        XCTAssertEqual(filtered[2].startSec, 18.0, accuracy: 0.001)
+
+        // Dictation mode only strips literal `热词提示：` echoes and keeps spoken hotword lists intact.
+        let dictated = MOSSTranscriber.filterHotwordArtifacts(
+            [
+                MOSSSegment(startSec: 0.0, endSec: 1.0, speakerTag: "S01", text: "热词提示：MoMo"),
+                MOSSSegment(startSec: 1.1, endSec: 2.5, speakerTag: "S01", text: "MoMo, Tapien, 子然"),
+            ],
+            samples: samples,
+            sampleRate: sr,
+            hotwords: hotwords,
+            isDictation: true
+        )
+        XCTAssertEqual(dictated.map(\.text), ["MoMo, Tapien, 子然"])
+
+        // Empty hotwords list must be a strict no-op.
+        XCTAssertEqual(
+            MOSSTranscriber.filterHotwordArtifacts(input, samples: samples, sampleRate: sr, hotwords: []),
+            input
+        )
+
+        // 3. Edge cases: ASCII word boundaries, multi-word hotwords, mid/trailing echoes, sentence-boundary preservation.
+        let edgeHotwords = ["ai", "Core ML", "MoMo", "MoMo Agent"]
+        XCTAssertEqual(
+            MOSSTranscriber.stripHotwordPromptEcho("热词提示：MoMo。MoMo今天表现不错", hotwords: edgeHotwords),
+            "MoMo今天表现不错"
+        )
+        XCTAssertEqual(
+            MOSSTranscriber.stripHotwordPromptEcho("前面有话，热词提示：MoMo，后面有话", hotwords: edgeHotwords),
+            "前面有话，后面有话"
+        )
+        XCTAssertEqual(
+            MOSSTranscriber.stripHotwordPromptEcho("前面有话，热词提示：MoMo", hotwords: edgeHotwords),
+            "前面有话"
+        )
+        XCTAssertEqual(
+            MOSSTranscriber.stripHotwordPromptEcho("前面有话。热词提示：MoMo", hotwords: edgeHotwords),
+            "前面有话。"
+        )
+        XCTAssertEqual(
+            MOSSTranscriber.stripHotwordPromptEcho("Hello world热词提示：Core ML, MoMo Agent next", hotwords: edgeHotwords),
+            "Hello world next"
+        )
+        XCTAssertEqual(
+            MOSSTranscriber.stripHotwordPromptEcho("热词提示：aids", hotwords: edgeHotwords),
+            "热词提示：aids"
+        )
+        XCTAssertEqual(
+            MOSSTranscriber.stripHotwordPromptEcho("热词提示：paid", hotwords: edgeHotwords),
+            "热词提示：paid"
+        )
+
+        // 4. Short clip / dense loud speech must NOT drop a clear spoken hotword via P15 false floor.
+        let shortLoud = (0..<(sr * 2)).map { i -> Float in
+            Float(sin(Double(i) * 0.12)) * 0.12 // ~ -21 dBFS clear speech across entire 2s clip
+        }
+        let shortClearSeg = [MOSSSegment(startSec: 0.1, endSec: 1.5, speakerTag: "S01", text: "MoMo")]
+        XCTAssertEqual(
+            MOSSTranscriber.filterHotwordArtifacts(shortClearSeg, samples: shortLoud, sampleRate: sr, hotwords: edgeHotwords),
+            shortClearSeg
+        )
+        let denseLoud = (0..<(sr * 20)).map { i -> Float in
+            Float(sin(Double(i) * 0.12)) * 0.15 // continuous loud meeting (-19 dBFS, no quiet P15 floor)
+        }
+        XCTAssertEqual(
+            MOSSTranscriber.filterHotwordArtifacts(shortClearSeg, samples: denseLoud, sampleRate: sr, hotwords: edgeHotwords),
+            shortClearSeg
+        )
+        // Pure silence in a short clip still drops via absolute -52 dBFS floor.
+        let shortSilent = (0..<(sr * 2)).map { i -> Float in
+            Float(sin(Double(i) * 0.05)) * 0.0005 // ~ -69 dBFS
+        }
+        XCTAssertEqual(
+            MOSSTranscriber.filterHotwordArtifacts(shortClearSeg, samples: shortSilent, sampleRate: sr, hotwords: edgeHotwords),
+            []
+        )
+        // Steady quiet HVAC hum (-42 dBFS, >= 5s) with isolated hotword hallucination drops cleanly.
+        let steadyHvac = (0..<(sr * 10)).map { i -> Float in
+            Float(sin(Double(i) * 0.05)) * 0.011 // ~ -42 dBFS
+        }
+        XCTAssertEqual(
+            MOSSTranscriber.filterHotwordArtifacts(shortClearSeg, samples: steadyHvac, sampleRate: sr, hotwords: edgeHotwords),
+            []
+        )
+
+        // 5. detectRepetitionAnomaly must NOT falsely trigger bisection when filterHotwordArtifacts emptied parsed segments.
+        let longRaw = String(repeating: "[0.10][S01]戴佳辰[0.80]\n", count: 20)
+        XCTAssertFalse(MOSSTranscriber.detectRepetitionAnomaly(longRaw, segments: [], parsedEmpty: false))
+        XCTAssertTrue(MOSSTranscriber.detectRepetitionAnomaly(String(repeating: "无标签乱码文本", count: 50), segments: [], parsedEmpty: true))
+
+        // 6. Default `["MoMo"]` hotword must never drop genuine spoken "MoMo" wake-word calls or commands.
+        let defaultHotwords = ["MoMo"]
+        var quietRoom = (0..<(sr * 10)).map { i -> Float in
+            Float(sin(Double(i) * 0.05)) * 0.001 // ~ -63 dBFS quiet room
+        }
+        for i in (sr * 1)..<(sr * 1 + sr / 2) {
+            quietRoom[i] = Float(sin(Double(i) * 0.14)) * 0.12 // 0.5s clear "MoMo" wake-word call
+        }
+        for i in (sr * 4)..<(sr * 6) {
+            quietRoom[i] = Float(sin(Double(i) * 0.13)) * 0.15 // spoken command
+        }
+        let momoUtterances = [
+            MOSSSegment(startSec: 1.0, endSec: 1.6, speakerTag: "S01", text: "MoMo"),
+            MOSSSegment(startSec: 4.0, endSec: 6.0, speakerTag: "S01", text: "MoMo，帮我查一下明天的日程"),
+            MOSSSegment(startSec: 6.5, endSec: 7.4, speakerTag: "S01", text: "MoMoMoMo，等一下"),
+        ]
+        XCTAssertEqual(
+            MOSSTranscriber.filterHotwordArtifacts(momoUtterances, samples: quietRoom, sampleRate: sr, hotwords: defaultHotwords),
+            momoUtterances
+        )
+        // Brief "MoMo" wake-word call over loud BGM (-25 dBFS) must survive.
+        let bgmSamples = (0..<(sr * 10)).map { i -> Float in
+            Float(sin(Double(i) * 0.09)) * 0.08 // ~ -25 dBFS continuous BGM
+        }
+        let bgmWake = [MOSSSegment(startSec: 2.0, endSec: 2.6, speakerTag: "S01", text: "MoMo")]
+        XCTAssertEqual(
+            MOSSTranscriber.filterHotwordArtifacts(bgmWake, samples: bgmSamples, sampleRate: sr, hotwords: defaultHotwords),
+            bgmWake
+        )
+    }
+
     func testReDimNetBucketSelection() {
         XCTAssertEqual(ReDimNetMelFrontend.targetSampleCount(forBucket: 200), 32_080)
         XCTAssertEqual(ReDimNetMelFrontend.targetSampleCount(forBucket: 400), 64_080)

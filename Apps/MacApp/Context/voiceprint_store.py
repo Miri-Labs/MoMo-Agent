@@ -113,6 +113,78 @@ def _cluster_half_key(tag: str | None) -> str:
     return s[:idx] if s.startswith("B") and idx > 0 else "B1"
 
 
+_ALIAS_SPLIT_RE = re.compile(r"[，,、;；/|｜]+")
+_ALIAS_PREFIX_BODY = r"(?:录音称|曾称|又称|英文名|简称|原名|别名|昵称|亦称|俗称|写作|音译为?)\s*[:：]?\s*"
+_ALIAS_PREFIX_RE = re.compile(rf"^{_ALIAS_PREFIX_BODY}")
+_ALIAS_INLINE_PREFIX_RE = re.compile(rf"(?<=\s){_ALIAS_PREFIX_BODY}")
+_ALIAS_CJK_SPACE_RE = re.compile(r"(?<=[\u4e00-\u9fff])\s+|\s+(?=[\u4e00-\u9fff])")
+
+
+def split_person_heading(heading: str) -> tuple[str, str]:
+    """Splits a `people/*.md` H1 heading into `(name_part, role_tag)` at depth-0 separators only,
+    preserving colons inside parentheses (e.g. `（录音称：晨曦）`) and unspaced middle-dot/hyphenated names."""
+    h = str(heading or "").strip().lstrip("#").strip()
+    if not h:
+        return "", ""
+    depth = 0
+    n = len(h)
+    for i, ch in enumerate(h):
+        if ch in "(（":
+            depth += 1
+        elif ch in ")）":
+            depth = max(0, depth - 1)
+        elif depth == 0:
+            if ch in ":：|｜—–":
+                return h[:i].strip(), h[i + 1 :].strip()
+            if ch in "·•-" and i > 0 and i + 1 < n and h[i - 1].isspace() and h[i + 1].isspace():
+                return h[:i].strip(), h[i + 1 :].strip()
+    return h, ""
+
+
+def sanitize_person_aliases(
+    raw_aliases: list[str] | tuple[str, ...] | None,
+    *,
+    exclude_name: str | None = None,
+    max_length: int = 80,
+) -> list[str]:
+    """Splits compound/annotated alias strings, strips annotation prefixes (`录音称` etc.),
+    and deduplicates while preserving multi-word English names, middle-dot names, and short nicknames."""
+    if not isinstance(raw_aliases, (list, tuple, set)):
+        return []
+    excluded = str(exclude_name or "").strip().casefold()
+    seen: set[str] = set()
+    clean: list[str] = []
+    for raw in raw_aliases or ():
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        normalized = _ALIAS_INLINE_PREFIX_RE.sub("；", text)
+        for part in _ALIAS_SPLIT_RE.split(normalized):
+            stripped = _ALIAS_PREFIX_RE.sub("", part.strip()).strip()
+            if not stripped:
+                continue
+            for token in _ALIAS_CJK_SPACE_RE.split(stripped):
+                item = token.strip(" \t\r\n()（）\"'“”‘’")
+                if not item or len(item) > max_length:
+                    continue
+                key = item.casefold()
+                if key == excluded or key in seen:
+                    continue
+                seen.add(key)
+                clean.append(item)
+    return clean
+
+
+def extract_person_heading_aliases(heading: str) -> list[str]:
+    """Extracts primary display name and cleaned parenthetical aliases from a `people/*.md` H1 heading."""
+    name_section, _ = split_person_heading(heading)
+    if not name_section:
+        return []
+    primary = re.sub(r"[（(][^）)]*[）)]", "", name_section).strip()
+    candidates = ([primary] if primary else []) + re.findall(r"[（(]([^）)]{1,64})[）)]", name_section)
+    return sanitize_person_aliases(candidates, max_length=32)
+
+
 def _match_rank_score(res: dict[str, Any]) -> float:
     """Ranks match candidates in the active scoring space (cone-centered when cone is active)."""
     if res.get("reason") == "locked_cone" and res.get("centered_score") is not None:
@@ -711,8 +783,29 @@ class VoiceprintStore:
             if db_key not in _VOICEPRINT_SCHEMA_READY_PATHS:
                 self.clips_dir.mkdir(parents=True, exist_ok=True)
                 init_voiceprint_schema(self.db)
+                self._heal_dirty_aliases()
                 _VOICEPRINT_SCHEMA_READY_PATHS.add(db_key)
             context_store._voiceprint_schema_ready = True
+
+    def _heal_dirty_aliases(self) -> None:
+        """One-shot startup self-heal for legacy compound/annotated aliases (e.g. `晨熙；录音称晨曦`)."""
+        rows = self.db.execute("SELECT id, name, aliases FROM voice_profiles").fetchall()
+        updates: list[tuple[str, str]] = []
+        for r in rows:
+            try:
+                raw_list = json.loads(r["aliases"] or "[]")
+            except Exception:
+                continue
+            if not isinstance(raw_list, list):
+                continue
+            cleaned = sanitize_person_aliases(raw_list, exclude_name=str(r["name"] or ""))
+            if cleaned != raw_list:
+                updates.append((json.dumps(cleaned, ensure_ascii=False), str(r["id"])))
+        if not updates:
+            return
+        ctx = nullcontext() if self.db.in_transaction else self.store.write()
+        with ctx:
+            self.db.executemany("UPDATE voice_profiles SET aliases=? WHERE id=?", updates)
 
     # ------------------------------------------------------------------
     # Profile CRUD & Sample Management
@@ -833,14 +926,7 @@ class VoiceprintStore:
         clean_name = "我" if is_owner and not str(name or "").strip() else str(name or "").strip()
         if not clean_name or len(clean_name) > 80:
             raise ValueError("Voice profile name must be 1..80 characters")
-        clean_aliases = []
-        if aliases is not None:
-            seen = set()
-            for a in aliases:
-                s = str(a or "").strip()
-                if s and s.casefold() not in seen and len(s) <= 80:
-                    seen.add(s.casefold())
-                    clean_aliases.append(s)
+        clean_aliases = sanitize_person_aliases(aliases, exclude_name=clean_name) if aliases is not None else []
         now = time.time()
         touched_sources: set[str] = set()
         with self.store.write():
@@ -848,7 +934,17 @@ class VoiceprintStore:
                 existing = self.db.execute("SELECT * FROM voice_profiles WHERE id=?", (profile_id,)).fetchone()
                 if not existing:
                     raise ValueError(f"Voice profile not found: {profile_id}")
-                new_aliases = json.dumps(clean_aliases, ensure_ascii=False) if aliases is not None else existing["aliases"]
+                if aliases is not None:
+                    new_aliases = json.dumps(clean_aliases, ensure_ascii=False)
+                else:
+                    try:
+                        existing_aliases = json.loads(existing["aliases"] or "[]")
+                    except Exception:
+                        existing_aliases = []
+                    new_aliases = json.dumps(
+                        sanitize_person_aliases(existing_aliases, exclude_name=clean_name),
+                        ensure_ascii=False,
+                    )
                 new_mem = (str(memory_file).strip() or None) if memory_file is not None else existing["memory_file"]
                 new_notes = notes if notes is not None else existing["notes"]
                 if is_owner:
@@ -4002,48 +4098,33 @@ class VoiceprintStore:
         return has_acoustic_cross_day_recurrence_readonly(self.db, source_id, span_ids, existing_days)
 
     # ------------------------------------------------------------------
-    # Dynamic MOSS Hotwords Builder (Voiceprints + Memory)
+    # MOSS Hotwords Builder (Explicit Custom Hotwords Only)
     # ------------------------------------------------------------------
 
     def build_hotwords(self, custom_hotwords: list[str] | None = None, limit: int = 32) -> list[str]:
+        """Returns cleaned, deduplicated user-configured hotwords for MOSS ASR.
+
+        MOSS-Transcribe-Diarize 0.9B uses unweighted greedy text prompting (`热词提示：...`)
+        without a numeric biasing weight; auto-injecting voiceprint names or memory titles into
+        every window causes frequent false triggers on low-SNR, BGM, and foreign-language audio
+        (while speaker attribution is already handled acoustically by ReDimNet2+ and homophone
+        spelling is resolved downstream via `people/*.md` aliases).
+        """
+        if limit <= 0:
+            return []
         terms: list[str] = []
         seen: set[str] = set()
-
-        def _add(val: str) -> None:
-            s = str(val or "").strip()
+        for hw in custom_hotwords or []:
+            s = str(hw or "").strip()
             if not s or len(s) > 40 or s in ("我", "说话人"):
-                return
+                continue
             key = s.casefold()
             if key not in seen:
                 seen.add(key)
                 terms.append(s)
-
-        for hw in custom_hotwords or []:
-            _add(hw)
-
-        for r in self.db.execute("SELECT name, aliases FROM voice_profiles ORDER BY is_owner DESC, updated_at DESC"):
-            _add(r["name"])
-            for alias in json.loads(r["aliases"] or "[]"):
-                _add(alias)
-
-        # Pull recent person/project titles from Mac memory directory if present
-        memory_root = self.data_dir / "memory"
-        for subdir in ("people", "projects"):
-            d = memory_root / subdir
-            if not d.is_dir():
-                continue
-            files = sorted(d.glob("*.md"), key=lambda p: p.stat().st_mtime, reverse=True)[:12]
-            for f in files:
-                try:
-                    first_line = f.read_text(encoding="utf-8", errors="ignore").splitlines()[0]
-                    title = first_line.lstrip("#").strip()
-                    if title:
-                        _add(title)
-                except Exception:
-                    pass
-            if len(terms) >= limit:
-                break
-        return terms[:limit]
+                if len(terms) >= limit:
+                    break
+        return terms
 
     # ------------------------------------------------------------------
     # Internal Helpers

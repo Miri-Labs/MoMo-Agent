@@ -1462,6 +1462,23 @@ class MorningChatBriefingTests(unittest.IsolatedAsyncioTestCase):
             "people/核心团队/郑皓予.md",
         )
 
+        # Verify auto_link_voiceprint_memory_file cleans compound semicolon/annotated aliases and self-heals dirty stored rows.
+        with store.write():
+            store.db.execute(
+                """INSERT INTO voice_profiles(id, name, is_owner, aliases, memory_file, created_at, updated_at)
+                   VALUES('vp-cx', '晨曦', 0, ?, NULL, ?, ?)""",
+                (json.dumps(["傅晨熙", "晨熙；录音称晨曦"], ensure_ascii=False), now_ts, now_ts),
+            )
+        linked_cx = review.auto_link_voiceprint_memory_file(
+            store,
+            "people/晨曦.md",
+            content="# 傅晨熙（晨熙；录音称晨曦） · 访谈质量评测\n",
+        )
+        self.assertEqual(linked_cx, ["晨曦"])
+        vp_cx = store.db.execute("SELECT memory_file, aliases FROM voice_profiles WHERE id='vp-cx'").fetchone()
+        self.assertEqual(vp_cx["memory_file"], "people/晨曦.md")
+        self.assertEqual(json.loads(vp_cx["aliases"] or "[]"), ["傅晨熙", "晨熙"])
+
         # 5. Verify single-batch Dream prompt gets final_synthesis_context with review_window + people snapshot.
         job, created = daily_review.enqueue(store, self.gateway.data, now_ts, manual=True)
         self.assertTrue(created)
