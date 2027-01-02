@@ -1,5 +1,6 @@
 import MapKit
 import MoMoAgentClient
+import SwiftUI
 import UIKit
 import XCTest
 @testable import MoMoAgent
@@ -829,5 +830,92 @@ final class LifeIllustrationJourneyLayoutTests: XCTestCase {
         XCTAssertEqual(legs[1].coordinates.first?.latitude ?? 0, 31.16586, accuracy: 0.0001)
         XCTAssertEqual(legs[1].coordinates.last?.latitude ?? 0, 31.24194, accuracy: 0.0001)
         XCTAssertNotNil(legs[1].timeCaption)
+    }
+
+    func testStickerStripEdgeFadeScrollStatesAndMaskStops() {
+        typealias Fade = LifeIllustrationStripEdgeFade
+
+        // 1) Non-overflowing strip (and sub-pixel <= 1pt tolerance) stays fully opaque on both ends.
+        XCTAssertEqual(Fade.resolve(contentOffsetX: 0, contentWidth: 300, containerWidth: 345), .none)
+        XCTAssertEqual(Fade.resolve(contentOffsetX: 0, contentWidth: 345.8, containerWidth: 345), .none)
+        XCTAssertEqual(Fade.resolve(contentOffsetX: 0, contentWidth: 500, containerWidth: 0), .none)
+
+        // 2) Overflowing strip: start -> trailing only; middle -> both; end -> leading only.
+        let atStart = Fade.resolve(contentOffsetX: 0, contentWidth: 480, containerWidth: 345)
+        XCTAssertEqual(atStart, Fade(leading: 0, trailing: 1))
+
+        let atMiddle = Fade.resolve(contentOffsetX: 60, contentWidth: 480, containerWidth: 345)
+        XCTAssertEqual(atMiddle, Fade(leading: 1, trailing: 1))
+
+        let maxOffset: CGFloat = 480 - 345 // 135pt
+        let atEnd = Fade.resolve(contentOffsetX: maxOffset, contentWidth: 480, containerWidth: 345)
+        XCTAssertEqual(atEnd, Fade(leading: 1, trailing: 0))
+
+        // 3) Partial ramp transitions smoothly (including small overflow & insets) and respects overscroll.
+        let nearStart = Fade.resolve(contentOffsetX: 8, contentWidth: 480, containerWidth: 345)
+        XCTAssertEqual(nearStart.leading, 0.5, accuracy: 0.001)
+        XCTAssertEqual(nearStart.trailing, 1, accuracy: 0.001)
+
+        let nearEnd = Fade.resolve(contentOffsetX: maxOffset - 8, contentWidth: 480, containerWidth: 345)
+        XCTAssertEqual(nearEnd.leading, 1, accuracy: 0.001)
+        XCTAssertEqual(nearEnd.trailing, 0.5, accuracy: 0.001)
+
+        let tinyOverflow = Fade.resolve(contentOffsetX: 0, contentWidth: 351, containerWidth: 345)
+        XCTAssertEqual(tinyOverflow.leading, 0, accuracy: 0.001)
+        XCTAssertEqual(tinyOverflow.trailing, 6.0 / 16.0, accuracy: 0.001)
+
+        let insetRest = Fade.resolve(contentOffsetX: -10, contentWidth: 460, containerWidth: 345, leadingInset: 10, trailingInset: 10)
+        XCTAssertEqual(insetRest, Fade(leading: 0, trailing: 1))
+
+        let overscrollLeading = Fade.resolve(contentOffsetX: -24, contentWidth: 480, containerWidth: 345)
+        XCTAssertEqual(overscrollLeading, Fade(leading: 0, trailing: 1))
+
+        let overscrollTrailing = Fade.resolve(contentOffsetX: maxOffset + 24, contentWidth: 480, containerWidth: 345)
+        XCTAssertEqual(overscrollTrailing, Fade(leading: 1, trailing: 0))
+
+        // 4) Whenever any sticker reaches the map button's leading edge, trailing fade has already hit 1.0.
+        let clearance = Fade.trailingInsetWithMapButton - Fade.mapButtonSize
+        XCTAssertGreaterThanOrEqual(clearance, Fade.fadeRamp)
+        let touchingButton = Fade.resolve(contentOffsetX: maxOffset - clearance, contentWidth: 480, containerWidth: 345)
+        XCTAssertEqual(touchingButton.trailing, 1, accuracy: 0.001)
+
+        // 5) Alpha-mask stop ordering & button-zone opacity verification.
+        func alpha(of color: Color) -> CGFloat {
+            var a: CGFloat = -1
+            UIColor(color).getRed(nil, green: nil, blue: nil, alpha: &a)
+            return a
+        }
+
+        let noneStops = Fade.none.maskStops(width: 345, hasMapButton: true)
+        XCTAssertEqual(noneStops.count, 2)
+        XCTAssertEqual(alpha(of: noneStops[0].color), 1, accuracy: 0.001)
+        XCTAssertEqual(alpha(of: noneStops[1].color), 1, accuracy: 0.001)
+
+        let startStops = atStart.maskStops(width: 345, hasMapButton: true)
+        XCTAssertEqual(startStops.first?.location ?? -1, 0, accuracy: 0.001)
+        XCTAssertEqual(startStops.last?.location ?? -1, 1, accuracy: 0.001)
+        XCTAssertEqual(alpha(of: startStops.first!.color), 1, accuracy: 0.001)
+        // Entire map button zone [width - 28, width] is alpha 0 when trailing == 1.
+        let buttonEdgeLocation = (345 - Fade.mapButtonSize) / 345
+        let buttonStops = startStops.filter { $0.location >= buttonEdgeLocation - 0.001 }
+        XCTAssertEqual(buttonStops.count, 2)
+        for stop in buttonStops {
+            XCTAssertEqual(alpha(of: stop.color), 0, accuracy: 0.001)
+        }
+
+        // Verify monotonicity on zero, narrow, and normal widths across all fade states.
+        for width in [CGFloat(0), CGFloat(48), CGFloat(100), CGFloat(345), CGFloat(664)] {
+            for state in [Fade.none, atStart, atMiddle, atEnd, tinyOverflow] {
+                for hasButton in [true, false] {
+                    let stops = state.maskStops(width: width, hasMapButton: hasButton)
+                    XCTAssertGreaterThanOrEqual(stops.count, 2)
+                    for idx in 1..<stops.count {
+                        XCTAssertGreaterThanOrEqual(stops[idx].location, stops[idx - 1].location)
+                    }
+                    XCTAssertEqual(stops.first?.location ?? -1, 0, accuracy: 0.001)
+                    XCTAssertEqual(stops.last?.location ?? -1, 1, accuracy: 0.001)
+                }
+            }
+        }
     }
 }
