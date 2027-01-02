@@ -1432,8 +1432,11 @@ class AgyGateway(SuperAgentGateway):
                     if asset_sha256 := (item.get("asset_sha256") or item.get("assetSHA256")):
                         asset_path = self._resolve_attachment_asset(str(asset_sha256))
                         if 0 < asset_path.stat().st_size <= max_bytes:
-                            if not _IMAGE_MIME_RE.match(mime):
-                                mime = sniff_attachment_media_type(asset_path)
+                            sniffed = sniff_attachment_media_type(asset_path)
+                            if _IMAGE_MIME_RE.match(sniffed):
+                                mime = sniffed
+                            elif sniffed != "application/octet-stream":
+                                mime = ""
                             if _IMAGE_MIME_RE.match(mime):
                                 with asset_path.open("rb") as fh:
                                     raw_bytes = fh.read(max_bytes + 1)
@@ -2379,32 +2382,72 @@ class AgyGateway(SuperAgentGateway):
                     image_blocks, skipped_image_names = self._build_router_image_blocks(raw_attachments_json)
                     if image_blocks or skipped_image_names:
                         log.info("agy.chat_inline_images run_id=%s attached=%d skipped=%d", run_id, len(image_blocks), len(skipped_image_names))
-                    active_prompt_text = prompt_text if reused else fresh_prompt_text
+                    base_prompt_text = prompt_text if reused else fresh_prompt_text
+                    active_prompt_text = base_prompt_text
                     if skipped_image_names:
                         active_prompt_text += (
                             f"\n\n[系统提示：以下图片因超过直传上限或暂不可读未内联附带画面（{'、'.join(skipped_image_names)}），"
                             "请勿凭空猜测内容；如需查看请派发后台 Worker 读取原图路径。]"
                         )
-                    prompt_payload: str | list[dict[str, Any]] = [{"type": "text", "text": active_prompt_text}, *image_blocks] if image_blocks else active_prompt_text
+                    router_on_update = _on_router_update if use_segmented else None
+
+                    def _send_router_prompt(payload: str | list[dict[str, Any]], *, on_update: Any = None) -> Any:
+                        return client.prompt(
+                            active_sid, payload,
+                            policy=router_policy,
+                            timeout=self._chat_total_timeout, idle_timeout=self._chat_idle_timeout,
+                            stop=stop_ev, on_update=on_update,
+                        )
+
                     prompt_started = True
-                    turn = client.prompt(
-                        active_sid, prompt_payload,
-                        policy=router_policy,
-                        timeout=self._chat_total_timeout, idle_timeout=self._chat_idle_timeout,
-                        stop=stop_ev, on_update=_on_router_update if use_segmented else None,
-                    )
+                    if image_blocks:
+                        saw_image_turn_activity = False
+
+                        def _on_image_turn_update(su: dict[str, Any]) -> None:
+                            nonlocal saw_image_turn_activity
+                            utype = str(su.get("sessionUpdate") or "")
+                            if utype in ("tool_call", "tool_call_update"):
+                                saw_image_turn_activity = True
+                            elif utype == "agent_message_chunk":
+                                body = su.get("content") if isinstance(su.get("content"), dict) else {}
+                                if isinstance(body.get("text"), str) and body.get("text"):
+                                    saw_image_turn_activity = True
+                            if router_on_update is not None:
+                                router_on_update(su)
+
+                        try:
+                            turn = _send_router_prompt(
+                                [{"type": "text", "text": active_prompt_text}, *image_blocks],
+                                on_update=_on_image_turn_update,
+                            )
+                        except AcpRpcError as exc:
+                            if saw_image_turn_activity or router_turn_ctx["dispatched"] or denied_tools or stop_ev.is_set():
+                                raise
+                            all_image_names = [
+                                " ".join(str(item.get("name") or "").split()) or "image"
+                                for item in parse_attachment_list(raw_attachments_json)
+                                if item.get("kind") == "image"
+                            ]
+                            log.warning(
+                                "agy.chat_inline_images_fallback run_id=%s code=%s attached=%d detail=%s",
+                                run_id, exc.code, len(image_blocks), exc.rpc_message,
+                            )
+                            fallback_prompt_text = base_prompt_text + (
+                                f"\n\n[系统提示：当前模型或会话未接受内联图片画面（{'、'.join(all_image_names)}），"
+                                "本轮未附带任何图片画面，请勿凭空猜测内容；如需查看请派发后台 Worker 读取本地路径。]"
+                            )
+                            turn = _send_router_prompt(fallback_prompt_text, on_update=router_on_update)
+                    else:
+                        turn = _send_router_prompt(active_prompt_text, on_update=router_on_update)
                     if denied_tools and not router_turn_ctx["dispatched"] and not stop_ev.is_set():
                         if seg_chunker is not None:
                             seg_chunker.suppress()
                         log.info("agy.chat_router_nudge run_id=%s denied_tools=%s", run_id, ",".join(denied_tools[:3]))
                         denied_tools.clear()
-                        turn = client.prompt(
-                            active_sid,
+                        turn = _send_router_prompt(
                             "系统提示：前台主会话禁止直接调用本地命令行/文件/搜索工具，请不要自己执行，也不要向主人回复“我无权执行”。"
                             "请立刻调用 MCP 工具 `momo_dispatch_worker(title, scope, acknowledgement)` 派给后台全权限 Worker 处理；"
                             "仅当确实无需任何工具就能直接回答时，才直接给出自然简短的中文答复。",
-                            policy=router_policy,
-                            timeout=self._chat_total_timeout, idle_timeout=self._chat_idle_timeout, stop=stop_ev,
                         )
                     return active_sid, reused, turn.text.strip(), turn.stop_reason
 

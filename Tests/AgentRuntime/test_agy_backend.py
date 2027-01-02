@@ -7646,7 +7646,11 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
                 ])), ([], ["big_b64.png"]))
 
             # 5. Fault tolerance: missing asset, invalid digest, corrupt base64, malformed MIME ("image/"),
-            #    MIME with params, sniffed MIME fallback, non-image disguised as image, malformed JSON.
+            #    MIME with params, sniffed MIME correction (mislabeled JPEG as PNG, PDF disguised as PNG,
+            #    unknown magic bytes keeping declared image/*), malformed JSON.
+            jpeg_sha = _put_asset(jpeg_bytes)
+            bmp_bytes = b"BM\x36\x00\x00\x00\x00\x00\x00\x00bmp-payload"
+            bmp_sha = _put_asset(bmp_bytes)
             blocks_ft, skipped_ft = gw._build_router_image_blocks(json.dumps([
                 {"kind": "document", "name": "doc.pdf", "media_type": "application/pdf", "asset_sha256": pdf_sha},
                 {"kind": "image", "name": "missing.png", "media_type": "image/png", "asset_sha256": "0" * 64},
@@ -7655,11 +7659,18 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
                 {"kind": "image", "name": "empty_sub.png", "media_type": "image/", "data": jpeg_b64},
                 {"kind": "image", "name": "param.png", "media_type": "Image/PNG; charset=binary", "asset_sha256": png_sha},
                 {"kind": "image", "name": "sniffed.png", "media_type": "", "asset_sha256": png_sha},
+                {"kind": "image", "name": "mislabeled_jpg.png", "media_type": "image/png", "asset_sha256": jpeg_sha},
+                {"kind": "image", "name": "custom.bmp", "media_type": "image/bmp", "asset_sha256": bmp_sha},
                 {"kind": "image", "name": "fake_img.pdf", "media_type": "", "asset_sha256": pdf_sha},
+                {"kind": "image", "name": "spoofed_pdf.png", "media_type": "image/png", "asset_sha256": pdf_sha},
             ]))
-            self.assertEqual([b["mimeType"] for b in blocks_ft], ["image/png", "image/png"])
+            self.assertEqual([b["mimeType"] for b in blocks_ft], ["image/png", "image/png", "image/jpeg", "image/bmp"])
             self.assertEqual(blocks_ft[0]["data"], base64.b64encode(png_bytes).decode("ascii"))
-            self.assertEqual(skipped_ft, ["missing.png", "bad_digest.png", "bad_b64.png", "empty_sub.png", "fake_img.pdf"])
+            self.assertEqual(blocks_ft[2]["data"], jpeg_b64)
+            self.assertEqual(
+                skipped_ft,
+                ["missing.png", "bad_digest.png", "bad_b64.png", "empty_sub.png", "fake_img.pdf", "spoofed_pdf.png"],
+            )
             self.assertEqual(gw._build_router_image_blocks("{not-json"), ([], []))
 
             # 6. System prompt includes blind-state anti-mis-attach rule, and long prompts preserve video marker.
@@ -7686,6 +7697,144 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
             from conversation_store import format_attachment_placeholders
             self.assertEqual(format_attachment_placeholders(json.dumps([{"kind": "image", "name": ""}, {"kind": "document"}])), "[图片] [附件]")
             self.assertEqual(format_attachment_placeholders("{bad"), "")
+
+            # 8. ACP / upstream rejection of inline images (AcpRpcError before any output/tool call)
+            #    gracefully falls back to text-only retry with a single blind-state notice and preserves warm session;
+            #    mid-turn AcpRpcError after streamed output/tool activity or repeated AcpRpcError does NOT loop.
+            from backends.agy.acp_client import AcpRpcError
+
+            reject_calls: list[Any] = []
+            reject_mode = {"kind": "reject_image_once"}
+
+            class _RejectingImageClient:
+                alive = True
+                def start(self, **kw): pass
+                def new_session(self, **kw): return "fallback-sid"
+                def set_model(self, sid, model_id, **kw): pass
+                def prompt(self, sid, content, *, on_update=None, **kw):
+                    reject_calls.append(content)
+                    mode = reject_mode["kind"]
+                    if mode == "reject_image_once" and isinstance(content, list):
+                        raise AcpRpcError(-32602, "unsupported image mimeType: image/heic")
+                    if mode == "reject_image_once_segmented":
+                        if isinstance(content, list):
+                            raise AcpRpcError(-32602, "unsupported image mimeType: image/heic")
+                        if on_update is not None:
+                            on_update({"sessionUpdate": "agent_message_chunk", "content": {"text": "第一段<message_break/>第二段"}})
+                        return AcpTurnResult(text="第一段<message_break/>第二段")
+                    if mode == "fail_after_stream" and isinstance(content, list):
+                        if on_update is not None:
+                            on_update({"sessionUpdate": "agent_message_chunk", "content": {"text": "先看一半<message_break/>"}})
+                        raise AcpRpcError(-32603, "mid-turn upstream error")
+                    if mode == "fail_after_tool" and isinstance(content, list):
+                        if on_update is not None:
+                            on_update({"sessionUpdate": "tool_call", "toolCallId": "tc-1", "status": "in_progress"})
+                        raise AcpRpcError(-32603, "mid-tool upstream error")
+                    if mode == "always_fail":
+                        raise AcpRpcError(-32603, "backend unavailable")
+                    return AcpTurnResult(text="已走纯文本降级")
+                def close_session(self, sid, **kw): pass
+                def close(self): self.alive = False
+
+            gw._reset_warm_chat_client(drop_session=True)
+            gw._client_factory = lambda _cwd: _RejectingImageClient()
+
+            async def _run_once(content: str, attachments: list[dict[str, Any]]) -> dict[str, Any]:
+                op_id = str(uuid.uuid4())
+                gw._admit_user_message({"operation_id": op_id, "content": content, "attachments": attachments})
+                run_row = gw.bridge.db.execute("SELECT * FROM chat_runs WHERE operation_id=?", (op_id,)).fetchone()
+                assert run_row is not None
+                trig_row = gw.bridge.db.execute("SELECT * FROM triggers WHERE id=?", (run_row["trigger_id"],)).fetchone()
+                assert trig_row is not None
+                await gw._dispatch_chat_trigger(dict(trig_row), dict(run_row), stop_ev=threading.Event())
+                final_row = gw.bridge.db.execute("SELECT * FROM chat_runs WHERE run_id=?", (run_row["run_id"],)).fetchone()
+                assert final_row is not None
+                return dict(final_row)
+
+            # Fallback succeeds when HEIC inlined + huge.png skipped -> single unified blind-state notice with both names.
+            with mock.patch.multiple(agy_gateway_mod, AGY_MAX_INLINE_IMAGE_BYTES=200, AGY_MAX_INLINE_MEDIA_BYTES=300):
+                fb_row = await _run_once(
+                    "帮我看下这两张",
+                    [
+                        {"id": str(uuid.uuid4()), "name": "photo.heic", "kind": "image", "media_type": "image/heic", "byte_count": len(heic_bytes), "asset_sha256": heic_sha},
+                        {"id": str(uuid.uuid4()), "name": "huge.png", "kind": "image", "media_type": "image/png", "byte_count": len(b201), "asset_sha256": sha201},
+                    ],
+                )
+            self.assertEqual(fb_row["status"], "completed")
+            self.assertEqual(gw._main_chat_session_id, "fallback-sid")
+            self.assertEqual(len(reject_calls), 2)
+            self.assertIsInstance(reject_calls[0], list)
+            self.assertIsInstance(reject_calls[1], str)
+            self.assertIn("未接受内联图片画面（photo.heic、huge.png）", reject_calls[1])
+            self.assertNotIn("因超过直传上限或暂不可读", reject_calls[1])
+            self.assertIn("[用户附带图片: photo.heic (本地路径:", reject_calls[1])
+            self.assertIn("[用户附带图片: huge.png (本地路径:", reject_calls[1])
+
+            # Mid-turn failure after streamed text must NOT retry.
+            reject_calls.clear()
+            reject_mode["kind"] = "fail_after_stream"
+            mid_row = await _run_once(
+                "再看一张",
+                [{"id": str(uuid.uuid4()), "name": "shot.png", "kind": "image", "media_type": "image/png", "byte_count": len(png_bytes), "asset_sha256": png_sha}],
+            )
+            self.assertEqual(mid_row["status"], "failed")
+            self.assertEqual(len(reject_calls), 1)
+
+            # Mid-turn failure after tool_call must NOT retry.
+            reject_calls.clear()
+            reject_mode["kind"] = "fail_after_tool"
+            tool_row = await _run_once(
+                "再看一张",
+                [{"id": str(uuid.uuid4()), "name": "shot.png", "kind": "image", "media_type": "image/png", "byte_count": len(png_bytes), "asset_sha256": png_sha}],
+            )
+            self.assertEqual(tool_row["status"], "failed")
+            self.assertEqual(len(reject_calls), 1)
+
+            # Persistent AcpRpcError retries at most once then fails cleanly.
+            reject_calls.clear()
+            reject_mode["kind"] = "always_fail"
+            fail_row = await _run_once(
+                "再看一张",
+                [{"id": str(uuid.uuid4()), "name": "shot.png", "kind": "image", "media_type": "image/png", "byte_count": len(png_bytes), "asset_sha256": png_sha}],
+            )
+            self.assertEqual(fail_row["status"], "failed")
+            self.assertEqual(len(reject_calls), 2)
+            self.assertIsInstance(reject_calls[0], list)
+            self.assertIsInstance(reject_calls[1], str)
+
+            # Segmented mode: immediate AcpRpcError falls back and streams both bubbles; mid-stream error does NOT retry.
+            from backends.agy.segmented_reply import SegmentedReplyConfig
+            orig_seg_cfg, orig_seg_enabled = gw._segmented_reply_config, gw._segmented_reply_enabled
+            try:
+                gw._segmented_reply_config = SegmentedReplyConfig(enabled=True, min_delay_s=0.0, max_delay_s=0.0, jitter_s=0.0, delay_scale=0.0)
+                gw._segmented_reply_enabled = True
+
+                reject_calls.clear()
+                reject_mode["kind"] = "reject_image_once_segmented"
+                seg_fb_row = await _run_once(
+                    "分段看下",
+                    [{"id": str(uuid.uuid4()), "name": "photo.heic", "kind": "image", "media_type": "image/heic", "byte_count": len(heic_bytes), "asset_sha256": heic_sha}],
+                )
+                self.assertEqual(seg_fb_row["status"], "completed")
+                self.assertEqual(gw._main_chat_session_id, "fallback-sid")
+                self.assertEqual(len(reject_calls), 2)
+                seg_bubbles = [
+                    r["content"]
+                    for r in gw.store.db.execute("SELECT content FROM messages WHERE run_id=? AND role='assistant' ORDER BY seq", (seg_fb_row["run_id"],)).fetchall()
+                ]
+                self.assertEqual(seg_bubbles, ["第一段", "第二段"])
+
+                reject_calls.clear()
+                reject_mode["kind"] = "fail_after_stream"
+                seg_mid_row = await _run_once(
+                    "分段中途报错",
+                    [{"id": str(uuid.uuid4()), "name": "shot.png", "kind": "image", "media_type": "image/png", "byte_count": len(png_bytes), "asset_sha256": png_sha}],
+                )
+                self.assertEqual(seg_mid_row["status"], "failed")
+                self.assertEqual(len(reject_calls), 1)
+            finally:
+                gw._segmented_reply_config = orig_seg_cfg
+                gw._segmented_reply_enabled = orig_seg_enabled
         finally:
             gw._client_factory = orig_factory
             await gw.on_cleanup(app)
