@@ -657,3 +657,202 @@ final class PhoneNotificationBadgeTests: XCTestCase {
         XCTAssertNotEqual(customSound, UNNotificationSound.default)
     }
 }
+
+@MainActor
+final class PhoneConnectorsConsolidationTests: XCTestCase {
+    func testDeviceConnectorOrderCoversAllSixPhoneCapabilities() {
+        XCTAssertEqual(
+            PhoneDeviceConnectorItem.allCases,
+            [.calendar, .reminders, .health, .visits, .motion, .telemetry]
+        )
+        XCTAssertEqual(PhoneDeviceConnectorItem.calendar.sourceKind, .calendar)
+        XCTAssertEqual(PhoneDeviceConnectorItem.reminders.sourceKind, .reminders)
+        XCTAssertEqual(PhoneDeviceConnectorItem.visits.sourceKind, .visits)
+        XCTAssertEqual(PhoneDeviceConnectorItem.motion.sourceKind, .motion)
+        XCTAssertNil(PhoneDeviceConnectorItem.health.sourceKind)
+        XCTAssertNil(PhoneDeviceConnectorItem.telemetry.sourceKind)
+        XCTAssertEqual(PhoneDeviceConnectorItem.health.accessibilitySettingsID, "health.settings")
+        XCTAssertEqual(PhoneDeviceConnectorItem.telemetry.accessibilitySettingsID, "deviceTelemetry.settings")
+        XCTAssertEqual(PhoneDeviceConnectorItem.calendar.accessibilitySettingsID, "source.calendar.settings")
+    }
+
+    func testDeviceTrailingStateMatrixMatchesAuthorizationAndLifecycle() {
+        // Busy always wins so in-flight syncs render an honest spinner.
+        XCTAssertEqual(
+            PhoneConnectorsSummary.deviceTrailingState(
+                enabled: false, authorization: "needs_permission", canPrompt: true,
+                available: true, deletionPending: false, busy: true
+            ),
+            .syncing
+        )
+
+        // Enabled states: authorized, foreground-only, permission-revoked, unavailable.
+        XCTAssertEqual(
+            PhoneConnectorsSummary.deviceTrailingState(
+                enabled: true, authorization: "enabled", canPrompt: false,
+                available: true, deletionPending: false, busy: false
+            ),
+            .connected
+        )
+        XCTAssertEqual(
+            PhoneConnectorsSummary.deviceTrailingState(
+                enabled: true, authorization: "foreground_only", canPrompt: false,
+                available: true, deletionPending: false, busy: false
+            ),
+            .foregroundOnly
+        )
+        XCTAssertEqual(
+            PhoneConnectorsSummary.deviceTrailingState(
+                enabled: true, authorization: "needs_permission", canPrompt: false,
+                available: true, deletionPending: false, busy: false
+            ),
+            .needsPermission
+        )
+        XCTAssertEqual(
+            PhoneConnectorsSummary.deviceTrailingState(
+                enabled: true, authorization: "temporarily_unavailable", canPrompt: false,
+                available: true, deletionPending: false, busy: false
+            ),
+            .needsPermission
+        )
+        XCTAssertEqual(
+            PhoneConnectorsSummary.deviceTrailingState(
+                enabled: true, authorization: "unavailable", canPrompt: false,
+                available: false, deletionPending: false, busy: false
+            ),
+            .unavailable
+        )
+
+        // Disabled states: promptable connect, denied -> authorize, pending deletion, unavailable.
+        XCTAssertEqual(
+            PhoneConnectorsSummary.deviceTrailingState(
+                enabled: false, authorization: "needs_permission", canPrompt: true,
+                available: true, deletionPending: false, busy: false
+            ),
+            .connect
+        )
+        XCTAssertEqual(
+            PhoneConnectorsSummary.deviceTrailingState(
+                enabled: false, authorization: "enabled", canPrompt: false,
+                available: true, deletionPending: false, busy: false
+            ),
+            .connect
+        )
+        XCTAssertEqual(
+            PhoneConnectorsSummary.deviceTrailingState(
+                enabled: false, authorization: "needs_permission", canPrompt: false,
+                available: true, deletionPending: false, busy: false
+            ),
+            .authorize
+        )
+        XCTAssertEqual(
+            PhoneConnectorsSummary.deviceTrailingState(
+                enabled: false, authorization: "enabled", canPrompt: false,
+                available: true, deletionPending: true, busy: false
+            ),
+            .pendingRemoval
+        )
+        XCTAssertEqual(
+            PhoneConnectorsSummary.deviceTrailingState(
+                enabled: false, authorization: "unavailable", canPrompt: false,
+                available: false, deletionPending: true, busy: false
+            ),
+            .pendingRemoval
+        )
+        XCTAssertEqual(
+            PhoneConnectorsSummary.deviceTrailingState(
+                enabled: false, authorization: "unavailable", canPrompt: false,
+                available: false, deletionPending: false, busy: false
+            ),
+            .unavailable
+        )
+    }
+
+    private func decodeConnectorsSnapshot(
+        feishuConnected: Bool,
+        emailConnected: Bool,
+        emailProvider: String = "",
+        emailPending: Bool = false
+    ) throws -> ConnectorsStatusSnapshot {
+        let json = """
+        {
+          "connectors": {
+            "feishu": {
+              "enabled": \(feishuConnected),
+              "connected": \(feishuConnected),
+              "domain": "feishu",
+              "app_id": "\(feishuConnected ? "cli_123" : "")",
+              "has_secret": \(feishuConnected),
+              "account_label": "\(feishuConnected ? "Team" : "")",
+              "last_synced": \(feishuConnected ? "1700000000" : "null"),
+              "last_error": null,
+              "item_count": \(feishuConnected ? 12 : 0)
+            },
+            "email": {
+              "enabled": \(emailConnected),
+              "connected": \(emailConnected),
+              "provider": "\(emailProvider)",
+              "pending": \(emailPending),
+              "has_api_key": \(emailConnected || emailPending),
+              "needs_reconnect": false,
+              "account_label": "\(emailConnected ? "user@example.com" : "")",
+              "last_synced": \(emailConnected ? "1700000000" : "null"),
+              "last_error": null,
+              "item_count": \(emailConnected ? 34 : 0)
+            }
+          }
+        }
+        """
+        return try JSONDecoder().decode(ConnectorsStatusSnapshot.self, from: Data(json.utf8))
+    }
+
+    func testConnectedCountCombinesDeviceAndRemoteConnectors() throws {
+        let disconnectedSnapshot = try decodeConnectorsSnapshot(feishuConnected: false, emailConnected: false)
+        XCTAssertEqual(
+            PhoneConnectorsSummary.connectedCount(
+                deviceTelemetryEnabled: false, healthEnabled: false,
+                enabledSourceCount: 0, remoteSnapshot: disconnectedSnapshot
+            ),
+            0
+        )
+
+        let connectedSnapshot = try decodeConnectorsSnapshot(
+            feishuConnected: true, emailConnected: true, emailProvider: "gmail"
+        )
+        // 4 enabled sources + health + telemetry + gmail + feishu = 8 simultaneously connected
+        XCTAssertEqual(
+            PhoneConnectorsSummary.connectedCount(
+                deviceTelemetryEnabled: true, healthEnabled: true,
+                enabledSourceCount: 4, remoteSnapshot: connectedSnapshot
+            ),
+            8
+        )
+        // Negative/partial guard: works cleanly before remote snapshot arrives
+        XCTAssertEqual(
+            PhoneConnectorsSummary.connectedCount(
+                deviceTelemetryEnabled: true, healthEnabled: false,
+                enabledSourceCount: 2, remoteSnapshot: nil
+            ),
+            3
+        )
+    }
+
+    func testRemoteAgentConnectorsSnapshotTracksLiveCount() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("momo-connectors-test-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let deviceID = UUID()
+        let archive = try ArchiveStore(rootURL: root.appendingPathComponent("archive"), receiverDeviceID: deviceID)
+        let agent = try PhoneRemoteAgent(directory: root.appendingPathComponent("remote"), archive: archive, deviceID: deviceID)
+        XCTAssertEqual(agent.connectedConnectorCount, 0)
+
+        let snapshot = try decodeConnectorsSnapshot(
+            feishuConnected: true, emailConnected: false, emailProvider: "gmail", emailPending: true
+        )
+        agent.updateConnectorsSnapshot(snapshot)
+        XCTAssertEqual(agent.connectedConnectorCount, 1, "Pending email OAuth must not be counted as connected")
+        agent.updateConnectorsSnapshot(nil)
+        XCTAssertEqual(agent.connectedConnectorCount, 0)
+    }
+}

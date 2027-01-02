@@ -214,7 +214,6 @@
 		9F1738E73FAF0476442B288F /* LifeIllustrationMapSurface.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5E26E68F699B59FCBE358499 /* LifeIllustrationMapSurface.swift */; };
 		9FAE5C4D9161CD54F9B4BAD9 /* RemoteContextSyncTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8916A618ACFCE7A423E2E90 /* RemoteContextSyncTests.swift */; };
 		9FF3B170D72DAF11B8F20065 /* MoMoLink in Frameworks */ = {isa = PBXBuildFile; productRef = 8E5D7FFD0BBAC9BF44FF9253 /* MoMoLink */; };
-		A004324164C986BCDD31EEC3 /* PhoneHealthSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E7E9E88ADAA461B771C2C33 /* PhoneHealthSettingsView.swift */; };
 		A0A48B1F2E67008A481E1126 /* LifeIllustrationStripView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E491A5F9D975B9CD47D2EB6B /* LifeIllustrationStripView.swift */; };
 		A10EDAD072BCE3815FE423F6 /* MacSpeechHost.swift in Sources */ = {isa = PBXBuildFile; fileRef = 89D15C7BAF1781307C0150E1 /* MacSpeechHost.swift */; };
 		A119DF79EEDA838E16E122EE /* PhoneRecordingSummaries.swift in Sources */ = {isa = PBXBuildFile; fileRef = FA8FCB606732A61D52DDCD0A /* PhoneRecordingSummaries.swift */; };
@@ -293,7 +292,6 @@
 		D56606E04D6597D58CF7CE61 /* Web in Resources */ = {isa = PBXBuildFile; fileRef = FA10F6C45D0A8891855D65E6 /* Web */; };
 		D67D06688BA49CAEF7180E96 /* SelectedWatchStatusIntegrationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 75420E43C0116B3E258CFD9F /* SelectedWatchStatusIntegrationTests.swift */; };
 		D700B739E957A2953E6B8358 /* README.md in Resources */ = {isa = PBXBuildFile; fileRef = F1DC5D13CE49EF0AD8803B5B /* README.md */; };
-		D8269EAE94DD7BA439F0888F /* PhoneSourcesSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 08BD6A3FE25AD010AA897D91 /* PhoneSourcesSettingsView.swift */; };
 		D88B25D3ABF236E705625153 /* ComposerSurface.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6749DF51A905689DB16C0F7B /* ComposerSurface.swift */; };
 		D8CBA6D34DCE2DB95C9FCE8A /* DesktopNotchSurface.swift in Sources */ = {isa = PBXBuildFile; fileRef = F3F76F1FD6043C77A898EA64 /* DesktopNotchSurface.swift */; };
 		D8FF8EE6710180CE27C30822 /* CaptureMeter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1BC8FF9FCE765A7FCB05669E /* CaptureMeter.swift */; };
@@ -472,7 +470,6 @@
 /* Begin PBXFileReference section */
 		036F26E1E1B622C98210E99B /* TimelineModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TimelineModel.swift; sourceTree = "<group>"; };
 		06A6D259DBBFB760583A19A8 /* PhoneContextDelivery.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneContextDelivery.swift; sourceTree = "<group>"; };
-		08BD6A3FE25AD010AA897D91 /* PhoneSourcesSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneSourcesSettingsView.swift; sourceTree = "<group>"; };
 		097A362CB8B3E8D6BC0F3027 /* WatchStatusView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchStatusView.swift; sourceTree = "<group>"; };
 		0B4CE2E64960BF8437187CD2 /* PhoneHealthSync.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneHealthSync.swift; sourceTree = "<group>"; };
 		0BBBE3012DC3697CACA35C40 /* PhoneRecordingJourneyTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneRecordingJourneyTests.swift; sourceTree = "<group>"; };
@@ -614,7 +611,6 @@
 		7D239B483EED429718E6A113 /* VoiceprintOnboardingView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceprintOnboardingView.swift; sourceTree = "<group>"; };
 		7D2809D9586C91278437381F /* PhoneUpdaterCore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneUpdaterCore.swift; sourceTree = "<group>"; };
 		7D4C04D0754DA6895C9BB701 /* ReadingTargetLayoutProbeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReadingTargetLayoutProbeTests.swift; sourceTree = "<group>"; };
-		7E7E9E88ADAA461B771C2C33 /* PhoneHealthSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneHealthSettingsView.swift; sourceTree = "<group>"; };
 		7E9E8225F3F964C66826D42F /* PhonePlayerReducedMotionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhonePlayerReducedMotionTests.swift; sourceTree = "<group>"; };
 		7EC39AAC1FA034201A2A72F8 /* MoMoAgentWatch.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = MoMoAgentWatch.entitlements; sourceTree = "<group>"; };
 		7FD73C755F828AF1C356309E /* PhoneRuntime.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneRuntime.swift; sourceTree = "<group>"; };
@@ -1389,9 +1385,7 @@
 				A45F95222812A2FBDAF616C2 /* CaptureDeviceSettingsView.swift */,
 				360AF2C4EE5034FA2BECA50D /* MacSpeechSettingsView.swift */,
 				59493F4124D3EB39C49913A4 /* PhoneConnectorsView.swift */,
-				7E7E9E88ADAA461B771C2C33 /* PhoneHealthSettingsView.swift */,
 				ECE609D478B0B548829BDD88 /* PhoneSettingsChrome.swift */,
-				08BD6A3FE25AD010AA897D91 /* PhoneSourcesSettingsView.swift */,
 				985186750F9DCBF6B94FB6DF /* PhoneSpeechSettings.swift */,
 				F1A14E196A6A6C5C8D76C31A /* SettingsView.swift */,
 				2A0D1F004FCE584408297BB8 /* SpeakerProfilesView.swift */,
@@ -2047,7 +2041,6 @@
 				34ACADB3C55E3D8D8DE21885 /* PhoneDesktopSession.swift in Sources */,
 				6CE727289FCF828E85E8D2D9 /* PhoneDesktopView.swift in Sources */,
 				BD6D951554F6F1351E60F255 /* PhoneHealthReader.swift in Sources */,
-				A004324164C986BCDD31EEC3 /* PhoneHealthSettingsView.swift in Sources */,
 				77F5FC745D9785883861EE6B /* PhoneHealthSync.swift in Sources */,
 				039736108036FD5C26A03903 /* PhoneMacConnectionManager.swift in Sources */,
 				FB156EBC1F92A4BCC2D35599 /* PhoneNotifications.swift in Sources */,
@@ -2063,7 +2056,6 @@
 				27ED59E502929F24D358F1C8 /* PhoneRuntime.swift in Sources */,
 				419FCB5695A54506A9B0E114 /* PhoneSettingsChrome.swift in Sources */,
 				80EADD0B1EAB7FBD8F272A66 /* PhoneSourcesReader.swift in Sources */,
-				D8269EAE94DD7BA439F0888F /* PhoneSourcesSettingsView.swift in Sources */,
 				CAC4735029585FA0E998DA2F /* PhoneSourcesSync.swift in Sources */,
 				88ABD635011FDC8E5D27BC7B /* PhoneSpeechSettings.swift in Sources */,
 				1CA0DD22AF3EC3F1C4FF4AAA /* PhoneUITestConfiguration.swift in Sources */,
