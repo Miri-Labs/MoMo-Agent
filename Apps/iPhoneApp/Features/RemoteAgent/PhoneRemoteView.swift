@@ -5,7 +5,7 @@ import MoMoArchive
 
 struct PhoneRemoteView: View {
     let agent: PhoneRemoteAgent
-    let openSettings: () -> Void
+    let openDrawer: () -> Void
     var updater: PhoneUpdater? = nil
     var library: LibraryModel? = nil
     var watchStatus: WatchStatusObservation? = nil
@@ -107,7 +107,7 @@ struct PhoneRemoteView: View {
 
     private var headerActions: some View {
         HStack(spacing: 10) {
-            headerButton("设置", icon: "gearshape", id: "remote.settings", action: openSettings)
+            headerButton("打开菜单", icon: "line.3.horizontal", id: "remote.drawer", action: openDrawer)
                 .overlay(alignment: .topTrailing) {
                     PhoneSettingsUpdateDot(updater: updater)
                 }

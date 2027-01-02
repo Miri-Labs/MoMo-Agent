@@ -42,10 +42,10 @@ struct SpaceGalleryView: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Namespace private var segmentNamespace
 
-    @State private var segment: SpaceContentSegment = .files
+    @State private var segment: SpaceContentSegment
     @State private var onlyStarred = false
-    @State private var showingSearch = false
-    @State private var searchQuery = ""
+    @State private var showingSearch: Bool
+    @State private var searchQuery: String
     @State private var showingAddSheet = false
     @State private var previewAttachment: AgentAttachment?
     @State private var previewSourceItem: SpaceItem?
@@ -54,6 +54,28 @@ struct SpaceGalleryView: View {
     @State private var derivedMediaSections: [SpaceMediaSection] = []
     @State private var derivedMediaCount = 0
     @FocusState private var searchFieldFocused: Bool
+
+    init(
+        spaceStore: SpaceStore,
+        taskStore: RemoteTaskStore?,
+        isTabSelected: Bool = true,
+        initialSegment: SpaceContentSegment = .files,
+        initialSearchQuery: String = "",
+        allowsAutoRefresh: @escaping () -> Bool = { true },
+        onAskMoMo: @escaping (SpaceItem) -> Void,
+        onJumpToMessage: @escaping (String) -> Void
+    ) {
+        self.spaceStore = spaceStore
+        self.taskStore = taskStore
+        self.isTabSelected = isTabSelected
+        self.allowsAutoRefresh = allowsAutoRefresh
+        self.onAskMoMo = onAskMoMo
+        self.onJumpToMessage = onJumpToMessage
+        let trimmed = initialSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        _segment = State(initialValue: initialSegment)
+        _searchQuery = State(initialValue: trimmed)
+        _showingSearch = State(initialValue: !trimmed.isEmpty)
+    }
 
     private var activeVisibleCount: Int {
         segment == .files ? derivedFiles.count : derivedMediaCount

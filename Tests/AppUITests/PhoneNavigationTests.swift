@@ -2,6 +2,16 @@ import XCTest
 import UIKit
 
 extension XCUIApplication {
+    @MainActor func openSettingsFromDrawer(timeout: TimeInterval = 15, file: StaticString = #filePath, line: UInt = #line) {
+        let drawer = buttons["remote.drawer"]
+        XCTAssertTrue(drawer.waitForExistence(timeout: timeout), debugDescription, file: file, line: line)
+        drawer.tap()
+        let settings = buttons["remote.settings"]
+        XCTAssertTrue(settings.waitForExistence(timeout: 5), debugDescription, file: file, line: line)
+        settings.tap()
+        XCTAssertTrue(buttons["settings.general"].waitForExistence(timeout: 10), debugDescription, file: file, line: line)
+    }
+
     @MainActor func personalAgentHasVisiblePixels() -> Bool {
         let frame = buttons["personalAgent.avatar"].frame
         guard frame.width > 0, let image = screenshot().image.cgImage else { return false }

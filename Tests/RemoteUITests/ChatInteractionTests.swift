@@ -135,7 +135,7 @@ import UIKit
 
         start.tap()
         XCTAssertTrue(finish.waitForExistence(timeout: 10))
-        app.buttons["remote.settings"].tap()
+        app.openSettingsFromDrawer(timeout: 10)
         app.buttons["完成"].firstMatch.tap()
         XCTAssertTrue(start.waitForExistence(timeout: 5))
         XCTAssertFalse(cancel.exists)
@@ -185,7 +185,7 @@ import UIKit
         let avatar = app.buttons["personalAgent.avatar"]
         XCTAssertEqual(app.buttons.matching(identifier: "personalAgent.avatar").count, 1)
         XCTAssertEqual(avatar.frame.width, 144, accuracy: 1)
-        XCTAssertGreaterThan(avatar.frame.midY, app.buttons["remote.settings"].frame.midY + 80)
+        XCTAssertGreaterThan(avatar.frame.midY, app.buttons["remote.drawer"].frame.midY + 80)
         XCTAssertGreaterThan(try darkFraction(avatar.screenshot().image), 0.025, "Native MoMo must be visible when WebKit is unavailable")
         capture(app, "Large centered native MoMo before the first message")
         XCTAssertFalse(app.buttons["remote.memories"].exists)
@@ -204,7 +204,7 @@ import UIKit
         XCTAssertEqual(app.buttons.matching(identifier: "personalAgent.avatar").count, 1)
         XCTAssertEqual(avatar.frame.width, 84, accuracy: 1)
         XCTAssertEqual(avatar.frame.midX, app.frame.midX, accuracy: 3)
-        XCTAssertLessThan(abs(avatar.frame.midY - app.buttons["remote.settings"].frame.midY), 20)
+        XCTAssertLessThan(abs(avatar.frame.midY - app.buttons["remote.drawer"].frame.midY), 20)
         XCTAssertGreaterThan(try darkFraction(avatar.screenshot().image), 0.025)
         if #available(iOS 26, *) {
             let viewport = app.descendants(matching: .any)["assistant.transcript"].firstMatch
@@ -220,7 +220,7 @@ import UIKit
         await fulfillment(of: [XCTNSPredicateExpectation(predicate: NSPredicate { _,_ in !app.keyboards.firstMatch.exists }, object: nil)], timeout: 5)
         XCTAssertEqual(input.value as? String, "保留这个草稿")
         capture(app, "Keyboard dismissed with draft retained")
-        app.buttons["remote.settings"].tap()
+        app.openSettingsFromDrawer(timeout: 10)
         XCTAssertTrue(app.buttons["settings.mac"].waitForExistence(timeout: 5), app.debugDescription)
         XCTAssertFalse(app.buttons["settings.memories"].exists)
         capture(app, "Settings without duplicate memory entry")

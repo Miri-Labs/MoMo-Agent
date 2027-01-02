@@ -35,6 +35,8 @@ struct LibraryView: View {
     var onSpeakersChanged: (() async -> Void)? = nil
     var resolveFiles: ((RecordingFileIssue, RecordingFileRecoveryAction) async throws -> Void)? = nil
     var isTabSelected: Bool = true
+    var externalSourceTarget: Binding<SourceReference?>? = nil
+    var externalRemoteHit: Binding<RecordingSearchMatch?>? = nil
     @State private var resolvingDayFiles = false
     @State private var fileResolutionFailure: String?
     @State private var query = ""
@@ -53,6 +55,7 @@ struct LibraryView: View {
     @State private var navigationFailure: String?
     @State private var readingStates = TimelineDayReadingStates()
     @State private var pendingClockTick = 0
+    @State private var externalNavTask: Task<Void, Never>?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var timeline: TimelineModel { model.timeline }
@@ -199,6 +202,30 @@ struct LibraryView: View {
         .onChange(of: dateRange) {
             if let pendingDay, !dateRange.isUnknown { select(pendingDay) }
         }
+        .onChange(of: externalSourceTarget?.wrappedValue, initial: true) { _, source in
+            guard let source else { return }
+            externalSourceTarget?.wrappedValue = nil
+            externalNavTask?.cancel()
+            externalNavTask = Task {
+                await navigateToSource(source)
+            }
+        }
+        .onChange(of: externalRemoteHit?.wrappedValue?.id, initial: true) { _, _ in
+            guard let hit = externalRemoteHit?.wrappedValue else { return }
+            externalRemoteHit?.wrappedValue = nil
+            externalNavTask?.cancel()
+            if let url = hit.citationURL, let source = RecordingSourceURL.source(for: url) {
+                externalNavTask = Task {
+                    await navigateToSource(source, fallbackRemoteHit: hit)
+                }
+            } else {
+                remoteSelection = hit
+            }
+        }
+        .onDisappear {
+            externalNavTask?.cancel()
+            externalNavTask = nil
+        }
         .task(id: query) {
             remoteHits = []
             let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -235,6 +262,33 @@ struct LibraryView: View {
 
     private func dayKey(_ day: TimelineDay) -> String {
         String(format: "%04d-%02d-%02d", day.year, day.month, day.day)
+    }
+
+    private func navigateToSource(_ source: SourceReference, fallbackRemoteHit: RecordingSearchMatch? = nil) async {
+        do {
+            if let window = try await model.archive.timelineWindow(
+                containing: source,
+                configurationFingerprint: model.configurationFingerprint
+            ) {
+                guard !Task.isCancelled else { return }
+                await timeline.load(window.id.day)
+                guard !Task.isCancelled else { return }
+                select(window.id.day)
+                recordingID = nil
+                selectedWindow = TimelineDestination(windowID: window.id, spanID: source.spanID, revealInTimeline: true)
+            } else if let fallbackRemoteHit {
+                remoteSelection = fallbackRemoteHit
+            } else {
+                openRecording(source.sessionID)
+            }
+        } catch {
+            guard !Task.isCancelled else { return }
+            if let fallbackRemoteHit {
+                remoteSelection = fallbackRemoteHit
+            } else {
+                navigationFailure = String(localized: "这条转录已更新或删除，请重新搜索。")
+            }
+        }
     }
 
     private func illustrations(for day: TimelineDay) -> [LifeIllustration] {
@@ -503,12 +557,11 @@ struct LibraryView: View {
                 ForEach(remoteHits) { hit in
                     Button {
                         Task {
-                            if let url = hit.citationURL, let source = RecordingSourceURL.source(for: url),
-                               let window = try? await model.archive.timelineWindow(containing: source, configurationFingerprint: model.configurationFingerprint) {
-                                await timeline.load(window.id.day)
-                                select(window.id.day)
-                                selectedWindow = TimelineDestination(windowID: window.id, spanID: source.spanID, revealInTimeline: true)
-                            } else { remoteSelection = hit }
+                            if let url = hit.citationURL, let source = RecordingSourceURL.source(for: url) {
+                                await navigateToSource(source, fallbackRemoteHit: hit)
+                            } else {
+                                remoteSelection = hit
+                            }
                         }
                     } label: {
                         VStack(alignment: .leading, spacing: 8) {
@@ -524,15 +577,7 @@ struct LibraryView: View {
                     !remoteHits.contains { $0.citationURL.flatMap(RecordingSourceURL.source(for:)) == result.hit.source }
                 }) { result in
                     Button {
-                        Task {
-                            do {
-                                if let window = try await model.archive.timelineWindow(containing: result.hit.source,
-                                    configurationFingerprint: model.configurationFingerprint) {
-                                    await timeline.load(window.id.day)
-                                    select(window.id.day); selectedWindow = TimelineDestination(windowID: window.id, spanID: result.hit.source.spanID, revealInTimeline: true)
-                                } else { openRecording(result.recording.id) }
-                            } catch { navigationFailure = String(localized: "这条转录已更新或删除，请重新搜索。") }
-                        }
+                        Task { await navigateToSource(result.hit.source) }
                     } label: {
                         VStack(alignment: .leading, spacing: 8) {
                             Text(RecordingDatePresentation.title(result.recordedAt ?? result.recording.recordedAt, offset: result.timezoneOffset ?? 0)).phoneText(.metadata).foregroundStyle(MoMoPalette.muted)

@@ -1,5 +1,17 @@
 import XCTest
 
+extension XCUIApplication {
+    @MainActor func openSettingsFromDrawer(timeout: TimeInterval = 15, file: StaticString = #filePath, line: UInt = #line) {
+        let drawer = buttons["remote.drawer"]
+        XCTAssertTrue(drawer.waitForExistence(timeout: timeout), debugDescription, file: file, line: line)
+        drawer.tap()
+        let settings = buttons["remote.settings"]
+        XCTAssertTrue(settings.waitForExistence(timeout: 5), debugDescription, file: file, line: line)
+        settings.tap()
+        XCTAssertTrue(buttons["settings.general"].waitForExistence(timeout: 10), debugDescription, file: file, line: line)
+    }
+}
+
 @MainActor
 final class SettingsHierarchyTests: XCTestCase {
     /// Opt-in read-only acceptance on an already paired personal device.
@@ -39,9 +51,7 @@ final class SettingsHierarchyTests: XCTestCase {
 
     private func inspectSettings(_ app: XCUIApplication, exerciseMode: Bool = false) throws {
         if app.tabBars.buttons["聊天"].exists { app.tabBars.buttons["聊天"].tap() }
-        let entry = app.buttons["remote.settings"]
-        XCTAssertTrue(entry.waitForExistence(timeout: 30), app.debugDescription)
-        entry.tap()
+        app.openSettingsFromDrawer(timeout: 30)
         XCTAssertTrue(app.buttons["settings.mac"].waitForExistence(timeout: 10))
         XCTAssertFalse(app.buttons["settings.advanced"].exists)
         XCTAssertFalse(app.segmentedControls["settings.chatMode"].exists)
@@ -141,7 +151,7 @@ final class MemoryReadingTests: XCTestCase {
         if app.buttons["welcome.skip"].waitForExistence(timeout: 5) { app.buttons["welcome.skip"].tap() }
         if app.buttons["welcome.start"].waitForExistence(timeout: 5) { app.buttons["welcome.start"].tap() }
         if app.buttons["onboarding.finish"].waitForExistence(timeout: 10) { app.buttons["onboarding.finish"].tap() }
-        XCTAssertTrue(app.buttons["remote.settings"].waitForExistence(timeout: 30))
+        XCTAssertTrue(app.buttons["remote.drawer"].waitForExistence(timeout: 30))
         let memoryTab = app.tabBars.buttons["记忆"]
         XCTAssertTrue(memoryTab.waitForExistence(timeout: 10))
         memoryTab.tap()
@@ -225,9 +235,7 @@ final class VoiceprintUIJourneyTests: XCTestCase {
 
         // 1. Open Settings -> 转录设置 & 人物声纹
         if app.tabBars.buttons["聊天"].exists { app.tabBars.buttons["聊天"].tap() }
-        let settingsBtn = app.buttons["remote.settings"]
-        XCTAssertTrue(settingsBtn.waitForExistence(timeout: 25), app.debugDescription)
-        settingsBtn.tap()
+        app.openSettingsFromDrawer(timeout: 25)
 
         let macSpeechRow = app.buttons["settings.speech.mac"]
         for _ in 0..<4 where !macSpeechRow.isHittable { app.swipeUp() }

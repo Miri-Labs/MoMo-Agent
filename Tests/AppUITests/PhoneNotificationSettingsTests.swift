@@ -22,9 +22,7 @@ final class PhoneNotificationSettingsTests: XCTestCase {
         XCTAssertTrue(chat.waitForExistence(timeout: 10))
         chat.tap()
 
-        let settings = app.buttons["remote.settings"]
-        XCTAssertTrue(settings.waitForExistence(timeout: 15))
-        settings.tap()
+        app.openSettingsFromDrawer(timeout: 15)
         let notifications = app.buttons["settings.notifications"]
         XCTAssertTrue(notifications.waitForExistence(timeout: 5))
         notifications.tap()
