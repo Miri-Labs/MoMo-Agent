@@ -199,6 +199,36 @@ final class MoMoMacSpeechTests: XCTestCase {
         let longRaw = String(repeating: "[0.10][S01]戴佳辰[0.80]\n", count: 20)
         XCTAssertFalse(MOSSTranscriber.detectRepetitionAnomaly(longRaw, segments: [], parsedEmpty: false))
         XCTAssertTrue(MOSSTranscriber.detectRepetitionAnomaly(String(repeating: "无标签乱码文本", count: 50), segments: [], parsedEmpty: true))
+
+        // 6. Default `["MoMo"]` hotword must never drop genuine spoken "MoMo" wake-word calls or commands.
+        let defaultHotwords = ["MoMo"]
+        var quietRoom = (0..<(sr * 10)).map { i -> Float in
+            Float(sin(Double(i) * 0.05)) * 0.001 // ~ -63 dBFS quiet room
+        }
+        for i in (sr * 1)..<(sr * 1 + sr / 2) {
+            quietRoom[i] = Float(sin(Double(i) * 0.14)) * 0.12 // 0.5s clear "MoMo" wake-word call
+        }
+        for i in (sr * 4)..<(sr * 6) {
+            quietRoom[i] = Float(sin(Double(i) * 0.13)) * 0.15 // spoken command
+        }
+        let momoUtterances = [
+            MOSSSegment(startSec: 1.0, endSec: 1.6, speakerTag: "S01", text: "MoMo"),
+            MOSSSegment(startSec: 4.0, endSec: 6.0, speakerTag: "S01", text: "MoMo，帮我查一下明天的日程"),
+            MOSSSegment(startSec: 6.5, endSec: 7.4, speakerTag: "S01", text: "MoMoMoMo，等一下"),
+        ]
+        XCTAssertEqual(
+            MOSSTranscriber.filterHotwordArtifacts(momoUtterances, samples: quietRoom, sampleRate: sr, hotwords: defaultHotwords),
+            momoUtterances
+        )
+        // Brief "MoMo" wake-word call over loud BGM (-25 dBFS) must survive.
+        let bgmSamples = (0..<(sr * 10)).map { i -> Float in
+            Float(sin(Double(i) * 0.09)) * 0.08 // ~ -25 dBFS continuous BGM
+        }
+        let bgmWake = [MOSSSegment(startSec: 2.0, endSec: 2.6, speakerTag: "S01", text: "MoMo")]
+        XCTAssertEqual(
+            MOSSTranscriber.filterHotwordArtifacts(bgmWake, samples: bgmSamples, sampleRate: sr, hotwords: defaultHotwords),
+            bgmWake
+        )
     }
 
     func testReDimNetBucketSelection() {

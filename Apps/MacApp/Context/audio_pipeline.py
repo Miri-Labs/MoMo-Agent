@@ -56,7 +56,7 @@ DEFAULT_SPEECH_SETTINGS: dict[str, Any] = {
     "window_max_seconds": 60,
     "window_flush_silence_seconds": 12,
     "language_hint": "auto",
-    "custom_hotwords": [],
+    "custom_hotwords": ["MoMo"],
     "audio_retention_days": 30,
     "audio_max_gb": 10.0,
     "auto_enroll_from_confirm": True,
@@ -531,25 +531,19 @@ def init_audio_pipeline_schema(db: sqlite3.Connection) -> None:
         )
         """
     )
-    # One-time migration: legacy default window_max_seconds=180 forced slow 4096-KV long_slot and
-    # triggered 71% recursive bisection on dense Chinese speech. Upgrade legacy default 180 -> 60
-    # (short-KV sweet spot: ~76 tok/s, ~12x realtime) once while still honoring future user edits.
-    if not db.execute("SELECT 1 FROM speech_settings WHERE key='_migrated_short_kv_window_v1'").fetchone():
+    def _run_setting_migration(flag_key: str, migrate) -> None:
+        if db.execute("SELECT 1 FROM speech_settings WHERE key=?", (flag_key,)).fetchone():
+            return
         own_transaction = not db.in_transaction
         if own_transaction:
             db.execute("BEGIN IMMEDIATE")
         try:
-            if not db.execute("SELECT 1 FROM speech_settings WHERE key='_migrated_short_kv_window_v1'").fetchone():
-                cur = db.execute("SELECT value FROM speech_settings WHERE key='window_max_seconds'").fetchone()
+            if not db.execute("SELECT 1 FROM speech_settings WHERE key=?", (flag_key,)).fetchone():
                 now = time.time()
-                if cur is not None and str(cur[0]).strip() == "180":
-                    db.execute(
-                        "UPDATE speech_settings SET value='60', updated_at=? WHERE key='window_max_seconds'",
-                        (now,),
-                    )
+                migrate(now)
                 db.execute(
-                    "INSERT OR IGNORE INTO speech_settings(key, value, updated_at) VALUES('_migrated_short_kv_window_v1', 'true', ?)",
-                    (now,),
+                    "INSERT OR IGNORE INTO speech_settings(key, value, updated_at) VALUES(?, 'true', ?)",
+                    (flag_key, now),
                 )
             if own_transaction:
                 db.commit()
@@ -557,6 +551,38 @@ def init_audio_pipeline_schema(db: sqlite3.Connection) -> None:
             if own_transaction:
                 db.rollback()
             raise
+
+    # One-time migration: legacy default window_max_seconds=180 forced slow 4096-KV long_slot and
+    # triggered 71% recursive bisection on dense Chinese speech. Upgrade legacy default 180 -> 60
+    # (short-KV sweet spot: ~76 tok/s, ~12x realtime) once while still honoring future user edits.
+    def _migrate_short_kv_window(now: float) -> None:
+        cur = db.execute("SELECT value FROM speech_settings WHERE key='window_max_seconds'").fetchone()
+        if cur is not None and str(cur[0]).strip() == "180":
+            db.execute(
+                "UPDATE speech_settings SET value='60', updated_at=? WHERE key='window_max_seconds'",
+                (now,),
+            )
+
+    _run_setting_migration("_migrated_short_kv_window_v1", _migrate_short_kv_window)
+
+    # One-time migration: legacy default custom_hotwords=[] caused "MoMo" to be misheard as "某某".
+    # Seed ["MoMo"] once for legacy empty/corrupt configs while preserving any user-curated hotwords
+    # and honoring future explicit clears (`[]`) or edits.
+    def _migrate_default_hotwords(now: float) -> None:
+        cur = db.execute("SELECT value FROM speech_settings WHERE key='custom_hotwords'").fetchone()
+        if cur is None:
+            return
+        try:
+            existing = json.loads(cur[0])
+        except Exception:
+            existing = None
+        if not isinstance(existing, list) or not existing:
+            db.execute(
+                "UPDATE speech_settings SET value=?, updated_at=? WHERE key='custom_hotwords'",
+                (json.dumps(DEFAULT_SPEECH_SETTINGS["custom_hotwords"], ensure_ascii=False), now),
+            )
+
+    _run_setting_migration("_migrated_default_hotwords_v1", _migrate_default_hotwords)
 
 
 class MacSpeechBridgeClient:
@@ -737,7 +763,10 @@ class AudioPipeline:
     # ------------------------------------------------------------------
 
     def read_settings(self) -> dict[str, Any]:
-        settings = dict(DEFAULT_SPEECH_SETTINGS)
+        settings = {
+            k: (list(v) if isinstance(v, list) else v)
+            for k, v in DEFAULT_SPEECH_SETTINGS.items()
+        }
         for row in self.db.execute("SELECT key, value FROM speech_settings"):
             key = str(row["key"])
             if key.startswith("_"):
@@ -748,6 +777,11 @@ class AudioPipeline:
                 pass
         if settings.get("audio_retention_days") not in AUDIO_RETENTION_PRESET_DAYS:
             settings["audio_retention_days"] = DEFAULT_SPEECH_SETTINGS["audio_retention_days"]
+        raw_hw = settings.get("custom_hotwords")
+        if not isinstance(raw_hw, list):
+            settings["custom_hotwords"] = list(DEFAULT_SPEECH_SETTINGS["custom_hotwords"])
+        else:
+            settings["custom_hotwords"] = [x for x in raw_hw if isinstance(x, str)]
         return settings
 
     def update_settings(self, patch: dict[str, Any]) -> dict[str, Any]:

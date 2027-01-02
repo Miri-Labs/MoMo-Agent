@@ -885,6 +885,68 @@ class MacAudioTransferRobustnessTests(unittest.TestCase):
         init_audio_pipeline_schema(self.store.db)
         self.assertEqual(self.pipeline.read_settings()["window_max_seconds"], 180)
 
+    def test_default_momo_hotword_migration_and_user_override_boundaries(self):
+        """Fresh installs default to ["MoMo"], legacy empty configs migrate once to ["MoMo"],
+        existing user-curated lists stay untouched, and explicit clears/edits survive restarts."""
+        from audio_pipeline import DEFAULT_SPEECH_SETTINGS, init_audio_pipeline_schema
+
+        # 1. Fresh install defaults to ["MoMo"], without leaking shared mutable list references.
+        fresh = self.pipeline.read_settings()
+        self.assertEqual(fresh["custom_hotwords"], ["MoMo"])
+        self.assertNotIn("_migrated_default_hotwords_v1", fresh)
+        self.assertEqual(self.pipeline.voiceprints.build_hotwords(fresh["custom_hotwords"]), ["MoMo"])
+        fresh["custom_hotwords"].append("MutatedTerm")
+        self.assertEqual(DEFAULT_SPEECH_SETTINGS["custom_hotwords"], ["MoMo"])
+
+        # 2. Legacy DB with persisted empty [] migrates once to ["MoMo"].
+        with self.store.write():
+            self.store.db.execute("DELETE FROM speech_settings WHERE key='_migrated_default_hotwords_v1'")
+            self.store.db.execute(
+                "INSERT INTO speech_settings(key, value, updated_at) VALUES('custom_hotwords', '[]', 1) "
+                "ON CONFLICT(key) DO UPDATE SET value='[]'"
+            )
+        init_audio_pipeline_schema(self.store.db)
+        self.assertEqual(self.pipeline.read_settings()["custom_hotwords"], ["MoMo"])
+
+        # 3. Subsequent explicit user clear (`[]`) or edit must NOT be overwritten on future restarts.
+        self.pipeline.update_settings({"custom_hotwords": []})
+        init_audio_pipeline_schema(self.store.db)
+        self.assertEqual(self.pipeline.read_settings()["custom_hotwords"], [])
+        self.assertEqual(self.pipeline.voiceprints.build_hotwords(self.pipeline.read_settings()["custom_hotwords"]), [])
+
+        self.pipeline.update_settings({"custom_hotwords": ["Tapien", "欧莱雅"]})
+        init_audio_pipeline_schema(self.store.db)
+        self.assertEqual(self.pipeline.read_settings()["custom_hotwords"], ["Tapien", "欧莱雅"])
+
+        # 4. Legacy DB with pre-existing non-empty custom hotwords must stay untouched by migration.
+        with self.store.write():
+            self.store.db.execute("DELETE FROM speech_settings WHERE key='_migrated_default_hotwords_v1'")
+            self.store.db.execute(
+                "INSERT INTO speech_settings(key, value, updated_at) VALUES('custom_hotwords', '[\"Tapien\"]', 1) "
+                "ON CONFLICT(key) DO UPDATE SET value='[\"Tapien\"]'"
+            )
+        init_audio_pipeline_schema(self.store.db)
+        self.assertEqual(self.pipeline.read_settings()["custom_hotwords"], ["Tapien"])
+
+        # 5. Corrupt/non-list values heal during migration (including inside an enclosing transaction)
+        #    and also safely fall back in read_settings() even after migration has completed.
+        for bad_json in ('"not-a-list"', "123", "{}", "null", "{malformed"):
+            with self.store.write():
+                self.store.db.execute("DELETE FROM speech_settings WHERE key='_migrated_default_hotwords_v1'")
+                self.store.db.execute(
+                    "UPDATE speech_settings SET value=? WHERE key='custom_hotwords'",
+                    (bad_json,),
+                )
+                init_audio_pipeline_schema(self.store.db)
+            self.assertEqual(self.pipeline.read_settings()["custom_hotwords"], ["MoMo"])
+
+        with self.store.write():
+            self.store.db.execute("UPDATE speech_settings SET value='\"corrupt\"' WHERE key='custom_hotwords'")
+        self.assertEqual(self.pipeline.read_settings()["custom_hotwords"], ["MoMo"])
+        with self.store.write():
+            self.store.db.execute("UPDATE speech_settings SET value='[123, \"MoMo\", null]' WHERE key='custom_hotwords'")
+        self.assertEqual(self.pipeline.read_settings()["custom_hotwords"], ["MoMo"])
+
     def test_preempted_backfill_503_requeues_cleanly_without_backoff_or_split(self):
         """HTTP 503 with `{"preempted": true}` must requeue all chunks cleanly (`retry_at=0`, `error=None`,
         `window_id=None`) with zero backoff, zero `[retry N]` pollution, and zero multi-chunk isolation split."""

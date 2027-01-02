@@ -149,6 +149,8 @@ def sanitize_person_aliases(
 ) -> list[str]:
     """Splits compound/annotated alias strings, strips annotation prefixes (`录音称` etc.),
     and deduplicates while preserving multi-word English names, middle-dot names, and short nicknames."""
+    if not isinstance(raw_aliases, (list, tuple, set)):
+        return []
     excluded = str(exclude_name or "").strip().casefold()
     seen: set[str] = set()
     clean: list[str] = []

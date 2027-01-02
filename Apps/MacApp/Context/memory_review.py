@@ -643,7 +643,8 @@ def auto_link_voiceprint_memory_file(
         for row in store.db.execute("SELECT id, name, aliases, memory_file FROM voice_profiles WHERE is_owner=0").fetchall():
             name = str(row["name"] or "").strip()
             try:
-                raw_aliases = [str(a).strip() for a in json.loads(row["aliases"] or "[]") if str(a).strip()]
+                parsed_aliases = json.loads(row["aliases"] or "[]")
+                raw_aliases = [str(a).strip() for a in parsed_aliases if str(a).strip()] if isinstance(parsed_aliases, list) else []
             except Exception:
                 raw_aliases = []
             aliases = sanitize_person_aliases(raw_aliases, exclude_name=name)

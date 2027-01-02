@@ -55,7 +55,18 @@ struct DesktopVoiceprintsAndSpeechView: View {
         }
         .formStyle(.grouped)
         .task { await reloadAll() }
-        .onDisappear { stopPlayback() }
+        .onDisappear {
+            stopPlayback()
+            if txStatus != nil {
+                let parsed = parsedHotwords()
+                if parsed != settings.customHotwords {
+                    var snapshot = settings
+                    snapshot.customHotwords = parsed
+                    let desktopModel = model
+                    Task { _ = try? await desktopModel.updateSpeechSettings(snapshot) }
+                }
+            }
+        }
         .sheet(isPresented: $showingNewProfileSheet) {
             NewVoiceprintProfileSheet(model: model, hasOwner: profiles.contains(where: \.isOwner)) {
                 Task { await reloadAll() }
@@ -576,6 +587,8 @@ struct DesktopVoiceprintsAndSpeechView: View {
 
     private func reloadAll() async {
         error = nil
+        let hadLoaded = txStatus != nil
+        let previousSettings = settings
         async let statusRefresh: SpeechBundleStatus? = model.speechHost.refreshStatusAsync()
         do {
             async let roster = model.voiceprintRoster(includeGuests: true)
@@ -583,9 +596,17 @@ struct DesktopVoiceprintsAndSpeechView: View {
             let (fetchedRoster, fetchedStatus, _) = try await (roster, st, statusRefresh)
             profiles = fetchedRoster.profiles
             unclaimedGuests = fetchedRoster.unclaimedGuests ?? []
+            let hasHotwordDraft = hadLoaded
+                ? parsedHotwords() != settings.customHotwords
+                : !hotwordsText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let hadLocalSettingsEdit = hadLoaded && settings != previousSettings
             txStatus = fetchedStatus
-            settings = fetchedStatus.settings
-            hotwordsText = settings.customHotwords.joined(separator: ", ")
+            if !hadLocalSettingsEdit {
+                settings = fetchedStatus.settings
+                if !hasHotwordDraft {
+                    hotwordsText = settings.customHotwords.joined(separator: ", ")
+                }
+            }
         } catch is CancellationError {
             _ = await statusRefresh
             return
@@ -595,12 +616,17 @@ struct DesktopVoiceprintsAndSpeechView: View {
         }
     }
 
-    private func saveSettings(silent: Bool) async {
-        error = nil
-        settings.customHotwords = hotwordsText
+    private func parsedHotwords() -> [String] {
+        hotwordsText
             .split(whereSeparator: { $0 == "," || $0 == "，" || $0 == "\n" })
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
+    }
+
+    private func saveSettings(silent: Bool) async {
+        guard txStatus != nil else { return }
+        error = nil
+        settings.customHotwords = parsedHotwords()
         saveGeneration += 1
         let generation = saveGeneration
         let snapshot = settings
