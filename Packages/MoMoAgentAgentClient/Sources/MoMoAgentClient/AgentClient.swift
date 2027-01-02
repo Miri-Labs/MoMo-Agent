@@ -237,7 +237,7 @@ public struct AgentClient: Sendable {
                 "X-MoMo-Filename": safeFilename, "X-MoMo-Upload-SHA256": sha,
                 "X-MoMo-Upload-Offset": String(sendOffset), "X-MoMo-Upload-Total": String(total),
             ]
-            let res: (data: Data, status: Int, retryAfter: String?)
+            let res: (data: Data, status: Int, retryAfter: String?, etag: String?)
             do {
                 res = try await sendRaw(path: ["momo", "v1", "conversation", "attachments"], method: "POST", body: body,
                                         contentType: mediaType, extraHeaders: headers, timeout: probe ? min(30, chunkTimeout) : chunkTimeout, bypassDataChannel: true)
@@ -334,11 +334,11 @@ public struct AgentClient: Sendable {
         return res.data
     }
 
-    private func sendRaw(path: [String], method: String = "GET", body: Data? = nil, operationID: UUID? = nil,
-                         contentType: String? = nil, extraHeaders: [String: String] = [:], query: [URLQueryItem] = [],
-                         timeout: TimeInterval? = nil, networkServiceType: URLRequest.NetworkServiceType? = nil,
-                         maxResponseBytes: Int = 8 * 1024 * 1024,
-                         bypassDataChannel: Bool = false, capNonExclusiveBody: Bool = true) async throws -> (data: Data, status: Int, retryAfter: String?) {
+    func sendRaw(path: [String], method: String = "GET", body: Data? = nil, operationID: UUID? = nil,
+                 contentType: String? = nil, extraHeaders: [String: String] = [:], query: [URLQueryItem] = [],
+                 timeout: TimeInterval? = nil, networkServiceType: URLRequest.NetworkServiceType? = nil,
+                 maxResponseBytes: Int = 8 * 1024 * 1024,
+                 bypassDataChannel: Bool = false, capNonExclusiveBody: Bool = true) async throws -> (data: Data, status: Int, retryAfter: String?, etag: String?) {
         let route = endpoint.route
         var req = try makeRequest(baseURL: route.baseURL, path: path, method: method, body: body, operationID: operationID, query: query)
         if let timeout { req.timeoutInterval = timeout }
@@ -353,14 +353,14 @@ public struct AgentClient: Sendable {
                 guard received.count + chunk.count <= maxResponseBytes else { throw AgentClientError.responseTooLarge }
                 received.append(chunk)
             }
-            return (received, stream.status, stream.retryAfter)
+            return (received, stream.status, stream.retryAfter, stream.etag)
         }
         guard route.transport?.requiresExclusiveRouting != true else { throw URLError(.notConnectedToInternet) }
         defer { _ = managedSession }
         let (data, response) = try await session.data(for: req, delegate: NoRedirects.shared)
         guard let http = response as? HTTPURLResponse else { throw AgentClientError.invalidResponse }
         guard data.count <= maxResponseBytes else { throw AgentClientError.responseTooLarge }
-        return (data, http.statusCode, http.value(forHTTPHeaderField: "Retry-After"))
+        return (data, http.statusCode, http.value(forHTTPHeaderField: "Retry-After"), http.value(forHTTPHeaderField: "ETag"))
     }
 
     private func openByteStream(_ req: URLRequest, transport: (any AgentTransport)?) async throws -> AgentByteStream {
@@ -369,7 +369,7 @@ public struct AgentClient: Sendable {
         return try await AgentHTTPStream.open(req, configuration: session.configuration)
     }
 
-    private static func httpError(status: Int, data: Data, retryAfter: String?) -> AgentClientError {
+    static func httpError(status: Int, data: Data, retryAfter: String?) -> AgentClientError {
         let failure = try? JSONDecoder().decode(FailureEnvelope.self, from: data)
         return .http(status: status, code: failure?.error.code, message: failure?.error.message, retryAfter: retryDelay(retryAfter))
     }

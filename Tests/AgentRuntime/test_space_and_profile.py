@@ -551,36 +551,67 @@ class SpaceAndProfileGatewayHTTPTests(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(r_bad_pref.status, 400)
 
-                # Create note -> emits SSE space event -> appears in GET /momo/v1/space
+                # Create note -> emits SSE space event with etag & origin_op_id -> appears in GET /momo/v1/space
                 ephemeral_events.clear()
+                op_note = "11111111-aaaa-bbbb-cccc-000000000001"
                 r_note = await client.post(
                     "/momo/v1/space/notes",
-                    headers=auth,
+                    headers={**auth, "Idempotency-Key": op_note},
                     json={"kind": "note", "title": "现场记录", "content": "灯光偏暖"},
                 )
                 self.assertEqual(r_note.status, 200)
-                note_id = (await r_note.json())["item"]["id"]
-                self.assertIn(("resource.changed", {"resource": "space"}), ephemeral_events)
+                note_payload = await r_note.json()
+                note_id = note_payload["item"]["id"]
+                self.assertTrue(note_payload.get("etag"))
+                self.assertEqual(note_payload.get("origin_op_id"), op_note)
+                self.assertTrue(
+                    any(
+                        kind == "resource.changed"
+                        and ev.get("resource") == "space"
+                        and ev.get("origin_op_id") == op_note
+                        and ev.get("etag") == note_payload["etag"]
+                        for kind, ev in ephemeral_events
+                    )
+                )
 
                 r_space = await client.get("/momo/v1/space?limit=50", headers=auth)
                 self.assertEqual(r_space.status, 200)
+                etag = r_space.headers.get("ETag")
+                self.assertTrue(etag)
                 space_data = await r_space.json()
                 self.assertTrue(any(it["id"] == note_id for it in space_data["items"]))
+
+                # Conditional GET with matching If-None-Match -> 304 Not Modified
+                r_304 = await client.get("/momo/v1/space?limit=50", headers={**auth, "If-None-Match": etag})
+                self.assertEqual(r_304.status, 304)
+                self.assertEqual(r_304.headers.get("ETag"), etag)
 
                 # Invalid query rejected with 400
                 self.assertEqual((await client.get("/momo/v1/space?limit=9999", headers=auth)).status, 400)
                 self.assertEqual((await client.get("/momo/v1/space?foo=bar", headers=auth)).status, 400)
+                self.assertEqual((await client.get("/momo/v1/space?cursor=bad!cursor", headers=auth)).status, 400)
 
                 # Star existing note -> 200; star nonexistent note -> 404
                 ephemeral_events.clear()
+                op_star = "11111111-aaaa-bbbb-cccc-000000000002"
                 r_star = await client.post(
                     "/momo/v1/space/star",
-                    headers=auth,
+                    headers={**auth, "Idempotency-Key": op_star},
                     json={"item_id": note_id, "starred": True},
                 )
                 self.assertEqual(r_star.status, 200)
-                self.assertTrue((await r_star.json())["starred"])
-                self.assertIn(("resource.changed", {"resource": "space"}), ephemeral_events)
+                star_payload = await r_star.json()
+                self.assertTrue(star_payload["starred"])
+                self.assertTrue(star_payload.get("etag"))
+                self.assertNotEqual(star_payload["etag"], etag)
+                self.assertTrue(
+                    any(
+                        kind == "resource.changed"
+                        and ev.get("resource") == "space"
+                        and ev.get("origin_op_id") == op_star
+                        for kind, ev in ephemeral_events
+                    )
+                )
 
                 r_missing = await client.post(
                     "/momo/v1/space/star",
@@ -598,7 +629,9 @@ class SpaceAndProfileGatewayHTTPTests(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(r_del.status, 200)
                 self.assertTrue((await r_del.json())["deleted"])
-                self.assertIn(("resource.changed", {"resource": "space"}), ephemeral_events)
+                self.assertTrue(
+                    any(kind == "resource.changed" and ev.get("resource") == "space" for kind, ev in ephemeral_events)
+                )
 
                 # Star payload validation via HTTP (mismatched message_id / NUL bytes -> 400)
                 r_mismatch = await client.post(
@@ -613,6 +646,185 @@ class SpaceAndProfileGatewayHTTPTests(unittest.IsolatedAsyncioTestCase):
                     json={"item_id": "msg:user-a", "starred": True, "content": "bad\x00body"},
                 )
                 self.assertEqual(r_nul.status, 400)
+
+                # Thumbnail endpoint: EXIF orientation=6 (landscape 1200x600 raw -> portrait 240x480 thumb)
+                import io as _io
+                from PIL import Image as _Image
+
+                img = _Image.new("RGB", (1200, 600), color=(40, 120, 200))
+                exif = img.getexif()
+                exif[274] = 6  # Orientation: Rotate 90 CW -> portrait after transpose
+                raw_buf = _io.BytesIO()
+                img.save(raw_buf, format="JPEG", exif=exif.tobytes())
+                img_sha = conversation_store._store_deliverable_asset(gateway.attachment_assets, raw_buf.getvalue())
+
+                r_thumb = await client.get(f"/momo/v1/space/thumb/{img_sha}", headers=auth)
+                self.assertEqual(r_thumb.status, 200)
+                self.assertEqual(r_thumb.headers.get("Content-Type"), "image/jpeg")
+                self.assertIn("immutable", r_thumb.headers.get("Cache-Control", ""))
+                thumb_bytes = await r_thumb.read()
+                with _Image.open(_io.BytesIO(thumb_bytes)) as thumb_img:
+                    w, h = thumb_img.size
+                    self.assertEqual(h, 480)
+                    self.assertEqual(w, 240)
+
+                # Invalid sha -> 400; missing sha -> 404; query -> 400
+                self.assertEqual((await client.get("/momo/v1/space/thumb/not-a-sha", headers=auth)).status, 400)
+                self.assertEqual((await client.get(f"/momo/v1/space/thumb/{'f'*64}", headers=auth)).status, 404)
+                self.assertEqual((await client.get(f"/momo/v1/space/thumb/{img_sha}?size=200", headers=auth)).status, 400)
+
+    def test_pagination_base64_stripping_dedup_and_route_allowlist(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            store = _make_store(tmp)
+            dup_sha = "d" * 64
+            with store.db:
+                for i in range(5):
+                    sha = f"{i:064x}"
+                    store.db.execute(
+                        "INSERT INTO messages(id, role, content, created_at, attachments_json) VALUES(?,?,?,?,?)",
+                        (
+                            f"m-{i}",
+                            "assistant",
+                            f"第 {i} 张图",
+                            1000.0 + i * 10,
+                            json.dumps([{
+                                "id": f"20000000-0000-0000-0000-00000000000{i}",
+                                "name": f"img-{i}.png",
+                                "kind": "image",
+                                "media_type": "image/png",
+                                "byte_count": 12000,
+                                "asset_sha256": sha,
+                                "preview": "A" * 8000,
+                            }]),
+                        ),
+                    )
+                # Duplicate image sent twice with same asset_sha256 (older one starred)
+                store.db.execute(
+                    "INSERT INTO messages(id, role, content, created_at, attachments_json) VALUES(?,?,?,?,?)",
+                    (
+                        "m-dup-old",
+                        "assistant",
+                        "旧重复图",
+                        1200.0,
+                        json.dumps([{"id": "30000000-0000-0000-0000-000000000001", "name": "dup.png", "kind": "image", "media_type": "image/png", "byte_count": 5000, "asset_sha256": dup_sha, "preview": "B" * 4000}]),
+                    ),
+                )
+                store.db.execute(
+                    "INSERT INTO messages(id, role, content, created_at, attachments_json) VALUES(?,?,?,?,?)",
+                    (
+                        "m-dup-new",
+                        "assistant",
+                        "新重复图",
+                        1210.0,
+                        json.dumps([{"id": "30000000-0000-0000-0000-000000000002", "name": "dup.png", "kind": "image", "media_type": "image/png", "byte_count": 5000, "asset_sha256": dup_sha, "preview": "B" * 4000}]),
+                    ),
+                )
+            space_store.set_space_star(store.db, item_id="att:30000000-0000-0000-0000-000000000001", starred=True)
+
+            p1 = space_store.list_space_items(store.db, limit=3)
+            self.assertEqual(p1["total_count"], 6)
+            self.assertTrue(p1["has_more"])
+            self.assertIsNotNone(p1["next_cursor"])
+            self.assertEqual(len(p1["items"]), 3)
+            # Base64 preview MUST be stripped when asset_sha256 exists; thumb_sha256 populated
+            for it in p1["items"]:
+                self.assertNotIn("preview", it["attachment"])
+                self.assertEqual(it["thumb_sha256"], it["attachment"]["asset_sha256"])
+            # Starred older duplicate preserved instead of losing star
+            self.assertEqual(p1["items"][0]["id"], "att:30000000-0000-0000-0000-000000000001")
+            self.assertTrue(p1["items"][0]["starred"])
+
+            p2 = space_store.list_space_items(store.db, limit=3, cursor=p1["next_cursor"])
+            self.assertEqual(len(p2["items"]), 3)
+            self.assertFalse(p2["has_more"])
+            self.assertIsNone(p2["next_cursor"])
+            self.assertEqual(len({it["id"] for it in p1["items"] + p2["items"]}), 6)
+
+            # Route allowlist checks for cursor & thumb
+            self.assertIsNotNone(rtc_transport.permitted_route("GET", f"/momo/v1/space?limit=60&cursor={p1['next_cursor']}"))
+            self.assertIsNotNone(rtc_transport.permitted_route("GET", f"/momo/v1/space/thumb/{dup_sha}"))
+            self.assertIsNone(rtc_transport.permitted_route("GET", "/momo/v1/space/thumb/bad"))
+            self.assertIsNone(rtc_transport.permitted_route("POST", f"/momo/v1/space/thumb/{dup_sha}"))
+            self.assertIn("If-None-Match", access_server._PASSTHROUGH_HEADERS)
+            store.db.close()
+
+    def test_deep_pagination_consistent_total_count_and_page_scoped_disk_reads(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            store = _make_store(tmp)
+            assets = tmp / "assets"
+            assets.mkdir()
+            # Insert 250 real docs + 60 recording-only messages to ensure cursor pagination never truncates
+            # and `total_count` stays identical across every page.
+            shas = []
+            with store.db:
+                for i in range(250):
+                    sha = f"{(i + 1):064x}"
+                    shas.append(sha)
+                    (assets / sha).write_text(f"# 文档 {i}\n正文内容 {i}", encoding="utf-8")
+                    store.db.execute(
+                        "INSERT INTO messages(id, role, content, created_at, attachments_json) VALUES(?,?,?,?,?)",
+                        (
+                            f"m-doc-{i}",
+                            "assistant",
+                            "",
+                            1000.0 + i,
+                            json.dumps([{
+                                "id": f"40000000-0000-0000-0000-{i:012d}",
+                                "name": f"doc-{i}.md",
+                                "kind": "document",
+                                "media_type": "text/markdown",
+                                "byte_count": 64,
+                                "asset_sha256": sha,
+                            }]),
+                        ),
+                    )
+                for r in range(60):
+                    store.db.execute(
+                        "INSERT INTO messages(id, role, content, created_at, attachments_json) VALUES(?,?,?,?,?)",
+                        (
+                            f"m-rec-{r}",
+                            "user",
+                            "录音",
+                            1300.0 + r,
+                            json.dumps([{"id": f"50000000-0000-0000-0000-{r:012d}", "name": "rec", "kind": "recording", "recording": {"source_id": f"src-{r}"}}]),
+                        ),
+                    )
+
+            read_shas: list[str] = []
+            orig_read = space_store._read_bounded_asset_text
+
+            def _spy_read(asset_dir, sha, max_bytes=24_576):
+                if sha:
+                    read_shas.append(sha)
+                return orig_read(asset_dir, sha, max_bytes=max_bytes)
+
+            with space_store._ASSET_META_LOCK:
+                space_store._ASSET_META_CACHE.clear()
+            try:
+                space_store._read_bounded_asset_text = _spy_read
+                p1 = space_store.list_space_items(store.db, asset_directory=assets, limit=10)
+                self.assertEqual(p1["total_count"], 250)
+                self.assertEqual(len(p1["items"]), 10)
+                # Page-scoped hydration: must only touch the 10 items on page 1, NOT all 250!
+                self.assertEqual(len(read_shas), 10)
+
+                p2 = space_store.list_space_items(store.db, asset_directory=assets, limit=10, cursor=p1["next_cursor"])
+                self.assertEqual(p2["total_count"], 250)
+                self.assertEqual(len(p2["items"]), 10)
+                self.assertEqual(len(read_shas), 20)
+                self.assertEqual(len({it["id"] for it in p1["items"] + p2["items"]}), 20)
+            finally:
+                space_store._read_bounded_asset_text = orig_read
+
+            # Broken symlink in thumb cache directory must be rejected, not followed.
+            thumbs = tmp / "thumbs"
+            thumbs.mkdir()
+            broken_sha = "e" * 64
+            (thumbs / f"{broken_sha}.jpg").symlink_to(tmp / "nonexistent-target.jpg")
+            self.assertIsNone(space_store.ensure_space_thumbnail(assets, thumbs, broken_sha))
+            store.db.close()
 
 
 if __name__ == "__main__":

@@ -13,6 +13,7 @@ final class PhoneRemoteAgent {
     let lifeIllustrations: LifeIllustrationStore
     let interestReading: InterestReadingStore
     let space: SpaceStore
+    let memoryProjection = RemoteMemoryProjection()
     var transcriptionFingerprint: String? { didSet { context?.configurationFingerprint = transcriptionFingerprint } }
     @ObservationIgnored var onSummariesChanged: (() -> Void)?
     @ObservationIgnored var onHealthDisabled: (@MainActor () -> Void)?
@@ -603,10 +604,13 @@ final class PhoneRemoteAgent {
             learnedPreferencesRefreshToken &+= 1
             Task { [weak self] in
                 await self?.context?.refreshMemories(minimumInterval: 0)
+                if let memories = self?.context?.memories {
+                    self?.memoryProjection.prewarm(memories: memories)
+                }
                 await self?.space.refreshProfilePreferences(minimumInterval: 0, force: true)
             }
         case .space:
-            Task { [weak self] in await self?.space.refresh(minimumInterval: 0, force: true) }
+            space.handleRemoteSpaceChanged(originOpID: nil, etag: nil)
         case .chatFeedback, .scheduledTasks, .works: break
         case .summaries:
             context?.recordingSummaries?.requestRefresh()
@@ -687,14 +691,27 @@ final class PhoneRemoteAgent {
         rt.contentRefresh = Task { [weak store] in guard let store, !Task.isCancelled else { return }; await store.retryConnection(ifNeeded: true) }
     }
 
+    func prewarmMemoryProjection(memories: [ContextMemory]) {
+        memoryProjection.prewarm(memories: memories)
+    }
+
+    private func handleSpaceResourceChanged(originOpID: String?, etag: String?) {
+        guard active, store?.canContactServer != false else { return }
+        space.handleRemoteSpaceChanged(originOpID: originOpID, etag: etag)
+    }
+
     private func refreshAncillaryConnectedContent() {
         rt.ancillaryContentRefresh?.cancel()
-        rt.ancillaryContentRefresh = Task { [weak sync = context, weak reading = interestReading, weak space = space] in
+        rt.ancillaryContentRefresh = Task { [weak self, weak sync = context, weak reading = interestReading, weak space = space] in
             guard !Task.isCancelled else { return }
             async let m: Void = sync?.refreshMemories() ?? ()
             async let i: Void = reading?.refresh(minimumInterval: 60) ?? ()
             async let s: Void = space?.refresh(minimumInterval: 120) ?? ()
-            await m; await i; await s
+            async let p: Void = space?.refreshProfilePreferences(minimumInterval: 60) ?? ()
+            await m; await i; await s; await p
+            if let memories = sync?.memories, !memories.isEmpty {
+                self?.memoryProjection.prewarm(memories: memories)
+            }
         }
     }
 
@@ -932,11 +949,12 @@ final class PhoneRemoteAgent {
                     self.rt.contentRefresh?.cancel(); self.rt.ancillaryContentRefresh?.cancel(); self.rt.ancillaryContentRefresh = nil
                     self.cancelForegroundContextSync(); self.connectionManager.reset(authenticationRequired: true); self.rt.ancillaryStarted = false
                     self.context?.background(); self.deviceTelemetry?.background(); self.health?.background(); self.sources?.background()
-                    self.notifications.background(); self.notifications.clearAppBadge(); self.lifeIllustrations.stopPolling(); self.lifeIllustrations.invalidateSupport(); self.interestReading.invalidate(); self.space.invalidate()
+                    self.notifications.background(); self.notifications.clearAppBadge(); self.lifeIllustrations.stopPolling(); self.lifeIllustrations.invalidateSupport(); self.interestReading.invalidate(); self.space.invalidate(); self.memoryProjection.reset()
                 }
                 opened.onConnectionRestored = { [weak self, weak opened] in if let opened { self?.connectionConfirmed(opened) } }
                 opened.prepareSubmission = { [weak self] task in if let sync = self?.context { try await sync.prepareSubmission(input: task.input, attachments: task.attachments ?? []) } }
                 opened.onResourceInvalidated = { [weak self] in self?.handleResourceInvalidated($0) }
+                opened.onSpaceResourceChanged = { [weak self] opID, etag in self?.handleSpaceResourceChanged(originOpID: opID, etag: etag) }
                 opened.onNotificationCatchUpLinkFailure = { [weak self, weak opened] err in guard let self, let opened, self.store === opened, self.active else { return }; self.connectionManager.requestFailed(err) }
                 opened.onOutboxUploadActivityChanged = { [weak self, weak opened] up in guard let self, let opened, self.store === opened else { return }; self.onOutboxUploadActivityChanged?(up) }
                 opened.onForegroundChatSyncChanged = { [weak self, weak opened] pending in guard let self, let opened, self.store === opened else { return }; self.setPriorityGate(self.isForegroundOrOpeningNotification && pending) }

@@ -23,7 +23,7 @@ UPLOAD_STAGE = web.RequestKey('audio-upload-stage', str)
 UPLOAD_ERROR = web.RequestKey('audio-upload-error', str)
 
 _PASSTHROUGH_HEADERS = (
-    'Idempotency-Key', 'Content-Type', 'Range', 'X-MoMo-Chunk-Meta',
+    'Idempotency-Key', 'Content-Type', 'Range', 'If-None-Match', 'X-MoMo-Chunk-Meta',
     'X-MoMo-Filename', 'X-MoMo-Device-Kind', 'X-MoMo-Language', 'X-MoMo-Prefetch',
     'X-MoMo-Upload-SHA256', 'X-MoMo-Upload-Offset', 'X-MoMo-Upload-Total',
 )
@@ -56,7 +56,7 @@ routes = {
     '/context/v1/transcription/status', '/context/v1/voiceprints/profiles', '/context/v1/voiceprints/guests',
     '/context/v1/voiceprints/guests/claim', '/context/v1/voiceprints/guests/dismiss',
 }
-_LOGGED_PREFIXES = ('/momo/v1/briefing/reading/image/', '/momo/v1/scheduled-tasks/', '/momo/v1/conversation/attachments/', '/momo/v1/conversation/work/')
+_LOGGED_PREFIXES = ('/momo/v1/briefing/reading/image/', '/momo/v1/scheduled-tasks/', '/momo/v1/conversation/attachments/', '/momo/v1/conversation/work/', '/momo/v1/space/thumb/')
 
 
 def _accepts_gzip(header: str) -> bool:
@@ -323,7 +323,9 @@ class AccessService:
                     pass
             if has_body:
                 request[UPLOAD_STAGE] = 'mac-response'
-            resp_headers = self._forward_headers(response, ('Retry-After', 'Accept-Ranges', 'Content-Range', 'X-MoMo-Chunk-Recorded-At', 'X-Content-Type-Options'))
+            resp_headers = self._forward_headers(response, ('Retry-After', 'Accept-Ranges', 'Content-Range', 'X-MoMo-Chunk-Recorded-At', 'X-Content-Type-Options', 'ETag', 'Cache-Control'))
+            if response.status == 304:
+                return web.Response(status=304, headers=resp_headers)
             outgoing = web.Response(status=response.status, body=data, content_type=response.content_type, zlib_executor_size=64 * 1024, headers=resp_headers)
             if response.status == 200 and (
                 path in _COMPRESSIBLE_PATHS

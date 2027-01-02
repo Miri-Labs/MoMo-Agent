@@ -87,6 +87,7 @@ public struct AgentByteStream: Sendable {
     public let status: Int
     public let contentType: String?
     public let retryAfter: String?
+    public let etag: String?
     public let contentLength: Int64?
     public let contentRange: String?
     public let acceptRanges: String?
@@ -97,6 +98,7 @@ public struct AgentByteStream: Sendable {
         status: Int,
         contentType: String?,
         retryAfter: String? = nil,
+        etag: String? = nil,
         contentLength: Int64? = nil,
         contentRange: String? = nil,
         acceptRanges: String? = nil,
@@ -106,6 +108,7 @@ public struct AgentByteStream: Sendable {
         self.status = status
         self.contentType = contentType
         self.retryAfter = retryAfter
+        self.etag = etag
         self.contentLength = contentLength
         self.contentRange = contentRange
         self.acceptRanges = acceptRanges

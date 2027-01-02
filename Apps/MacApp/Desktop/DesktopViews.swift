@@ -298,8 +298,8 @@ struct DesktopRoot: View {
                         if showingProfile {
                             MoMoProfileHomeView(
                                 spaceStore: model.space,
+                                taskStore: model.taskStore,
                                 isOnline: model.isAgentOnline,
-                                isBusy: model.taskStore?.hasActiveTask == true,
                                 fallbackMemoryCount: model.vaultSnapshot.activeMemories.count,
                                 initialDestination: profileInitialDestination,
                                 onDismiss: { closeMoMoProfile() },
@@ -816,7 +816,7 @@ private struct DesktopSidebarRail: View {
     }
 
     private var spaceHelpText: String {
-        spaceCount > 0 ? String(localized: "Space（⌘4 · \(spaceCount) 项素材）") : String(localized: "Space（⌘4）")
+        spaceCount > 0 ? String(localized: "资源库（⌘4 · \(spaceCount) 项素材）") : String(localized: "资源库（⌘4）")
     }
 
     var body: some View {
@@ -882,10 +882,10 @@ private struct DesktopSidebarRail: View {
                 }
 
                 DesktopSidebarRailItem(
-                    title: String(localized: "Space"),
+                    title: String(localized: "资源库"),
                     helpText: spaceHelpText,
-                    icon: "square.grid.2x2",
-                    activeIcon: "square.grid.2x2.fill",
+                    icon: "rectangle.stack",
+                    activeIcon: "rectangle.stack.fill",
                     isSelected: selection == "space",
                     keycap: commandHeld ? "⌘4" : nil,
                     showBusyDot: false,

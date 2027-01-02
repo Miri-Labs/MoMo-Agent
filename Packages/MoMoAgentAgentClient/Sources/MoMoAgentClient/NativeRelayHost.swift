@@ -39,13 +39,13 @@ public actor NativeRelayHost {
     static let permanentCloseCodes: Set<Int> = [4000, 4002, 4003, 4401]
     static let allowedMethods: Set<String> = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"]
     static let allowedRequestHeaders: Set<String> = [
-        "authorization", "content-type", "accept", "last-event-id", "idempotency-key",
+        "authorization", "content-type", "accept", "last-event-id", "idempotency-key", "if-none-match",
         "range", "x-momo-chunk-meta", "x-momo-filename", "x-momo-device-kind", "x-momo-language",
         "x-momo-prefetch", "x-momo-connection-attempt",
         "x-momo-upload-sha256", "x-momo-upload-offset", "x-momo-upload-total",
     ]
     static let allowedResponseHeaders: Set<String> = [
-        "content-type", "content-length", "retry-after", "cache-control", "accept-ranges", "content-range", "x-momo-chunk-recorded-at",
+        "content-type", "content-length", "retry-after", "cache-control", "etag", "accept-ranges", "content-range", "x-momo-chunk-recorded-at",
     ]
 
     static func maxRequestBodyBytes(method: String, path: String) -> Int {

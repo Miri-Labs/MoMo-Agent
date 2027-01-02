@@ -901,6 +901,7 @@ class SuperAgentGateway:
         self.api_key = (self.data / "api-key").read_text(encoding="utf-8").strip()
         self._conversation_db_path = self.data / "runtime/conversation.sqlite"
         self.attachment_assets = self.data / "runtime/conversation-assets"
+        self.space_thumbs = self.data / "runtime/space-thumbs"
         self._attachment_upload_locks: dict[str, list[Any]] = {}
         self._last_partial_cleanup_at: float = 0.0
         self.store = ProductStore(
@@ -1048,6 +1049,7 @@ class SuperAgentGateway:
         app.router.add_get("/momo/v1/profile/preferences", self.handle_get_profile_preferences)
         app.router.add_post("/momo/v1/profile/preferences", self.handle_save_profile_preferences)
         app.router.add_get("/momo/v1/space", self.handle_get_space)
+        app.router.add_get("/momo/v1/space/thumb/{sha256}", self.handle_get_space_thumb)
         app.router.add_post("/momo/v1/space/star", self.handle_star_space_item)
         app.router.add_post("/momo/v1/space/notes", self.handle_create_space_note)
         app.router.add_post("/momo/v1/space/notes/delete", self.handle_delete_space_note)
@@ -1077,8 +1079,8 @@ class SuperAgentGateway:
             return web.json_response({"error": {"code": "unauthorized", "message": msg}}, status=401)
         return None
 
-    def _wire_json(self, payload: Any, *, status: int = 200) -> web.Response:
-        return web.json_response(payload, status=status, dumps=self.store.wire_json)
+    def _wire_json(self, payload: Any, *, status: int = 200, headers: dict[str, str] | None = None) -> web.Response:
+        return web.json_response(payload, status=status, dumps=self.store.wire_json, headers=headers)
 
     def _err_json(self, code: str, message: str, *, status: int = 400, wire: bool = False, **extra: Any) -> web.Response:
         body: dict[str, Any] = {"error": {"code": code, "message": message}, **extra}
@@ -7386,22 +7388,70 @@ class SuperAgentGateway:
         import space_store
 
         try:
-            if set(request.query) - {"limit"}:
+            if set(request.query) - {"limit", "cursor"}:
                 raise ValueError("Invalid space query")
             limit_raw = request.query.get("limit")
             limit = int(limit_raw) if limit_raw not in (None, "") else space_store.DEFAULT_SPACE_LIMIT
             if not 1 <= limit <= space_store.MAX_SPACE_LIMIT:
                 raise ValueError("Invalid limit")
-            raw = space_store.fetch_space_rows(self.store.db, limit=limit)
+            cursor_raw = request.query.get("cursor")
+            cursor = cursor_raw if cursor_raw not in (None, "") else None
+            space_store.decode_space_cursor(cursor)
+
+            etag = space_store.compute_space_etag(self.store.db, limit=limit, cursor=cursor)
+            if space_store.etags_match(request.headers.get("If-None-Match"), etag):
+                return web.Response(status=304, headers={"ETag": etag, "Cache-Control": "no-cache"})
+
+            raw = space_store.fetch_space_rows(self.store.db, limit=limit, cursor=cursor, etag=etag)
             data = await asyncio.to_thread(
                 space_store.build_space_snapshot,
                 raw,
                 asset_directory=self.attachment_assets,
                 limit=limit,
+                cursor=cursor,
             )
-            return self._wire_json(data)
+            resp_etag = data.get("etag") or etag
+            return self._wire_json(data, headers={"ETag": resp_etag, "Cache-Control": "no-cache"})
         except (ValueError, TypeError) as exc:
             return self._err_json("invalid_request", str(exc), status=400, wire=True)
+
+    async def handle_get_space_thumb(self, request: web.Request) -> web.Response:
+        if (refused := self._check_bearer(request)) is not None:
+            return refused
+        import space_store
+
+        if request.query:
+            return self._err_json("invalid_request", "Invalid thumbnail query", status=400, wire=True)
+        sha256 = str(request.match_info.get("sha256") or "")
+        if not re.fullmatch(r"[a-f0-9]{64}", sha256):
+            return self._err_json("invalid_request", "Invalid thumbnail sha256", status=400, wire=True)
+        cached = self.space_thumbs / f"{sha256}.jpg"
+        has_valid_cache = False
+        try:
+            has_valid_cache = (not cached.is_symlink()) and cached.is_file() and cached.stat().st_size > 0
+        except OSError:
+            has_valid_cache = False
+        fallback_preview_b64 = None if has_valid_cache else space_store.find_attachment_preview_b64(self.store.db, sha256)
+        try:
+            thumb_path = await asyncio.to_thread(
+                space_store.ensure_space_thumbnail,
+                self.attachment_assets,
+                self.space_thumbs,
+                sha256,
+                fallback_preview_b64=fallback_preview_b64,
+            )
+        except ValueError as exc:
+            return self._err_json("invalid_request", str(exc), status=400, wire=True)
+        if thumb_path is None:
+            return self._err_json("not_found", "Thumbnail not found", status=404, wire=True)
+        return web.FileResponse(
+            thumb_path,
+            headers={
+                "Content-Type": "image/jpeg",
+                "Cache-Control": "private, max-age=31536000, immutable",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
 
     async def handle_star_space_item(self, request: web.Request) -> web.Response:
         if (refused := self._check_bearer(request)) is not None:
@@ -7413,6 +7463,7 @@ class SuperAgentGateway:
             allowed = {"item_id", "starred", "message_id", "title", "content", "source"}
             if not isinstance(body, dict) or set(body) - allowed or "item_id" not in body or "starred" not in body:
                 raise ValueError("Invalid space star payload")
+            origin_op_id = (request.headers.get("Idempotency-Key") or "").strip()[:128] or None
             result = space_store.set_space_star(
                 self.store.db,
                 item_id=body["item_id"],
@@ -7421,8 +7472,12 @@ class SuperAgentGateway:
                 title=body.get("title"),
                 content=body.get("content"),
                 source=body.get("source"),
+                origin_op_id=origin_op_id,
             )
-            self.store.events.publish_ephemeral("resource.changed", {"resource": "space"})
+            ev: dict[str, Any] = {"resource": "space", "etag": result["etag"]}
+            if result.get("origin_op_id"):
+                ev["origin_op_id"] = result["origin_op_id"]
+            self.store.events.publish_ephemeral("resource.changed", ev)
             return self._wire_json(result)
         except LookupError as exc:
             return self._err_json("not_found", str(exc), status=404, wire=True)
@@ -7439,13 +7494,18 @@ class SuperAgentGateway:
             allowed = {"kind", "title", "content"}
             if not isinstance(body, dict) or set(body) - allowed or "title" not in body:
                 raise ValueError("Invalid space note payload")
+            origin_op_id = (request.headers.get("Idempotency-Key") or "").strip()[:128] or None
             result = space_store.create_space_note(
                 self.store.db,
                 kind=body.get("kind", "note"),
                 title=body["title"],
                 content=body.get("content", ""),
+                origin_op_id=origin_op_id,
             )
-            self.store.events.publish_ephemeral("resource.changed", {"resource": "space"})
+            ev: dict[str, Any] = {"resource": "space", "etag": result["etag"]}
+            if result.get("origin_op_id"):
+                ev["origin_op_id"] = result["origin_op_id"]
+            self.store.events.publish_ephemeral("resource.changed", ev)
             return self._wire_json(result)
         except (ValueError, KeyError, TypeError) as exc:
             return self._err_json("invalid_request", str(exc), status=400, wire=True)
@@ -7459,9 +7519,13 @@ class SuperAgentGateway:
             body = await request.json()
             if not isinstance(body, dict) or set(body) != {"item_id"}:
                 raise ValueError("Invalid space note delete payload")
-            result = space_store.delete_space_note(self.store.db, item_id=body["item_id"])
+            origin_op_id = (request.headers.get("Idempotency-Key") or "").strip()[:128] or None
+            result = space_store.delete_space_note(self.store.db, item_id=body["item_id"], origin_op_id=origin_op_id)
             if result.get("deleted"):
-                self.store.events.publish_ephemeral("resource.changed", {"resource": "space"})
+                ev: dict[str, Any] = {"resource": "space", "etag": result["etag"]}
+                if result.get("origin_op_id"):
+                    ev["origin_op_id"] = result["origin_op_id"]
+                self.store.events.publish_ephemeral("resource.changed", ev)
             return self._wire_json(result)
         except (ValueError, KeyError, TypeError) as exc:
             return self._err_json("invalid_request", str(exc), status=400, wire=True)

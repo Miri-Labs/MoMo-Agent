@@ -30,8 +30,8 @@ private enum MoMoProfileDateFormatter {
 /// and the two silk-drape identity portals ("性格与偏好" & "记忆").
 struct MoMoProfileHomeView<MemoryDestination: View>: View {
     let spaceStore: SpaceStore
+    let taskStore: RemoteTaskStore?
     let isOnline: Bool
-    let isBusy: Bool
     let fallbackMemoryCount: Int
     var initialDestination: MoMoProfileDestination? = nil
     let onDismiss: () -> Void
@@ -43,39 +43,41 @@ struct MoMoProfileHomeView<MemoryDestination: View>: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.scenePhase) private var scenePhase
 
-    @State private var navPath: [MoMoProfileDestination] = []
+    @State private var navPath: [MoMoProfileDestination]
     @State private var revealed = false
-    @State private var dragOffsetY: CGFloat = 0
-    @State private var pokeToken = 0
-    @State private var rippleScale: CGFloat = 0.8
-    @State private var rippleOpacity: Double = 0
     @State private var lowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
-    @State private var didApplyInitialDestination = false
     @State private var justSavedPreferences = false
     @State private var toastMessage: String?
     @State private var toastTask: Task<Void, Never>?
+
+    init(
+        spaceStore: SpaceStore,
+        taskStore: RemoteTaskStore?,
+        isOnline: Bool,
+        fallbackMemoryCount: Int,
+        initialDestination: MoMoProfileDestination? = nil,
+        onDismiss: @escaping () -> Void,
+        onTalkToAdjustPreferences: @escaping () -> Void,
+        @ViewBuilder memoryDestination: @escaping () -> MemoryDestination
+    ) {
+        self.spaceStore = spaceStore
+        self.taskStore = taskStore
+        self.isOnline = isOnline
+        self.fallbackMemoryCount = fallbackMemoryCount
+        self.initialDestination = initialDestination
+        self.onDismiss = onDismiss
+        self.onTalkToAdjustPreferences = onTalkToAdjustPreferences
+        self.memoryDestination = memoryDestination
+        self._navPath = State(initialValue: initialDestination.map { [$0] } ?? [])
+    }
 
     private var animateAmbient: Bool {
         !reduceMotion && !lowPowerMode && scenePhase == .active && navPath.isEmpty
     }
 
-    private var companionDays: Int {
-        spaceStore.profilePreferences?.companionDays ?? 1
-    }
-
     private var memoryCount: Int {
         let serverCount = spaceStore.profilePreferences?.memoryCount ?? 0
         return max(serverCount, fallbackMemoryCount)
-    }
-
-    private var statusLabel: String {
-        if !isOnline {
-            return String(localized: "离线 · 已陪伴 \(companionDays) 天")
-        }
-        if isBusy {
-            return String(localized: "正在思考 · 已陪伴 \(companionDays) 天")
-        }
-        return String(localized: "在线 · 已陪伴 \(companionDays) 天")
     }
 
     private var preferencesStamp: String {
@@ -97,11 +99,6 @@ struct MoMoProfileHomeView<MemoryDestination: View>: View {
     private static func compactStampDate(_ epoch: Double?) -> String {
         let date = epoch.map { Date(timeIntervalSince1970: $0) } ?? Date()
         return MoMoProfileDateFormatter.stamp.string(from: date)
-    }
-
-    private var pullProgress: CGFloat {
-        guard dragOffsetY > 0 else { return 0 }
-        return min(1, 1 - exp(-dragOffsetY / 220))
     }
 
     var body: some View {
@@ -146,7 +143,7 @@ struct MoMoProfileHomeView<MemoryDestination: View>: View {
             #else
             NavigationStack(path: $navPath) {
                 profileRootStage
-                    .toolbar(.hidden, for: .navigationBar)
+                    .toolbarVisibility(.hidden, for: .navigationBar)
                     .navigationDestination(for: MoMoProfileDestination.self) { dest in
                         switch dest {
                         case .preferences:
@@ -167,24 +164,25 @@ struct MoMoProfileHomeView<MemoryDestination: View>: View {
                         }
                     }
             }
-            .simultaneousGesture(pullDownDismissGesture)
             #endif
         }
         .onAppear {
-            if !didApplyInitialDestination, let initialDestination {
-                didApplyInitialDestination = true
-                navPath = [initialDestination]
-            }
             if reduceMotion {
                 revealed = true
             } else {
-                withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
+                withAnimation(.spring(response: 0.44, dampingFraction: 0.84)) {
                     revealed = true
                 }
             }
         }
         .task {
             await spaceStore.refreshProfilePreferences(minimumInterval: 20)
+            if let md = spaceStore.profilePreferences?.content, !md.isEmpty {
+                // Warm MarkdownDocument cache off MainActor so tapping "性格与偏好" opens at 0ms.
+                Task.detached(priority: .utility) {
+                    _ = MarkdownDocument.cached(md)
+                }
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange).receive(on: RunLoop.main)) { _ in
             lowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
@@ -239,30 +237,35 @@ struct MoMoProfileHomeView<MemoryDestination: View>: View {
             #if os(iOS)
             MoMoPalette.canvas
                 .ignoresSafeArea()
-                .opacity(Double(max(0.18, 1 - pullProgress * 0.72)))
             #endif
 
-            // Soft atmospheric glow behind the centered hero stage
+            // Seamless full-bleed ambient glow starting from y = 0 (zero sharp horizontal band).
             RadialGradient(
                 colors: [
-                    MoMoPalette.ink.opacity(colorScheme == .dark ? 0.11 : 0.064),
-                    MoMoPalette.ink.opacity(colorScheme == .dark ? 0.036 : 0.024),
+                    MoMoPalette.ink.opacity(colorScheme == .dark ? 0.088 : 0.056),
+                    MoMoPalette.ink.opacity(colorScheme == .dark ? 0.024 : 0.018),
                     .clear
                 ],
-                center: .top,
-                startRadius: 12,
-                endRadius: 210
+                center: UnitPoint(x: 0.5, y: 0.24),
+                startRadius: 8,
+                endRadius: 260
             )
-            .frame(maxWidth: 360, maxHeight: 300)
-            .offset(y: 28)
+            .frame(maxWidth: .infinity)
+            .frame(height: 360)
+            .ignoresSafeArea(edges: .top)
             .allowsHitTesting(false)
-            .opacity(Double(1 - pullProgress))
 
             ScrollView {
                 VStack(spacing: 0) {
-                    heroBlock
-                        .padding(.top, topHeroPadding)
-                        .padding(.bottom, 26)
+                    ProfileHeroPresenceBlock(
+                        taskStore: taskStore,
+                        isOnline: isOnline,
+                        companionDays: spaceStore.profilePreferences?.companionDays,
+                        animateAmbient: animateAmbient,
+                        revealed: revealed
+                    )
+                    .padding(.top, topHeroPadding)
+                    .padding(.bottom, 26)
 
                     VStack(spacing: 14) {
                         MoMoSilkPortalCard(
@@ -277,8 +280,9 @@ struct MoMoProfileHomeView<MemoryDestination: View>: View {
                             pushDestination(.preferences)
                         }
                         .opacity(revealed ? 1 : 0)
-                        .offset(y: revealed ? 0 : 18)
-                        .animation(staggerAnimation(delay: 0.06), value: revealed)
+                        .offset(y: revealed ? 0 : 24)
+                        .scaleEffect(revealed ? 1 : 0.96)
+                        .animation(staggerAnimation(delay: 0.08), value: revealed)
 
                         MoMoSilkPortalCard(
                             variant: .memory,
@@ -292,31 +296,19 @@ struct MoMoProfileHomeView<MemoryDestination: View>: View {
                             pushDestination(.memory)
                         }
                         .opacity(revealed ? 1 : 0)
-                        .offset(y: revealed ? 0 : 22)
-                        .animation(staggerAnimation(delay: 0.12), value: revealed)
+                        .offset(y: revealed ? 0 : 30)
+                        .scaleEffect(revealed ? 1 : 0.95)
+                        .animation(staggerAnimation(delay: 0.14), value: revealed)
                     }
                     .frame(maxWidth: 460)
                     .padding(.horizontal, 18)
-
-                    #if os(iOS)
-                    Text("下拉或轻点左上返回对话")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(MoMoPalette.tertiaryInk)
-                        .padding(.top, 26)
-                        .padding(.bottom, 24)
-                        .opacity(revealed ? 1 : 0)
-                        .animation(staggerAnimation(delay: 0.16), value: revealed)
-                    #else
-                    Spacer(minLength: 28)
-                    #endif
+                    .padding(.bottom, 32)
                 }
                 .frame(maxWidth: .infinity)
             }
             .scrollIndicators(.hidden)
-            .offset(y: dragOffsetY * 0.45)
-            .scaleEffect(1 - pullProgress * 0.04)
 
-            // Floating top-left back button
+            // Floating top-left liquid-glass back button
             HStack {
                 Button(action: onDismiss) {
                     backButtonLabel
@@ -331,8 +323,9 @@ struct MoMoProfileHomeView<MemoryDestination: View>: View {
             }
             .padding(.horizontal, 16)
             .padding(.top, topBarPadding)
-            .opacity(revealed ? Double(1 - pullProgress * 0.8) : 0)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: revealed)
+            .opacity(revealed ? 1 : 0)
+            .scaleEffect(revealed ? 1 : 0.90)
+            .animation(reduceMotion ? nil : .spring(response: 0.36, dampingFraction: 0.84).delay(0.04), value: revealed)
 
             if let toastMessage {
                 VStack {
@@ -362,14 +355,14 @@ struct MoMoProfileHomeView<MemoryDestination: View>: View {
 
     private var topHeroPadding: CGFloat {
         #if os(macOS)
-        return 36
+        return 28
         #else
-        return 46
+        return 26
         #endif
     }
 
     private func staggerAnimation(delay: Double) -> Animation? {
-        reduceMotion ? nil : .spring(response: 0.44, dampingFraction: 0.86).delay(delay)
+        reduceMotion ? nil : .spring(response: 0.46, dampingFraction: 0.84).delay(delay)
     }
 
     @ViewBuilder
@@ -377,7 +370,7 @@ struct MoMoProfileHomeView<MemoryDestination: View>: View {
         let icon = Image(systemName: "chevron.left")
             .font(.system(size: 17, weight: .semibold))
             .foregroundStyle(MoMoPalette.ink)
-            .frame(width: 40, height: 40)
+            .frame(width: 42, height: 42)
             .contentShape(Circle())
         if reduceTransparency {
             icon
@@ -398,14 +391,70 @@ struct MoMoProfileHomeView<MemoryDestination: View>: View {
         }
     }
 
-    private var heroBlock: some View {
+    private func showToast(_ message: String) {
+        toastTask?.cancel()
+        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
+            toastMessage = message
+        }
+        toastTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(1900))
+            guard !Task.isCancelled else { return }
+            withAnimation(reduceMotion ? nil : .easeIn(duration: 0.2)) {
+                toastMessage = nil
+            }
+        }
+    }
+}
+
+// MARK: - Isolated Leaf Hero Presence Block (shields Silk Cards from chat streaming redraws)
+
+private struct ProfileHeroPresenceBlock: View {
+    let taskStore: RemoteTaskStore?
+    let isOnline: Bool
+    let companionDays: Int?
+    let animateAmbient: Bool
+    let revealed: Bool
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var pokeToken = 0
+    @State private var rippleScale: CGFloat = 0.8
+    @State private var rippleOpacity: Double = 0
+
+    private var isBusy: Bool {
+        taskStore?.hasActiveTask == true
+    }
+
+    private var statusLabel: String {
+        let base: String
+        if !isOnline {
+            base = String(localized: "离线")
+        } else if isBusy {
+            base = String(localized: "正在思考")
+        } else {
+            base = String(localized: "在线")
+        }
+        if let days = companionDays, days > 0 {
+            return String(localized: "\(base) · 已陪伴 \(days) 天")
+        }
+        return base
+    }
+
+    private func staggerAnimation(delay: Double) -> Animation? {
+        reduceMotion ? nil : .spring(response: 0.46, dampingFraction: 0.84).delay(delay)
+    }
+
+    var body: some View {
         VStack(spacing: 0) {
             ZStack {
                 ProfileOrbitRings(animating: animateAmbient, colorScheme: colorScheme)
+                    .scaleEffect(revealed ? 1.0 : 0.70)
+                    .opacity(revealed ? 1 : 0)
+                    .animation(staggerAnimation(delay: 0.05), value: revealed)
 
                 Circle()
                     .stroke(MoMoPalette.ink.opacity(0.24), lineWidth: 1)
-                    .frame(width: 64, height: 64)
+                    .frame(width: 68, height: 68)
                     .scaleEffect(rippleScale)
                     .opacity(rippleOpacity)
                     .allowsHitTesting(false)
@@ -423,30 +472,24 @@ struct MoMoProfileHomeView<MemoryDestination: View>: View {
                             var resetTx = Transaction()
                             resetTx.disablesAnimations = true
                             withTransaction(resetTx) {
-                                rippleScale = 0.8
-                                rippleOpacity = 0.28
+                                rippleScale = 0.78
+                                rippleOpacity = 0.34
                             }
-                            withAnimation(.easeOut(duration: 0.48)) {
-                                rippleScale = 2.6
+                            withAnimation(.easeOut(duration: 0.54)) {
+                                rippleScale = 2.45
                                 rippleOpacity = 0
                             }
                         }
                     }
                 )
-                .scaleEffect(pokeToken % 2 == 1 ? 0.96 : 1.0)
+                .scaleEffect(pokeToken % 2 == 1 ? 0.94 : 1.0)
                 .animation(reduceMotion ? nil : .spring(response: 0.34, dampingFraction: 0.62), value: pokeToken)
             }
-            .frame(width: 164, height: 150)
-            .scaleEffect(revealed ? 1.0 : 0.88)
-            .opacity(revealed ? 1 : 0)
-            .animation(staggerAnimation(delay: 0), value: revealed)
-            .padding(.bottom, 8)
+            .frame(width: 164, height: 148)
+            .padding(.bottom, 6)
 
-            PhoneBrandWordmark(.momo, size: 20)
-                .opacity(revealed ? 1 : 0)
-                .offset(y: revealed ? 0 : 8)
-                .animation(staggerAnimation(delay: 0.02), value: revealed)
-                .padding(.bottom, 10)
+            PhoneBrandWordmark(.momo, size: 21)
+                .padding(.bottom, 8)
 
             HStack(spacing: 6) {
                 LivePulseDot(
@@ -458,52 +501,9 @@ struct MoMoProfileHomeView<MemoryDestination: View>: View {
                     .foregroundStyle(MoMoPalette.muted)
             }
             .opacity(revealed ? 1 : 0)
-            .offset(y: revealed ? 0 : 12)
-            .animation(staggerAnimation(delay: 0.04), value: revealed)
+            .offset(y: revealed ? 0 : 10)
+            .animation(staggerAnimation(delay: 0.08), value: revealed)
             .accessibilityIdentifier("profile.statusLine")
-        }
-    }
-
-    #if os(iOS)
-    private var pullDownDismissGesture: some Gesture {
-        DragGesture(minimumDistance: 16, coordinateSpace: .local)
-            .onChanged { value in
-                guard navPath.isEmpty else { return }
-                let dy = value.translation.height
-                let dx = abs(value.translation.width)
-                guard dy > 0, dy > dx * 1.35 else { return }
-                dragOffsetY = dy
-            }
-            .onEnded { value in
-                guard navPath.isEmpty, dragOffsetY > 0 else {
-                    dragOffsetY = 0
-                    return
-                }
-                let dy = value.translation.height
-                let predicted = value.predictedEndTranslation.height
-                if dy > 78 || predicted > 160 {
-                    dragOffsetY = 0
-                    onDismiss()
-                } else {
-                    withAnimation(reduceMotion ? nil : .spring(response: 0.34, dampingFraction: 0.84)) {
-                        dragOffsetY = 0
-                    }
-                }
-            }
-    }
-    #endif
-
-    private func showToast(_ message: String) {
-        toastTask?.cancel()
-        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
-            toastMessage = message
-        }
-        toastTask = Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(1900))
-            guard !Task.isCancelled else { return }
-            withAnimation(reduceMotion ? nil : .easeIn(duration: 0.2)) {
-                toastMessage = nil
-            }
         }
     }
 }
@@ -513,39 +513,46 @@ struct MoMoProfileHomeView<MemoryDestination: View>: View {
 private struct ProfileOrbitRings: View {
     let animating: Bool
     let colorScheme: ColorScheme
-    @State private var breathing = false
+    @State private var breathingInner = false
+    @State private var breathingOuter = false
 
     var body: some View {
-        let ringColor = MoMoPalette.ink.opacity(colorScheme == .dark ? 0.13 : 0.085)
-        let outerColor = MoMoPalette.ink.opacity(colorScheme == .dark ? 0.058 : 0.045)
-        let auraCore = MoMoPalette.ink.opacity(colorScheme == .dark ? 0.11 : 0.064)
+        let ringColor = MoMoPalette.ink.opacity(colorScheme == .dark ? 0.13 : 0.095)
+        let outerColor = MoMoPalette.ink.opacity(colorScheme == .dark ? 0.075 : 0.058)
+        let auraCore = MoMoPalette.ink.opacity(colorScheme == .dark ? 0.105 : 0.068)
 
         ZStack {
             Circle()
                 .stroke(outerColor, lineWidth: 0.5)
-                .frame(width: 164, height: 164)
-                .scaleEffect(breathing ? 1.04 : 0.97)
-                .opacity(breathing ? 1.0 : 0.72)
+                .frame(width: 162, height: 162)
+                .scaleEffect(breathingOuter ? 1.052 : 0.972)
+                .opacity(breathingOuter ? 0.96 : 0.55)
 
             Circle()
-                .fill(RadialGradient(colors: [auraCore, .clear], center: .center, startRadius: 0, endRadius: 65))
+                .fill(RadialGradient(colors: [auraCore, .clear], center: .center, startRadius: 0, endRadius: 66))
                 .overlay {
                     Circle().stroke(ringColor, lineWidth: 0.75)
                 }
-                .frame(width: 130, height: 130)
-                .scaleEffect(breathing ? 1.04 : 0.97)
-                .opacity(breathing ? 1.0 : 0.76)
+                .frame(width: 126, height: 126)
+                .scaleEffect(breathingInner ? 1.048 : 0.965)
+                .opacity(breathingInner ? 1.0 : 0.70)
         }
         .allowsHitTesting(false)
         .onChange(of: animating, initial: true) { _, isOn in
             if isOn {
                 withAnimation(.easeInOut(duration: 4.8).repeatForever(autoreverses: true)) {
-                    breathing = true
+                    breathingInner = true
+                }
+                withAnimation(.easeInOut(duration: 5.4).delay(0.35).repeatForever(autoreverses: true)) {
+                    breathingOuter = true
                 }
             } else {
                 var tx = Transaction()
                 tx.disablesAnimations = true
-                withTransaction(tx) { breathing = false }
+                withTransaction(tx) {
+                    breathingInner = false
+                    breathingOuter = false
+                }
             }
         }
     }
@@ -562,8 +569,8 @@ private struct LivePulseDot: View {
                 Circle()
                     .stroke(color, lineWidth: 1)
                     .frame(width: 13, height: 13)
-                    .scaleEffect(pulsing ? 1.55 : 0.65)
-                    .opacity(pulsing ? 0 : 0.55)
+                    .scaleEffect(pulsing ? 1.62 : 0.58)
+                    .opacity(pulsing ? 0 : 0.62)
             }
             Circle()
                 .fill(color)
@@ -584,7 +591,7 @@ private struct LivePulseDot: View {
     }
 }
 
-// MARK: - Dual Silk-Flow Portal Card (Metal + Graceful Degradation)
+// MARK: - Dual Silk-Flow Portal Card (Zero-Jank Decoupled Shadow + Phase-Preserving Metal Shader)
 
 enum MoMoSilkPortalVariant {
     case preferences // Card 1: Alabaster-Paper Silk (light) / Warm Brushed Platinum (dark)
@@ -607,13 +614,13 @@ struct MoMoSilkPortalCard: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var isPressed = false
     @State private var isHovered = false
     @State private var pointerNormalized = CGPoint(x: 0.72, y: 0.72)
     #if os(macOS)
     @State private var cardWidth: CGFloat = 420
     #endif
-    @State private var startDate = Date().addingTimeInterval(-2.4)
+    @State private var phaseAnchorDate = Date()
+    @State private var phaseAccumulated: TimeInterval = 2.4
 
     private var isLightPreferences: Bool {
         variant == .preferences && colorScheme != .dark
@@ -637,9 +644,9 @@ struct MoMoSilkPortalCard: View {
 
     private var glyphColor: Color {
         if isLightPreferences {
-            return Color(.sRGB, red: 28/255, green: 28/255, blue: 28/255, opacity: isHovered ? 0.56 : 0.36)
+            return Color(.sRGB, red: 28/255, green: 28/255, blue: 28/255, opacity: isHovered ? 0.58 : 0.36)
         }
-        return Color.white.opacity(isHovered ? 0.78 : 0.56)
+        return Color.white.opacity(isHovered ? 0.80 : 0.56)
     }
 
     private var fallbackGradient: LinearGradient {
@@ -707,7 +714,7 @@ struct MoMoSilkPortalCard: View {
                     shape.stroke(
                         LinearGradient(
                             colors: [
-                                Color.white.opacity(isLightPreferences ? 0.78 : 0.22),
+                                Color.white.opacity(isLightPreferences ? 0.80 : 0.22),
                                 .clear
                             ],
                             startPoint: .top,
@@ -717,17 +724,42 @@ struct MoMoSilkPortalCard: View {
                     )
                 }
             }
-            .shadow(
-                color: cardShadowColor,
-                radius: colorScheme == .dark ? 18 : 14,
-                x: 0,
-                y: 8
+            // Static shadow attached to an opaque backing shape so 30fps Metal shader frames
+            // never trigger per-frame offscreen shadow rasterization.
+            .background {
+                shape
+                    .fill(staticShadowBaseFill)
+                    .shadow(
+                        color: cardShadowColor,
+                        radius: colorScheme == .dark ? 16 : 12,
+                        x: 0,
+                        y: 7
+                    )
+            }
+            .scaleEffect(isHovered ? 1.006 : 1.0)
+            #if os(macOS)
+            .rotation3DEffect(
+                .degrees(isHovered && !reduceMotion ? (pointerNormalized.x - 0.5) * 4.0 : 0),
+                axis: (x: 0, y: 1, z: 0),
+                perspective: 0.65
             )
-            .scaleEffect(isPressed ? 0.976 : (isHovered ? 1.006 : 1.0))
-            .animation(reduceMotion ? nil : .spring(response: 0.26, dampingFraction: 0.78), value: isPressed)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: isHovered)
+            .rotation3DEffect(
+                .degrees(isHovered && !reduceMotion ? (pointerNormalized.y - 0.5) * 3.4 : 0),
+                axis: (x: 1, y: 0, z: 0),
+                perspective: 0.65
+            )
+            #endif
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: isHovered)
         }
-        .buttonStyle(SilkPortalButtonStyle(isPressed: $isPressed))
+        .buttonStyle(SilkPortalPressStyle(reduceMotion: reduceMotion, cornerRadius: 26))
+        .onChange(of: animating) { wasAnimating, isNowAnimating in
+            let now = Date()
+            if wasAnimating && !isNowAnimating {
+                phaseAccumulated += max(0, now.timeIntervalSince(phaseAnchorDate))
+            } else if !wasAnimating && isNowAnimating {
+                phaseAnchorDate = now
+            }
+        }
         #if os(macOS)
         .onGeometryChange(for: CGFloat.self) { proxy in
             max(1, proxy.size.width)
@@ -753,24 +785,31 @@ struct MoMoSilkPortalCard: View {
         .accessibilityIdentifier(accessibilityID)
     }
 
+    private var staticShadowBaseFill: Color {
+        switch (variant, colorScheme == .dark) {
+        case (.preferences, false): Color(.sRGB, red: 0.85, green: 0.835, blue: 0.805)
+        case (.preferences, true): Color(.sRGB, red: 0.18, green: 0.175, blue: 0.165)
+        case (.memory, _): Color(.sRGB, red: 0.09, green: 0.10, blue: 0.125)
+        }
+    }
+
     private var cardShadowColor: Color {
         if colorScheme == .dark {
-            return Color.black.opacity(variant == .memory ? 0.72 : 0.62)
+            return Color.black.opacity(variant == .memory ? 0.62 : 0.48)
         }
         return variant == .memory
-            ? Color(.sRGB, red: 14/255, green: 16/255, blue: 22/255, opacity: 0.36)
-            : Color(.sRGB, red: 28/255, green: 26/255, blue: 22/255, opacity: 0.14)
+            ? Color(.sRGB, red: 14/255, green: 16/255, blue: 22/255, opacity: 0.28)
+            : Color(.sRGB, red: 28/255, green: 26/255, blue: 22/255, opacity: 0.12)
     }
 
     @ViewBuilder
     private var silkSurface: some View {
         TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !animating)) { timeline in
-            let elapsed = animating
-                ? Float(timeline.date.timeIntervalSince(startDate))
-                : 2.4
+            let elapsed: Float = animating
+                ? Float(phaseAccumulated + max(0, timeline.date.timeIntervalSince(phaseAnchorDate)))
+                : Float(phaseAccumulated)
             let darkVal: Float = colorScheme == .dark ? 1.0 : 0.0
             let hoverVal: Float = isHovered ? 1.0 : 0.0
-            let pressVal: Float = isPressed ? 1.0 : 0.0
             let ptr = pointerNormalized
 
             fallbackGradient
@@ -781,7 +820,6 @@ struct MoMoSilkPortalCard: View {
                             .float(elapsed),
                             .float2(CGSize(width: ptr.x, height: ptr.y)),
                             .float(hoverVal),
-                            .float(pressVal),
                             .float(darkVal),
                             .float(variant.shaderIndex)
                         )
@@ -806,9 +844,9 @@ struct MoMoSilkPortalCard: View {
             } else {
                 LinearGradient(
                     colors: [
-                        Color.black.opacity(0.22),
+                        Color.black.opacity(0.20),
                         .clear,
-                        Color.black.opacity(0.16)
+                        Color.black.opacity(0.14)
                     ],
                     startPoint: .topLeading,
                     endPoint: .bottomTrailing
@@ -816,14 +854,14 @@ struct MoMoSilkPortalCard: View {
             }
             RadialGradient(
                 colors: [
-                    Color.white.opacity(isLightPreferences ? 0.34 : 0.15),
+                    Color.white.opacity(isLightPreferences ? 0.34 : 0.16),
                     .clear
                 ],
                 center: UnitPoint(x: pointerNormalized.x, y: 1 - pointerNormalized.y),
                 startRadius: 4,
                 endRadius: 210
             )
-            .opacity(isHovered || isPressed ? 1.0 : 0.88)
+            .opacity(isHovered ? 1.0 : 0.84)
         }
         .allowsHitTesting(false)
     }
@@ -860,7 +898,7 @@ struct MoMoSilkPortalCard: View {
                 Image(systemName: symbolName)
                     .font(.system(size: 22, weight: .medium))
                     .foregroundStyle(glyphColor)
-                    .scaleEffect(isPressed ? 0.94 : (isHovered ? 1.08 : 1.0))
+                    .scaleEffect(isHovered ? 1.10 : 1.0)
                     .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.72), value: isHovered)
                     .accessibilityHidden(true)
             }
@@ -871,14 +909,23 @@ struct MoMoSilkPortalCard: View {
     }
 }
 
-private struct SilkPortalButtonStyle: ButtonStyle {
-    @Binding var isPressed: Bool
+/// Pure CoreAnimation tactile press style without mutating parent `@State` bindings.
+private struct SilkPortalPressStyle: ButtonStyle {
+    let reduceMotion: Bool
+    let cornerRadius: CGFloat
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .onChange(of: configuration.isPressed, initial: true) { _, pressed in
-                isPressed = pressed
+            .overlay {
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(Color.white.opacity(configuration.isPressed ? 0.06 : 0))
+                    .allowsHitTesting(false)
             }
+            .scaleEffect(configuration.isPressed ? 0.972 : 1.0)
+            .animation(
+                reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.78),
+                value: configuration.isPressed
+            )
     }
 }
 
@@ -1063,7 +1110,11 @@ struct MoMoPreferencesDocumentView: View {
                             Rectangle().fill(MoMoPalette.line).frame(height: 0.5)
                         }
 
-                        MarkdownReadingView(markdown: documentText, accessibilityID: "profile.preferences.markdown")
+                        MarkdownReadingView(
+                            markdown: documentText,
+                            accessibilityID: "profile.preferences.markdown",
+                            lazyBlocks: true
+                        )
                     }
                     .padding(.horizontal, 18)
                     .padding(.vertical, 18)

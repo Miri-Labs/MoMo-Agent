@@ -3,14 +3,19 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from contextlib import contextmanager
+import base64
 import errno
 import fcntl
+import hashlib
 import html
+import io
 import json
+import math
 import os
 import re
 import sqlite3
 import stat
+import subprocess
 import tempfile
 import threading
 import time
@@ -31,7 +36,9 @@ MAX_PREFERENCES_BYTES = 256 * 1024
 MAX_SPACE_NOTE_BYTES = 256 * 1024
 MAX_SPACE_TITLE_CHARS = 200
 MAX_SPACE_LIMIT = 500
-DEFAULT_SPACE_LIMIT = 200
+DEFAULT_SPACE_LIMIT = 60
+SPACE_THUMB_MAX_EDGE = 480
+SPACE_THUMB_JPEG_QUALITY = 78
 
 _SPACE_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS space_stars(
@@ -52,6 +59,11 @@ CREATE TABLE IF NOT EXISTS space_notes(
 );
 CREATE INDEX IF NOT EXISTS space_notes_updated ON space_notes(updated_at DESC);
 CREATE INDEX IF NOT EXISTS space_notes_message ON space_notes(message_id) WHERE message_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS space_meta(
+    key TEXT PRIMARY KEY,
+    val INTEGER NOT NULL
+);
 
 CREATE INDEX IF NOT EXISTS messages_with_attachments ON messages(seq DESC)
     WHERE attachments_json IS NOT NULL AND attachments_json != '' AND attachments_json != '[]';
@@ -97,6 +109,98 @@ _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _MD_LINK_RE = re.compile(r"\[([^\[\]\n]+)\]\([^)\s]+\)")
 _SPACE_ITEM_ID_RE = re.compile(r"^(?:att|msg|note):[^\x00-\x1f\r\n]{1,250}$")
 _SHA256_RE = re.compile(r"^[a-f0-9]{64}$")
+_SPACE_CURSOR_RE = re.compile(r"^[A-Za-z0-9_-]{1,360}$")
+
+
+def _clean_origin_op_id(raw: str | None) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned or len(cleaned) > 128 or any(ord(c) < 0x20 or ord(c) > 0x7E for c in cleaned):
+        return None
+    return cleaned
+
+
+def _bump_space_rev(db: sqlite3.Connection) -> None:
+    db.execute(
+        "INSERT INTO space_meta(key, val) VALUES('rev', 1) "
+        "ON CONFLICT(key) DO UPDATE SET val = val + 1"
+    )
+
+
+def encode_space_cursor(created_at: float, item_id: str) -> str:
+    payload = json.dumps([round(float(created_at), 6), str(item_id)], separators=(",", ":")).encode("utf-8")
+    return base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+
+
+def decode_space_cursor(cursor: str | None) -> tuple[float, str] | None:
+    if cursor is None or cursor == "":
+        return None
+    if not isinstance(cursor, str) or not _SPACE_CURSOR_RE.fullmatch(cursor):
+        raise ValueError("Invalid space cursor")
+    padded = cursor + ("=" * ((4 - len(cursor) % 4) % 4))
+    try:
+        raw = base64.urlsafe_b64decode(padded.encode("ascii"))
+        parsed = json.loads(raw.decode("utf-8"))
+    except (ValueError, TypeError, UnicodeDecodeError) as exc:
+        raise ValueError("Invalid space cursor") from exc
+    if not isinstance(parsed, list) or len(parsed) != 2:
+        raise ValueError("Invalid space cursor")
+    ts_raw, item_id = parsed
+    if isinstance(ts_raw, bool) or not isinstance(ts_raw, (int, float)) or not math.isfinite(float(ts_raw)):
+        raise ValueError("Invalid space cursor")
+    if not isinstance(item_id, str) or not _SPACE_ITEM_ID_RE.fullmatch(item_id):
+        raise ValueError("Invalid space cursor")
+    return round(float(ts_raw), 6), item_id
+
+
+def compute_space_etag(
+    db: sqlite3.Connection,
+    *,
+    limit: int = DEFAULT_SPACE_LIMIT,
+    cursor: str | None = None,
+    db_path: str | Path | None = None,
+) -> str:
+    """O(1) indexed version tag for GET /momo/v1/space conditional 304 checks."""
+    ensure_space_schema(db, db_path=db_path)
+    msg_row = db.execute(
+        "SELECT COUNT(*), COALESCE(MAX(seq), 0) FROM messages "
+        "WHERE attachments_json IS NOT NULL AND attachments_json != '' AND attachments_json != '[]'"
+    ).fetchone()
+    star_row = db.execute("SELECT COUNT(*), COALESCE(MAX(starred_at), 0.0) FROM space_stars").fetchone()
+    note_row = db.execute("SELECT COUNT(*), COALESCE(MAX(updated_at), 0.0) FROM space_notes").fetchone()
+    rev_row = db.execute("SELECT val FROM space_meta WHERE key='rev'").fetchone()
+    rev = int(rev_row[0]) if rev_row else 0
+    sig = (
+        f"sp2:{rev}:{int(msg_row[0])}:{int(msg_row[1])}"
+        f":{int(star_row[0])}:{float(star_row[1]):.6f}"
+        f":{int(note_row[0])}:{float(note_row[1]):.6f}"
+        f":{int(limit)}:{cursor or ''}"
+    )
+    digest = hashlib.sha256(sig.encode("utf-8")).hexdigest()[:20]
+    return f'W/"sp2-{digest}"'
+
+
+def _normalize_etag_token(raw: str) -> str:
+    s = raw.strip()
+    if s.startswith("W/") or s.startswith("w/"):
+        s = s[2:].strip()
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        s = s[1:-1]
+    return s
+
+
+def etags_match(if_none_match: str | None, current_etag: str) -> bool:
+    if not if_none_match or not current_etag:
+        return False
+    target = _normalize_etag_token(current_etag)
+    for part in if_none_match.split(","):
+        token = part.strip()
+        if not token:
+            continue
+        if token == "*" or _normalize_etag_token(token) == target:
+            return True
+    return False
 
 
 def _db_identity(db: sqlite3.Connection, db_path: str | Path | None = None) -> tuple[str, int, int] | None:
@@ -276,12 +380,18 @@ def _classify_attachment(att: dict[str, Any]) -> tuple[str, str]:
 
 
 def _wire_attachment_summary(att: dict[str, Any]) -> dict[str, Any]:
-    """Return an AgentAttachment-compatible dict without multi-MB inline payloads."""
+    """Return a lightweight AgentAttachment summary without multi-MB inline Base64 previews."""
     out: dict[str, Any] = {}
-    for key in ("id", "name", "kind", "media_type", "byte_count", "asset_sha256", "preview", "duration_seconds", "presentation"):
+    sha = att.get("asset_sha256")
+    has_asset_sha = isinstance(sha, str) and bool(_SHA256_RE.fullmatch(sha))
+    keys = ("id", "name", "kind", "media_type", "byte_count", "asset_sha256", "duration_seconds", "presentation")
+    for key in keys:
         if att.get(key) is not None:
             out[key] = att[key]
-    if not out.get("asset_sha256"):
+    if not has_asset_sha:
+        # Legacy inline-only attachments without content-addressed asset files retain bounded preview/payload.
+        if att.get("preview") is not None:
+            out["preview"] = att["preview"]
         if isinstance(att.get("text"), str) and len(att["text"].encode("utf-8")) <= 64 * 1024:
             out["text"] = att["text"]
         elif isinstance(att.get("data"), str) and len(att["data"]) <= 96 * 1024:
@@ -289,61 +399,194 @@ def _wire_attachment_summary(att: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _encode_exif_normalized_jpeg(img_bytes_or_path: Path | bytes, max_edge: int = SPACE_THUMB_MAX_EDGE, quality: int = SPACE_THUMB_JPEG_QUALITY) -> bytes | None:
+    try:
+        from PIL import Image, ImageOps
+    except Exception:
+        return None
+    try:
+        opener = io.BytesIO(img_bytes_or_path) if isinstance(img_bytes_or_path, (bytes, bytearray)) else img_bytes_or_path
+        with Image.open(opener) as raw_img:
+            img = ImageOps.exif_transpose(raw_img)
+            if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+                bg = Image.new("RGB", img.size, (242, 242, 244))
+                rgba = img.convert("RGBA")
+                bg.paste(rgba, mask=rgba.split()[-1])
+                img = bg
+            elif img.mode != "RGB":
+                img = img.convert("RGB")
+            img.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=quality, optimize=True)
+            data = buf.getvalue()
+            return data if data else None
+    except Exception:
+        return None
+
+
+def _generate_space_thumb_bytes(source: Path, media_type: str, fallback_preview_b64: str | None = None) -> bytes | None:
+    import conversation_store
+
+    if media_type.startswith("video/"):
+        poster_bytes: bytes | None = None
+        if fallback_preview_b64:
+            try:
+                poster_bytes = base64.b64decode(fallback_preview_b64, validate=False)
+            except (ValueError, TypeError):
+                poster_bytes = None
+        if not poster_bytes:
+            poster_bytes, _ = conversation_store._generate_video_preview_and_duration(source)
+        if not poster_bytes:
+            return None
+        resized = _encode_exif_normalized_jpeg(poster_bytes)
+        return resized or poster_bytes
+
+    # Image path: Pillow with ImageOps.exif_transpose first so EXIF orientation is baked into pixels.
+    encoded = _encode_exif_normalized_jpeg(source)
+    if encoded:
+        return encoded
+
+    # Fallback (e.g. HEIC on macOS without pillow-heif): transcode via sips, then normalize orientation via Pillow.
+    if sips := conversation_store._find_media_binary("sips"):
+        try:
+            with tempfile.TemporaryDirectory(prefix="momo-space-thumb-") as tmp:
+                out = Path(tmp) / "thumb.jpg"
+                proc = subprocess.run(
+                    [sips, "-s", "format", "jpeg", "-s", "formatOptions", str(SPACE_THUMB_JPEG_QUALITY), "-Z", str(SPACE_THUMB_MAX_EDGE), str(source), "--out", str(out)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5,
+                    check=False,
+                )
+                if proc.returncode == 0 and out.is_file():
+                    raw_sips = out.read_bytes()
+                    if raw_sips:
+                        return _encode_exif_normalized_jpeg(raw_sips) or raw_sips
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return None
+
+
+def find_attachment_preview_b64(db: sqlite3.Connection, sha256: str) -> str | None:
+    """Look up a stored Base64 preview for a video/image asset when on-disk transcoding is unavailable."""
+    if not _SHA256_RE.fullmatch(sha256):
+        return None
+    rows = db.execute(
+        "SELECT attachments_json FROM messages "
+        "WHERE attachments_json IS NOT NULL AND attachments_json != '' AND attachments_json != '[]' "
+        "AND instr(attachments_json, ?) > 0 ORDER BY seq DESC LIMIT 5",
+        (sha256,),
+    ).fetchall()
+    for row in rows:
+        try:
+            atts = json.loads(row["attachments_json"] or "[]")
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(atts, list):
+            continue
+        for att in atts:
+            if isinstance(att, dict) and att.get("asset_sha256") == sha256 and isinstance(att.get("preview"), str) and att["preview"]:
+                return att["preview"]
+    return None
+
+
+def ensure_space_thumbnail(
+    asset_directory: Path,
+    thumb_directory: Path,
+    sha256: str,
+    *,
+    fallback_preview_b64: str | None = None,
+) -> Path | None:
+    """Generate (or reuse cached) 480px EXIF-normalized JPEG thumbnail for a content-addressed Space asset."""
+    if not isinstance(sha256, str) or not _SHA256_RE.fullmatch(sha256):
+        raise ValueError("Invalid thumbnail sha256")
+    thumb_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    thumb_root = thumb_directory.resolve()
+    cached = thumb_directory / f"{sha256}.jpg"
+    if cached.is_symlink():
+        return None
+    if cached.exists():
+        resolved_cached = cached.resolve()
+        try:
+            if resolved_cached.parent == thumb_root and resolved_cached.is_file() and resolved_cached.stat().st_size > 0:
+                return resolved_cached
+        except OSError:
+            pass
+
+    source = asset_directory / sha256
+    if not source.exists() or source.is_symlink():
+        return None
+    resolved_source = source.resolve()
+    if resolved_source.parent != asset_directory.resolve() or not resolved_source.is_file():
+        return None
+
+    import conversation_store
+
+    media_type = conversation_store.sniff_attachment_media_type(resolved_source)
+    if not (media_type.startswith("image/") or media_type.startswith("video/")):
+        if not fallback_preview_b64:
+            return None
+        media_type = "video/mp4"
+
+    thumb_bytes = _generate_space_thumb_bytes(resolved_source, media_type, fallback_preview_b64=fallback_preview_b64)
+    if not thumb_bytes:
+        return None
+
+    fd, tmp_name = tempfile.mkstemp(prefix=".thumb-", suffix=".jpg", dir=thumb_root)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(thumb_bytes)
+        os.replace(tmp_name, thumb_root / f"{sha256}.jpg")
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return thumb_root / f"{sha256}.jpg"
+
+
 def fetch_space_rows(
     db: sqlite3.Connection,
     *,
     limit: int = DEFAULT_SPACE_LIMIT,
+    cursor: str | None = None,
+    etag: str | None = None,
     db_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Run all SQLite queries on the DB-owning thread so disk hydration can safely run off-thread."""
     ensure_space_schema(db, db_path=db_path)
     capped = max(1, min(MAX_SPACE_LIMIT, int(limit)))
+    decode_space_cursor(cursor)
+    resolved_etag = etag or compute_space_etag(db, limit=capped, cursor=cursor, db_path=db_path)
 
     stars = {
         str(r["item_id"]): float(r["starred_at"])
         for r in db.execute("SELECT item_id, starred_at FROM space_stars").fetchall()
     }
 
-    # Paginate boundedly using the `messages_with_attachments` partial index so messages
-    # carrying only recording references do not starve real Space attachments.
-    msg_rows: list[dict[str, Any]] = []
-    valid_attachment_estimate = 0
-    before_seq: int | None = None
-    for _page in range(3):
-        if before_seq is None:
-            batch = db.execute(
-                "SELECT seq, id, role, content, attachments_json, created_at "
-                "FROM messages "
-                "WHERE attachments_json IS NOT NULL AND attachments_json != '' AND attachments_json != '[]' "
-                "ORDER BY seq DESC LIMIT ?",
-                (capped,),
-            ).fetchall()
-        else:
-            batch = db.execute(
-                "SELECT seq, id, role, content, attachments_json, created_at "
-                "FROM messages "
-                "WHERE attachments_json IS NOT NULL AND attachments_json != '' AND attachments_json != '[]' "
-                "AND seq < ? "
-                "ORDER BY seq DESC LIMIT ?",
-                (before_seq, capped),
-            ).fetchall()
-        if not batch:
-            break
-        for r in batch:
-            atts_raw = r["attachments_json"] or "[]"
-            msg_rows.append({
-                "id": str(r["id"]),
-                "role": str(r["role"]),
-                "content": r["content"],
-                "attachments_json": atts_raw,
-                "created_at": float(r["created_at"] or 0.0),
-            })
-            if '"recording"' not in atts_raw:
-                valid_attachment_estimate += 1
-        before_seq = int(batch[-1]["seq"])
-        if len(batch) < capped or valid_attachment_estimate >= capped:
-            break
+    # Scan a consistent bounded window via the `messages_with_attachments` partial index so
+    # deduplication, total_count, and cursor pagination remain 100% deterministic across pages.
+    max_msg_rows = 2000
+    msg_rows = [
+        {
+            "id": str(r["id"]),
+            "role": str(r["role"]),
+            "content": r["content"],
+            "attachments_json": r["attachments_json"] or "[]",
+            "created_at": float(r["created_at"] or 0.0),
+        }
+        for r in db.execute(
+            "SELECT id, role, content, attachments_json, created_at "
+            "FROM messages "
+            "WHERE attachments_json IS NOT NULL AND attachments_json != '' AND attachments_json != '[]' "
+            "ORDER BY seq DESC LIMIT ?",
+            (max_msg_rows,),
+        ).fetchall()
+    ]
 
+    note_limit = max(capped * 4, 500)
     note_rows = [
         {
             "id": str(r["id"]),
@@ -357,10 +600,56 @@ def fetch_space_rows(
         for r in db.execute(
             "SELECT id, kind, source, title, content, message_id, created_at, updated_at "
             "FROM space_notes ORDER BY updated_at DESC LIMIT ?",
-            (capped,),
+            (note_limit,),
         ).fetchall()
     ]
-    return {"stars": stars, "msg_rows": msg_rows, "note_rows": note_rows}
+    return {"stars": stars, "msg_rows": msg_rows, "note_rows": note_rows, "etag": resolved_etag}
+
+
+def _hydrate_page_item_excerpts(
+    page: list[dict[str, Any]],
+    pending_disk_meta: dict[str, tuple[dict[str, Any], str | None]],
+    asset_directory: Path | None,
+) -> None:
+    """Hydrate HTML/text disk excerpts only for items actually selected into the current page."""
+    if not pending_disk_meta:
+        return
+    for built in page:
+        meta_entry = pending_disk_meta.get(built["id"])
+        if meta_entry is None:
+            continue
+        att, valid_sha = meta_entry
+        item_type = built["item_type"]
+        title = built["title"]
+        excerpt = built["excerpt"]
+        preview_lines: list[str] = []
+
+        if item_type == "html":
+            if isinstance(att.get("text"), str):
+                html_meta = _extract_html_meta(att["text"])
+            else:
+                html_meta = _cached_asset_summary(asset_directory, valid_sha, "html")
+            if html_meta is not None:
+                html_title, html_desc, headings = html_meta
+                if html_desc:
+                    excerpt = html_desc
+                elif not excerpt and html_title:
+                    excerpt = html_title
+                preview_lines = list(headings[:3])
+                if not preview_lines and html_title and html_title != title:
+                    preview_lines = [html_title]
+        elif item_type == "doc":
+            if isinstance(att.get("text"), str):
+                doc_excerpt = _compact_plain_text(att["text"], limit=180)
+            elif _is_plain_text_doc_attachment(att):
+                doc_excerpt = _cached_asset_summary(asset_directory, valid_sha, "doc")
+            else:
+                doc_excerpt = None
+            if doc_excerpt:
+                excerpt = doc_excerpt
+
+        built["excerpt"] = excerpt
+        built["preview_lines"] = preview_lines
 
 
 def build_space_snapshot(
@@ -368,11 +657,15 @@ def build_space_snapshot(
     *,
     asset_directory: Path | None = None,
     limit: int = DEFAULT_SPACE_LIMIT,
+    cursor: str | None = None,
 ) -> dict[str, Any]:
     capped = max(1, min(MAX_SPACE_LIMIT, int(limit)))
+    decoded_cursor = decode_space_cursor(cursor)
     stars: dict[str, float] = raw["stars"]
     items: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
+    seen_dedup_index: dict[tuple[str, str], int] = {}
+    pending_disk_meta: dict[str, tuple[dict[str, Any], str | None]] = {}
 
     # 1) Auto-collected bidirectional chat attachments (user + assistant), newest first.
     for row in raw["msg_rows"]:
@@ -398,48 +691,43 @@ def build_space_snapshot(
 
             item_type, badge = _classify_attachment(att)
             title = display_title_without_extension(str(att.get("name") or ""))
-            excerpt = msg_excerpt
-            preview_lines: list[str] = []
+            sha_raw = att.get("asset_sha256")
+            valid_sha = sha_raw if (isinstance(sha_raw, str) and _SHA256_RE.fullmatch(sha_raw)) else None
+            is_starred = item_id in stars
+            dedup_key = (valid_sha, "" if item_type in ("image", "video") else title) if valid_sha else None
+            if dedup_key is not None and dedup_key in seen_dedup_index:
+                prev_idx = seen_dedup_index[dedup_key]
+                # Keep newest copy; only swap if the older duplicate was explicitly starred while the newer wasn't.
+                if not is_starred or items[prev_idx]["starred"]:
+                    continue
 
-            if item_type == "html":
-                if isinstance(att.get("text"), str):
-                    html_meta = _extract_html_meta(att["text"])
-                else:
-                    html_meta = _cached_asset_summary(asset_directory, att.get("asset_sha256"), "html")
-                if html_meta is not None:
-                    html_title, html_desc, headings = html_meta
-                    if html_desc:
-                        excerpt = html_desc
-                    elif not excerpt and html_title:
-                        excerpt = html_title
-                    preview_lines = list(headings[:3])
-                    if not preview_lines and html_title and html_title != title:
-                        preview_lines = [html_title]
-            elif item_type == "doc":
-                if isinstance(att.get("text"), str):
-                    doc_excerpt = _compact_plain_text(att["text"], limit=180)
-                elif _is_plain_text_doc_attachment(att):
-                    doc_excerpt = _cached_asset_summary(asset_directory, att.get("asset_sha256"), "doc")
-                else:
-                    doc_excerpt = None
-                if doc_excerpt:
-                    excerpt = doc_excerpt
-
-            items.append({
+            thumb_sha = valid_sha if item_type in ("image", "video") else None
+            built = {
                 "id": item_id,
                 "item_type": item_type,
                 "badge": badge,
                 "source": source,
                 "title": title,
-                "excerpt": excerpt,
-                "preview_lines": preview_lines,
-                "starred": item_id in stars,
+                "excerpt": msg_excerpt,
+                "preview_lines": [],
+                "starred": is_starred,
                 "created_at": created_at,
                 "message_id": msg_id,
                 "attachment": _wire_attachment_summary(att),
+                "thumb_sha256": thumb_sha,
                 "content": None,
                 "is_chat_snippet": False,
-            })
+            }
+            if item_type in ("html", "doc"):
+                pending_disk_meta[item_id] = (att, valid_sha)
+            if dedup_key is not None and dedup_key in seen_dedup_index:
+                replaced_id = items[seen_dedup_index[dedup_key]]["id"]
+                pending_disk_meta.pop(replaced_id, None)
+                items[seen_dedup_index[dedup_key]] = built
+            else:
+                if dedup_key is not None:
+                    seen_dedup_index[dedup_key] = len(items)
+                items.append(built)
 
     # 2) Curated chat text snippets & manually created notes/docs.
     for row in raw["note_rows"]:
@@ -468,17 +756,33 @@ def build_space_snapshot(
             "created_at": float(row["created_at"] or 0.0),
             "message_id": msg_id,
             "attachment": None,
+            "thumb_sha256": None,
             "content": content,
             "is_chat_snippet": is_snippet,
         })
 
-    items.sort(key=lambda it: (float(it.get("created_at") or 0.0), str(it.get("id") or "")), reverse=True)
-    if len(items) > capped:
-        items = items[:capped]
+    items.sort(key=lambda it: (round(float(it.get("created_at") or 0.0), 6), str(it.get("id") or "")), reverse=True)
+    total_count = len(items)
+
+    if decoded_cursor is not None:
+        cursor_ts, cursor_id = decoded_cursor
+        items = [
+            it for it in items
+            if (round(float(it.get("created_at") or 0.0), 6), str(it.get("id") or "")) < (cursor_ts, cursor_id)
+        ]
+
+    has_more = len(items) > capped
+    page = items[:capped]
+    _hydrate_page_item_excerpts(page, pending_disk_meta, asset_directory)
+    next_cursor = encode_space_cursor(page[-1]["created_at"], page[-1]["id"]) if (has_more and page) else None
 
     return {
-        "items": items,
+        "items": page,
         "starred_ids": sorted(stars.keys()),
+        "next_cursor": next_cursor,
+        "has_more": has_more,
+        "total_count": total_count,
+        "etag": raw.get("etag"),
         "server_ts": time.time(),
     }
 
@@ -488,10 +792,11 @@ def list_space_items(
     *,
     asset_directory: Path | None = None,
     limit: int = DEFAULT_SPACE_LIMIT,
+    cursor: str | None = None,
     db_path: str | Path | None = None,
 ) -> dict[str, Any]:
-    raw = fetch_space_rows(db, limit=limit, db_path=db_path)
-    return build_space_snapshot(raw, asset_directory=asset_directory, limit=limit)
+    raw = fetch_space_rows(db, limit=limit, cursor=cursor, db_path=db_path)
+    return build_space_snapshot(raw, asset_directory=asset_directory, limit=limit, cursor=cursor)
 
 
 def _derive_snippet_title(text: str) -> str:
@@ -542,10 +847,12 @@ def set_space_star(
     title: str | None = None,
     content: str | None = None,
     source: str | None = None,
+    origin_op_id: str | None = None,
     db_path: str | Path | None = None,
 ) -> dict[str, Any]:
     ensure_space_schema(db, db_path=db_path)
     clean_id = _normalize_space_item_id(item_id)
+    clean_op_id = _clean_origin_op_id(origin_op_id)
     if type(starred) is not bool:
         raise ValueError("starred must be boolean")
     if message_id is not None:
@@ -609,13 +916,17 @@ def set_space_star(
                 )
             else:
                 db.execute("DELETE FROM space_stars WHERE item_id=?", (clean_id,))
+        _bump_space_rev(db)
 
     starred_ids = sorted(str(r[0]) for r in db.execute("SELECT item_id FROM space_stars").fetchall())
+    etag = compute_space_etag(db, limit=DEFAULT_SPACE_LIMIT, db_path=db_path)
     return {
         "ok": True,
         "item_id": clean_id,
         "starred": starred,
         "starred_ids": starred_ids,
+        "etag": etag,
+        "origin_op_id": clean_op_id,
         "server_ts": now,
     }
 
@@ -626,9 +937,11 @@ def create_space_note(
     kind: str = "note",
     title: str,
     content: str = "",
+    origin_op_id: str | None = None,
     db_path: str | Path | None = None,
 ) -> dict[str, Any]:
     ensure_space_schema(db, db_path=db_path)
+    clean_op_id = _clean_origin_op_id(origin_op_id)
     clean_kind = str(kind or "note").strip().lower()
     if clean_kind not in ("note", "doc"):
         raise ValueError("kind must be 'note' or 'doc'")
@@ -653,6 +966,8 @@ def create_space_note(
             "VALUES(?, ?, 'user', ?, ?, NULL, ?, ?)",
             (item_id, clean_kind, clean_title, clean_content, now, now),
         )
+        _bump_space_rev(db)
+    etag = compute_space_etag(db, limit=DEFAULT_SPACE_LIMIT, db_path=db_path)
     return {
         "ok": True,
         "item": {
@@ -667,9 +982,12 @@ def create_space_note(
             "created_at": now,
             "message_id": None,
             "attachment": None,
+            "thumb_sha256": None,
             "content": clean_content,
             "is_chat_snippet": False,
         },
+        "etag": etag,
+        "origin_op_id": clean_op_id,
         "server_ts": now,
     }
 
@@ -678,16 +996,28 @@ def delete_space_note(
     db: sqlite3.Connection,
     *,
     item_id: str,
+    origin_op_id: str | None = None,
     db_path: str | Path | None = None,
 ) -> dict[str, Any]:
     ensure_space_schema(db, db_path=db_path)
     clean_id = _normalize_space_item_id(item_id)
+    clean_op_id = _clean_origin_op_id(origin_op_id)
     if not clean_id.startswith("note:"):
         raise ValueError("Only manual Space notes can be deleted")
     with db:
         cur = db.execute("DELETE FROM space_notes WHERE id=?", (clean_id,))
         db.execute("DELETE FROM space_stars WHERE item_id=?", (clean_id,))
-    return {"ok": True, "item_id": clean_id, "deleted": cur.rowcount > 0, "server_ts": time.time()}
+        if cur.rowcount > 0:
+            _bump_space_rev(db)
+    etag = compute_space_etag(db, limit=DEFAULT_SPACE_LIMIT, db_path=db_path)
+    return {
+        "ok": True,
+        "item_id": clean_id,
+        "deleted": cur.rowcount > 0,
+        "etag": etag,
+        "origin_op_id": clean_op_id,
+        "server_ts": time.time(),
+    }
 
 
 def _validate_memories_dir(data_dir: Path) -> Path:

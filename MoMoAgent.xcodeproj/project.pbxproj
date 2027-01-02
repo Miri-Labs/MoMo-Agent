@@ -251,6 +251,7 @@
 		7DA158698C794B536F940E5E /* MoMoSilkPortal.metal in Sources */ = {isa = PBXBuildFile; fileRef = 894FFEE0D243F779F43BAD97 /* MoMoSilkPortal.metal */; };
 		B9FD00E65F11987DD6780D0B /* MoMoProfileHomeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 24FC9E2A98C44D6743E71C74 /* MoMoProfileHomeView.swift */; };
 		91EDFA20FC34F097B1CC6712 /* SpaceGalleryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 23844EC34CB422EE20B51904 /* SpaceGalleryView.swift */; };
+		9A1B2C3D4E5F60718293A4B5 /* SpaceThumbnailCache.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7F8E9D0C1B2A394857665544 /* SpaceThumbnailCache.swift */; };
 		B6759D41D268CBA1DDC4B6C6 /* AudioPlayerTransportIntegrationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5651A1AC2E453E3E1C5939F9 /* AudioPlayerTransportIntegrationTests.swift */; };
 		B79CE18075004B6A6AD95346 /* LibraryPaginationIntegrationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0CE0900B893E02D6715A0EF7 /* LibraryPaginationIntegrationTests.swift */; };
 		B7CCB4FADB057CC2D2A8767E /* SettingsHierarchyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CF08489359FDA59EF92F662D /* SettingsHierarchyTests.swift */; };
@@ -282,6 +283,7 @@
 		BCAD0A28D46B019EDAF179DC /* MoMoSilkPortal.metal in Sources */ = {isa = PBXBuildFile; fileRef = 894FFEE0D243F779F43BAD97 /* MoMoSilkPortal.metal */; };
 		5EF505E3610752B337106F11 /* MoMoProfileHomeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 24FC9E2A98C44D6743E71C74 /* MoMoProfileHomeView.swift */; };
 		1215565ED35D0E30882454F7 /* SpaceGalleryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 23844EC34CB422EE20B51904 /* SpaceGalleryView.swift */; };
+		9B2C3D4E5F60718293A4B5C6 /* SpaceThumbnailCache.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7F8E9D0C1B2A394857665544 /* SpaceThumbnailCache.swift */; };
 		D2AD8B286E0FB60A90818CD9 /* LifeIllustrationJourneyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CCB9BEBDE42B1BC215762BAB /* LifeIllustrationJourneyTests.swift */; };
 		D2F0B5131750A83D2CEB6320 /* ClientPageSurface.swift in Sources */ = {isa = PBXBuildFile; fileRef = E813D1B4605B824B5EE06EC9 /* ClientPageSurface.swift */; };
 		D31CFBE4CB601CF1E26D5452 /* MoMoArchive in Frameworks */ = {isa = PBXBuildFile; productRef = 7E07F7B16E295767FE8323AD /* MoMoArchive */; };
@@ -507,6 +509,7 @@
 		894FFEE0D243F779F43BAD97 /* MoMoSilkPortal.metal */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.metal; path = MoMoSilkPortal.metal; sourceTree = "<group>"; };
 		24FC9E2A98C44D6743E71C74 /* MoMoProfileHomeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MoMoProfileHomeView.swift; sourceTree = "<group>"; };
 		23844EC34CB422EE20B51904 /* SpaceGalleryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpaceGalleryView.swift; sourceTree = "<group>"; };
+		7F8E9D0C1B2A394857665544 /* SpaceThumbnailCache.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpaceThumbnailCache.swift; sourceTree = "<group>"; };
 		25B080517DDE332D35230346 /* ClientControls.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClientControls.swift; sourceTree = "<group>"; };
 		269A22FE65F8D069E31442D1 /* AudioPlaybackIntegrationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioPlaybackIntegrationTests.swift; sourceTree = "<group>"; };
 		26CA74BDC5169CB1B8847FAA /* AudioUploadCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioUploadCoordinator.swift; sourceTree = "<group>"; };
@@ -967,6 +970,7 @@
 				894FFEE0D243F779F43BAD97 /* MoMoSilkPortal.metal */,
 				24FC9E2A98C44D6743E71C74 /* MoMoProfileHomeView.swift */,
 				23844EC34CB422EE20B51904 /* SpaceGalleryView.swift */,
+				7F8E9D0C1B2A394857665544 /* SpaceThumbnailCache.swift */,
 				EE7FFAC058F21C32ED98BE66 /* LifeIllustrationJourney.swift */,
 				D338BBBB6CB4B72817BAAF1B /* LifeIllustrationJourneyMapView.swift */,
 				5E26E68F699B59FCBE358499 /* LifeIllustrationMapSurface.swift */,
@@ -2004,6 +2008,7 @@
 				7DA158698C794B536F940E5E /* MoMoSilkPortal.metal in Sources */,
 				B9FD00E65F11987DD6780D0B /* MoMoProfileHomeView.swift in Sources */,
 				91EDFA20FC34F097B1CC6712 /* SpaceGalleryView.swift in Sources */,
+				9A1B2C3D4E5F60718293A4B5 /* SpaceThumbnailCache.swift in Sources */,
 				0481C3A4CF5125E590ABAA9D /* LibraryModel.swift in Sources */,
 				504D775145723E3CB68EAF7C /* LibraryView.swift in Sources */,
 				9AD88A5FED733F4430A68E0B /* LifeIllustrationJourney.swift in Sources */,
@@ -2151,6 +2156,7 @@
 				BCAD0A28D46B019EDAF179DC /* MoMoSilkPortal.metal in Sources */,
 				5EF505E3610752B337106F11 /* MoMoProfileHomeView.swift in Sources */,
 				1215565ED35D0E30882454F7 /* SpaceGalleryView.swift in Sources */,
+				9B2C3D4E5F60718293A4B5C6 /* SpaceThumbnailCache.swift in Sources */,
 				51D700C29D7D66F51EE4CC0B /* LifeIllustrationJourney.swift in Sources */,
 				26857C75957B6EB5A4E51668 /* LifeIllustrationJourneyMapView.swift in Sources */,
 				817B6D9E6574B68DCF25629B /* LifeIllustrationMapSurface.swift in Sources */,

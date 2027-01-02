@@ -165,6 +165,7 @@ public final class RemoteTaskStore {
     @ObservationIgnored public var onForegroundChatSyncChanged: ((Bool) -> Void)?
     @ObservationIgnored public var prepareSubmission: ((RemoteTask) async throws -> Void)?
     @ObservationIgnored public var onResourceInvalidated: ((ConversationDomainResource) -> Void)?
+    @ObservationIgnored public var onSpaceResourceChanged: ((_ originOpID: String?, _ etag: String?) -> Void)?
     @ObservationIgnored public var onNotificationCatchUpLinkFailure: ((Error) -> Void)?
 
     // Invariant-referenced private storage kept at top-level (single-var @ObservationIgnored for Swift 6).
@@ -2581,7 +2582,11 @@ public final class RemoteTaskStore {
                 else if res == .memories { invalidateLearnedPreferencesCache() }
                 else if res == .scheduledTasks, canContactServer { Task { @MainActor [weak self] in _ = try? await self?.refreshScheduledTasks() } }
                 else if res == .works, canContactServer { Task { @MainActor [weak self] in _ = try? await self?.refreshWorkOverview() } }
-                onResourceInvalidated?(res)
+                if res == .space, let onSpaceResourceChanged {
+                    onSpaceResourceChanged(value.originOpID, value.etag)
+                } else {
+                    onResourceInvalidated?(res)
+                }
             }
             return
         }

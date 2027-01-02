@@ -248,7 +248,7 @@ final class DesktopModel {
                         await self.loadContext(silent: true)
                         await self.space.refreshProfilePreferences(minimumInterval: 0, force: true)
                     case .space:
-                        await self.space.refresh(minimumInterval: 0, force: true)
+                        self.space.handleRemoteSpaceChanged(originOpID: nil, etag: nil)
                     case .transcripts, .voiceprints:
                         await self.loadContext(silent: true)
                     case .chatFeedback:
@@ -263,6 +263,9 @@ final class DesktopModel {
                         break
                     }
                 }
+            }
+            taskStore?.onSpaceResourceChanged = { [weak self] opID, etag in
+                self?.space.handleRemoteSpaceChanged(originOpID: opID, etag: etag)
             }
         }
     }
@@ -1577,6 +1580,7 @@ final class DesktopModel {
                 Task { [weak self] in await self?.lifeIllustrations.refresh(minimumInterval: bgInterval) }
                 Task { [weak self] in await self?.interestReading.refreshLatestTodos(minimumInterval: 60) }
                 Task { [weak self] in await self?.space.refresh(minimumInterval: 120) }
+                Task { [weak self] in await self?.space.refreshProfilePreferences(minimumInterval: 120) }
                 Task { [weak self] in await self?.refreshModelQuota(force: false) }
             } else if proactiveSnapshot != nil {
                 proactiveSnapshot = nil
