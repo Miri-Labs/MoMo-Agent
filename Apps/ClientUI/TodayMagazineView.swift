@@ -238,6 +238,7 @@ struct TodayMagazineView: View {
     var canDispatchAction: Bool = true
     var isTabSelected: Bool = true
     var allowsAutoRefresh: () -> Bool = { true }
+    var onOpenDrawer: (() -> Void)? = nil
     var onSelectActionCard: ((DreamBriefingCard) -> Void)? = nil
     var onDispatchTodo: ((TodayTodoItem) -> Void)? = nil
     var onOpenMemoryURL: ((URL) -> Void)? = nil
@@ -258,6 +259,7 @@ struct TodayMagazineView: View {
         canDispatchAction: Bool = true,
         isTabSelected: Bool = true,
         allowsAutoRefresh: @escaping () -> Bool = { true },
+        onOpenDrawer: (() -> Void)? = nil,
         onSelectActionCard: ((DreamBriefingCard) -> Void)? = nil,
         onDispatchTodo: ((TodayTodoItem) -> Void)? = nil,
         onOpenMemoryURL: ((URL) -> Void)? = nil,
@@ -268,6 +270,7 @@ struct TodayMagazineView: View {
         self.canDispatchAction = canDispatchAction
         self.isTabSelected = isTabSelected
         self.allowsAutoRefresh = allowsAutoRefresh
+        self.onOpenDrawer = onOpenDrawer
         self.onSelectActionCard = onSelectActionCard
         self.onDispatchTodo = onDispatchTodo
         self.onOpenMemoryURL = onOpenMemoryURL
@@ -444,8 +447,8 @@ struct TodayMagazineView: View {
         .navigationTitle("今日")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            // Only insert the leading item when viewing an earlier edition so iOS 26 Liquid Glass
-            // never renders an empty floating glass platter in the top-left corner on Today.
+            // Show "今日" jump-back when browsing an earlier edition; otherwise show the drawer trigger
+            // (leaving empty only when neither is present so iOS 26 never renders an empty glass platter).
             if showBackToToday, let latestDay {
                 ToolbarItem(placement: .topBarLeading) {
                     Button {
@@ -457,6 +460,16 @@ struct TodayMagazineView: View {
                             .foregroundStyle(MoMoPalette.ink)
                     }
                     .accessibilityLabel("回到今日")
+                }
+            } else if let onOpenDrawer {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button(action: onOpenDrawer) {
+                        Image(systemName: "line.3.horizontal")
+                            .font(.system(size: 16, weight: .regular))
+                            .foregroundStyle(MoMoPalette.ink)
+                    }
+                    .accessibilityLabel("打开菜单")
+                    .accessibilityIdentifier("today.drawer")
                 }
             }
             ToolbarItem(placement: .principal) {

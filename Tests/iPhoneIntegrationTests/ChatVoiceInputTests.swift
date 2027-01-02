@@ -1232,7 +1232,7 @@ final class ChatComposerAndTodayTabTests: XCTestCase {
                 XCTAssertFalse(store.isEmpty, "\(label): expected non-empty conversation")
             }
 
-            let view = PhoneRemoteView(agent: agent, openSettings: {}, library: runtime.library, openLibrary: {})
+            let view = PhoneRemoteView(agent: agent, openDrawer: {}, library: runtime.library, openLibrary: {})
             let host = UIHostingController(rootView: view.environment(runtime.remoteAgent).environment(runtime.uploader))
             window.rootViewController = host
             window.makeKeyAndVisible()
