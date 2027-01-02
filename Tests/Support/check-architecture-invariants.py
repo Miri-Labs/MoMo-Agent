@@ -3252,50 +3252,85 @@ def _find_agent_runtime_test_runner_violations(root: Path) -> list[str]:
         return [f"{runner_rel}: syntax error ({exc})"]
 
     discover_fn: ast.FunctionDef | None = None
-    core_assign_node: ast.AST | None = None
-    non_ci_node: ast.AST | None = None
-    required_mods_node: ast.AST | None = None
-
+    assignments: dict[str, ast.AST | None] = {}
     for stmt in tree.body:
         if isinstance(stmt, ast.FunctionDef) and stmt.name == "discover_core_test_files":
             discover_fn = stmt
         elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
-            if stmt.target.id == "CORE_TEST_FILES":
-                core_assign_node = stmt.value
-            elif stmt.target.id == "NON_CI_TEST_FILES":
-                non_ci_node = stmt.value
-            elif stmt.target.id == "REQUIRED_TEST_MODULES":
-                required_mods_node = stmt.value
+            assignments[stmt.target.id] = stmt.value
         elif isinstance(stmt, ast.Assign):
             for target in stmt.targets:
                 if isinstance(target, ast.Name):
-                    if target.id == "CORE_TEST_FILES":
-                        core_assign_node = stmt.value
-                    elif target.id == "NON_CI_TEST_FILES":
-                        non_ci_node = stmt.value
-                    elif target.id == "REQUIRED_TEST_MODULES":
-                        required_mods_node = stmt.value
+                    assignments[target.id] = stmt.value
 
-    has_glob_discovery = False
+    core_dirs_node = assignments.get("CORE_TEST_DIRS")
+    core_assign_node = assignments.get("CORE_TEST_FILES")
+    non_ci_node = assignments.get("NON_CI_TEST_FILES")
+    required_mods_node = assignments.get("REQUIRED_TEST_MODULES")
+
+    core_test_dirs: set[str] = set()
+    if not isinstance(core_dirs_node, (ast.Tuple, ast.List)) or not core_dirs_node.elts:
+        violations.append(
+            f"{runner_rel}: CORE_TEST_DIRS must be a non-empty tuple/list of repo-relative test directories under Tests/"
+        )
+    else:
+        for elt in core_dirs_node.elts:
+            if not isinstance(elt, ast.Constant) or not isinstance(elt.value, str) or not elt.value.strip():
+                violations.append(f"{runner_rel}: CORE_TEST_DIRS entries must be non-empty string paths")
+                continue
+            raw_dir = elt.value
+            canonical_dir = Path(raw_dir).as_posix()
+            if raw_dir != canonical_dir or not canonical_dir.startswith("Tests/") or ".." in Path(canonical_dir).parts:
+                violations.append(f"{runner_rel}: CORE_TEST_DIRS entry '{raw_dir}' must be a canonical relative path under Tests/")
+            elif canonical_dir in core_test_dirs:
+                violations.append(f"{runner_rel}: duplicate CORE_TEST_DIRS entry '{canonical_dir}'")
+            elif not (root / canonical_dir).is_dir():
+                violations.append(f"{runner_rel}: stale CORE_TEST_DIRS entry '{canonical_dir}' does not exist on disk")
+            core_test_dirs.add(canonical_dir)
+
+    def _has_test_glob(node: ast.AST) -> bool:
+        return any(
+            isinstance(child, ast.Call)
+            and isinstance(child.func, ast.Attribute)
+            and child.func.attr == "glob"
+            and child.args
+            and isinstance(child.args[0], ast.Constant)
+            and child.args[0].value == "test_*.py"
+            for child in ast.walk(node)
+        )
+
+    iterates_core_dirs_with_glob = False
     if discover_fn is not None:
         for node in ast.walk(discover_fn):
             if (
-                isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Attribute)
-                and node.func.attr == "glob"
-                and node.args
-                and isinstance(node.args[0], ast.Constant)
-                and node.args[0].value == "test_*.py"
+                isinstance(node, ast.For)
+                and isinstance(node.iter, ast.Name)
+                and node.iter.id == "CORE_TEST_DIRS"
+                and _has_test_glob(node)
             ):
-                has_glob_discovery = True
+                iterates_core_dirs_with_glob = True
                 break
-    if not has_glob_discovery:
+            if isinstance(node, (ast.GeneratorExp, ast.ListComp, ast.SetComp)):
+                if (
+                    any(
+                        isinstance(gen.iter, ast.Name) and gen.iter.id == "CORE_TEST_DIRS"
+                        for gen in node.generators
+                    )
+                    and _has_test_glob(node)
+                ):
+                    iterates_core_dirs_with_glob = True
+                    break
+    if not iterates_core_dirs_with_glob:
         violations.append(
-            f"{runner_rel}: discover_core_test_files() must auto-discover Tests/AgentRuntime/test_*.py via .glob('test_*.py')"
+            f"{runner_rel}: discover_core_test_files() must iterate CORE_TEST_DIRS directly and auto-discover via .glob('test_*.py')"
         )
-    if isinstance(core_assign_node, (ast.Tuple, ast.List)):
+    if not (
+        isinstance(core_assign_node, ast.Call)
+        and isinstance(core_assign_node.func, ast.Name)
+        and core_assign_node.func.id == "discover_core_test_files"
+    ):
         violations.append(
-            f"{runner_rel}: CORE_TEST_FILES must use discover_core_test_files(), not a manual hardcoded list"
+            f"{runner_rel}: CORE_TEST_FILES must call discover_core_test_files(), not a manual hardcoded list"
         )
 
     excluded_keys: set[str] = set()
@@ -3306,23 +3341,47 @@ def _find_agent_runtime_test_runner_violations(root: Path) -> list[str]:
             if not isinstance(key_node, ast.Constant) or not isinstance(key_node.value, str):
                 violations.append(f"{runner_rel}: NON_CI_TEST_FILES keys must be string paths")
                 continue
-            rel = key_node.value
-            excluded_keys.add(rel)
-            if not rel.startswith("Tests/AgentRuntime/test_") or not rel.endswith(".py"):
-                violations.append(f"{runner_rel}: NON_CI_TEST_FILES entry '{rel}' must match Tests/AgentRuntime/test_*.py")
-            elif not (root / rel).is_file():
-                violations.append(f"{runner_rel}: stale NON_CI_TEST_FILES entry '{rel}' does not exist on disk")
+            raw_rel = key_node.value
+            rel_path = Path(raw_rel)
+            canonical_rel = rel_path.as_posix()
+            excluded_keys.add(canonical_rel)
+            if (
+                raw_rel != canonical_rel
+                or not canonical_rel.startswith("Tests/")
+                or ".." in rel_path.parts
+                or not rel_path.name.startswith("test_")
+                or not canonical_rel.endswith(".py")
+            ):
+                violations.append(f"{runner_rel}: NON_CI_TEST_FILES entry '{raw_rel}' must be a canonical path matching Tests/**/test_*.py")
+            elif not (root / canonical_rel).is_file():
+                violations.append(f"{runner_rel}: stale NON_CI_TEST_FILES entry '{canonical_rel}' does not exist on disk")
             if not isinstance(val_node, ast.Constant) or not isinstance(val_node.value, str) or not val_node.value.strip():
-                violations.append(f"{runner_rel}: NON_CI_TEST_FILES entry '{rel}' must include a non-empty justification")
+                violations.append(f"{runner_rel}: NON_CI_TEST_FILES entry '{raw_rel}' must include a non-empty justification")
 
     for required_suite in (
         "Tests/AgentRuntime/test_superagent_runtime.py",
         "Tests/AgentRuntime/test_architecture_invariants.py",
         "Tests/AgentRuntime/test_situational_context.py",
         "Tests/AgentRuntime/test_runtime.py",
+        "Tests/Python/test_mac_audio_transfer_robustness.py",
     ):
         if required_suite in excluded_keys:
             violations.append(f"{runner_rel}: critical suite '{required_suite}' must not be excluded in NON_CI_TEST_FILES")
+
+    tests_root = root / "Tests"
+    if tests_root.is_dir():
+        for py_test in sorted(tests_root.rglob("test_*.py")):
+            if not py_test.is_file():
+                continue
+            rel_path = py_test.relative_to(root)
+            if any(part.startswith(".") or part in ("__pycache__", "node_modules") for part in rel_path.parts):
+                continue
+            rel = rel_path.as_posix()
+            parent_rel = py_test.parent.relative_to(root).as_posix()
+            if parent_rel not in core_test_dirs and rel not in excluded_keys:
+                violations.append(
+                    f"{runner_rel}: uncovered Python test suite '{rel}' is outside CORE_TEST_DIRS ({sorted(core_test_dirs)}) and not justified in NON_CI_TEST_FILES"
+                )
 
     if isinstance(required_mods_node, (ast.Tuple, ast.List)):
         required_mods = [

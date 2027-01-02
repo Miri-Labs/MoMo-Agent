@@ -2,9 +2,9 @@
 
 Unwritten environment conventions for running Python, Swift, and `Vendor/SuperAgent` tests cleanly from fresh git worktrees.
 
-## Python `Tests/AgentRuntime/` Suite
+## Python `Tests/AgentRuntime/` & `Tests/Python/` Suites
 
-Run the unified CI test suite, targeted unittest subsets, or ad-hoc runtime probes (`aiohttp` / `mcp`) via:
+Run the unified CI test suite, targeted unittest subsets, or ad-hoc runtime probes (`aiohttp` / `aiortc` / `mcp`) via:
 
 ```sh
 python3 -B Tests/Support/run-agent-runtime-tests.py
@@ -12,9 +12,9 @@ python3 -B Tests/Support/run-agent-runtime-tests.py Tests/AgentRuntime/test_supe
 python3 -B Tests/Support/run-agent-runtime-tests.py --exec -c "import aiohttp; print(aiohttp.__version__)"
 ```
 
-- Auto-selects an interpreter with `aiohttp` installed (active Python on CI/venv, or `~/Library/Application Support/MoMoAgent/Agent/runtime/venv/bin/python3` on macOS; override via `MOMO_TEST_PYTHON`).
+- Auto-selects an interpreter matching `REQUIRED_TEST_MODULES` (`aiohttp`, `aiortc`/`av`, etc. — active Python on CI/venv, or `~/Library/Application Support/MoMoAgent/Agent/runtime/venv/bin/python3` on macOS; override via `MOMO_TEST_PYTHON`).
 - Runs with `-B`, `PYTHONDONTWRITEBYTECODE=1`, and `cwd` pinned to the checkout root so test and `--exec` probe runs stay free of `__pycache__` clutter. Pass repo-root-relative or absolute script paths to `--exec` (and `PYTHONPATH=Apps/MacApp/Runtime` / `sys.path.insert(0, 'Apps/MacApp/Runtime')` when importing flat runtime modules); default mode keeps `-c` for `unittest --catch`.
-- Keep `Tests/Support/run-agent-runtime-tests.py` as the single source of truth for CI test coverage (`.github/workflows/ci.yml` delegates to it).
+- Keep `Tests/Support/run-agent-runtime-tests.py` as the single source of truth for CI test coverage (`.github/workflows/ci.yml` delegates to it; `check-architecture-invariants.py` enforces that every `Tests/**/test_*.py` is covered by `CORE_TEST_DIRS` or justified in `NON_CI_TEST_FILES`).
 
 ## Web Chat Renderer & Brand Motion (`node`)
 
@@ -65,6 +65,10 @@ python3 -B Tests/Support/sync-chat-localization.py
 - **`Packages/MoMoAgentKit`** (`MoMoRecordingTests`, `MoMoLinkTests`, `MoMoArchiveTests`, `MoMoContractsTests`, `MoMoAudioDSPTests`) runs standalone with zero native binary symlinks:
   ```sh
   swift test --package-path Packages/MoMoAgentKit --filter MoMoRecordingTests
+  ```
+- **`Packages/MoMoMacSpeech`** (`MoMoMacSpeechTests`) runs standalone with zero native binary symlinks (CoreML model-fixture tests auto-skip via `XCTSkipUnless` when local weights/fixtures are absent):
+  ```sh
+  swift test --package-path Packages/MoMoMacSpeech
   ```
 - **Tailnet lifecycle & transport recovery (`EmbeddedTailnet` / `EmbeddedTailnetTransport`)** runs standalone against an offline `TailscaleKit` SDK double inside a self-cleaning temp directory:
   ```sh

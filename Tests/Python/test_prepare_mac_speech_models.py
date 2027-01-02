@@ -4,10 +4,12 @@ import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
 import json
+import os
 from pathlib import Path
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -51,24 +53,32 @@ class PrepareMacSpeechModelsTests(unittest.TestCase):
         self.assertIn("AudioSetAST/AudioSetAST.mlmodelc/weights/weight.bin", paths)
 
     def test_hf_endpoint_mirror_override(self):
-        import os
         mod = _load_module()
-        prev = os.environ.get("HF_ENDPOINT")
-        try:
-            os.environ["HF_ENDPOINT"] = "https://hf-mirror.com/"
-            resolved = mod.resolve_base_url(
-                "https://huggingface.co/xilanhua12138/MoMo-Agent-Mac-Speech-CoreML/resolve/abc123/",
-                None,
+        catalog = {
+            "baseURL": "https://huggingface.co/xilanhua12138/MoMo-Agent-Mac-Speech-CoreML/resolve/abc123/",
+            "fallbackBaseURLs": [
+                "https://hf-mirror.com/xilanhua12138/MoMo-Agent-Mac-Speech-CoreML/resolve/abc123",
+                "https://huggingface.co/xilanhua12138/MoMo-Agent-Mac-Speech-CoreML/resolve/abc123",
+            ],
+        }
+        expected_default = [
+            "https://huggingface.co/xilanhua12138/MoMo-Agent-Mac-Speech-CoreML/resolve/abc123/",
+            "https://hf-mirror.com/xilanhua12138/MoMo-Agent-Mac-Speech-CoreML/resolve/abc123/",
+        ]
+        with patch.dict(os.environ, {"HF_ENDPOINT": "https://mirror-env.example/"}):
+            self.assertEqual(
+                mod.resolve_base_urls(catalog, None),
+                ["https://mirror-env.example/xilanhua12138/MoMo-Agent-Mac-Speech-CoreML/resolve/abc123/"],
             )
             self.assertEqual(
-                resolved,
-                "https://hf-mirror.com/xilanhua12138/MoMo-Agent-Mac-Speech-CoreML/resolve/abc123/",
+                mod.resolve_base_urls(catalog, "https://custom.example/models"),
+                ["https://custom.example/models/"],
             )
-        finally:
-            if prev is None:
-                os.environ.pop("HF_ENDPOINT", None)
-            else:
-                os.environ["HF_ENDPOINT"] = prev
+        with patch.dict(os.environ, {"HF_ENDPOINT": "   "}):
+            self.assertEqual(mod.resolve_base_urls(catalog, None), expected_default)
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("HF_ENDPOINT", None)
+            self.assertEqual(mod.resolve_base_urls(catalog, None), expected_default)
 
     def test_download_skip_cached_and_verify_only(self):
         mod = _load_module()
@@ -102,7 +112,7 @@ class PrepareMacSpeechModelsTests(unittest.TestCase):
         thread.start()
 
         try:
-            with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {"NO_PROXY": "*", "no_proxy": "*"}), tempfile.TemporaryDirectory() as tmp:
                 tmp_path = Path(tmp)
                 cat_file = tmp_path / "catalog.json"
                 out_dir = tmp_path / "models"
