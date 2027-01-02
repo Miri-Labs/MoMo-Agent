@@ -512,6 +512,21 @@ class AnthropicTransportTests(unittest.TestCase):
             is_oauth=True,
         )
         self.assertNotIn("thinking", fable)
+        for model, thinking in (
+            ("claude-opus-5-6", None),
+            ("claude-sonnet-5-6", None),
+            ("claude-sonnet-5-5", {"type": "between_tools"}),
+            ("claude-haiku-5-5", {"type": "disabled"}),
+        ):
+            kwargs = at.build_anthropic_kwargs(
+                model=model,
+                messages=[{"role": "user", "content": "Hi"}],
+                tools=None,
+                max_tokens=32,
+                reasoning_config={"enabled": False},
+                is_oauth=True,
+            )
+            self.assertEqual(kwargs.get("thinking"), thinking, model)
 
         # Mandatory adaptive non-Claude models (e.g. MiniMax-M3.1-Flash / MiniMax-M4) must send
         # explicit adaptive thinking + bounded effort instead of omitting output_config (server default `max`).

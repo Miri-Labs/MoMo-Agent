@@ -6226,7 +6226,7 @@ class CodexAuthAutoRefreshTests(unittest.IsolatedAsyncioTestCase):
 
             gateway.dsh_provider = "openai-codex"
             gateway.dsh_ready = True
-            gateway._dsh_codex_token_digest = hashlib.sha256(b"stale-plus-token").hexdigest()[:16]
+            gateway._dsh_oauth_token_digest = hashlib.sha256(b"stale-plus-token").hexdigest()[:16]
             stop_mock = Mock()
             gateway._stop_dsh_process = stop_mock  # type: ignore[method-assign]
 
@@ -6238,12 +6238,12 @@ class CodexAuthAutoRefreshTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertIsNotNone(notice)
             self.assertEqual(notice["kind"], "auth")
-            self.assertTrue(gateway._codex_auth_refresh_needed)
+            self.assertTrue(gateway._oauth_refresh_needed)
             self.assertIsNotNone(pn.read_provider_notice(data))
 
             # 2. Failed refresh preserves the auth notice and 24h background hold, without restarting dsh.
             with patch.object(sg, "refresh_codex_runtime_token", side_effect=RuntimeError("revoked")):
-                refreshed = await gateway._try_refresh_codex_dsh_credentials()
+                refreshed = await gateway._try_refresh_dsh_oauth_credentials()
             self.assertFalse(refreshed)
             self.assertTrue(gateway.dsh_ready)
             stop_mock.assert_not_called()
@@ -6252,14 +6252,14 @@ class CodexAuthAutoRefreshTests(unittest.IsolatedAsyncioTestCase):
 
             # 3. Cooldown prevents immediate retry storm.
             with patch.object(sg, "refresh_codex_runtime_token", return_value="fresh-pro-token") as refresh_fn:
-                refreshed_during_cooldown = await gateway._try_refresh_codex_dsh_credentials()
+                refreshed_during_cooldown = await gateway._try_refresh_dsh_oauth_credentials()
             self.assertFalse(refreshed_during_cooldown)
             refresh_fn.assert_not_called()
 
             # 4. Unchanged token also preserves the auth notice and background hold, without restarting dsh.
-            gateway._last_codex_refresh_attempt = None
+            gateway._last_oauth_refresh_attempt = None
             with patch.object(sg, "refresh_codex_runtime_token", return_value="stale-plus-token"):
-                refreshed_same = await gateway._try_refresh_codex_dsh_credentials()
+                refreshed_same = await gateway._try_refresh_dsh_oauth_credentials()
             self.assertFalse(refreshed_same)
             self.assertTrue(gateway.dsh_ready)
             stop_mock.assert_not_called()
@@ -6267,16 +6267,81 @@ class CodexAuthAutoRefreshTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNotNone(pn.background_provider_hold(data, "openai-codex"))
 
             # 5. A fresh token clears both notice and 24h background hold, invalidates quota cache, and restarts dsh.
-            gateway._last_codex_refresh_attempt = None
+            gateway._last_oauth_refresh_attempt = None
             with patch.object(sg, "refresh_codex_runtime_token", return_value="fresh-pro-token"), \
                     patch.object(gateway._quota_cache, "invalidate") as invalidate_quota:
-                refreshed_ok = await gateway._try_refresh_codex_dsh_credentials()
+                refreshed_ok = await gateway._try_refresh_dsh_oauth_credentials()
             self.assertTrue(refreshed_ok)
             self.assertFalse(gateway.dsh_ready)
             stop_mock.assert_called_once()
             invalidate_quota.assert_called_once()
             self.assertIsNone(pn.read_provider_notice(data))
             self.assertIsNone(pn.background_provider_hold(data, "openai-codex"))
+
+
+class ClaudeAuthAutoRefreshTests(unittest.IsolatedAsyncioTestCase):
+    async def test_expired_claude_token_restarts_dsh_once_newer_credentials_exist(self) -> None:
+        import hashlib
+        import os
+        from unittest.mock import Mock, patch
+        import momo_agent as runtime
+        import provider_notice as pn
+        import superagent_gateway as sg
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "agent"
+            connection = runtime.initialize(data, 8793)
+            gateway = sg.SuperAgentGateway(
+                data,
+                connection,
+                python_executable=Path(sys.executable),
+                base_env=dict(os.environ),
+                manage_dsh=True,
+            )
+            self.addCleanup(gateway.store.db.close)
+            self.addCleanup(gateway.bridge.close)
+
+            gateway.dsh_provider = "anthropic"
+            gateway.dsh_ready = True
+            stop_mock = Mock()
+            gateway._stop_dsh_process = stop_mock  # type: ignore[method-assign]
+            expired = "Invalid authentication credentials"
+
+            # 1. An Anthropic API key has no login to refresh, so only the notice is recorded.
+            gateway._record_provider_issue(expired, provider="anthropic", status_code=401)
+            self.assertFalse(gateway._oauth_refresh_needed)
+
+            # 2. A subscription token flags a refresh attempt.
+            gateway._dsh_oauth_token_digest = hashlib.sha256(b"sk-ant-oat01-old").hexdigest()[:16]
+            notice = gateway._record_provider_issue(expired, provider="anthropic", status_code=401)
+            self.assertEqual(notice["kind"], "auth")
+            self.assertTrue(gateway._oauth_refresh_needed)
+
+            # Only the subscription logins know how to refresh.
+            with patch.object(sg, "resolve_superagent_llm", return_value={"env": {"ANTHROPIC_OAUTH_TOKEN": "sk-ant-oat01-new"}}):
+                self.assertIsNone(gateway._refresh_oauth_token("gemini"))
+
+            # 3. A lost login, an unchanged token or a fallback API key keeps the notice and hold without a restart.
+            for env in (ValueError("signed out"), {"ANTHROPIC_OAUTH_TOKEN": "sk-ant-oat01-old"}, {"MOMO_LLM_API_KEY": "sk-ant-api03"}):
+                gateway._last_oauth_refresh_attempt = None
+                resolved = {"side_effect": env} if isinstance(env, Exception) else {"return_value": {"env": env}}
+                with patch.object(sg, "resolve_superagent_llm", **resolved):
+                    self.assertFalse(await gateway._try_refresh_dsh_oauth_credentials())
+            self.assertTrue(gateway.dsh_ready)
+            stop_mock.assert_not_called()
+            self.assertIsNotNone(pn.read_provider_notice(data))
+            self.assertIsNotNone(pn.background_provider_hold(data, "anthropic"))
+
+            # 4. Newer credentials wait for the cooldown, then clear the notice and hold and restart dsh.
+            fresh = {"env": {"ANTHROPIC_OAUTH_TOKEN": "sk-ant-oat01-new"}}
+            with patch.object(sg, "resolve_superagent_llm", return_value=fresh):
+                self.assertFalse(await gateway._try_refresh_dsh_oauth_credentials())
+                gateway._last_oauth_refresh_attempt = None
+                self.assertTrue(await gateway._try_refresh_dsh_oauth_credentials())
+            self.assertFalse(gateway.dsh_ready)
+            stop_mock.assert_called_once()
+            self.assertIsNone(pn.read_provider_notice(data))
+            self.assertIsNone(pn.background_provider_hold(data, "anthropic"))
 
 
 class ResumableAttachmentUploadTests(unittest.IsolatedAsyncioTestCase):
