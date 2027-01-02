@@ -7662,10 +7662,12 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(skipped_ft, ["missing.png", "bad_digest.png", "bad_b64.png", "empty_sub.png", "fake_img.pdf"])
             self.assertEqual(gw._build_router_image_blocks("{not-json"), ([], []))
 
-            # 6. System prompt includes blind-state anti-mis-attach rule.
+            # 6. System prompt includes blind-state anti-mis-attach rule, and long prompts preserve video marker.
             sys_prompt = gw._build_main_chat_system_prompt(memory_snapshot="")
             self.assertIn("盲态", sys_prompt)
             self.assertIn("严禁盲目 `momo_attach_worker`", sys_prompt)
+            long_video_prompt = ("很长的说明" * 500) + "\n\n[用户附带视频: demo.mp4 (本地路径: /tmp/demo.mp4)]"
+            self.assertIn("[用户附带视频: demo.mp4", AgyGateway._summarize_prompt_for_router(long_video_prompt))
 
             # 7. _recent_conversation_excerpt & _unseen_assistant_messages_since preserve empty-body placeholders.
             last_seq = gw._latest_message_seq()
@@ -7681,8 +7683,9 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("[图片: shot.png]", gw._recent_conversation_excerpt(limit=12, exclude_run_id=run1))
             unseen_text, _ = gw._unseen_assistant_messages_since(last_seq)
             self.assertIn("[Momo 后台/主动回复] [图片: chart.png]", unseen_text)
-            self.assertEqual(gw._format_attachment_placeholders(json.dumps([{"kind": "image", "name": ""}, {"kind": "document"}])), "[图片] [附件]")
-            self.assertEqual(gw._format_attachment_placeholders("{bad"), "")
+            from conversation_store import format_attachment_placeholders
+            self.assertEqual(format_attachment_placeholders(json.dumps([{"kind": "image", "name": ""}, {"kind": "document"}])), "[图片] [附件]")
+            self.assertEqual(format_attachment_placeholders("{bad"), "")
         finally:
             gw._client_factory = orig_factory
             await gw.on_cleanup(app)

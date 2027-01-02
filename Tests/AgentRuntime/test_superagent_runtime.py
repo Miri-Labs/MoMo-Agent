@@ -6769,6 +6769,145 @@ class ResumableAttachmentUploadTests(unittest.IsolatedAsyncioTestCase):
                 latest_msg = gateway.store.page(after=0, limit=50)["data"][-1]["content"]
                 self.assertIn("整理会议纪要", latest_msg)
 
+    async def test_dsh_image_prompt_and_empty_body_history_parity(self):
+        import argparse
+        import contextlib
+        import hashlib
+        import os
+        from unittest import mock
+        from aiohttp.test_utils import TestClient, TestServer
+        import momo_agent as runtime
+        import momo_cli
+        import superagent_gateway as sg
+        from superagent_runtime import MOMO_PROMPT_CONFIG
+
+        # 1. DSH prompt overrides align with AGY: read_image before routing + blind-state anti-attach guard.
+        overrides = MOMO_PROMPT_CONFIG["overrides"]
+        self.assertIn("read_image", overrides["runtime/shared"]["text"])
+        orch_text = overrides["runtime/orchestrator"]["text"]
+        self.assertIn("先调用 `read_image`", orch_text)
+        self.assertIn("严禁盲目 `attach`", orch_text)
+        disp_text = overrides["runtime/dispatch"]["text"]
+        self.assertIn("read_image", disp_text)
+        self.assertIn("严禁盲目 `attach`", disp_text)
+
+        # 2. Empty-body image/document messages preserve [图片: ...] / [附件: ...] across
+        #    DSH /momo/internal/superagent/context, works.context_json, and momo-cli conversation.
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "agent"
+            conn = runtime.initialize(data, 8798)
+            gateway = sg.SuperAgentGateway(
+                data,
+                conn,
+                python_executable=Path(sys.executable),
+                base_env=dict(os.environ),
+                manage_dsh=False,
+            )
+            self.addCleanup(gateway.bridge.close)
+            self.addCleanup(gateway.store.db.close)
+            app = gateway.create_app()
+
+            def _put_asset(raw: bytes) -> str:
+                sha = hashlib.sha256(raw).hexdigest()
+                gateway.attachment_assets.mkdir(parents=True, exist_ok=True)
+                (gateway.attachment_assets / sha).write_bytes(raw)
+                return sha
+
+            png_bytes = b"\x89PNG\r\n\x1a\n" + b"dsh-parity-png"
+            pdf_bytes = b"%PDF-1.7\ndsh-parity-pdf"
+            png_sha, pdf_sha = _put_asset(png_bytes), _put_asset(pdf_bytes)
+
+            op_img = str(uuid.uuid4())
+            gateway._admit_user_message({
+                "operation_id": op_img,
+                "content": "",
+                "attachments": [{"id": str(uuid.uuid4()), "name": "shot.png", "kind": "image", "media_type": "image/png", "byte_count": len(png_bytes), "asset_sha256": png_sha}],
+            })
+            op_pdf = str(uuid.uuid4())
+            gateway._admit_user_message({
+                "operation_id": op_pdf,
+                "content": "",
+                "attachments": [{"id": str(uuid.uuid4()), "name": "spec.pdf", "kind": "document", "media_type": "application/pdf", "byte_count": len(pdf_bytes), "asset_sha256": pdf_sha}],
+            })
+            gateway.store.append_assistant(
+                "worker:dsh-chart", "", time.time(),
+                attachments=[{"id": str(uuid.uuid4()), "name": "chart.png", "kind": "image", "media_type": "image/png", "byte_count": len(png_bytes), "asset_sha256": png_sha}],
+            )
+            op_next = str(uuid.uuid4())
+            gateway._admit_user_message({"operation_id": op_next, "content": "结合上面的图总结下"})
+
+            # Check works.context_json on the follow-up work preserves prior empty-body image & doc placeholders.
+            work_row = gateway.store.db.execute("SELECT context_json FROM works WHERE id=?", (f"work-{op_next}",)).fetchone()
+            assert work_row is not None
+            work_hist = json.loads(work_row["context_json"])
+            self.assertIn({"role": "user", "content": "[图片: shot.png]"}, work_hist)
+            self.assertIn({"role": "user", "content": "[附件: spec.pdf]"}, work_hist)
+            self.assertIn({"role": "assistant", "content": "[图片: chart.png]"}, work_hist)
+
+            # Check DSH /momo/internal/superagent/context preserves placeholders in messages
+            # while feeding only real owner prose (not synthetic placeholders) into life_context recall.
+            import life_context
+            captured_recall_texts: list[list[str]] = []
+            def _fake_life_context(*_a, **kw):
+                captured_recall_texts.append(list(kw.get("texts") or []))
+                return {"ok": True}
+
+            async with TestClient(TestServer(app)) as client:
+                bridge_headers = {"X-MoMo-Bridge": gateway.bridge_secret}
+                with mock.patch.object(life_context, "build_life_context_pack", side_effect=_fake_life_context):
+                    resp = await client.get(
+                        f"/momo/internal/superagent/context?thread_id=chat:work-{op_next}&message_id=user-{op_next}&include_body=1",
+                        headers=bridge_headers,
+                    )
+                self.assertEqual(resp.status, 200)
+                ctx = await resp.json()
+            by_id = {m["id"]: m["text"] for m in ctx["messages"]}
+            self.assertEqual(by_id[f"user-{op_img}"], "[图片: shot.png]")
+            self.assertEqual(by_id[f"user-{op_pdf}"], "[附件: spec.pdf]")
+            self.assertEqual(by_id[f"user-{op_next}"], "结合上面的图总结下")
+            self.assertTrue(any(m.get("bot") and m["text"] == "[图片: chart.png]" for m in ctx["messages"]))
+            self.assertEqual(captured_recall_texts, [["结合上面的图总结下"]])
+
+            # Check momo-cli conversation (listing + --query) and AGY session_search (listing + query)
+            # all preserve placeholders instead of empty content.
+            cli_out = momo_cli._cmd_conversation(
+                data,
+                argparse.Namespace(query=None, since=None, until=None, limit=20),
+            )
+            cli_by_id = {m["id"]: m["content"] for m in cli_out["messages"]}
+            self.assertEqual(cli_by_id[f"user-{op_img}"], "[图片: shot.png]")
+            self.assertEqual(cli_by_id[f"user-{op_pdf}"], "[附件: spec.pdf]")
+            self.assertEqual(cli_by_id[f"user-{op_next}"], "结合上面的图总结下")
+
+            cli_q = momo_cli._cmd_conversation(
+                data,
+                argparse.Namespace(query="spec.pdf", alternative_query=[], since=None, until=None, limit=20),
+            )
+            self.assertTrue(any(m["content"] == "[附件: spec.pdf]" for m in cli_q["messages"]))
+
+            sess_list = gateway._run_memory_tool_op("session_search", {"limit": 20})
+            sess_contents = [m["content"] for m in sess_list["messages"]]
+            self.assertIn("[图片: shot.png]", sess_contents)
+            self.assertIn("[附件: spec.pdf]", sess_contents)
+            self.assertIn("[图片: chart.png]", sess_contents)
+            self.assertTrue(all("attachments_json" not in m for m in sess_list["messages"]))
+
+            sess_q = gateway._run_memory_tool_op("session_search", {"query": "shot.png", "limit": 20})
+            self.assertTrue(any(m["content"] == "[图片: shot.png]" for m in sess_q["messages"]))
+
+            # Legacy DB without attachments_json column does not fail in momo-cli conversation.
+            legacy_dir = Path(tmp) / "legacy"
+            (legacy_dir / "runtime").mkdir(parents=True)
+            with contextlib.closing(sqlite3.connect(legacy_dir / "runtime/conversation.sqlite")) as ldb:
+                ldb.execute("CREATE TABLE messages(seq INTEGER PRIMARY KEY, id TEXT, role TEXT, content TEXT, created_at REAL, run_id TEXT)")
+                ldb.execute("INSERT INTO messages VALUES(1,'u1','user','hello [#0123456789ab]',100.0,'r1')")
+                ldb.commit()
+            legacy_out = momo_cli._cmd_conversation(
+                legacy_dir,
+                argparse.Namespace(query=None, since=None, until=None, limit=10),
+            )
+            self.assertEqual(legacy_out["messages"][0]["content"], "hello [#redacted]")
+
 
 if __name__ == "__main__":
     unittest.main()

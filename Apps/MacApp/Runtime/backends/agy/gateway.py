@@ -24,7 +24,13 @@ import uuid
 from aiohttp import web
 
 from backends.registry import read_configured_model
-from conversation_store import ConversationConflictError, sniff_attachment_media_type, strip_delivery_directives
+from conversation_store import (
+    ConversationConflictError,
+    format_attachment_placeholders,
+    parse_attachment_list,
+    sniff_attachment_media_type,
+    strip_delivery_directives,
+)
 from momo_choices_parser import extract_momo_choices_blocks, strip_momo_choices_blocks
 from runtime_engine import PROACTIVE_MODES, read_engine_config, write_engine_config
 from runtime_logging import build_startup_banner, configure_runtime_logging
@@ -1410,28 +1416,11 @@ class AgyGateway(SuperAgentGateway):
                     return f"{head}…\n\n{choices_block}" if head else choices_block
         return text[:max_chars]
 
-    @staticmethod
-    def _parse_attachment_list(raw: str | None) -> list[dict[str, Any]]:
-        if not raw:
-            return []
-        try:
-            parsed = json.loads(raw)
-        except (ValueError, TypeError):
-            return []
-        return [x for x in parsed if isinstance(x, dict)] if isinstance(parsed, list) else []
-
-    @classmethod
-    def _format_attachment_placeholders(cls, attachments_json: str | None) -> str:
-        return " ".join(
-            f"[{'图片' if item.get('kind') == 'image' else '附件'}{f': {name}' if (name := ' '.join(str(item.get('name') or '').split())) else ''}]"
-            for item in cls._parse_attachment_list(attachments_json)
-        )
-
     def _build_router_image_blocks(self, attachments_json: str | None) -> tuple[list[dict[str, Any]], list[str]]:
         blocks: list[dict[str, Any]] = []
         skipped: list[str] = []
         total_bytes = 0
-        for item in self._parse_attachment_list(attachments_json):
+        for item in parse_attachment_list(attachments_json):
             if item.get("kind") != "image":
                 continue
             name = " ".join(str(item.get("name") or "").split()) or "image"
@@ -1471,7 +1460,7 @@ class AgyGateway(SuperAgentGateway):
             log.debug("AGY failed reading recent conversation excerpt: %s", exc)
             return ""
         stitched = stitch_assistant_turns(
-            ({"role": r["role"], "content": str(r["content"] or "").strip() or self._format_attachment_placeholders(r["attachments_json"]), "run_id": r["run_id"]} for r in reversed(rows)),
+            ({"role": r["role"], "content": str(r["content"] or "").strip() or format_attachment_placeholders(r["attachments_json"]), "run_id": r["run_id"]} for r in reversed(rows)),
             exclude_run_id=exclude_run_id,
         )
         lines = [
@@ -1496,7 +1485,7 @@ class AgyGateway(SuperAgentGateway):
             return "", max(0, int(after_seq))
         max_seq = max(int(r["seq"]) for r in rows)
         stitched = stitch_assistant_turns(
-            ({"role": "assistant", "content": str(r["content"] or "").strip() or self._format_attachment_placeholders(r["attachments_json"]), "run_id": r["run_id"]} for r in reversed(rows))
+            ({"role": "assistant", "content": str(r["content"] or "").strip() or format_attachment_placeholders(r["attachments_json"]), "run_id": r["run_id"]} for r in reversed(rows))
         )[-6:]
         lines, budget = [], 3600
         for item in stitched:
@@ -1560,7 +1549,7 @@ class AgyGateway(SuperAgentGateway):
         if len(raw_prompt) <= 2200:
             return raw_prompt
         preserved_blocks, body = [], raw_prompt
-        for marker in ("[用户选中的录音转录：", "[用户附带图片:"):
+        for marker in ("[用户选中的录音转录：", "[用户附带图片:", "[用户附带视频:"):
             start = 0
             while (idx := body.find(marker, start)) >= 0:
                 end = body.find("\n\n[", idx + len(marker))

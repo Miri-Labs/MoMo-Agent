@@ -684,17 +684,29 @@ def _cmd_conversation(data: Path, args: argparse.Namespace) -> dict:
         clauses.append("created_at <= ?"); params.append(until_ts)
     where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
     params.append(limit)
+    from conversation_store import format_attachment_placeholders
+
     with contextlib.closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)) as conn:
         conn.row_factory = sqlite3.Row
+        has_att = any(c[1] == "attachments_json" for c in conn.execute("PRAGMA table_info(messages)"))
+        att_col = "attachments_json" if has_att else "NULL AS attachments_json"
         rows = conn.execute(
-            f"SELECT seq, id, role, content, created_at, run_id FROM messages {where_sql} ORDER BY seq DESC LIMIT ?",
+            f"SELECT seq, id, role, content, {att_col}, created_at, run_id FROM messages {where_sql} ORDER BY seq DESC LIMIT ?",
             params,
         ).fetchall()
-    messages = [
-        {**dict(row), "content": _redact_host_grant_tokens(row["content"]) if isinstance(row["content"], str) else row["content"],
-         "created_at_local": _local_dt(row["created_at"])}
-        for row in reversed(rows)
-    ]
+    messages = []
+    for row in reversed(rows):
+        raw = row["content"]
+        display = raw if isinstance(raw, str) and raw.strip() else (format_attachment_placeholders(row["attachments_json"]) or raw)
+        messages.append({
+            "seq": row["seq"],
+            "id": row["id"],
+            "role": row["role"],
+            "content": _redact_host_grant_tokens(display) if isinstance(display, str) else display,
+            "created_at": row["created_at"],
+            "run_id": row["run_id"],
+            "created_at_local": _local_dt(row["created_at"]),
+        })
     return {"current_local_time": _local_dt(time.time()), "messages": messages}
 
 
