@@ -98,6 +98,7 @@ public final class AgentHTTPStream: NSObject, URLSessionDataDelegate, @unchecked
             status: response.statusCode,
             contentType: response.mimeType,
             retryAfter: response.value(forHTTPHeaderField: "Retry-After"),
+            etag: response.value(forHTTPHeaderField: "ETag"),
             contentLength: contentLength,
             contentRange: response.value(forHTTPHeaderField: "Content-Range"),
             acceptRanges: response.value(forHTTPHeaderField: "Accept-Ranges"),

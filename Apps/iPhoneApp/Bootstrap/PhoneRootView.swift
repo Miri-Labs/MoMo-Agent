@@ -9,10 +9,12 @@ struct PhoneRootView: View {
     let runtime: PhoneRuntime
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Namespace private var profileTransitionNamespace
     @State private var selectedTab: PhoneTab = .chat
     @State private var showingSettings = false
     @State private var showingProfile = false
     @State private var profileInitialDestination: MoMoProfileDestination? = nil
+    @State private var profileUsesZoomTransition = false
     @State private var notebookTarget: String?
     @State private var discussionRequest: UUID?
     @State private var composerFocusToken: UInt64 = 0
@@ -100,25 +102,15 @@ struct PhoneRootView: View {
 
     private func openMoMoProfile(destination: MoMoProfileDestination? = nil) {
         profileInitialDestination = destination
-        if reduceMotion {
-            showingProfile = true
-        } else {
-            withAnimation(.spring(response: 0.44, dampingFraction: 0.85)) {
-                showingProfile = true
-            }
+        profileUsesZoomTransition = (selectedTab == .chat && destination == nil && !reduceMotion)
+        if let memories = runtime.remoteAgent.context?.memories, !memories.isEmpty {
+            runtime.remoteAgent.prewarmMemoryProjection(memories: memories)
         }
+        showingProfile = true
     }
 
     private func closeMoMoProfile() {
-        if reduceMotion {
-            showingProfile = false
-            profileInitialDestination = nil
-        } else {
-            withAnimation(.spring(response: 0.40, dampingFraction: 0.86)) {
-                showingProfile = false
-                profileInitialDestination = nil
-            }
-        }
+        showingProfile = false
     }
 
     private func focusComposerSoon() {
@@ -134,21 +126,19 @@ struct PhoneRootView: View {
     }
 
     private var mainTabs: some View {
-        ZStack {
-            tabViewContent
-                .tint(MoMoPalette.ink)
-                .phonePageSurface()
-                .scaleEffect(showingProfile && !reduceMotion ? 0.93 : 1.0)
-                .blur(radius: showingProfile && !reduceMotion ? 5.5 : 0)
-                .opacity(showingProfile ? 0.08 : 1.0)
-                .allowsHitTesting(!showingProfile)
-                .accessibilityHidden(showingProfile)
-
-            if showingProfile {
-                MoMoProfileHomeView(
+        tabViewContent
+            .tint(MoMoPalette.ink)
+            .phonePageSurface()
+            .environment(runtime.remoteAgent)
+            .environment(runtime.uploader)
+            .fullScreenCover(isPresented: $showingProfile, onDismiss: {
+                profileInitialDestination = nil
+                profileUsesZoomTransition = false
+            }) {
+                let profileView = MoMoProfileHomeView(
                     spaceStore: runtime.remoteAgent.space,
+                    taskStore: runtime.remoteAgent.store,
                     isOnline: runtime.remoteAgent.connectionManager.state == .ready,
-                    isBusy: runtime.remoteAgent.store?.hasActiveTask == true,
                     fallbackMemoryCount: runtime.remoteAgent.context?.memories.count ?? 0,
                     initialDestination: profileInitialDestination,
                     onDismiss: { closeMoMoProfile() },
@@ -169,13 +159,17 @@ struct PhoneRootView: View {
                         }
                     )
                 }
-                .transition(.opacity)
-                .zIndex(40)
+                .environment(runtime.remoteAgent)
+                .environment(runtime.uploader)
+
+                if profileUsesZoomTransition && !reduceMotion {
+                    profileView
+                        .navigationTransition(.zoom(sourceID: "momo.profile.avatar", in: profileTransitionNamespace))
+                } else {
+                    profileView
+                }
             }
-        }
-        .environment(runtime.remoteAgent)
-        .environment(runtime.uploader)
-        .sheet(isPresented: $showingSettings) {
+            .sheet(isPresented: $showingSettings) {
             NavigationStack {
                 SettingsView(archive: runtime.archive, remoteAgent: runtime.remoteAgent,
                     uploader: runtime.uploader,
@@ -220,6 +214,7 @@ struct PhoneRootView: View {
                     },
                     openSpace: { selectedTab = .space },
                     openProfile: { openMoMoProfile(destination: nil) },
+                    profileTransitionNamespace: profileTransitionNamespace,
                     canDictate: { [weak agent = runtime.remoteAgent] in agent?.backendDataClient != nil },
                     dictate: { [weak agent = runtime.remoteAgent] samples in
                         guard let agent else { throw ChatVoiceFailure.unavailable }
@@ -254,7 +249,7 @@ struct PhoneRootView: View {
                     )
                 }
             }
-            Tab(String(localized: "Space"), systemImage: "square.grid.2x2", value: .space) {
+            Tab(String(localized: "资源库"), systemImage: "rectangle.stack", value: .space) {
                 NavigationStack {
                     PhoneSpaceTabHost(
                         runtime: runtime,
@@ -425,8 +420,8 @@ private struct PhoneSpaceTabHost: View {
             )
         } else {
             PhoneUnconnectedMacPlaceholder(
-                navigationTitle: "Space",
-                systemImage: "square.grid.2x2",
+                navigationTitle: "资源库",
+                systemImage: "rectangle.stack",
                 description: "配对并连接 Mac 后，对话里的网页、文档、图片和视频会自动收纳在这里。"
             ) {
                 runtime.remoteAgent.advanceSetup(.connect)
@@ -446,6 +441,7 @@ private struct PhoneMemoryTabHost: View {
             RemoteMemoryView(
                 sync: sync,
                 taskStore: runtime.remoteAgent.store,
+                projection: runtime.remoteAgent.memoryProjection,
                 learnedPreferencesRefreshToken: runtime.remoteAgent.learnedPreferencesRefreshToken,
                 notebookTarget: $notebookTarget,
                 allowsAutoRefresh: { [weak agent = runtime.remoteAgent] in

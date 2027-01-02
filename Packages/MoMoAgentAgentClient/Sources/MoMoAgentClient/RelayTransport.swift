@@ -353,6 +353,7 @@ private actor RelaySessionPool {
                         status: st,
                         contentType: hdrs["content-type"]?.components(separatedBy: ";").first,
                         retryAfter: hdrs["retry-after"],
+                        etag: hdrs["etag"],
                         contentLength: hdrs["content-length"].flatMap { Int64($0.trimmingCharacters(in: .whitespaces)) },
                         contentRange: hdrs["content-range"],
                         acceptRanges: hdrs["accept-ranges"],

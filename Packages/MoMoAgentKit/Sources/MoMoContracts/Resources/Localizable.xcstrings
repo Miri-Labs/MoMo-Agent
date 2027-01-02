@@ -114912,25 +114912,25 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Space"
+            "value": "Library"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Space"
+            "value": "ライブラリ"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "Space"
+            "value": "라이브러리"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "Space"
+            "value": "资源库"
           }
         }
       }
@@ -114940,25 +114940,25 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Space (⌘4)"
+            "value": "Library (⌘4)"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Space（⌘4）"
+            "value": "ライブラリ（⌘4）"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "Space (⌘4)"
+            "value": "라이브러리 (⌘4)"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "Space（⌘4）"
+            "value": "资源库（⌘4）"
           }
         }
       }
@@ -114968,25 +114968,25 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Space (⌘4 · %lld items)"
+            "value": "Library (⌘4 · %lld items)"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Space（⌘4・%lld 件の素材）"
+            "value": "ライブラリ（⌘4・%lld 件の素材）"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "Space (⌘4 · %lld개 항목)"
+            "value": "라이브러리 (⌘4 · %lld개 항목)"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "Space（⌘4 · %lld 项素材）"
+            "value": "资源库（⌘4 · %lld 项素材）"
           }
         }
       }
@@ -115108,25 +115108,25 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Save to Space"
+            "value": "Save to Library"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Space に保存"
+            "value": "ライブラリに保存"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "Space에 저장"
+            "value": "라이브러리에 저장"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "保存到 Space"
+            "value": "保存到资源库"
           }
         }
       }
@@ -115304,25 +115304,25 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "View in Space"
+            "value": "View in Library"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Space で表示"
+            "value": "ライブラリで表示"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "Space에서 보기"
+            "value": "라이브러리에서 보기"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "去 Space 查看"
+            "value": "去资源库查看"
           }
         }
       }
@@ -115780,25 +115780,25 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "New Note in Space"
+            "value": "New Note in Library"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Space に新規メモ"
+            "value": "ライブラリに新規メモ"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "Space에 새 메모"
+            "value": "라이브러리에 새 메모"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "新建笔记到 Space"
+            "value": "新建笔记到资源库"
           }
         }
       }
@@ -116387,6 +116387,622 @@
           "stringUnit": {
             "state": "translated",
             "value": "重试分享 / 导出"
+          }
+        }
+      }
+    },
+    "资源库": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Library"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ライブラリ"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "라이브러리"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "资源库"
+          }
+        }
+      }
+    },
+    "资源库（⌘4）": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Library (⌘4)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ライブラリ（⌘4）"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "라이브러리 (⌘4)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "资源库（⌘4）"
+          }
+        }
+      }
+    },
+    "资源库（⌘4 · %lld 项素材）": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Library (⌘4 · %lld items)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ライブラリ（⌘4・%lld 件の素材）"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "라이브러리 (⌘4 · %lld개 항목)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "资源库（⌘4 · %lld 项素材）"
+          }
+        }
+      }
+    },
+    "去资源库查看": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "View in Library"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ライブラリで表示"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "라이브러리에서 보기"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "去资源库查看"
+          }
+        }
+      }
+    },
+    "新建笔记到资源库": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "New Note in Library"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ライブラリに新規メモ"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "라이브러리에 새 메모"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新建笔记到资源库"
+          }
+        }
+      }
+    },
+    "新建到资源库": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "New in Library"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ライブラリに新規作成"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "라이브러리에 새로 만들기"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新建到资源库"
+          }
+        }
+      }
+    },
+    "影音": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Media"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "メディア"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "미디어"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "影音"
+          }
+        }
+      }
+    },
+    "只看收藏": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Starred Only"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "お気に入りのみ"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "즐겨찾기만 보기"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "只看收藏"
+          }
+        }
+      }
+    },
+    "取消仅看收藏": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Show All Items"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "すべて表示"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "전체 보기"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "取消仅看收藏"
+          }
+        }
+      }
+    },
+    "搜索资源库": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Search Library"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ライブラリを検索"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "라이브러리 검색"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "搜索资源库"
+          }
+        }
+      }
+    },
+    "仅看收藏 · %lld 项": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Starred · %lld"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "お気に入り・%lld 件"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "즐겨찾기 · %lld개"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅看收藏 · %lld 项"
+          }
+        }
+      }
+    },
+    "查看全部": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Show All"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "すべて表示"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "전체 보기"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "查看全部"
+          }
+        }
+      }
+    },
+    "搜索标题、文档或笔记": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Search titles, docs, or notes"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "タイトル・文書・メモを検索"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "제목, 문서 또는 메모 검색"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "搜索标题、文档或笔记"
+          }
+        }
+      }
+    },
+    "没有找到匹配的内容": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No matching items"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "一致する項目がありません"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "일치하는 항목이 없습니다"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "没有找到匹配的内容"
+          }
+        }
+      }
+    },
+    "还没有照片或视频": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No photos or videos yet"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "写真や動画はまだありません"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "아직 사진이나 동영상이 없습니다"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "还没有照片或视频"
+          }
+        }
+      }
+    },
+    "还没有文件或笔记": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No files or notes yet"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ファイルやメモはまだありません"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "아직 파일이나 메모가 없습니다"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "还没有文件或笔记"
+          }
+        }
+      }
+    },
+    "你在对话里收发的照片与视频会自动整理成画廊。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Photos and videos shared in chat are automatically organized here."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "チャットで送受信した写真や動画が自動的にここに整理されます。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "대화에서 주고받은 사진과 동영상이 자동으로 갤러리에 정리됩니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "你在对话里收发的照片与视频会自动整理成画廊。"
+          }
+        }
+      }
+    },
+    "你在对话里收发的网页原型、文档和收藏摘录都会自动收纳在这里。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Interactive pages, documents, and saved snippets from chat are collected here automatically."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "チャットで送受信したインタラクティブページ、文書、保存した抜粋が自動的にここに集約されます。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "대화에서 주고받은 웹 페이지, 문서, 저장한 발췌 내용이 자동으로 이곳에 모입니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "你在对话里收发的网页原型、文档和收藏摘录都会自动收纳在这里。"
+          }
+        }
+      }
+    },
+    "升级 Mac 端后即可使用新版资源库": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Update Mac App for the New Library"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新しいライブラリを使うには Mac アプリを更新してください"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "새 라이브러리를 사용하려면 Mac 앱을 업데이트하세요"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "升级 Mac 端后即可使用新版资源库"
+          }
+        }
+      }
+    },
+    "当前连接的 Mac 端版本较旧，更新到最新版后即可自动同步全部文件与影音画廊。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Your connected Mac app is an older version. Update it to sync all files and media."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "接続中の Mac アプリは古いバージョンです。最新版に更新するとファイルとメディアが自動同期されます。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "연결된 Mac 앱이 이전 버전입니다. 최신 버전으로 업데이트하면 모든 파일과 미디어가 자동 동기화됩니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前连接的 Mac 端版本较旧，更新到最新版后即可自动同步全部文件与影音画廊。"
+          }
+        }
+      }
+    },
+    "%@ · 已陪伴 %lld 天": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ · Together %2$lld days"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@・一緒に %2$lld 日"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ · 함께한 지 %2$lld일"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ · 已陪伴 %2$lld 天"
+          }
+        }
+      }
+    },
+    "更早": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Earlier"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "以前"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "이전"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "更早"
           }
         }
       }

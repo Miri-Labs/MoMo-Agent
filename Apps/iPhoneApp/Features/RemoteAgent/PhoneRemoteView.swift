@@ -15,6 +15,7 @@ struct PhoneRemoteView: View {
     var openMemory: (String?) -> Void = { _ in }
     var openSpace: () -> Void = {}
     var openProfile: () -> Void = {}
+    var profileTransitionNamespace: Namespace.ID? = nil
     var canDictate: (() -> Bool)? = nil
     var dictate: (@Sendable ([Float]) async throws -> String)? = nil
     var stopPlayback: () async -> Void = {}
@@ -35,7 +36,7 @@ struct PhoneRemoteView: View {
                 RemoteConversationView(store: store, agent: agent, library: library, watchStatus: watchStatus,
                     requestWatchStatus: requestWatchStatus, openLibrary: openLibrary, openToday: openToday, reconnect: { reconnecting = true },
                     openDesktop: { showingDesktop = true }, openNotebook: openMemory, openSpace: openSpace,
-                    openProfile: openProfile,
+                    openProfile: openProfile, profileTransitionNamespace: profileTransitionNamespace,
                     canDictate: canDictate, dictate: dictate, stopPlayback: stopPlayback,
                     chatIsVisible: chatIsVisible && !showingDesktop && !showingTasks && !reconnecting, chatIsSelected: chatIsSelected,
                     composerFocusToken: composerFocusToken)
@@ -240,6 +241,7 @@ private struct RemoteConversationView: View {
     let openNotebook: (String?) -> Void
     let openSpace: () -> Void
     let openProfile: () -> Void
+    var profileTransitionNamespace: Namespace.ID? = nil
     let canDictate: (() -> Bool)?
     let dictate: (@Sendable ([Float]) async throws -> String)?
     let stopPlayback: () async -> Void
@@ -548,7 +550,8 @@ private struct RemoteConversationView: View {
             watchStatus: watchStatus,
             requestWatchStatus: requestWatchStatus,
             openLibrary: openLibrary,
-            openProfile: openProfile
+            openProfile: openProfile,
+            profileTransitionNamespace: profileTransitionNamespace
         )
     }
 }
@@ -605,6 +608,7 @@ private struct RemoteIdentityHeader: View {
     let requestWatchStatus: ((Bool) -> Void)?
     let openLibrary: () -> Void
     let openProfile: () -> Void
+    var profileTransitionNamespace: Namespace.ID? = nil
     @Environment(EarphoneCaptureRuntime.self) private var earphone: EarphoneCaptureRuntime?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var badgeGuidePending = PhoneOnboardingState.isHomeBadgeGuidePending()
@@ -629,8 +633,28 @@ private struct RemoteIdentityHeader: View {
         // Pause the Avatar WKWebView while the keyboard/IME is active (or Profile overlays chat,
         // which drives `active = chatIsVisible == false`) while keeping it mounted so
         // opening/dismissing Profile never destroys & reloads the WKWebView.
-        let avatarActive = active && !editingState.isEditing
         VStack(spacing: 6) {
+            avatarTriggerCluster
+            if showsBadgeGuide {
+                HomeBadgeGuideView(
+                    usesPhoneCapture: earphone?.settings.device.capturesOnPhone == true,
+                    onDismiss: dismissBadgeGuide
+                )
+                .transition(.opacity.combined(with: .offset(y: -6)))
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .frame(maxHeight: isEmpty ? .infinity : nil)
+        .padding(.bottom, isEmpty ? 0 : 8)
+        .onChange(of: isEmpty, initial: true) { _, empty in
+            if !empty { dismissBadgeGuide() }
+        }
+    }
+
+    @ViewBuilder
+    private var avatarTriggerCluster: some View {
+        let avatarActive = active && !editingState.isEditing
+        let cluster = VStack(spacing: 6) {
             RemoteAvatar(
                 size: isEmpty ? 144 : 84,
                 active: avatarActive,
@@ -650,19 +674,13 @@ private struct RemoteIdentityHeader: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel("进入 MoMo 个人主页")
-            if showsBadgeGuide {
-                HomeBadgeGuideView(
-                    usesPhoneCapture: earphone?.settings.device.capturesOnPhone == true,
-                    onDismiss: dismissBadgeGuide
-                )
-                .transition(.opacity.combined(with: .offset(y: -6)))
-            }
         }
-        .frame(maxWidth: .infinity)
-        .frame(maxHeight: isEmpty ? .infinity : nil)
-        .padding(.bottom, isEmpty ? 0 : 8)
-        .onChange(of: isEmpty, initial: true) { _, empty in
-            if !empty { dismissBadgeGuide() }
+        if let profileTransitionNamespace {
+            cluster.matchedTransitionSource(id: "momo.profile.avatar", in: profileTransitionNamespace) { config in
+                config.background(.clear)
+            }
+        } else {
+            cluster
         }
     }
 }

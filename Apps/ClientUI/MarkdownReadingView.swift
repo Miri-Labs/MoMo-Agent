@@ -15,6 +15,7 @@ struct MarkdownReadingView: View, Equatable {
     var handwriting: Bool = false
     var plainTextOnly: Bool = false
     var style: Style? = nil
+    var lazyBlocks: Bool = false
 
     private var resolvedStyle: Style {
         style ?? (handwriting ? .editorial : .standard)
@@ -23,28 +24,14 @@ struct MarkdownReadingView: View, Equatable {
     var body: some View {
         let document = MarkdownDocument.cached(markdown)
         let activeStyle = resolvedStyle
-        VStack(alignment: .leading, spacing: 0) {
-            if plainTextOnly {
-                plainFallbackText(for: activeStyle)
+        Group {
+            if lazyBlocks {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    markdownContent(document: document, activeStyle: activeStyle)
+                }
             } else {
-                switch document {
-                case .success(let document):
-                    let firstID = document.blocks.first?.id
-                    let lastID = document.blocks.last?.id
-                    ForEach(document.blocks) { block in
-                        MarkdownBlockView(
-                            block: block,
-                            isFirst: block.id == firstID,
-                            isLast: block.id == lastID,
-                            accessibilityID: "\(accessibilityID).block.\(block.id)",
-                            readingStyle: activeStyle
-                        )
-                    }
-                case .failure:
-                    Text("排版暂不可用，以下显示原文。")
-                        .phoneText(.metadata).foregroundStyle(.secondary)
-                        .padding(.bottom, 12)
-                    plainFallbackText(for: activeStyle)
+                VStack(alignment: .leading, spacing: 0) {
+                    markdownContent(document: document, activeStyle: activeStyle)
                 }
             }
         }
@@ -52,6 +39,33 @@ struct MarkdownReadingView: View, Equatable {
         .textSelection(.enabled)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(accessibilityID)
+    }
+
+    @ViewBuilder
+    private func markdownContent(document: Result<MarkdownDocument, Error>, activeStyle: Style) -> some View {
+        if plainTextOnly {
+            plainFallbackText(for: activeStyle)
+        } else {
+            switch document {
+            case .success(let document):
+                let firstID = document.blocks.first?.id
+                let lastID = document.blocks.last?.id
+                ForEach(document.blocks) { block in
+                    MarkdownBlockView(
+                        block: block,
+                        isFirst: block.id == firstID,
+                        isLast: block.id == lastID,
+                        accessibilityID: "\(accessibilityID).block.\(block.id)",
+                        readingStyle: activeStyle
+                    )
+                }
+            case .failure:
+                Text("排版暂不可用，以下显示原文。")
+                    .phoneText(.metadata).foregroundStyle(.secondary)
+                    .padding(.bottom, 12)
+                plainFallbackText(for: activeStyle)
+            }
+        }
     }
 
     private func plainFallbackText(for activeStyle: Style) -> some View {

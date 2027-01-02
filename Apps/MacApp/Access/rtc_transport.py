@@ -91,9 +91,15 @@ def permitted_route(method, path):
                     return p, False, False
                 return None
         if p == '/momo/v1/space':
+            if method != 'GET' or not (set(q) <= {'limit', 'cursor'}):
+                return None
             lim = _single(q, 'limit')
-            ok = method == 'GET' and (not q or (set(q) == {'limit'} and lim is not None and lim.isascii() and lim.isdigit() and 1 <= int(lim) <= 500))
-            return (path, False, False) if ok else None
+            cur = _single(q, 'cursor')
+            lim_ok = ('limit' not in q) or (lim is not None and lim.isascii() and lim.isdigit() and 1 <= int(lim) <= 500)
+            cur_ok = ('cursor' not in q) or (cur is not None and bool(re.fullmatch(r'[A-Za-z0-9_-]{1,360}', cur)))
+            return (path, False, False) if (lim_ok and cur_ok) else None
+        if not qstr and method == 'GET' and re.fullmatch(r'/momo/v1/space/thumb/[a-f0-9]{64}', p):
+            return p, False, False
         if p == '/momo/v1/model/quota':
             ok = method == 'GET' and (not q or (set(q) == {'refresh'} and _single(q, 'refresh') in ('0', '1', 'true', 'false')))
             return (path, False, False) if ok else None

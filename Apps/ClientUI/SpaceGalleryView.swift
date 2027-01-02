@@ -7,51 +7,26 @@ import AppKit
 import UIKit
 #endif
 
-// MARK: - Space Primary Gallery View
+// MARK: - Library ("资源库") Primary View
 
-enum SpaceScopeFilter: String, CaseIterable {
-    case all
-    case starred
-
-    var title: String {
-        switch self {
-        case .all: String(localized: "全部")
-        case .starred: String(localized: "收藏")
-        }
-    }
-}
-
-enum SpaceTypeFilter: String, CaseIterable, Identifiable {
-    case all
-    case html
-    case image
-    case video
-    case doc
-    case note
+enum SpaceContentSegment: String, CaseIterable, Identifiable {
+    case files
+    case media
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
-        case .all: String(localized: "全部类型")
-        case .html: String(localized: "交互页")
-        case .image: String(localized: "图片")
-        case .video: String(localized: "视频")
-        case .doc: String(localized: "文档")
-        case .note: String(localized: "摘录")
+        case .files: String(localized: "文件")
+        case .media: String(localized: "影音")
         }
     }
+}
 
-    func matches(_ type: SpaceItemType) -> Bool {
-        switch self {
-        case .all: true
-        case .html: type == .html
-        case .image: type == .image
-        case .video: type == .video
-        case .doc: type == .doc
-        case .note: type == .note
-        }
-    }
+private struct SpaceMediaSection: Identifiable, Equatable {
+    let id: String
+    let title: String
+    let items: [SpaceItem]
 }
 
 struct SpaceGalleryView: View {
@@ -64,59 +39,97 @@ struct SpaceGalleryView: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Namespace private var segmentNamespace
+
+    @State private var segment: SpaceContentSegment = .files
+    @State private var onlyStarred = false
+    @State private var showingSearch = false
     @State private var searchQuery = ""
-    @State private var scope: SpaceScopeFilter = .all
-    @State private var typeFilter: SpaceTypeFilter = .all
     @State private var showingAddSheet = false
     @State private var previewAttachment: AgentAttachment?
     @State private var previewSourceItem: SpaceItem?
     @State private var previewNoteItem: SpaceItem?
+    @State private var derivedFiles: [SpaceItem] = []
+    @State private var derivedMediaSections: [SpaceMediaSection] = []
+    @State private var derivedMediaCount = 0
+    @FocusState private var searchFieldFocused: Bool
 
-    private var filteredItems: [SpaceItem] {
-        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return spaceStore.items.filter { item in
-            if scope == .starred && !spaceStore.isStarred(item.id) { return false }
-            if !typeFilter.matches(item.itemType) { return false }
-            if !q.isEmpty {
-                let hayTitle = item.title.lowercased()
-                let hayExcerpt = item.excerpt.lowercased()
-                if !hayTitle.contains(q) && !hayExcerpt.contains(q) { return false }
-            }
-            return true
-        }
+    private var activeVisibleCount: Int {
+        segment == .files ? derivedFiles.count : derivedMediaCount
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            headerBar
+        Group {
+            #if os(macOS)
+            VStack(spacing: 0) {
+                macHeaderBar
+                Divider().overlay(MoMoPalette.line)
+                mainScrollContent
+            }
+            .background(MoMoPalette.canvas)
+            #else
+            mainScrollContent
+                .background(MoMoPalette.paper.ignoresSafeArea())
+                .navigationTitle(String(localized: "资源库"))
+                .navigationBarTitleDisplayMode(.large)
+                .toolbar {
+                    ToolbarItemGroup(placement: .topBarTrailing) {
+                        Button {
+                            withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.84)) {
+                                onlyStarred.toggle()
+                            }
+                        } label: {
+                            Image(systemName: onlyStarred ? "bookmark.fill" : "bookmark")
+                                .font(.system(size: 15, weight: .medium))
+                        }
+                        .accessibilityLabel(onlyStarred ? "取消仅看收藏" : "只看收藏")
+                        .accessibilityIdentifier("space.scope.starred")
 
-            ScrollView {
-                VStack(spacing: 12) {
-                    searchBar
-                    scopeSegment
-                    typeFilterStrip
+                        Button {
+                            withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86)) {
+                                showingSearch.toggle()
+                                if !showingSearch {
+                                    searchQuery = ""
+                                    searchFieldFocused = false
+                                } else {
+                                    searchFieldFocused = true
+                                }
+                            }
+                        } label: {
+                            Image(systemName: "magnifyingglass")
+                                .font(.system(size: 15, weight: .medium))
+                        }
+                        .accessibilityLabel("搜索资源库")
+                        .accessibilityIdentifier("space.search.toggle")
 
-                    if spaceStore.isLoading && spaceStore.items.isEmpty {
-                        ProgressView()
-                            .padding(.top, 56)
-                    } else if filteredItems.isEmpty {
-                        emptyState
-                    } else {
-                        masonryGrid
+                        Button {
+                            showingAddSheet = true
+                        } label: {
+                            Image(systemName: "plus")
+                                .font(.system(size: 16, weight: .medium))
+                        }
+                        .accessibilityLabel("新建笔记到资源库")
+                        .accessibilityIdentifier("space.add")
                     }
                 }
-                .padding(.horizontal, 14)
-                .padding(.top, 4)
-                .padding(.bottom, 28)
-            }
-            .refreshable {
-                await spaceStore.refresh(force: true)
-            }
+            #endif
         }
-        .background(MoMoPalette.canvas)
-        #if os(iOS)
-        .toolbar(.hidden, for: .navigationBar)
-        #endif
+        .onAppear {
+            rebuildDerivedLists()
+        }
+        .onChange(of: spaceStore.items) { _, _ in
+            rebuildDerivedLists()
+        }
+        .onChange(of: spaceStore.starredIDs) { _, _ in
+            rebuildDerivedLists()
+        }
+        .onChange(of: onlyStarred) { _, _ in
+            rebuildDerivedLists()
+        }
+        .onChange(of: searchQuery) { _, _ in
+            rebuildDerivedLists()
+        }
         .task(id: isTabSelected) {
             guard isTabSelected else { return }
             spaceStore.markSpaceSeen()
@@ -167,8 +180,8 @@ struct SpaceGalleryView: View {
         }
         .sheet(isPresented: $showingAddSheet) {
             SpaceQuickAddSheet(spaceStore: spaceStore) {
-                scope = .all
-                typeFilter = .all
+                onlyStarred = false
+                segment = .files
             }
             #if os(iOS)
             .presentationDetents([.medium])
@@ -178,40 +191,213 @@ struct SpaceGalleryView: View {
         }
     }
 
-    private var headerBar: some View {
-        HStack(alignment: .center) {
-            Text("Space")
-                .font(.system(size: 26, weight: .bold))
-                .tracking(-0.5)
-                .foregroundStyle(MoMoPalette.ink)
-            Spacer()
+    // MARK: - Main Scroll Area
+
+    private var mainScrollContent: some View {
+        ScrollView {
+            LazyVStack(spacing: 0) {
+                topControlsArea
+
+                if spaceStore.needsServerUpgrade && spaceStore.items.isEmpty {
+                    legacyUpgradeState
+                } else if spaceStore.isLoading && spaceStore.items.isEmpty {
+                    ProgressView()
+                        .padding(.top, 64)
+                } else if activeVisibleCount == 0 {
+                    emptyState
+                } else if segment == .files {
+                    filesListSection
+                } else {
+                    mediaGridSections
+                }
+
+                if spaceStore.isLoadingMore {
+                    ProgressView()
+                        .padding(.vertical, 18)
+                } else if spaceStore.hasMore && activeVisibleCount > 0 && (onlyStarred || !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
+                    Button("加载更早内容") {
+                        Task { await spaceStore.loadMore() }
+                    }
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(MoMoPalette.muted)
+                    .padding(.vertical, 16)
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.bottom, 32)
+        }
+        #if os(iOS)
+        .scrollDismissesKeyboard(.immediately)
+        #endif
+        .refreshable {
+            await spaceStore.refresh(force: true)
+        }
+    }
+
+    private var topControlsArea: some View {
+        VStack(spacing: 10) {
+            #if os(iOS)
+            if showingSearch {
+                searchInputPill
+                    .transition(.move(edge: .top).combined(with: .opacity))
+            }
+            liquidGlassSegmentBar
+            #endif
+
+            if onlyStarred {
+                HStack {
+                    Text("仅看收藏 · \(activeVisibleCount) 项")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(MoMoPalette.muted)
+                    Spacer()
+                    Button("查看全部") {
+                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
+                            onlyStarred = false
+                        }
+                    }
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(MoMoPalette.ink)
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 4)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 6)
+        .padding(.bottom, 12)
+    }
+
+    #if os(macOS)
+    private var macHeaderBar: some View {
+        HStack(spacing: 12) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text("资源库")
+                    .font(.system(size: 20, weight: .bold))
+                    .tracking(-0.3)
+                    .foregroundStyle(MoMoPalette.ink)
+                if let total = spaceStore.totalCount, total > 0 {
+                    Text("\(total)")
+                        .font(.system(size: 12, weight: .medium).monospacedDigit())
+                        .foregroundStyle(MoMoPalette.tertiaryInk)
+                }
+            }
+
+            liquidGlassSegmentBar
+                .frame(width: 176)
+
+            Spacer(minLength: 8)
+
+            searchInputPill
+                .frame(maxWidth: 240)
+
+            Button {
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
+                    onlyStarred.toggle()
+                }
+            } label: {
+                Image(systemName: onlyStarred ? "bookmark.fill" : "bookmark")
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(onlyStarred ? MoMoPalette.canvas : MoMoPalette.ink)
+                    .frame(width: 32, height: 32)
+                    .background(onlyStarred ? MoMoPalette.ink : MoMoPalette.sheetPill, in: Circle())
+            }
+            .buttonStyle(.plain)
+            .help(onlyStarred ? "查看全部" : "只看收藏")
+            .accessibilityIdentifier("space.scope.starred")
+
             Button {
                 showingAddSheet = true
             } label: {
                 Image(systemName: "plus")
-                    .font(.system(size: 17, weight: .medium))
+                    .font(.system(size: 14, weight: .medium))
                     .foregroundStyle(MoMoPalette.ink)
-                    .frame(width: 36, height: 36)
+                    .frame(width: 32, height: 32)
                     .background(MoMoPalette.sheetPill, in: Circle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("新建笔记到 Space")
+            .help("新建笔记到资源库")
             .accessibilityIdentifier("space.add")
         }
-        .padding(.horizontal, 16)
-        .padding(.top, 10)
-        .padding(.bottom, 8)
+        .padding(.horizontal, 18)
+        .padding(.vertical, 12)
+    }
+    #endif
+
+    // MARK: - Liquid Glass Segmented Capsule ("文件" | "影音")
+
+    private var liquidGlassSegmentBar: some View {
+        let track = HStack(spacing: 0) {
+            ForEach(SpaceContentSegment.allCases) { option in
+                let selected = segment == option
+                Button {
+                    withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.84)) {
+                        segment = option
+                    }
+                } label: {
+                    Text(option.title)
+                        .font(.system(size: 14, weight: selected ? .semibold : .medium))
+                        .foregroundStyle(selected ? MoMoPalette.ink : MoMoPalette.muted)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 36)
+                        .background {
+                            if selected {
+                                Capsule()
+                                    .fill(activeThumbFill)
+                                    .shadow(
+                                        color: colorScheme == .dark ? .black.opacity(0.32) : .black.opacity(0.08),
+                                        radius: 4,
+                                        y: 1.5
+                                    )
+                                    .matchedGeometryEffect(id: "space.segment.thumb", in: segmentNamespace)
+                            }
+                        }
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("space.segment.\(option.rawValue)")
+            }
+        }
+        .padding(4)
+
+        return Group {
+            if reduceTransparency {
+                track
+                    .background(MoMoPalette.sheetPill, in: Capsule())
+                    .overlay { Capsule().strokeBorder(MoMoPalette.line, lineWidth: 0.5) }
+            } else {
+                #if os(iOS)
+                if #available(iOS 26, *) {
+                    track.glassEffect(.regular, in: .capsule)
+                } else {
+                    track
+                        .background(.regularMaterial, in: Capsule())
+                        .overlay { Capsule().strokeBorder(MoMoPalette.line, lineWidth: 0.5) }
+                }
+                #else
+                track
+                    .background(MoMoPalette.sheetPill, in: Capsule())
+                    .overlay { Capsule().strokeBorder(MoMoPalette.line, lineWidth: 0.5) }
+                #endif
+            }
+        }
     }
 
-    private var searchBar: some View {
-        HStack(spacing: 8) {
+    private var activeThumbFill: Color {
+        colorScheme == .dark
+            ? Color(.sRGB, red: 66/255, green: 66/255, blue: 72/255, opacity: 0.94)
+            : Color.white.opacity(0.96)
+    }
+
+    private var searchInputPill: some View {
+        let field = HStack(spacing: 8) {
             Image(systemName: "magnifyingglass")
-                .font(.system(size: 14, weight: .medium))
+                .font(.system(size: 13.5, weight: .medium))
                 .foregroundStyle(MoMoPalette.muted)
-            TextField("搜索所有对话素材与收藏", text: $searchQuery)
+            TextField("搜索标题、文档或笔记", text: $searchQuery)
                 .textFieldStyle(.plain)
                 .font(.system(size: 14))
                 .foregroundStyle(MoMoPalette.ink)
+                .focused($searchFieldFocused)
                 .accessibilityIdentifier("space.search")
             if !searchQuery.isEmpty {
                 Button {
@@ -224,156 +410,270 @@ struct SpaceGalleryView: View {
                 .buttonStyle(.plain)
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
-        .background(MoMoPalette.surface, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 13, style: .continuous)
-                .strokeBorder(MoMoPalette.line, lineWidth: 0.5)
-        }
-    }
+        .padding(.horizontal, 14)
+        .frame(height: 40)
 
-    private var scopeSegment: some View {
-        HStack(spacing: 3) {
-            ForEach(SpaceScopeFilter.allCases, id: \.self) { option in
-                let selected = scope == option
-                Button {
-                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
-                        scope = option
-                    }
-                } label: {
-                    Text(option.title)
-                        .font(.system(size: 13, weight: selected ? .semibold : .medium))
-                        .foregroundStyle(selected ? MoMoPalette.ink : MoMoPalette.muted)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 7)
-                        .background(
-                            selected ? MoMoPalette.sheetSegmentActive : Color.clear,
-                            in: RoundedRectangle(cornerRadius: 8.5, style: .continuous)
-                        )
-                        .shadow(color: selected && colorScheme != .dark ? .black.opacity(0.06) : .clear, radius: 2, y: 1)
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("space.scope.\(option.rawValue)")
+        return Group {
+            #if os(iOS)
+            if !reduceTransparency, #available(iOS 26, *) {
+                field.glassEffect(.regular, in: .capsule)
+            } else {
+                field
+                    .background(MoMoPalette.surface, in: Capsule())
+                    .overlay { Capsule().strokeBorder(MoMoPalette.line, lineWidth: 0.5) }
             }
+            #else
+            field
+                .background(MoMoPalette.surface, in: Capsule())
+                .overlay { Capsule().strokeBorder(MoMoPalette.line, lineWidth: 0.5) }
+            #endif
         }
-        .padding(3)
-        .background(MoMoPalette.sheetPill, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
     }
 
-    private var typeFilterStrip: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 7) {
-                ForEach(SpaceTypeFilter.allCases) { option in
-                    let selected = typeFilter == option
-                    Button {
-                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.14)) {
-                            typeFilter = option
-                        }
-                    } label: {
-                        Text(option.title)
-                            .font(.system(size: 12, weight: selected ? .semibold : .medium))
-                            .foregroundStyle(selected ? MoMoPalette.canvas : MoMoPalette.muted)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .background(
-                                selected ? MoMoPalette.ink : MoMoPalette.paper,
-                                in: Capsule()
-                            )
-                            .overlay {
-                                Capsule().strokeBorder(selected ? MoMoPalette.ink : MoMoPalette.line, lineWidth: 0.5)
-                            }
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("space.type.\(option.rawValue)")
+    // MARK: - Files Single-Column Editorial List
+
+    private var filesListSection: some View {
+        LazyVStack(spacing: 0) {
+            ForEach(Array(derivedFiles.enumerated()), id: \.element.id) { idx, item in
+                SpaceFileRowView(
+                    item: item,
+                    isStarred: item.starred,
+                    showsTopDivider: idx > 0,
+                    onOpen: { openItemDirectly(item) },
+                    onToggleStar: { toggleStar(for: item) },
+                    onAskMoMo: { onAskMoMo(item) },
+                    onJumpToMessage: item.messageID.map { mid in { onJumpToMessage(mid) } },
+                    onDeleteManualNote: item.isManualNote && !item.isOptimisticPending ? {
+                        Task { await spaceStore.deleteManualNote(itemID: item.id) }
+                    } : nil
+                )
+                .onAppear {
+                    triggerLoadMoreIfNeeded(for: item)
                 }
             }
-            .padding(.vertical, 1)
         }
+        .frame(maxWidth: 760)
+        .frame(maxWidth: .infinity)
     }
 
-    @ViewBuilder
-    private var masonryGrid: some View {
+    // MARK: - Media 3-Column Pure Visual Grid (Zero Horizontal Overflow / Zero Overlap)
+
+    private var mediaGridColumns: [GridItem] {
         #if os(macOS)
-        let columns = 3
+        let count = 4
         #else
-        let columns = 2
+        let count = 3
         #endif
-        let buckets = Self.distributeIntoColumns(filteredItems, count: columns)
-        HStack(alignment: .top, spacing: 10) {
-            ForEach(0..<columns, id: \.self) { colIdx in
-                LazyVStack(spacing: 10) {
-                    ForEach(buckets[colIdx]) { item in
-                        SpaceGalleryCard(
-                            item: item,
-                            starred: spaceStore.isStarred(item.id),
-                            onOpen: { openItemDirectly(item) },
-                            onToggleStar: {
-                                Task {
-                                    await spaceStore.toggleStar(
-                                        itemID: item.id,
-                                        messageID: item.messageID,
-                                        title: item.title,
-                                        content: item.content ?? item.excerpt,
-                                        source: item.source
-                                    )
-                                }
-                            },
-                            onAskMoMo: { onAskMoMo(item) },
-                            onJumpToMessage: item.messageID.map { mid in { onJumpToMessage(mid) } },
-                            onDeleteManualNote: item.isManualNote ? {
-                                Task { await spaceStore.deleteManualNote(itemID: item.id) }
-                            } : nil
-                        )
+        return Array(repeating: GridItem(.flexible(minimum: 0, maximum: .infinity), spacing: 4), count: count)
+    }
+
+    private var mediaGridSections: some View {
+        LazyVStack(alignment: .leading, spacing: 18) {
+            ForEach(derivedMediaSections) { section in
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(section.title)
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(MoMoPalette.muted)
+                        .padding(.horizontal, 4)
+
+                    LazyVGrid(columns: mediaGridColumns, spacing: 4) {
+                        ForEach(section.items) { item in
+                            SpaceMediaTileView(
+                                item: item,
+                                isStarred: item.starred,
+                                spaceStore: spaceStore,
+                                onOpen: { openItemDirectly(item) },
+                                onToggleStar: { toggleStar(for: item) },
+                                onAskMoMo: { onAskMoMo(item) },
+                                onJumpToMessage: item.messageID.map { mid in { onJumpToMessage(mid) } }
+                            )
+                            .onAppear {
+                                triggerLoadMoreIfNeeded(for: item)
+                            }
+                        }
                     }
                 }
-                .frame(maxWidth: .infinity)
             }
         }
+        .padding(.horizontal, 16)
+        .frame(maxWidth: 880)
+        .frame(maxWidth: .infinity)
     }
+
+    // MARK: - Empty & Legacy Upgrade States
 
     private var emptyState: some View {
-        VStack(spacing: 8) {
-            Image(systemName: scope == .starred ? "bookmark" : "square.grid.2x2")
-                .font(.system(size: 26, weight: .light))
+        VStack(spacing: 10) {
+            Image(systemName: onlyStarred ? "bookmark" : (segment == .media ? "photo.on.rectangle.angled" : "doc.text"))
+                .font(.system(size: 28, weight: .light))
                 .foregroundStyle(MoMoPalette.tertiaryInk)
-            Text(scope == .starred ? "还没有收藏的素材" : "当前筛选下还没有素材")
-                .font(.system(size: 13.5))
+            Text(emptyTitle)
+                .font(.system(size: 14, weight: .medium))
                 .foregroundStyle(MoMoPalette.muted)
-            if scope == .all && typeFilter == .all && searchQuery.isEmpty {
-                Text("你在对话里收发的网页、文档、图片和视频都会自动收纳到这里。")
-                    .font(.system(size: 12))
+            if !onlyStarred && searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Text(segment == .media
+                     ? "你在对话里收发的照片与视频会自动整理成画廊。"
+                     : "你在对话里收发的网页原型、文档和收藏摘录都会自动收纳在这里。")
+                    .font(.system(size: 12.5))
                     .foregroundStyle(MoMoPalette.tertiaryInk)
                     .multilineTextAlignment(.center)
-                    .padding(.horizontal, 24)
+                    .padding(.horizontal, 32)
+            }
+            if spaceStore.hasMore && !spaceStore.isLoadingMore {
+                Button("加载更早素材") {
+                    Task { await spaceStore.loadMore() }
+                }
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(MoMoPalette.ink)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                .background(MoMoPalette.sheetPill, in: Capsule())
+                .buttonStyle(.plain)
+                .padding(.top, 6)
             }
         }
-        .padding(.top, 64)
+        .padding(.top, 76)
+    }
+
+    private var emptyTitle: LocalizedStringKey {
+        if onlyStarred {
+            return "还没有收藏的素材"
+        }
+        if !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return "没有找到匹配的内容"
+        }
+        return segment == .media ? "还没有照片或视频" : "还没有文件或笔记"
+    }
+
+    private var legacyUpgradeState: some View {
+        VStack(spacing: 12) {
+            Image(systemName: "arrow.triangle.2.circlepath.circle")
+                .font(.system(size: 32, weight: .light))
+                .foregroundStyle(MoMoPalette.tertiaryInk)
+            Text("升级 Mac 端后即可使用新版资源库")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(MoMoPalette.ink)
+            Text("当前连接的 Mac 端版本较旧，更新到最新版后即可自动同步全部文件与影音画廊。")
+                .font(.system(size: 13))
+                .foregroundStyle(MoMoPalette.muted)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 32)
+            Button("重新检查") {
+                Task { await spaceStore.refresh(force: true) }
+            }
+            .buttonStyle(ClientPrimaryButton(fillsWidth: false))
+            .padding(.top, 4)
+        }
+        .padding(.top, 72)
+        .accessibilityIdentifier("space.legacyUpgrade")
+    }
+
+    // MARK: - Actions & Derived Projections
+
+    private func rebuildDerivedLists() {
+        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        var files: [SpaceItem] = []
+        var media: [SpaceItem] = []
+        files.reserveCapacity(spaceStore.items.count)
+
+        for var item in spaceStore.items {
+            let starred = spaceStore.isStarred(item.id)
+            item.starred = starred
+            if onlyStarred && !starred { continue }
+            if !q.isEmpty {
+                let titleHit = item.title.lowercased().contains(q)
+                let excerptHit = item.excerpt.lowercased().contains(q)
+                if !titleHit && !excerptHit { continue }
+            }
+            if item.itemType == .image || item.itemType == .video {
+                media.append(item)
+            } else {
+                files.append(item)
+            }
+        }
+
+        derivedFiles = files
+        derivedMediaCount = media.count
+        derivedMediaSections = Self.groupMediaByDate(media)
+    }
+
+    private static func groupMediaByDate(_ media: [SpaceItem]) -> [SpaceMediaSection] {
+        var order: [String] = []
+        var buckets: [String: [SpaceItem]] = [:]
+        for item in media {
+            let label = SpaceDateFormatting.sectionLabel(for: item.createdAt)
+            if buckets[label] == nil {
+                order.append(label)
+            }
+            buckets[label, default: []].append(item)
+        }
+        return order.compactMap { label in
+            guard let items = buckets[label], !items.isEmpty else { return nil }
+            return SpaceMediaSection(id: label, title: label, items: items)
+        }
+    }
+
+    private func triggerLoadMoreIfNeeded(for item: SpaceItem) {
+        guard spaceStore.hasMore, !spaceStore.isLoadingMore else { return }
+        let shouldPrefetch: Bool
+        if segment == .files {
+            shouldPrefetch = derivedFiles.suffix(4).contains(where: { $0.id == item.id })
+        } else {
+            shouldPrefetch = derivedMediaSections.last?.items.suffix(6).contains(where: { $0.id == item.id }) == true
+        }
+        guard shouldPrefetch || item.id == spaceStore.items.last?.id else { return }
+        Task { await spaceStore.loadMore() }
+    }
+
+    private func toggleStar(for item: SpaceItem) {
+        guard !item.isOptimisticPending else { return }
+        Task {
+            await spaceStore.toggleStar(
+                itemID: item.id,
+                messageID: item.messageID,
+                title: item.title,
+                content: item.content ?? item.excerpt,
+                source: item.source
+            )
+        }
     }
 
     private func openItemDirectly(_ item: SpaceItem) {
         if let attachment = item.attachment {
             previewSourceItem = item
-            previewAttachment = attachment
+            // Seed instant frame-1 preview from cached L2 thumbnail JPEG when server stripped inline Base64.
+            if attachment.preview == nil,
+               let sha = item.thumbSHA256,
+               let cachedThumb = SpaceThumbnailCache.shared.cachedJPEGData(for: sha) {
+                previewAttachment = AgentAttachment(
+                    id: attachment.id,
+                    name: attachment.name,
+                    kind: attachment.kind,
+                    mediaType: attachment.mediaType,
+                    byteCount: attachment.byteCount,
+                    data: attachment.data,
+                    text: attachment.text,
+                    preview: cachedThumb,
+                    recording: attachment.recording,
+                    assetSHA256: attachment.assetSHA256,
+                    durationSeconds: attachment.durationSeconds,
+                    presentation: attachment.presentation
+                )
+            } else {
+                previewAttachment = attachment
+            }
         } else {
             previewNoteItem = item
         }
     }
-
-    private static func distributeIntoColumns(_ items: [SpaceItem], count: Int) -> [[SpaceItem]] {
-        var cols = Array(repeating: [SpaceItem](), count: max(1, count))
-        for (idx, item) in items.enumerated() {
-            cols[idx % cols.count].append(item)
-        }
-        return cols
-    }
 }
 
-// MARK: - Light Visual Gallery Card (Zero Format Badges, Clean Monochrome Aesthetic)
+// MARK: - Editorial Single-Column File Row
 
-private struct SpaceGalleryCard: View {
+private struct SpaceFileRowView: View {
     let item: SpaceItem
-    let starred: Bool
+    let isStarred: Bool
+    let showsTopDivider: Bool
     let onOpen: () -> Void
     let onToggleStar: () -> Void
     let onAskMoMo: () -> Void
@@ -386,43 +686,213 @@ private struct SpaceGalleryCard: View {
         item.source == .momo ? "MoMo" : String(localized: "我发出的")
     }
 
+    private var kindLabel: String {
+        if !item.badge.isEmpty { return item.badge }
+        switch item.itemType {
+        case .html: return String(localized: "交互页")
+        case .note: return String(localized: "笔记")
+        default: return String(localized: "文档")
+        }
+    }
+
     private var timeLabel: String {
-        Self.relativeDateString(item.createdAt)
+        SpaceDateFormatting.relativeTime(item.createdAt)
     }
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
-        Button(action: onOpen) {
-            VStack(alignment: .leading, spacing: 0) {
-                switch item.itemType {
-                case .image:
-                    imageCover
-                    cardFooter(kindCue: nil)
-                case .video:
-                    videoCover
-                    cardFooter(kindCue: nil)
-                case .html:
-                    htmlCover
-                    cardFooter(kindCue: item.badge.isEmpty ? String(localized: "交互页") : item.badge)
-                case .doc, .note:
-                    editorialTextBody
+        HStack(spacing: 14) {
+            Button(action: onOpen) {
+                HStack(spacing: 14) {
+                    typeBadge
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 6) {
+                            Text(item.title)
+                                .font(.system(size: 15.5, weight: .medium))
+                                .tracking(-0.15)
+                                .foregroundStyle(MoMoPalette.ink)
+                                .lineLimit(1)
+                            if isStarred {
+                                Image(systemName: "bookmark.fill")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundStyle(Color(.sRGB, red: 196/255, green: 122/255, blue: 30/255))
+                            }
+                        }
+
+                        HStack(spacing: 5) {
+                            Text(kindLabel)
+                            Text("·").opacity(0.45)
+                            Text(sourceLabel)
+                            if !timeLabel.isEmpty {
+                                Text("·").opacity(0.45)
+                                Text(timeLabel)
+                            }
+                        }
+                        .font(.system(size: 13))
+                        .foregroundStyle(MoMoPalette.muted)
+                        .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
+                .contentShape(Rectangle())
             }
-            .background(MoMoPalette.paper)
-            .clipShape(shape)
-            .overlay {
-                shape.strokeBorder(MoMoPalette.line, lineWidth: 0.5)
+            .buttonStyle(.plain)
+
+            Menu {
+                rowMenuItems
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(MoMoPalette.tertiaryInk)
+                    .frame(width: 34, height: 34)
+                    .contentShape(Circle())
             }
-            .shadow(
-                color: colorScheme == .dark ? .clear : .black.opacity(0.032),
-                radius: 8,
-                y: 2
-            )
+            #if os(macOS)
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            #endif
+            .accessibilityLabel("更多操作")
+        }
+        .padding(.leading, 18)
+        .padding(.trailing, 12)
+        .padding(.vertical, 12)
+        .overlay(alignment: .top) {
+            if showsTopDivider {
+                Rectangle()
+                    .fill(MoMoPalette.line)
+                    .frame(height: 0.5)
+                    .padding(.leading, 74)
+                    .padding(.trailing, 18)
+            }
+        }
+        .contextMenu {
+            rowMenuItems
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("space.card.\(item.id)")
+    }
+
+    @ViewBuilder
+    private var rowMenuItems: some View {
+        Button(action: onToggleStar) {
+            Label(isStarred ? "取消收藏" : "收藏", systemImage: isStarred ? "bookmark.slash" : "bookmark")
+        }
+        Button(action: onAskMoMo) {
+            Label("带去问 MoMo", systemImage: "bubble.left")
+        }
+        if let onJumpToMessage {
+            Button(action: onJumpToMessage) {
+                Label("回到原对话", systemImage: "arrowshape.turn.up.left")
+            }
+        }
+        if let onDeleteManualNote {
+            Divider()
+            Button(role: .destructive, action: onDeleteManualNote) {
+                Label("删除笔记", systemImage: "trash")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var typeBadge: some View {
+        let shape = RoundedRectangle(cornerRadius: 11, style: .continuous)
+        switch item.itemType {
+        case .html:
+            Image(systemName: "macwindow")
+                .font(.system(size: 16, weight: .medium))
+                .foregroundStyle(Color(.sRGB, red: 244/255, green: 245/255, blue: 248/255))
+                .frame(width: 42, height: 42)
+                .background(
+                    LinearGradient(
+                        colors: colorScheme == .dark
+                            ? [Color(.sRGB, red: 50/255, green: 55/255, blue: 71/255), Color(.sRGB, red: 34/255, green: 38/255, blue: 49/255)]
+                            : [Color(.sRGB, red: 45/255, green: 50/255, blue: 64/255), Color(.sRGB, red: 28/255, green: 31/255, blue: 39/255)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    in: shape
+                )
+                .overlay { shape.strokeBorder(Color.white.opacity(0.08), lineWidth: 0.5) }
+        case .note:
+            Image(systemName: "note.text")
+                .font(.system(size: 16, weight: .medium))
+                .foregroundStyle(
+                    colorScheme == .dark
+                        ? Color(.sRGB, red: 226/255, green: 184/255, blue: 120/255)
+                        : Color(.sRGB, red: 110/255, green: 83/255, blue: 42/255)
+                )
+                .frame(width: 42, height: 42)
+                .background(
+                    colorScheme == .dark
+                        ? Color(.sRGB, red: 44/255, green: 38/255, blue: 29/255)
+                        : Color(.sRGB, red: 244/255, green: 239/255, blue: 230/255),
+                    in: shape
+                )
+                .overlay {
+                    shape.strokeBorder(
+                        Color(.sRGB, red: 196/255, green: 122/255, blue: 30/255, opacity: 0.18),
+                        lineWidth: 0.5
+                    )
+                }
+        default:
+            Image(systemName: "doc.text")
+                .font(.system(size: 16, weight: .medium))
+                .foregroundStyle(MoMoPalette.ink)
+                .frame(width: 42, height: 42)
+                .background(MoMoPalette.surface, in: shape)
+                .overlay { shape.strokeBorder(MoMoPalette.line, lineWidth: 0.5) }
+        }
+    }
+}
+
+// MARK: - 3-Column Square Media Tile (Layout-Decoupled Center Crop, Zero Overflow)
+
+private struct SpaceMediaTileView: View {
+    let item: SpaceItem
+    let isStarred: Bool
+    let spaceStore: SpaceStore
+    let onOpen: () -> Void
+    let onToggleStar: () -> Void
+    let onAskMoMo: () -> Void
+    let onJumpToMessage: (() -> Void)?
+
+    @State private var thumbnail: SpacePlatformImage?
+
+    private var cacheLookupKey: String {
+        item.thumbSHA256 ?? item.id
+    }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        Button(action: onOpen) {
+            // Ironclad SwiftUI rule: lock 1:1 cell geometry on Color.clear so `.scaledToFill()`
+            // inside `.overlay` never inflates wide 16:9 images past the grid column width.
+            Color.clear
+                .aspectRatio(1, contentMode: .fit)
+                .overlay {
+                    if let img = thumbnail ?? SpaceThumbnailCache.shared.cachedImage(for: cacheLookupKey) {
+                        spaceSwiftUIImage(img)
+                            .resizable()
+                            .scaledToFill()
+                    } else {
+                        ZStack {
+                            MoMoPalette.surface
+                            Image(systemName: item.itemType == .video ? "video" : "photo")
+                                .font(.system(size: 18, weight: .light))
+                                .foregroundStyle(MoMoPalette.tertiaryInk)
+                        }
+                    }
+                }
+                .overlay {
+                    mediaChromeOverlay
+                }
+                .clipShape(shape)
+                .contentShape(shape)
         }
         .buttonStyle(.plain)
         .contextMenu {
             Button(action: onToggleStar) {
-                Label(starred ? "取消收藏" : "收藏", systemImage: starred ? "bookmark.slash" : "bookmark")
+                Label(isStarred ? "取消收藏" : "收藏", systemImage: isStarred ? "bookmark.slash" : "bookmark")
             }
             Button(action: onAskMoMo) {
                 Label("带去问 MoMo", systemImage: "bubble.left")
@@ -432,274 +902,126 @@ private struct SpaceGalleryCard: View {
                     Label("回到原对话", systemImage: "arrowshape.turn.up.left")
                 }
             }
-            if let onDeleteManualNote {
-                Divider()
-                Button(role: .destructive, action: onDeleteManualNote) {
-                    Label("删除笔记", systemImage: "trash")
+        }
+        .task(id: cacheLookupKey) {
+            if let hit = SpaceThumbnailCache.shared.cachedImage(for: cacheLookupKey) {
+                thumbnail = hit
+                return
+            }
+            thumbnail = nil
+            if let sha = item.thumbSHA256 {
+                let loaded = await SpaceThumbnailCache.shared.loadThumbnail(sha256: sha) {
+                    try await spaceStore.fetchThumbnailData(sha256: sha)
+                }
+                if !Task.isCancelled, let loaded {
+                    thumbnail = loaded
+                }
+            } else if let inlineData = item.attachment?.preview ?? item.attachment?.data {
+                let loaded = await SpaceThumbnailCache.shared.loadInlinePreview(cacheKey: item.id, data: inlineData)
+                if !Task.isCancelled, let loaded {
+                    thumbnail = loaded
                 }
             }
         }
-        .accessibilityElement(children: .combine)
         .accessibilityLabel(item.title)
         .accessibilityIdentifier("space.card.\(item.id)")
     }
 
-    private var imageCover: some View {
-        ZStack(alignment: .topTrailing) {
-            Group {
-                if let previewData = item.attachment?.preview ?? item.attachment?.data,
-                   let img = spacePlatformImage(from: previewData) {
-                    img.resizable().scaledToFill()
-                } else {
-                    ZStack {
-                        MoMoPalette.surface
-                        Image(systemName: "photo")
-                            .font(.system(size: 22, weight: .light))
-                            .foregroundStyle(MoMoPalette.tertiaryInk)
-                    }
-                }
-            }
-            .frame(maxWidth: .infinity)
-            .frame(height: 142)
-            .clipped()
-
-            if starred {
-                quietStarBadge.padding(8)
-            }
-        }
-        .overlay(alignment: .bottom) {
-            Rectangle().fill(MoMoPalette.line).frame(height: 0.5)
-        }
-    }
-
-    private var videoCover: some View {
+    @ViewBuilder
+    private var mediaChromeOverlay: some View {
         ZStack {
-            Group {
-                if let previewData = item.attachment?.preview,
-                   let img = spacePlatformImage(from: previewData) {
-                    img.resizable().scaledToFill()
-                } else {
-                    Color(red: 24/255, green: 25/255, blue: 28/255)
+            if item.itemType == .video {
+                LinearGradient(
+                    colors: [.clear, .black.opacity(0.38)],
+                    startPoint: .center,
+                    endPoint: .bottom
+                )
+                .allowsHitTesting(false)
+
+                Image(systemName: "play.fill")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .offset(x: 1)
+                    .frame(width: 32, height: 32)
+                    .background(.ultraThinMaterial, in: Circle())
+                    .overlay { Circle().strokeBorder(.white.opacity(0.36), lineWidth: 0.75) }
+                    .allowsHitTesting(false)
+
+                if let dur = item.attachment?.displayDuration {
+                    Text(dur)
+                        .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.black.opacity(0.46), in: Capsule())
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+                        .padding(6)
+                        .allowsHitTesting(false)
                 }
             }
-            .frame(maxWidth: .infinity)
-            .frame(height: 148)
-            .clipped()
 
-            LinearGradient(
-                colors: [.clear, .black.opacity(0.44)],
-                startPoint: .center,
-                endPoint: .bottom
-            )
-
-            // Soft frosted circular play glyph (zero technical format badges)
-            Image(systemName: "play.fill")
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(.white)
-                .offset(x: 1)
-                .frame(width: 34, height: 34)
-                .background(.ultraThinMaterial, in: Circle())
-                .overlay {
-                    Circle().strokeBorder(.white.opacity(0.36), lineWidth: 0.75)
-                }
-
-            if let dur = item.attachment?.displayDuration {
-                Text(dur)
-                    .font(.system(size: 11, weight: .semibold).monospacedDigit())
-                    .foregroundStyle(.white.opacity(0.94))
-                    .shadow(color: .black.opacity(0.65), radius: 3, y: 1)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
-                    .padding(.trailing, 9)
-                    .padding(.bottom, 7)
-            }
-
-            if starred {
-                quietStarBadge
+            if isStarred {
+                Image(systemName: "bookmark.fill")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(MoMoPalette.ink)
+                    .frame(width: 22, height: 22)
+                    .background(.ultraThinMaterial, in: Circle())
+                    .overlay { Circle().strokeBorder(MoMoPalette.line, lineWidth: 0.5) }
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
-                    .padding(8)
-            }
-        }
-        .frame(height: 148)
-        .clipped()
-        .overlay(alignment: .bottom) {
-            Rectangle().fill(MoMoPalette.line).frame(height: 0.5)
-        }
-    }
-
-    private var htmlCover: some View {
-        ZStack(alignment: .topTrailing) {
-            VStack(alignment: .leading, spacing: 6) {
-                if !item.previewLines.isEmpty {
-                    ForEach(Array(item.previewLines.prefix(3).enumerated()), id: \.offset) { idx, line in
-                        HStack(spacing: 6) {
-                            Circle()
-                                .fill(idx == 0 ? MoMoPalette.ink : Color.clear)
-                                .overlay {
-                                    if idx > 0 { Circle().stroke(MoMoPalette.ink, lineWidth: 1.2) }
-                                }
-                                .frame(width: 5.5, height: 5.5)
-                            Text(line)
-                                .font(.system(size: 11, weight: idx == 0 ? .semibold : .medium))
-                                .foregroundStyle(idx == 0 ? MoMoPalette.ink : MoMoPalette.muted)
-                                .lineLimit(1)
-                        }
-                    }
-                } else {
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack(spacing: 5) {
-                            Circle().fill(MoMoPalette.ink.opacity(0.68)).frame(width: 7, height: 7)
-                            Capsule().fill(MoMoPalette.ink.opacity(0.16)).frame(height: 5)
-                        }
-                        HStack(spacing: 5) {
-                            Circle().fill(MoMoPalette.ink.opacity(0.40)).frame(width: 7, height: 7)
-                            Capsule().fill(MoMoPalette.ink.opacity(0.13)).frame(maxWidth: 92).frame(height: 5)
-                        }
-                        HStack(spacing: 5) {
-                            Circle().fill(MoMoPalette.ink.opacity(0.22)).frame(width: 7, height: 7)
-                            Capsule().fill(MoMoPalette.ink.opacity(0.11)).frame(maxWidth: 112).frame(height: 5)
-                        }
-                    }
-                    .padding(10)
-                    .background(MoMoPalette.paper, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .strokeBorder(MoMoPalette.line, lineWidth: 0.5)
-                    }
-                }
-            }
-            .padding(.horizontal, 11)
-            .padding(.vertical, 12)
-            .frame(maxWidth: .infinity, minHeight: 114, alignment: .leading)
-            .background(MoMoPalette.surface)
-
-            if starred {
-                quietStarBadge.padding(8)
-            }
-        }
-        .overlay(alignment: .bottom) {
-            Rectangle().fill(MoMoPalette.line).frame(height: 0.5)
-        }
-    }
-
-    private var editorialTextBody: some View {
-        ZStack(alignment: .topTrailing) {
-            VStack(alignment: .leading, spacing: 0) {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(item.badge.isEmpty ? String(localized: "文档") : item.badge)
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(MoMoPalette.tertiaryInk)
-                        .padding(.trailing, starred ? 24 : 0)
-                    Text(item.title)
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .foregroundStyle(MoMoPalette.ink)
-                        .lineLimit(2)
-                        .multilineTextAlignment(.leading)
-                    if !item.excerpt.isEmpty {
-                        Text(item.excerpt)
-                            .font(.system(size: 12))
-                            .foregroundStyle(MoMoPalette.muted)
-                            .lineLimit(4)
-                            .multilineTextAlignment(.leading)
-                            .lineSpacing(2)
-                    }
-                }
-                .padding(.horizontal, 12)
-                .padding(.top, 13)
-                .padding(.bottom, 10)
-
-                HStack {
-                    Text(sourceLabel)
-                    Spacer(minLength: 4)
-                    Text(timeLabel)
-                }
-                .font(.system(size: 10.5))
-                .foregroundStyle(MoMoPalette.tertiaryInk)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .overlay(alignment: .top) {
-                    Rectangle().fill(MoMoPalette.line).frame(height: 0.5)
-                }
-            }
-
-            if starred {
-                quietStarBadge.padding(8)
+                    .padding(6)
+                    .allowsHitTesting(false)
             }
         }
     }
+}
 
-    private func cardFooter(kindCue: String?) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(item.title)
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(MoMoPalette.ink)
-                .lineLimit(2)
-                .multilineTextAlignment(.leading)
+// MARK: - Date Formatting Helpers
 
-            HStack(spacing: 4) {
-                if let kindCue {
-                    HStack(spacing: 3) {
-                        Image(systemName: "macwindow")
-                            .font(.system(size: 9.5, weight: .medium))
-                        Text(kindCue)
-                    }
-                } else {
-                    Text(sourceLabel)
-                }
-                Spacer(minLength: 4)
-                Text(timeLabel)
-            }
-            .font(.system(size: 10.5))
-            .foregroundStyle(MoMoPalette.tertiaryInk)
-        }
-        .padding(.horizontal, 11)
-        .padding(.vertical, 9)
-    }
-
-    private var quietStarBadge: some View {
-        Image(systemName: "bookmark.fill")
-            .font(.system(size: 10, weight: .semibold))
-            .foregroundStyle(MoMoPalette.ink)
-            .frame(width: 22, height: 22)
-            .background(.ultraThinMaterial, in: Circle())
-            .overlay { Circle().strokeBorder(MoMoPalette.line, lineWidth: 0.5) }
-    }
-
-    @MainActor
-    private static let timeHMFormatter: DateFormatter = {
+@MainActor
+private enum SpaceDateFormatting {
+    private static let timeHM: DateFormatter = {
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")
         f.dateFormat = "HH:mm"
         return f
     }()
 
-    @MainActor
-    private static let cnMonthDayFormatter: DateFormatter = {
+    private static let cnMonthDay: DateFormatter = {
         let f = DateFormatter()
         f.locale = Locale(identifier: "zh_Hans_CN")
         f.dateFormat = "M月d日"
         return f
     }()
 
-    @MainActor
-    private static let localizedMonthDayFormatter: DateFormatter = {
+    private static let enMonthDay: DateFormatter = {
         let f = DateFormatter()
-        f.locale = AppLanguage.current.locale
-        f.setLocalizedDateFormatFromTemplate("MMMd")
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "MMM d"
         return f
     }()
 
-    private static func relativeDateString(_ epoch: Double) -> String {
+    static func relativeTime(_ epoch: Double) -> String {
         guard epoch > 0 else { return "" }
         let date = Date(timeIntervalSince1970: epoch)
         let cal = Calendar.autoupdatingCurrent
         if cal.isDateInToday(date) {
-            return "\(String(localized: "今天")) \(timeHMFormatter.string(from: date))"
+            return "\(String(localized: "今天")) \(timeHM.string(from: date))"
         }
         if cal.isDateInYesterday(date) {
-            return "\(String(localized: "昨天")) \(timeHMFormatter.string(from: date))"
+            return "\(String(localized: "昨天")) \(timeHM.string(from: date))"
         }
         let isChinese = AppLanguage.current.locale.language.languageCode?.identifier == "zh"
-        return (isChinese ? cnMonthDayFormatter : localizedMonthDayFormatter).string(from: date)
+        return (isChinese ? cnMonthDay : enMonthDay).string(from: date)
+    }
+
+    static func sectionLabel(for epoch: Double) -> String {
+        guard epoch > 0 else { return String(localized: "更早") }
+        let date = Date(timeIntervalSince1970: epoch)
+        let cal = Calendar.autoupdatingCurrent
+        if cal.isDateInToday(date) { return String(localized: "今天") }
+        if cal.isDateInYesterday(date) { return String(localized: "昨天") }
+        let isChinese = AppLanguage.current.locale.language.languageCode?.identifier == "zh"
+        return (isChinese ? cnMonthDay : enMonthDay).string(from: date)
     }
 }
 
@@ -742,7 +1064,7 @@ struct SpaceNoteDirectViewer: View {
                         .font(.system(size: 20, weight: .bold))
                         .foregroundStyle(MoMoPalette.ink)
 
-                    MarkdownReadingView(markdown: bodyText, accessibilityID: "space.note.markdown")
+                    MarkdownReadingView(markdown: bodyText, accessibilityID: "space.note.markdown", lazyBlocks: true)
                 }
                 .padding(18)
                 .background(MoMoPalette.paper, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
@@ -799,41 +1121,30 @@ struct SpaceNoteDirectViewer: View {
                         Button {
                             copyStringToClipboard(bodyText)
                         } label: {
-                            Label("拷贝内容", systemImage: "doc.on.doc")
+                            Label("复制正文", systemImage: "doc.on.doc")
                         }
 
-                        if item.isManualNote {
+                        if item.isManualNote && !item.isOptimisticPending {
                             Divider()
                             Button(role: .destructive) {
                                 Task {
-                                    if await spaceStore.deleteManualNote(itemID: item.id) {
-                                        dismiss()
-                                    }
+                                    let deleted = await spaceStore.deleteManualNote(itemID: item.id)
+                                    if deleted { dismiss() }
                                 }
                             } label: {
                                 Label("删除笔记", systemImage: "trash")
                             }
                         }
                     } label: {
-                        ZStack(alignment: .topTrailing) {
-                            Image(systemName: "ellipsis")
-                                .font(.system(size: 16, weight: .semibold))
-                                .frame(width: 30, height: 30)
-                            if isStarred {
-                                Circle()
-                                    .fill(MoMoPalette.ink)
-                                    .frame(width: 5.5, height: 5.5)
-                                    .offset(x: -2, y: 4)
-                            }
-                        }
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: 16, weight: .semibold))
                     }
                     .accessibilityLabel("更多操作")
-                    .accessibilityIdentifier("space.viewer.more")
                 }
             }
         }
         #if os(macOS)
-        .frame(minWidth: 520, idealWidth: 620, minHeight: 420, idealHeight: 540)
+        .frame(minWidth: 520, minHeight: 420)
         #endif
     }
 }
@@ -845,122 +1156,108 @@ private struct SpaceQuickAddSheet: View {
     let onCreated: () -> Void
 
     @Environment(\.dismiss) private var dismiss
-    @State private var kind: SpaceItemType = .note
     @State private var title = ""
     @State private var content = ""
-    @State private var saving = false
-    @State private var saveError: String?
+    @State private var kind: SpaceItemType = .note
+    @State private var isSaving = false
+    @State private var errorMessage: String?
 
     var body: some View {
         NavigationStack {
-            VStack(alignment: .leading, spacing: 14) {
-                Picker("类型", selection: $kind) {
-                    Text("想法 / 摘录").tag(SpaceItemType.note)
-                    Text("文档 / 清单").tag(SpaceItemType.doc)
-                }
-                .pickerStyle(.segmented)
-
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("标题")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(MoMoPalette.muted)
-                    TextField("例如：实地看场要点", text: $title)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 14))
-                        .padding(11)
-                        .background(MoMoPalette.sheetCard, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .strokeBorder(MoMoPalette.line, lineWidth: 0.5)
+            VStack(spacing: 14) {
+                HStack(spacing: 8) {
+                    ForEach([SpaceItemType.note, SpaceItemType.doc], id: \.self) { option in
+                        let selected = kind == option
+                        Button {
+                            kind = option
+                        } label: {
+                            Text(option == .doc ? "文档" : "笔记")
+                                .font(.system(size: 13, weight: selected ? .semibold : .medium))
+                                .foregroundStyle(selected ? MoMoPalette.canvas : MoMoPalette.muted)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 6)
+                                .background(selected ? MoMoPalette.ink : MoMoPalette.surface, in: Capsule())
                         }
+                        .buttonStyle(.plain)
+                    }
+                    Spacer()
                 }
 
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("内容")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(MoMoPalette.muted)
-                    TextEditor(text: $content)
-                        .font(.system(size: 14))
-                        .scrollContentBackground(.hidden)
-                        .frame(minHeight: 110)
-                        .padding(9)
-                        .background(MoMoPalette.sheetCard, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .strokeBorder(MoMoPalette.line, lineWidth: 0.5)
-                        }
-                }
+                TextField("标题", text: $title)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(MoMoPalette.ink)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 11)
+                    .background(MoMoPalette.paper, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .strokeBorder(MoMoPalette.line, lineWidth: 0.5)
+                    }
+                    .accessibilityIdentifier("space.add.title")
 
-                if let saveError {
-                    Text(saveError)
+                TextEditor(text: $content)
+                    .font(.system(size: 14))
+                    .foregroundStyle(MoMoPalette.ink)
+                    .scrollContentBackground(.hidden)
+                    .padding(10)
+                    .frame(minHeight: 140)
+                    .background(MoMoPalette.paper, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .strokeBorder(MoMoPalette.line, lineWidth: 0.5)
+                    }
+                    .accessibilityIdentifier("space.add.content")
+
+                if let errorMessage {
+                    Text(errorMessage)
                         .font(.footnote)
                         .foregroundStyle(MoMoPalette.failure)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .accessibilityIdentifier("space.quickAdd.error")
                 }
-
-                Button {
-                    Task { await save() }
-                } label: {
-                    Group {
-                        if saving {
-                            ProgressView().tint(MoMoPalette.canvas)
-                        } else {
-                            Text("保存到 Space")
-                                .font(.system(size: 14.5, weight: .semibold))
-                        }
-                    }
-                    .foregroundStyle(MoMoPalette.canvas)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 12)
-                    .background(MoMoPalette.ink, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
-                }
-                .buttonStyle(.plain)
-                .disabled(saving || title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
                 Spacer(minLength: 0)
             }
-            .padding(18)
-            .navigationTitle("新建笔记到 Space")
+            .padding(16)
+            .background(MoMoPalette.canvas)
+            .navigationTitle("新建到资源库")
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { dismiss() }
+                        .disabled(isSaving)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存") {
+                        Task { await submit() }
+                    }
+                    .fontWeight(.semibold)
+                    .disabled(isSaving || title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .accessibilityIdentifier("space.add.save")
                 }
             }
         }
         #if os(macOS)
-        .frame(width: 440, height: 390)
+        .frame(minWidth: 440, minHeight: 360)
         #endif
     }
 
-    private func save() async {
+    private func submit() async {
         let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedTitle.isEmpty else { return }
-        saving = true
-        saveError = nil
-        defer { saving = false }
-        if await spaceStore.createNote(kind: kind, title: trimmedTitle, content: content) != nil {
+        isSaving = true
+        errorMessage = nil
+        let created = await spaceStore.createNote(kind: kind, title: trimmedTitle, content: content)
+        isSaving = false
+        if created != nil {
             onCreated()
             dismiss()
         } else {
-            saveError = spaceStore.lastError ?? String(localized: "保存失败，请检查连接后重试。")
+            errorMessage = spaceStore.lastError ?? String(localized: "保存失败，请检查连接后重试。")
         }
     }
-}
-
-// MARK: - Helpers
-
-private func spacePlatformImage(from data: Data) -> Image? {
-    #if os(macOS)
-    guard let nsImage = NSImage(data: data) else { return nil }
-    return Image(nsImage: nsImage)
-    #else
-    guard let uiImage = UIImage(data: data) else { return nil }
-    return Image(uiImage: uiImage)
-    #endif
 }
 
 private func copyStringToClipboard(_ text: String) {

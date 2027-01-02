@@ -14,8 +14,10 @@ struct ConversationSnapshot: Decodable, Sendable {
 struct ConversationEvent: Decodable, Sendable {
     let conversationID: String, cursor: Int?, headCursor: Int?, kind: String, message: ConversationMessage?, run: AgentRun?
     let runEvent: AgentRunEvent?, backgroundWork: [ConversationWork]?, attentionWork: [ConversationWork]?, messageStates: [String: String]?, providerNotice: ProviderServiceNotice?, resource: String?
+    let originOpID: String?, etag: String?
     enum CodingKeys: String, CodingKey {
-        case headCursor = "head_cursor", cursor, kind, message, run, resource, conversationID = "conversation_id"
+        case headCursor = "head_cursor", cursor, kind, message, run, resource, etag, conversationID = "conversation_id"
+        case originOpID = "origin_op_id"
         case runEvent = "run_event", backgroundWork = "background_work", attentionWork = "attention_work", messageStates = "message_states", providerNotice = "provider_notice"
     }
 }

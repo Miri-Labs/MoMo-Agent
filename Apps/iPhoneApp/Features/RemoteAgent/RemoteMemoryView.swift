@@ -22,16 +22,64 @@ final class RemoteMemoryProjection {
 
     private(set) var tree: MemoryVaultTree = .empty
     private(set) var visibleTree: MemoryVaultTree = .empty
+    private(set) var filteredQuery: String = ""
     private(set) var overview: MemoryOverviewSnapshot = .empty
     private(set) var pathTitles: [String: String] = [:]
     private(set) var isLoading = false
     @ObservationIgnored private var loadedInput: Input?
     @ObservationIgnored private var generation = UUID()
+    @ObservationIgnored private var prewarmTask: Task<Void, Never>?
+
+    func reset() {
+        prewarmTask?.cancel()
+        prewarmTask = nil
+        generation = UUID()
+        loadedInput = nil
+        tree = .empty
+        visibleTree = .empty
+        filteredQuery = ""
+        overview = .empty
+        pathTitles = [:]
+        isLoading = false
+    }
+
+    /// Synchronously clears any lingering search filter when leaving RemoteMemoryView so re-entry never flashes stale results.
+    func clearQuery() {
+        guard !filteredQuery.isEmpty || (loadedInput?.query.isEmpty == false) else { return }
+        generation = UUID()
+        visibleTree = tree
+        filteredQuery = ""
+        if let prev = loadedInput {
+            loadedInput = Input(memories: prev.memories, query: "", referenceDay: prev.referenceDay)
+        }
+        isLoading = false
+    }
+
+    /// Background prewarm for the default (empty-query) vault tree & overview so tapping "记忆" renders at 0ms.
+    func prewarm(memories: [ContextMemory]) {
+        guard !memories.isEmpty else { return }
+        clearQuery()
+        let input = Input(memories: memories, query: "")
+        guard loadedInput != input else { return }
+        prewarmTask?.cancel()
+        prewarmTask = Task { @MainActor [weak self] in
+            await self?.update(input)
+        }
+    }
 
     func update(_ input: Input) async {
         let owner = UUID()
         generation = owner
         guard loadedInput != input else { isLoading = false; return }
+        if loadedInput?.memories == input.memories,
+           loadedInput?.referenceDay == input.referenceDay,
+           input.query.isEmpty {
+            visibleTree = tree
+            filteredQuery = ""
+            loadedInput = input
+            isLoading = false
+            return
+        }
         isLoading = true
         defer { if generation == owner { isLoading = false } }
         let sameMemories = loadedInput?.memories == input.memories
@@ -52,7 +100,7 @@ final class RemoteMemoryProjection {
                 pathTitles: titles
             )
             guard !Task.isCancelled else { return nil }
-            let visible = tree.filtered(matching: input.query)
+            let visible = input.query.isEmpty ? tree : tree.filtered(matching: input.query)
             return Task.isCancelled ? nil : (tree, visible, overview, titles)
         }
         let result = await withTaskCancellationHandler {
@@ -63,6 +111,7 @@ final class RemoteMemoryProjection {
         guard let result, !Task.isCancelled, generation == owner else { return }
         tree = result.0
         visibleTree = result.1
+        filteredQuery = input.query
         overview = result.2
         pathTitles = result.3
         loadedInput = input
@@ -81,6 +130,7 @@ struct RemoteMemoryView: View {
 
     let sync: PhoneContextSync
     var taskStore: RemoteTaskStore? = nil
+    var projection: RemoteMemoryProjection
     var learnedPreferencesRefreshToken: Int = 0
     @Binding var notebookTarget: String?
     var allowsAutoRefresh: () -> Bool = { true }
@@ -92,7 +142,6 @@ struct RemoteMemoryView: View {
     @State private var pushedGraphScope: MemoryGraphScope? = nil
     @State private var selectedChip: ChipSelection? = nil
     @State private var folderHapticTick = 0
-    @State private var projection = RemoteMemoryProjection()
     @State private var learnedPreferencesActiveCount: Int? = nil
     @State private var referenceDay: Date = Calendar.autoupdatingCurrent.startOfDay(for: Date())
     @FocusState private var searchFieldFocused: Bool
@@ -113,7 +162,7 @@ struct RemoteMemoryView: View {
     }
 
     private var visibleTree: MemoryVaultTree {
-        projection.visibleTree
+        trimmedQuery.isEmpty ? projection.tree : projection.visibleTree
     }
 
     private var showsSingleFlatCoreOnly: Bool {
@@ -362,8 +411,6 @@ struct RemoteMemoryView: View {
         .tint(colors.ink)
         .navigationTitle("记忆")
         .navigationBarTitleDisplayMode(.inline)
-        .toolbarBackground(v2.canvas, for: .navigationBar)
-        .toolbarBackground(.visible, for: .navigationBar)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
@@ -409,6 +456,9 @@ struct RemoteMemoryView: View {
         }
         .task(id: RemoteMemoryProjection.Input(memories: sync.memories, query: trimmedQuery, referenceDay: referenceDay)) {
             await projection.update(.init(memories: sync.memories, query: trimmedQuery, referenceDay: referenceDay))
+        }
+        .onDisappear {
+            projection.clearQuery()
         }
         .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in
             refreshReferenceDayIfNeeded()

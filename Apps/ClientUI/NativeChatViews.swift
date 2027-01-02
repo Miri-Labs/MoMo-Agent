@@ -1211,7 +1211,7 @@ private struct NativeAttachmentCardRowView: View {
             }
             if let onOpenSpace {
                 Button(action: onOpenSpace) {
-                    Label(VL("去 Space 查看"), systemImage: "square.grid.2x2")
+                    Label(VL("去资源库查看"), systemImage: "rectangle.stack")
                 }
             }
         }
