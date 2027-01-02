@@ -135,6 +135,7 @@ MoMo Agent 要成为持续了解用户、围绕用户目标提供帮助的个人
 - 日常功能开发、问题修复与本机/真机覆盖安装只正常提交代码，**不自动递增版本号或创建 GitHub Release**；仅在用户明确要求发布正式 Release 时，按需递增版本号（修复递增修订号、新功能递增次版本并将修订号归零、重大不兼容改版递增主版本并将后两位归零，同时递增内部构建号）。
 - 版本改动随代码提交。不得通过命令行、Local.xcconfig、Info.plist 或 target 设置临时覆盖版本；`project.yml` 只引用共享值，生成工程用 XcodeGen 2.46.0 同步。
 - 交付前用 `Tests/Support/verify-release-bundle.py` 核对实际手机和内嵌手表包的版本格式及其与配置的一致性。记录 Git 提交和产物版本；已安装设备的版本单独验证。
+- 每次正式发版后必须同步维护官网更新说明（`momoagent.im/changelog/` 与 `/en/changelog/`，数据源为 `WatchMyLife-web/src/changelog.json`）：`release.yml` 与 `sync-ios-version.yml` 会通过 `WEB_SYNC_TOKEN` 自动同步变更要点并更新下载页「本版更新」卡片；如需展示更精炼的中英文产品文案，在 `WatchMyLife-web/src/changelog.json` 中为对应版本维护 `curated: true` 条目（后续自动同步只会合并平台标签，不会覆盖精选文案）。
 
 ## Agent 运行时
 
