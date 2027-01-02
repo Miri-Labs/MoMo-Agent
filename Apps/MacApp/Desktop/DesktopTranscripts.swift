@@ -21,6 +21,7 @@ struct DesktopTranscriptWindow: Identifiable, Equatable, Sendable {
     let searchText: String
     let startTimeLabel: String
     let endTimeLabel: String?
+    let spanSeconds: TimeInterval
     let durationLabel: String
     let rangeTimeLabel: String
     let datedTimeLabel: String
@@ -28,6 +29,7 @@ struct DesktopTranscriptWindow: Identifiable, Equatable, Sendable {
     var recordedAt: Double? { window.recordedAt ?? source.recordedAt }
     var endAt: Double? { window.endAt ?? recordedAt }
     var summary: String? { window.summary }
+    var summaryIcon: String? { window.summaryIcon }
     var preview: String? { window.preview ?? source.preview }
 }
 
@@ -95,6 +97,7 @@ struct DesktopTranscriptSnapshot: Equatable, Sendable {
                     end: source.totalCharacters,
                     totalCharacters: source.totalCharacters,
                     summary: source.summary,
+                    summaryIcon: source.summaryIcon,
                     preview: source.preview
                 )
                 rawItems.append((source, fallback))
@@ -118,6 +121,7 @@ struct DesktopTranscriptSnapshot: Equatable, Sendable {
             let dayKeyValue: String
             let startLabel: String
             let endLabel: String?
+            let spanSeconds: TimeInterval
             let durationLabel: String
             let rangeLabel: String
             let datedLabel: String
@@ -145,15 +149,17 @@ struct DesktopTranscriptSnapshot: Equatable, Sendable {
                 let rText = sText == eText ? sText : "\(sText)–\(eText)"
                 startLabel = sText
                 let spanSec = max(0, (endTimestamp ?? ts) - ts)
+                spanSeconds = spanSec
                 endLabel = TimelineSpineFormatting.spanEndClock(startClock: sText, endClock: eText, elapsed: spanSec)
                 rangeLabel = rText
-                durationLabel = spanSec >= 60 ? TimelineSpineFormatting.compactDuration(spanSec) : ""
+                durationLabel = spanSec > 0 ? TimelineSpineFormatting.compactDuration(spanSec) : ""
                 let dayPrefix = logicalStart.formatted(.dateTime.locale(locale).month().day())
                 datedLabel = "\(dayPrefix) \(sText)"
             } else {
                 dayKeyValue = ""
                 startLabel = unknownLabel
                 endLabel = nil
+                spanSeconds = 0
                 durationLabel = ""
                 rangeLabel = unknownLabel
                 datedLabel = unknownLabel
@@ -178,6 +184,7 @@ struct DesktopTranscriptSnapshot: Equatable, Sendable {
                 searchText: searchable,
                 startTimeLabel: startLabel,
                 endTimeLabel: endLabel,
+                spanSeconds: spanSeconds,
                 durationLabel: durationLabel,
                 rangeTimeLabel: rangeLabel,
                 datedTimeLabel: datedLabel
@@ -452,26 +459,45 @@ struct DesktopSources: View {
         let windows = isSearching || expanded ? currentVisible : daytime
 
         func makeWindowEntry(_ item: DesktopTranscriptWindow) -> MacTranscriptListEntry {
+            let hasSummary = item.summary?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
             let headline: String
             let bodyText: String
             if let title = item.summaryTitle, !title.isEmpty {
                 headline = title
                 bodyText = item.summaryLead
-            } else if !item.summaryLead.isEmpty {
-                let split = MacTranscriptListEntry.splitDigest(item.summaryLead)
+            } else if hasSummary && item.spanSeconds >= TimelineCardDensity.summaryMinDuration {
+                let raw = !item.summaryLead.isEmpty ? item.summaryLead : item.displayPreview
+                let split = MacTranscriptListEntry.splitDigest(raw)
                 headline = split.headline
                 bodyText = split.excerpt
             } else {
-                let split = MacTranscriptListEntry.splitDigest(item.displayPreview)
-                headline = split.headline
-                bodyText = split.excerpt
+                let full = (!item.summaryLead.isEmpty ? item.summaryLead : item.displayPreview)
+                    .replacingOccurrences(of: "\r\n", with: " ")
+                    .replacingOccurrences(of: "\n", with: " ")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                headline = full
+                bodyText = ""
             }
+            let plainSnippet = (headline.isEmpty ? bodyText : headline).trimmingCharacters(in: .whitespacesAndNewlines)
+            let isWhisperCandidate = !isSearching
+                && !hasSummary
+                && bodyText.isEmpty
+                && item.spanSeconds < TimelineCardDensity.whisperMaxDuration
+                && !plainSnippet.isEmpty
+                && plainSnippet.count <= TimelineCardDensity.whisperMaxCharacters
+            let density = TimelineCardDensity.resolve(
+                hasSummaryBody: !headline.isEmpty && !bodyText.isEmpty,
+                duration: item.spanSeconds,
+                isWhisperCandidate: isWhisperCandidate
+            )
             return .window(
                 item: item,
                 timeLabel: isSearching ? item.datedTimeLabel : item.startTimeLabel,
                 endTimeLabel: isSearching ? nil : item.endTimeLabel,
                 headline: headline,
                 excerpt: bodyText,
+                icon: TranscriptIconCatalog.resolve(item.summaryIcon),
+                density: density,
                 isSelected: activeWindowID == item.id,
                 durationLabel: isSearching ? "" : item.durationLabel
             )
@@ -803,7 +829,7 @@ struct DesktopSources: View {
                                                 trailingLabel: item.trailingLabel.isEmpty ? nil : item.trailingLabel,
                                                 connected: idx < ambientOnly.count - 1,
                                                 continuesFromPrevious: idx > 0,
-                                                canvasColor: MoMoPalette.canvas,
+                                                canvasColor: MoMoPalette.pane,
                                                 accessibilityID: "desktop.\(item.id)"
                                             )
                                         }
@@ -1021,14 +1047,24 @@ enum MacTranscriptAmbientTone: Equatable {
 
 enum MacTranscriptListEntry: Equatable {
     case earlyHeader(count: Int, rangeText: String, isExpanded: Bool)
-    case window(item: DesktopTranscriptWindow, timeLabel: String, endTimeLabel: String? = nil, headline: String, excerpt: String, isSelected: Bool, durationLabel: String = "")
+    case window(
+        item: DesktopTranscriptWindow,
+        timeLabel: String,
+        endTimeLabel: String? = nil,
+        headline: String,
+        excerpt: String,
+        icon: TranscriptIconCatalog.ResolvedIcon = .fallback,
+        density: TimelineCardDensity = .compact,
+        isSelected: Bool,
+        durationLabel: String = ""
+    )
     case ambient(id: String, timeLabel: String, symbolName: String, tone: MacTranscriptAmbientTone, title: String, trailingLabel: String)
 
     var id: String {
         switch self {
         case let .earlyHeader(count, _, isExpanded):
             return "early|\(count)|\(isExpanded)"
-        case let .window(item, _, _, _, _, _, _):
+        case let .window(item, _, _, _, _, _, _, _, _):
             return item.id
         case let .ambient(id, _, _, _, _, _):
             return id
@@ -1036,7 +1072,7 @@ enum MacTranscriptListEntry: Equatable {
     }
 
     var isSelectedWindow: Bool {
-        if case let .window(_, _, _, _, _, isSelected, _) = self { return isSelected }
+        if case let .window(_, _, _, _, _, _, _, isSelected, _) = self { return isSelected }
         return false
     }
 
@@ -1049,8 +1085,8 @@ enum MacTranscriptListEntry: Equatable {
         switch (self, other) {
         case let (.earlyHeader(c1, r1, e1), .earlyHeader(c2, r2, e2)):
             return c1 == c2 && r1 == r2 && e1 == e2
-        case let (.window(i1, t1, et1, h1, ex1, _, d1), .window(i2, t2, et2, h2, ex2, _, d2)):
-            return i1 == i2 && t1 == t2 && et1 == et2 && h1 == h2 && ex1 == ex2 && d1 == d2
+        case let (.window(i1, t1, et1, h1, ex1, ic1, dn1, _, d1), .window(i2, t2, et2, h2, ex2, ic2, dn2, _, d2)):
+            return i1 == i2 && t1 == t2 && et1 == et2 && h1 == h2 && ex1 == ex2 && ic1 == ic2 && dn1 == dn2 && d1 == d2
         case let (.ambient(id1, t1, s1, tone1, ti1, tr1), .ambient(id2, t2, s2, tone2, ti2, tr2)):
             return id1 == id2 && t1 == t2 && s1 == s2 && tone1 == tone2 && ti1 == ti2 && tr1 == tr2
         default:
@@ -1185,18 +1221,19 @@ final class MacTranscriptNSTableView: NSTableView {
 }
 
 final class MacTranscriptRowCellView: NSTableCellView {
-    private let cardLayerView = NSView()
-    private let selectionBarView = NSView()
     private let spineTopView = NSView()
     private let spineBottomView = NSView()
-    private let timeBadgeLabel = NSTextField(labelWithString: "")
-    private let microTickView = NSView()
-    private let endTimeBadgeLabel = NSTextField(labelWithString: "")
+    private let nodeHaloView = NSView()
+    private let iconBadgeView = NSView()
+    private let iconImageView = NSImageView()
+    private let whisperDotView = NSView()
     private let ambientIconView = NSImageView()
+    private let cardLayerView = NSView()
+    private let selectionBarView = NSView()
+    private let timeBadgeLabel = NSTextField(labelWithString: "")
     private let headlineLabel = NSTextField(labelWithString: "")
     private let excerptLabel = NSTextField(labelWithString: "")
     private let durationLabel = NSTextField(labelWithString: "")
-    private let actionHintLabel = NSTextField(labelWithString: "")
     private let chevronView = NSImageView()
 
     private var currentEntry: MacTranscriptListEntry?
@@ -1204,10 +1241,23 @@ final class MacTranscriptRowCellView: NSTableCellView {
     private(set) var isSelectedState = false
     private var continuesFromPrevious = false
     private var connectsToNext = false
-    private var cachedHintSize: NSSize = .zero
 
     var showsSelectionIndicator: Bool {
         isSelectedState && !selectionBarView.isHidden
+    }
+
+    var displayedIconSymbolName: String? {
+        if case let .window(_, _, _, _, _, icon, density, _, _) = currentEntry, density != .whisper {
+            return icon.symbolName
+        }
+        return nil
+    }
+
+    var displayedDensity: TimelineCardDensity? {
+        if case let .window(_, _, _, _, _, _, density, _, _) = currentEntry {
+            return density
+        }
+        return nil
     }
 
     override init(frame frameRect: NSRect) {
@@ -1221,8 +1271,29 @@ final class MacTranscriptRowCellView: NSTableCellView {
         spineBottomView.wantsLayer = true
         addSubview(spineBottomView)
 
+        nodeHaloView.wantsLayer = true
+        addSubview(nodeHaloView)
+
+        iconBadgeView.wantsLayer = true
+        iconBadgeView.layer?.cornerRadius = 13
+        iconBadgeView.isHidden = true
+        addSubview(iconBadgeView)
+
+        iconImageView.imageScaling = .scaleProportionallyDown
+        iconImageView.isHidden = true
+        iconBadgeView.addSubview(iconImageView)
+
+        whisperDotView.wantsLayer = true
+        whisperDotView.layer?.cornerRadius = 3
+        whisperDotView.isHidden = true
+        addSubview(whisperDotView)
+
+        ambientIconView.imageScaling = .scaleProportionallyDown
+        ambientIconView.isHidden = true
+        addSubview(ambientIconView)
+
         cardLayerView.wantsLayer = true
-        cardLayerView.layer?.cornerRadius = 12
+        cardLayerView.layer?.cornerRadius = 14
         cardLayerView.layer?.cornerCurve = .continuous
         addSubview(cardLayerView)
 
@@ -1232,52 +1303,32 @@ final class MacTranscriptRowCellView: NSTableCellView {
         selectionBarView.isHidden = true
         addSubview(selectionBarView)
 
-        timeBadgeLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .regular)
-        timeBadgeLabel.alignment = .center
+        timeBadgeLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .regular)
+        timeBadgeLabel.alignment = .right
         timeBadgeLabel.lineBreakMode = .byClipping
         timeBadgeLabel.maximumNumberOfLines = 1
         addSubview(timeBadgeLabel)
 
-        microTickView.wantsLayer = true
-        microTickView.layer?.cornerRadius = 0.5
-        microTickView.isHidden = true
-        addSubview(microTickView)
-
-        endTimeBadgeLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
-        endTimeBadgeLabel.alignment = .center
-        endTimeBadgeLabel.lineBreakMode = .byClipping
-        endTimeBadgeLabel.maximumNumberOfLines = 1
-        endTimeBadgeLabel.isHidden = true
-        addSubview(endTimeBadgeLabel)
-
-        ambientIconView.imageScaling = .scaleProportionallyDown
-        ambientIconView.isHidden = true
-        addSubview(ambientIconView)
-
-        headlineLabel.font = NSFont.systemFont(ofSize: 14.5, weight: .medium)
+        headlineLabel.font = NSFont.systemFont(ofSize: 14.5, weight: .semibold)
         headlineLabel.lineBreakMode = .byTruncatingTail
         headlineLabel.maximumNumberOfLines = 1
         addSubview(headlineLabel)
 
-        excerptLabel.font = NSFont.systemFont(ofSize: 13.5, weight: .regular)
+        excerptLabel.font = NSFont.systemFont(ofSize: 13, weight: .regular)
         excerptLabel.lineBreakMode = .byTruncatingTail
         excerptLabel.maximumNumberOfLines = 2
         excerptLabel.cell?.wraps = true
         excerptLabel.cell?.truncatesLastVisibleLine = true
         addSubview(excerptLabel)
 
-        durationLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .regular)
+        durationLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11.8, weight: .regular)
         durationLabel.alignment = .right
         durationLabel.lineBreakMode = .byClipping
         durationLabel.maximumNumberOfLines = 1
         addSubview(durationLabel)
 
-        actionHintLabel.stringValue = String(localized: "查看原文")
-        actionHintLabel.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
-        actionHintLabel.alignment = .right
-        addSubview(actionHintLabel)
-
         chevronView.imageScaling = .scaleProportionallyDown
+        chevronView.isHidden = true
         addSubview(chevronView)
     }
 
@@ -1303,68 +1354,75 @@ final class MacTranscriptRowCellView: NSTableCellView {
         switch entry {
         case let .earlyHeader(count, rangeText, isExpanded):
             isSelectedState = false
-            ambientIconView.image = NSImage(systemSymbolName: "moon.fill", accessibilityDescription: nil)?
-                .withSymbolConfiguration(.init(pointSize: 11.5, weight: .medium))
-            ambientIconView.isHidden = false
+            iconBadgeView.isHidden = true
+            iconImageView.isHidden = true
+            ambientIconView.isHidden = true
+            whisperDotView.isHidden = false
             let symbolName = isExpanded ? "chevron.down" : "chevron.right"
             chevronView.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?
                 .withSymbolConfiguration(.init(pointSize: 10, weight: .semibold))
             chevronView.isHidden = false
             headlineLabel.stringValue = String(localized: "凌晨记录 · \(count) 段")
-            headlineLabel.font = NSFont.systemFont(ofSize: 12.5, weight: .regular)
+            headlineLabel.font = NSFont.systemFont(ofSize: 13, weight: .regular)
             headlineLabel.isHidden = false
             timeBadgeLabel.stringValue = "00:00"
-            timeBadgeLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .regular)
-            microTickView.isHidden = true
-            endTimeBadgeLabel.isHidden = true
             durationLabel.stringValue = rangeText
             durationLabel.isHidden = false
             excerptLabel.isHidden = true
-            actionHintLabel.isHidden = true
             setAccessibilitySelected(false)
             setAccessibilityIdentifier("desktop.transcripts.early.toggle")
 
-        case let .window(item, timeLabel, endTimeLabel, headline, excerpt, isSelected, duration):
+        case let .window(item, timeLabel, _, headline, excerpt, icon, density, isSelected, duration):
             isSelectedState = isSelected
             ambientIconView.isHidden = true
-            chevronView.image = NSImage(systemSymbolName: "arrow.up.right", accessibilityDescription: nil)?
-                .withSymbolConfiguration(.init(pointSize: 10.5, weight: isSelected ? .semibold : .medium))
-            chevronView.isHidden = false
-            let hasSpanEnd = (endTimeLabel?.isEmpty == false) && endTimeLabel != timeLabel
+            chevronView.isHidden = true
             timeBadgeLabel.stringValue = timeLabel
-            timeBadgeLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: hasSpanEnd ? .medium : .regular)
-            microTickView.isHidden = !hasSpanEnd
-            endTimeBadgeLabel.stringValue = hasSpanEnd ? (endTimeLabel ?? "") : ""
-            endTimeBadgeLabel.isHidden = !hasSpanEnd
-            headlineLabel.stringValue = headline
-            headlineLabel.isHidden = headline.isEmpty
-            headlineLabel.font = NSFont.systemFont(ofSize: 14.5, weight: .semibold)
-            excerptLabel.stringValue = excerpt
-            excerptLabel.font = NSFont.systemFont(ofSize: headline.isEmpty ? 14.5 : 13.5, weight: headline.isEmpty && isSelected ? .medium : .regular)
-            excerptLabel.isHidden = excerpt.isEmpty
+
+            let displayTitle = headline.isEmpty ? excerpt : headline
+            let showsSummary = density == .summary && !headline.isEmpty && !excerpt.isEmpty
+
+            if density == .whisper {
+                iconBadgeView.isHidden = true
+                iconImageView.isHidden = true
+                whisperDotView.isHidden = false
+                headlineLabel.stringValue = displayTitle
+                headlineLabel.font = NSFont.systemFont(ofSize: 12.5, weight: .regular)
+                headlineLabel.isHidden = displayTitle.isEmpty
+                excerptLabel.isHidden = true
+            } else {
+                whisperDotView.isHidden = true
+                iconBadgeView.isHidden = false
+                iconImageView.isHidden = false
+                iconImageView.image = NSImage(systemSymbolName: icon.symbolName, accessibilityDescription: nil)?
+                    .withSymbolConfiguration(.init(pointSize: 12.5, weight: .medium))
+                headlineLabel.stringValue = displayTitle
+                headlineLabel.font = NSFont.systemFont(ofSize: showsSummary ? 14.6 : 14.2, weight: showsSummary ? .semibold : .medium)
+                headlineLabel.isHidden = displayTitle.isEmpty
+                excerptLabel.stringValue = showsSummary ? excerpt : ""
+                excerptLabel.font = NSFont.systemFont(ofSize: 13, weight: .regular)
+                excerptLabel.isHidden = !showsSummary
+            }
             durationLabel.stringValue = duration
             durationLabel.isHidden = duration.isEmpty
-            actionHintLabel.isHidden = false
             setAccessibilitySelected(isSelected)
             setAccessibilityIdentifier("desktop.source.\(item.id)")
 
         case let .ambient(id, timeLabel, symbolName, _, title, trailingLabel):
             isSelectedState = false
+            iconBadgeView.isHidden = true
+            iconImageView.isHidden = true
+            whisperDotView.isHidden = true
             ambientIconView.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?
                 .withSymbolConfiguration(.init(pointSize: 13.5, weight: .medium))
             ambientIconView.isHidden = false
             chevronView.isHidden = true
             timeBadgeLabel.stringValue = timeLabel
-            timeBadgeLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .regular)
-            microTickView.isHidden = true
-            endTimeBadgeLabel.isHidden = true
             headlineLabel.stringValue = title
-            headlineLabel.font = NSFont.systemFont(ofSize: 14, weight: .medium)
+            headlineLabel.font = NSFont.systemFont(ofSize: 13, weight: .medium)
             headlineLabel.isHidden = false
             excerptLabel.isHidden = true
             durationLabel.stringValue = trailingLabel
             durationLabel.isHidden = trailingLabel.isEmpty
-            actionHintLabel.isHidden = true
             setAccessibilitySelected(false)
             setAccessibilityIdentifier("desktop.\(id)")
         }
@@ -1383,70 +1441,81 @@ final class MacTranscriptRowCellView: NSTableCellView {
     }
 
     private func applyColors() {
-        let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        let ink = NSColor(named: "PhoneInk") ?? .labelColor
-        let muted = NSColor(named: "PhoneMuted") ?? .secondaryLabelColor
-        let spineColor = ink.withAlphaComponent(dark ? 0.14 : 0.12).cgColor
-        spineTopView.layer?.backgroundColor = spineColor
-        spineBottomView.layer?.backgroundColor = spineColor
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let ink = NSColor(named: "PhoneInk") ?? .labelColor
+            let muted = NSColor(named: "PhoneMuted") ?? .secondaryLabelColor
+            let paneColor = NSColor(MoMoPalette.pane)
+            let cardBaseFill = NSColor(MoMoPalette.timelineCardFill)
+            let cardHoverFill = NSColor(MoMoPalette.timelineCardHoverFill)
+            let cardBorder = NSColor(MoMoPalette.timelineCardBorder)
+            let secondaryInk = NSColor(MoMoPalette.timelineSecondaryInk)
+            let spineColor = ink.withAlphaComponent(dark ? 0.11 : 0.095).cgColor
 
-        switch currentEntry {
-        case .earlyHeader:
-            selectionBarView.isHidden = true
-            cardLayerView.layer?.backgroundColor = (isHoveredState
-                ? ink.withAlphaComponent(dark ? 0.055 : 0.04)
-                : .clear).cgColor
-            cardLayerView.layer?.borderWidth = 0
-            ambientIconView.contentTintColor = NSColor(srgbRed: 0.56, green: 0.62, blue: 0.96, alpha: 1.0)
-            headlineLabel.isHidden = false
-            headlineLabel.textColor = muted
-            timeBadgeLabel.textColor = muted.withAlphaComponent(0.85)
-            durationLabel.textColor = muted.withAlphaComponent(0.75)
-            chevronView.contentTintColor = muted.withAlphaComponent(0.75)
+            spineTopView.layer?.backgroundColor = spineColor
+            spineBottomView.layer?.backgroundColor = spineColor
+            nodeHaloView.layer?.backgroundColor = paneColor.cgColor
+            whisperDotView.layer?.backgroundColor = muted.withAlphaComponent(0.45).cgColor
 
-        case let .window(_, _, _, headline, _, isSelected, _):
-            selectionBarView.isHidden = !isSelected
-            selectionBarView.layer?.backgroundColor = ink.withAlphaComponent(dark ? 0.90 : 0.85).cgColor
-            let bgColor: NSColor = if isSelected {
-                ink.withAlphaComponent(isHoveredState ? (dark ? 0.105 : 0.082) : (dark ? 0.085 : 0.064))
-            } else if isHoveredState {
-                ink.withAlphaComponent(dark ? 0.05 : 0.036)
-            } else {
-                .clear
+            switch currentEntry {
+            case .earlyHeader:
+                selectionBarView.isHidden = true
+                cardLayerView.layer?.backgroundColor = (isHoveredState
+                    ? ink.withAlphaComponent(dark ? 0.055 : 0.04)
+                    : .clear).cgColor
+                cardLayerView.layer?.borderWidth = 0
+                headlineLabel.textColor = muted
+                timeBadgeLabel.textColor = muted.withAlphaComponent(0.74)
+                durationLabel.textColor = muted.withAlphaComponent(0.74)
+                chevronView.contentTintColor = muted.withAlphaComponent(0.72)
+
+            case let .window(_, _, _, _, _, icon, density, isSelected, _):
+                selectionBarView.isHidden = !isSelected
+                selectionBarView.layer?.backgroundColor = ink.withAlphaComponent(dark ? 0.90 : 0.85).cgColor
+
+                if density == .whisper {
+                    let bgColor: NSColor = if isSelected {
+                        cardHoverFill
+                    } else if isHoveredState {
+                        ink.withAlphaComponent(dark ? 0.05 : 0.036)
+                    } else {
+                        .clear
+                    }
+                    cardLayerView.layer?.backgroundColor = bgColor.cgColor
+                    cardLayerView.layer?.borderWidth = isSelected ? 0.5 : 0
+                    cardLayerView.layer?.borderColor = NSColor(MoMoPalette.timelineCardActiveBorder).cgColor
+                    headlineLabel.textColor = isSelected ? ink : muted.withAlphaComponent(0.78)
+                } else {
+                    let bgColor: NSColor = if isSelected || isHoveredState {
+                        cardHoverFill
+                    } else {
+                        cardBaseFill
+                    }
+                    cardLayerView.layer?.backgroundColor = bgColor.cgColor
+                    cardLayerView.layer?.borderWidth = isSelected ? 0.75 : 0.5
+                    cardLayerView.layer?.borderColor = (isSelected
+                        ? NSColor(MoMoPalette.timelineCardActiveBorder)
+                        : cardBorder).cgColor
+                    iconBadgeView.layer?.backgroundColor = icon.group.backgroundNSColor.cgColor
+                    iconImageView.contentTintColor = icon.group.foregroundNSColor
+                    headlineLabel.textColor = ink
+                    excerptLabel.textColor = secondaryInk
+                }
+                timeBadgeLabel.textColor = isSelected ? ink : muted.withAlphaComponent(0.74)
+                durationLabel.textColor = muted.withAlphaComponent(0.76)
+
+            case let .ambient(_, _, _, tone, _, _):
+                selectionBarView.isHidden = true
+                cardLayerView.layer?.backgroundColor = NSColor.clear.cgColor
+                cardLayerView.layer?.borderWidth = 0
+                timeBadgeLabel.textColor = muted.withAlphaComponent(0.74)
+                headlineLabel.textColor = muted
+                durationLabel.textColor = muted.withAlphaComponent(0.76)
+                ambientIconView.contentTintColor = tone.nsColor
+
+            case .none:
+                selectionBarView.isHidden = true
             }
-            cardLayerView.layer?.backgroundColor = bgColor.cgColor
-            cardLayerView.layer?.borderWidth = isSelected ? 0.65 : 0
-            cardLayerView.layer?.borderColor = ink.withAlphaComponent(dark ? 0.18 : 0.13).cgColor
-            let hasSpanEnd = !endTimeBadgeLabel.isHidden
-            timeBadgeLabel.textColor = isSelected
-                ? ink
-                : (isHoveredState ? ink.withAlphaComponent(0.85) : (hasSpanEnd ? ink.withAlphaComponent(0.72) : muted))
-            microTickView.layer?.backgroundColor = ink.withAlphaComponent(dark ? 0.28 : 0.24).cgColor
-            endTimeBadgeLabel.textColor = isSelected
-                ? muted
-                : muted.withAlphaComponent(0.62)
-            headlineLabel.textColor = ink
-            excerptLabel.textColor = headline.isEmpty
-                ? (isSelected ? ink : ink.withAlphaComponent(0.88))
-                : (isSelected ? ink.withAlphaComponent(0.78) : muted)
-            durationLabel.textColor = muted
-            actionHintLabel.textColor = ink.withAlphaComponent(0.72)
-            actionHintLabel.alphaValue = (!isSelected && isHoveredState && durationLabel.isHidden) ? 1.0 : 0.0
-            chevronView.contentTintColor = isSelected
-                ? ink
-                : (isHoveredState ? ink.withAlphaComponent(0.85) : muted.withAlphaComponent(0.45))
-
-        case let .ambient(_, _, _, tone, _, _):
-            selectionBarView.isHidden = true
-            cardLayerView.layer?.backgroundColor = NSColor.clear.cgColor
-            cardLayerView.layer?.borderWidth = 0
-            timeBadgeLabel.textColor = muted
-            headlineLabel.textColor = ink
-            durationLabel.textColor = muted
-            ambientIconView.contentTintColor = tone.nsColor
-
-        case .none:
-            selectionBarView.isHidden = true
         }
     }
 
@@ -1459,54 +1528,73 @@ final class MacTranscriptRowCellView: NSTableCellView {
         timeBadgeLabel.sizeToFit()
         let timeH = ceil(timeBadgeLabel.frame.height)
         let measuredTimeW = ceil(timeBadgeLabel.frame.width)
-        let isWideSearchLabel = measuredTimeW > 56
-        let railW: CGFloat = isWideSearchLabel ? 116 : 56
+        let isWideSearchLabel = measuredTimeW > 46
+        let timeW: CGFloat = isWideSearchLabel ? 92 : TimelineSpineLayout.timeWidth
+        let nodeSize: CGFloat = TimelineSpineLayout.nodeSize
+        let railW: CGFloat = isWideSearchLabel ? (timeW + 4 + nodeSize) : TimelineSpineLayout.railWidth
         let railX = sideInset
-        let spineX = floor(railX + railW * 0.5)
-        let bodyLeft = railX + railW + 12
-        let timeW = railW
-        timeBadgeLabel.alignment = isWideSearchLabel ? .left : .center
+        let nodeCenterX = floor(railX + timeW + TimelineSpineLayout.timeNodeGap + nodeSize * 0.5)
+        let bodyLeft = railX + railW + TimelineSpineLayout.railGap
+        timeBadgeLabel.alignment = .right
         timeBadgeLabel.lineBreakMode = isWideSearchLabel ? .byTruncatingTail : .byClipping
+
+        func positionSpine(nodeCenterY: CGFloat, haloSize: CGFloat, hideSpine: Bool = false) {
+            nodeHaloView.isHidden = hideSpine
+            nodeHaloView.frame = NSRect(
+                x: nodeCenterX - haloSize * 0.5,
+                y: nodeCenterY - haloSize * 0.5,
+                width: haloSize,
+                height: haloSize
+            )
+            nodeHaloView.layer?.cornerRadius = haloSize * 0.5
+            if hideSpine {
+                spineTopView.isHidden = true
+                spineBottomView.isHidden = true
+            } else {
+                spineTopView.isHidden = !continuesFromPrevious
+                spineBottomView.isHidden = !connectsToNext
+                spineTopView.frame = NSRect(x: nodeCenterX - 0.5, y: nodeCenterY, width: 1, height: max(0, h - nodeCenterY))
+                spineBottomView.frame = NSRect(x: nodeCenterX - 0.5, y: 0, width: 1, height: max(0, nodeCenterY))
+            }
+        }
 
         switch currentEntry {
         case .earlyHeader:
-            let timeY = floor((h - timeH) * 0.5)
-            timeBadgeLabel.frame = NSRect(x: railX, y: timeY, width: railW, height: timeH)
-            spineTopView.frame = NSRect(x: spineX, y: timeY + timeH + 4, width: 1, height: max(0, h - (timeY + timeH + 4)))
-            spineBottomView.frame = NSRect(x: spineX, y: 0, width: 1, height: max(0, timeY - 4))
+            let midY = floor(h * 0.5)
+            timeBadgeLabel.frame = NSRect(x: railX, y: floor(midY - timeH * 0.5), width: timeW, height: timeH)
+            positionSpine(nodeCenterY: midY, haloSize: 12)
+            whisperDotView.frame = NSRect(x: nodeCenterX - 3, y: midY - 3, width: 6, height: 6)
 
-            cardLayerView.frame = NSRect(x: bodyLeft - 8, y: 3, width: max(120, sideInset + maxCardW - (bodyLeft - 8)), height: max(24, h - 6))
-            cardLayerView.layer?.cornerRadius = 9
-            ambientIconView.frame = NSRect(x: bodyLeft, y: floor((h - 16) * 0.5), width: 16, height: 16)
+            cardLayerView.frame = NSRect(x: bodyLeft, y: 3, width: max(120, sideInset + maxCardW - bodyLeft), height: max(24, h - 6))
+            cardLayerView.layer?.cornerRadius = 10
 
             durationLabel.sizeToFit()
             let durW = ceil(durationLabel.frame.width)
             durationLabel.frame = NSRect(
-                x: sideInset + maxCardW - 12 - durW,
-                y: floor((h - durationLabel.frame.height) * 0.5),
+                x: sideInset + maxCardW - 6 - durW,
+                y: floor(midY - durationLabel.frame.height * 0.5),
                 width: durW,
                 height: ceil(durationLabel.frame.height)
             )
             headlineLabel.sizeToFit()
             let headW = ceil(headlineLabel.frame.width)
             let headH = ceil(headlineLabel.frame.height)
-            headlineLabel.frame = NSRect(x: bodyLeft + 24, y: floor((h - headH) * 0.5), width: min(headW, max(60, maxCardW - 160)), height: headH)
-            chevronView.frame = NSRect(x: headlineLabel.frame.maxX + 6, y: floor((h - 11) * 0.5), width: 11, height: 11)
+            headlineLabel.frame = NSRect(x: bodyLeft + 4, y: floor(midY - headH * 0.5), width: min(headW, max(60, maxCardW - 180)), height: headH)
+            chevronView.frame = NSRect(x: headlineLabel.frame.maxX + 5, y: floor(midY - 5.5), width: 11, height: 11)
 
         case .ambient:
-            let timeY = floor((h - timeH) * 0.5)
-            timeBadgeLabel.frame = NSRect(x: railX, y: timeY, width: railW, height: timeH)
-            spineTopView.frame = NSRect(x: spineX, y: timeY + timeH + 4, width: 1, height: max(0, h - (timeY + timeH + 4)))
-            spineBottomView.frame = NSRect(x: spineX, y: 0, width: 1, height: max(0, timeY - 4))
+            let midY = floor(h * 0.5)
+            timeBadgeLabel.frame = NSRect(x: railX, y: floor(midY - timeH * 0.5), width: timeW, height: timeH)
+            positionSpine(nodeCenterY: midY, haloSize: 24)
+            ambientIconView.frame = NSRect(x: nodeCenterX - 9, y: midY - 9, width: 18, height: 18)
             cardLayerView.frame = .zero
 
-            ambientIconView.frame = NSRect(x: bodyLeft, y: floor((h - 18) * 0.5), width: 18, height: 18)
             durationLabel.sizeToFit()
             let durW = durationLabel.isHidden ? 0 : ceil(durationLabel.frame.width)
             if !durationLabel.isHidden {
                 durationLabel.frame = NSRect(
-                    x: sideInset + maxCardW - 12 - durW,
-                    y: floor((h - durationLabel.frame.height) * 0.5),
+                    x: sideInset + maxCardW - 6 - durW,
+                    y: floor(midY - durationLabel.frame.height * 0.5),
                     width: durW,
                     height: ceil(durationLabel.frame.height)
                 )
@@ -1514,117 +1602,85 @@ final class MacTranscriptRowCellView: NSTableCellView {
             headlineLabel.sizeToFit()
             let headH = ceil(headlineLabel.frame.height)
             headlineLabel.frame = NSRect(
-                x: bodyLeft + 26,
-                y: floor((h - headH) * 0.5),
-                width: max(80, sideInset + maxCardW - 20 - durW - (bodyLeft + 26)),
+                x: bodyLeft + 4,
+                y: floor(midY - headH * 0.5),
+                width: max(80, sideInset + maxCardW - 14 - durW - (bodyLeft + 4)),
                 height: headH
             )
 
-        case .window, .none:
-            let cardX = bodyLeft - 10
+        case let .window(_, _, _, _, _, _, density, _, _):
+            let showsSummary = !excerptLabel.isHidden
+            let isWhisper = density == .whisper
+            let cardX = bodyLeft
             let cardW = max(140, sideInset + maxCardW - cardX)
-            let cardH = max(20, h - 4)
-            cardLayerView.frame = NSRect(x: cardX, y: 2, width: cardW, height: cardH)
-            cardLayerView.layer?.cornerRadius = 11
-            let barH = max(14, cardH - 22)
+            let vPad: CGFloat = isWhisper ? 3 : 5
+            let cardH = max(24, h - vPad * 2)
+            cardLayerView.frame = NSRect(x: cardX, y: vPad, width: cardW, height: cardH)
+            cardLayerView.layer?.cornerRadius = isWhisper ? 9 : (showsSummary ? 16 : 14)
+
+            let barH = max(14, cardH - 20)
             selectionBarView.frame = NSRect(x: cardX + 3, y: floor((h - barH) * 0.5), width: 2.5, height: barH)
 
             durationLabel.sizeToFit()
             let durW = durationLabel.isHidden ? 0 : ceil(durationLabel.frame.width)
-            if cachedHintSize == .zero {
-                actionHintLabel.sizeToFit()
-                cachedHintSize = NSSize(width: ceil(actionHintLabel.frame.width), height: ceil(actionHintLabel.frame.height))
-            }
-            let rightReserve = max(cachedHintSize.width + 26, durW + 30)
-            let contentX = bodyLeft + 4
-            let contentW = max(100, sideInset + maxCardW - 12 - rightReserve - contentX)
+            let durH = ceil(durationLabel.frame.height)
+            let innerPadX: CGFloat = isWhisper ? 6 : 14
+            let contentX = cardX + innerPadX
+            let contentW = max(80, cardW - innerPadX * 2 - (durW > 0 ? durW + 10 : 0))
 
-            let anchorY: CGFloat
-            if headlineLabel.isHidden {
-                let measured = excerptLabel.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: contentW, height: 44)) ?? NSSize(width: contentW, height: 20)
-                let exH = min(max(18, h - 20), ceil(measured.height))
-                let exY = floor((h - exH) * 0.5)
-                excerptLabel.frame = NSRect(x: contentX, y: exY, width: contentW, height: exH)
-                anchorY = exY + max(0, exH - timeH - 1)
-            } else if excerptLabel.isHidden {
+            let nodeCenterY: CGFloat
+            if showsSummary {
                 headlineLabel.sizeToFit()
                 let headH = ceil(headlineLabel.frame.height)
-                let rowMidY = floor((h - headH) * 0.5)
-                headlineLabel.frame = NSRect(x: contentX, y: rowMidY, width: contentW, height: headH)
-                anchorY = floor((h - timeH) * 0.5)
-            } else {
-                headlineLabel.sizeToFit()
-                let headH = ceil(headlineLabel.frame.height)
-                let topY = h - 13 - headH
-                headlineLabel.frame = NSRect(x: contentX, y: topY, width: contentW, height: headH)
-                anchorY = topY + floor((headH - timeH) * 0.5)
-
-                let availExcerptH = max(18, topY - 12)
-                let measured = excerptLabel.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: contentW, height: 40)) ?? NSSize(width: contentW, height: 18)
+                let cardTop = vPad + cardH
+                let headY = cardTop - 12 - headH
+                headlineLabel.frame = NSRect(x: contentX, y: headY, width: contentW, height: headH)
+                if !durationLabel.isHidden {
+                    durationLabel.frame = NSRect(
+                        x: cardX + cardW - innerPadX - durW,
+                        y: headY + floor((headH - durH) * 0.5),
+                        width: durW,
+                        height: durH
+                    )
+                }
+                let availExcerptH = max(18, headY - 5 - (vPad + 10))
+                let measured = excerptLabel.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: cardW - innerPadX * 2, height: 40)) ?? NSSize(width: cardW - innerPadX * 2, height: 18)
                 let exH = min(availExcerptH, ceil(measured.height))
-                excerptLabel.frame = NSRect(x: contentX, y: topY - 4 - exH, width: contentW, height: exH)
-            }
-
-            let showV2Span = !isWideSearchLabel && !endTimeBadgeLabel.isHidden
-            let spineTopAnchorY: CGFloat
-            let spineBottomAnchorY: CGFloat
-            if showV2Span {
-                endTimeBadgeLabel.sizeToFit()
-                let endH = ceil(endTimeBadgeLabel.frame.height)
-                let tickH: CGFloat = 6
-                let tickGap: CGFloat = 2.5
-                let topClockY = min(h - timeH - 6, max(endH + tickH + tickGap * 2 + 6, anchorY))
-                let tickY = topClockY - tickGap - tickH
-                let endClockY = tickY - tickGap - endH
-                timeBadgeLabel.frame = NSRect(x: railX, y: topClockY, width: timeW, height: timeH)
-                microTickView.isHidden = false
-                microTickView.frame = NSRect(x: spineX, y: tickY, width: 1, height: tickH)
-                endTimeBadgeLabel.frame = NSRect(x: railX, y: endClockY, width: timeW, height: endH)
-                spineTopAnchorY = topClockY
-                spineBottomAnchorY = endClockY
+                excerptLabel.frame = NSRect(x: contentX, y: headY - 5 - exH, width: cardW - innerPadX * 2, height: exH)
+                nodeCenterY = cardTop - TimelineSpineLayout.summaryNodeTopInset - nodeSize * 0.5
             } else {
-                microTickView.isHidden = true
-                timeBadgeLabel.frame = NSRect(x: railX, y: anchorY, width: timeW, height: timeH)
-                spineTopAnchorY = anchorY
-                spineBottomAnchorY = anchorY
+                headlineLabel.sizeToFit()
+                let headH = ceil(headlineLabel.frame.height)
+                let midY = floor(h * 0.5)
+                headlineLabel.frame = NSRect(x: contentX, y: floor(midY - headH * 0.5), width: contentW, height: headH)
+                if !durationLabel.isHidden {
+                    durationLabel.frame = NSRect(
+                        x: cardX + cardW - innerPadX - durW,
+                        y: floor(midY - durH * 0.5),
+                        width: durW,
+                        height: durH
+                    )
+                }
+                nodeCenterY = midY
             }
 
-            if isWideSearchLabel {
-                spineTopView.isHidden = true
-                spineBottomView.isHidden = true
+            timeBadgeLabel.frame = NSRect(x: railX, y: floor(nodeCenterY - timeH * 0.5), width: timeW, height: timeH)
+            if isWhisper {
+                positionSpine(nodeCenterY: nodeCenterY, haloSize: 12, hideSpine: isWideSearchLabel)
+                whisperDotView.frame = NSRect(x: nodeCenterX - 3, y: nodeCenterY - 3, width: 6, height: 6)
             } else {
-                spineTopView.isHidden = !continuesFromPrevious
-                spineBottomView.isHidden = !connectsToNext
-                spineTopView.frame = NSRect(x: spineX, y: spineTopAnchorY + timeH + 4, width: 1, height: max(0, h - (spineTopAnchorY + timeH + 4)))
-                spineBottomView.frame = NSRect(x: spineX, y: 0, width: 1, height: max(0, spineBottomAnchorY - 4))
-            }
-
-            let compactRow = h <= 58
-            if !durationLabel.isHidden {
-                let durH = ceil(durationLabel.frame.height)
-                let durX = compactRow
-                    ? (sideInset + maxCardW - 28 - durW)
-                    : (sideInset + maxCardW - 12 - durW)
-                durationLabel.frame = NSRect(
-                    x: durX,
-                    y: anchorY + floor((timeH - durH) * 0.5),
-                    width: durW,
-                    height: durH
+                positionSpine(nodeCenterY: nodeCenterY, haloSize: nodeSize + 6, hideSpine: isWideSearchLabel)
+                iconBadgeView.frame = NSRect(
+                    x: nodeCenterX - nodeSize * 0.5,
+                    y: nodeCenterY - nodeSize * 0.5,
+                    width: nodeSize,
+                    height: nodeSize
                 )
+                iconImageView.frame = NSRect(x: 5, y: 5, width: nodeSize - 10, height: nodeSize - 10)
             }
 
-            let chevY: CGFloat = if durationLabel.isHidden || compactRow {
-                anchorY + floor((timeH - 12) * 0.5)
-            } else {
-                max(10, anchorY - 22)
-            }
-            chevronView.frame = NSRect(x: sideInset + maxCardW - 24, y: chevY, width: 12, height: 12)
-            actionHintLabel.frame = NSRect(
-                x: chevronView.frame.minX - 5 - cachedHintSize.width,
-                y: chevY + floor((12 - cachedHintSize.height) * 0.5),
-                width: cachedHintSize.width,
-                height: cachedHintSize.height
-            )
+        case .none:
+            positionSpine(nodeCenterY: floor(h * 0.5), haloSize: 0, hideSpine: true)
         }
     }
 }
@@ -1691,20 +1747,22 @@ struct MacTranscriptTimelineListView: NSViewRepresentable {
         }
 
         func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
-            guard entries.indices.contains(row) else { return 64 }
+            guard entries.indices.contains(row) else { return 52 }
             switch entries[row] {
             case .earlyHeader:
-                return 42
+                return 40
             case .ambient:
-                return 42
-            case let .window(_, _, endTimeLabel, headline, excerpt, _, _):
-                let hasSpan = endTimeLabel?.isEmpty == false
-                if headline.isEmpty {
-                    let base: CGFloat = excerpt.count > 26 ? 68 : 48
-                    return hasSpan ? max(base, 62) : base
+                return 40
+            case let .window(_, _, _, headline, excerpt, _, density, _, _):
+                switch density {
+                case .whisper:
+                    return 38
+                case .compact:
+                    return 52
+                case .summary:
+                    guard !headline.isEmpty, !excerpt.isEmpty else { return 52 }
+                    return excerpt.count > 26 ? 94 : 74
                 }
-                if excerpt.isEmpty { return hasSpan ? 62 : 48 }
-                return excerpt.count > 28 ? 88 : 68
             }
         }
 
@@ -1736,7 +1794,7 @@ struct MacTranscriptTimelineListView: NSViewRepresentable {
             switch entries[row] {
             case .earlyHeader:
                 onToggleEarly()
-            case let .window(item, _, _, _, _, _, _):
+            case let .window(item, _, _, _, _, _, _, _, _):
                 onSelectWindow(item)
             case .ambient:
                 break

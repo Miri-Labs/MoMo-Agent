@@ -100,7 +100,7 @@ enum TimelineDate {
         return repeated
     }
 
-    private static func utcOffset(_ offset: Int) -> String {
+    static func utcOffset(_ offset: Int) -> String {
         let magnitude = abs(offset)
         let result = String(format: "UTC%@%02d:%02d", offset < 0 ? "−" : "+", magnitude / 3_600, magnitude % 3_600 / 60)
         return magnitude % 60 == 0 ? result : result + String(format: ":%02d", magnitude % 60)
@@ -196,21 +196,6 @@ enum TimelinePresentation {
         }
         let fallback = preview(window, summary: nil)
         return MarkdownDocument.SummaryDigest(title: nil, lead: fallback)
-    }
-
-    static func speakerSummary(_ window: TimelineWindow) -> String? {
-        var names: [String] = []
-        var seen = Set<String>()
-        for paragraph in window.paragraphs where paragraph.hasReadableText {
-            guard let raw = paragraph.speaker?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !raw.isEmpty else { continue }
-            if seen.insert(raw).inserted {
-                names.append(raw)
-                if names.count == 4 { break }
-            }
-        }
-        guard !names.isEmpty else { return nil }
-        return names.joined(separator: "、")
     }
 
     /// Minimum elapsed span required before showing a V2 vertical micro-tick end clock on the left rail.
@@ -599,6 +584,32 @@ enum TimelinePresentation {
             : String(localized: "整理中")
     }
 
+    static func cardDensity(
+        for window: TimelineWindow,
+        summary: String?,
+        digest: MarkdownDocument.SummaryDigest,
+        status: String?
+    ) -> TimelineCardDensity {
+        let span = spanDuration(for: window)
+        let readableCount = window.paragraphs.reduce(0) { $0 + ($1.hasReadableText ? 1 : 0) }
+        let trimmedLead = digest.lead.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasTitle = digest.title.map { !$0.isEmpty } ?? false
+        let isWhisperCandidate = !window.canSummarize
+            && summary == nil
+            && status == nil
+            && window.marks.isEmpty
+            && span < TimelineCardDensity.whisperMaxDuration
+            && readableCount > 0
+            && readableCount <= 2
+            && !trimmedLead.isEmpty
+            && trimmedLead.count <= TimelineCardDensity.whisperMaxCharacters
+        return TimelineCardDensity.resolve(
+            hasSummaryBody: hasTitle && !trimmedLead.isEmpty,
+            duration: span,
+            isWhisperCandidate: isWhisperCandidate
+        )
+    }
+
     static func explanation(_ window: TimelineWindow) -> String? {
         let hasReadable = window.paragraphs.contains(where: \.hasReadableText)
         switch statusKind(window) {
@@ -619,6 +630,7 @@ enum TimelinePresentation {
 struct TimelineRow: View {
     let window: TimelineWindow
     let summary: String?
+    var summaryIcon: String? = nil
     let status: String?
     let connected: Bool
     var continuesFromPrevious = false
@@ -629,12 +641,11 @@ struct TimelineRow: View {
     var body: some View {
         let digest = TimelinePresentation.digest(window, summary: summary)
         let startClock = TimelineDate.time(window.id.start, offset: window.id.timezoneOffset)
-        let endClock = TimelinePresentation.spanEndClock(for: window)
         let hasReadable = window.paragraphs.contains(where: \.hasReadableText)
         let isUnreadablePending = TimelinePresentation.isUnreadablePending(window)
         let resolvedTitle: String? = if let title = digest.title, !title.isEmpty {
             title
-        } else if includeUTCOffset && !isUnreadablePending {
+        } else if includeUTCOffset && !isUnreadablePending && digest.lead.isEmpty {
             TimelineDate.range(window.id, end: window.end, includeUTCOffset: true)
         } else {
             nil
@@ -651,23 +662,32 @@ struct TimelineRow: View {
         } else {
             nil
         }
-        let trailing = TimelinePresentation.trailingLabel(for: window, status: status, isStatusOnly: isStatusOnly)
+        let baseTrailing = TimelinePresentation.trailingLabel(for: window, status: status, isStatusOnly: isStatusOnly)
+        let trailing: String?
+        if includeUTCOffset && !isUnreadablePending && resolvedTitle == nil && !digest.lead.isEmpty {
+            let offsetLabel = TimelineDate.utcOffset(window.id.timezoneOffset)
+            trailing = baseTrailing.map { "\(offsetLabel) · \($0)" } ?? offsetLabel
+        } else {
+            trailing = baseTrailing
+        }
         let showsStatusTrailing = !isStatusOnly && status != nil && (!hasReadable || window.state == .failed)
+        let resolvedIcon = TranscriptIconCatalog.resolve(summaryIcon)
+        let density = TimelinePresentation.cardDensity(for: window, summary: summary, digest: digest, status: status)
         return TimelineTranscriptSpineRow(
             timeLabel: startClock,
-            endTimeLabel: endClock,
             title: resolvedTitle,
             lead: digest.lead,
+            icon: resolvedIcon,
+            density: density,
             statusLabel: rowStatusLabel,
             statusTone: (isPendingStatus && !isPendingAlert) ? .live : .alert,
             trailingLabel: trailing,
             isStatusTrailing: showsStatusTrailing,
-            speakersText: TimelinePresentation.speakerSummary(window),
             markCount: window.marks.count,
             connected: connected,
             continuesFromPrevious: continuesFromPrevious,
             canvasColor: MoMoPalette.canvas,
-            bottomSpacing: 22
+            bottomSpacing: 10
         )
     }
 }

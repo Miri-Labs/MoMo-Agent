@@ -3681,6 +3681,39 @@ def nested_def_ok(conn, key, lock):
         )
         self.assertTrue(any("Android client route GET /momo/v1/conversation/subscribe-bogus" in v for v in run(android=mut_android_local)))
 
+    def test_summary_icon_whitelist_parity_guard_is_falsifiable(self) -> None:
+        rec_src = (ROOT / "Apps/MacApp/Context/recording_summary.py").read_text(encoding="utf-8")
+        swift_src = (ROOT / "Apps/ClientUI/TranscriptComponents.swift").read_text(encoding="utf-8")
+
+        self.assertEqual(INV._find_summary_icon_whitelist_parity_violations(rec_src, swift_src), [])
+
+        # Mutation 1: Python/Swift drift fails immediately.
+        mut_swift = swift_src.replace('"cup.and.saucer"', '"mug"', 1)
+        drift = INV._find_summary_icon_whitelist_parity_violations(rec_src, mut_swift)
+        self.assertTrue(any("mismatch" in v for v in drift), f"unexpected violations: {drift}")
+
+        # Mutation 2: Re-introducing `sparkles` or `figure.*` in both files still fails the forbidden-symbol guard.
+        mut_py_spark = rec_src.replace('"bag"', '"sparkles"', 1)
+        mut_sw_spark = swift_src.replace('"bag"', '"sparkles"', 1)
+        spark_violations = INV._find_summary_icon_whitelist_parity_violations(mut_py_spark, mut_sw_spark)
+        self.assertTrue(any("sparkles" in v for v in spark_violations), f"unexpected violations: {spark_violations}")
+
+        mut_py_fig = rec_src.replace('"mountain.2"', '"figure.walk"', 1)
+        mut_sw_fig = swift_src.replace('"mountain.2"', '"figure.walk"', 1)
+        fig_violations = INV._find_summary_icon_whitelist_parity_violations(mut_py_fig, mut_sw_fig)
+        self.assertTrue(any("figure.walk" in v for v in fig_violations), f"unexpected violations: {fig_violations}")
+
+        # Mutation 3: Dropping `bubble.left` fallback fails.
+        mut_py_no_fb = rec_src.replace('"bubble.left"', '"text.bubble"')
+        mut_sw_no_fb = swift_src.replace('"bubble.left"', '"text.bubble"')
+        fb_violations = INV._find_summary_icon_whitelist_parity_violations(mut_py_no_fb, mut_sw_no_fb)
+        self.assertTrue(any("bubble.left" in v for v in fb_violations), f"unexpected violations: {fb_violations}")
+
+        # Mutation 4: SyntaxError fails closed.
+        self.assertTrue(
+            any("syntax error" in v for v in INV._find_summary_icon_whitelist_parity_violations("def broken(:", swift_src))
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -915,11 +915,12 @@ final class RemoteContextSyncTests: XCTestCase {
         model.refreshCachedSummaries()
         XCTAssertEqual(model.summary(for: growingWindow), "## 精确指纹命中优先\n\n精确文本总结应优先于旧版事件摘要。")
 
-        // 2. Newer 17:27 summary arrives covering 17:09 -> seamlessly upgrades to full summary even with mismatched fingerprint!
+        // 2. Newer 17:27 summary arrives covering 17:09 -> seamlessly upgrades to full summary (and icon) even with mismatched fingerprint!
         MemoryResponse.state.completedFeedItems.append(.init(
             id: "sum-1727",
             fingerprint: String(repeating: "b", count: 64),
             text: "## 小型草坪婚礼咨询与英雄联盟五排\n\n上午谈婚庆下午开黑五排。",
+            icon: "gamecontroller",
             finished: 1_798_277_248,
             sessionID: sessionID.uuidString.lowercased(),
             firstSpanID: firstSpanID.uuidString.lowercased(),
@@ -932,6 +933,23 @@ final class RemoteContextSyncTests: XCTestCase {
         let fullWindow = makeEventWindow(end: end1709, text: "这是一段因同毫秒排序导致指纹和 Mac 不一致的完整五小时正文内容。", macEventKey: eventKey)
         XCTAssertEqual(model.summary(for: fullWindow), "## 小型草坪婚礼咨询与英雄联盟五排\n\n上午谈婚庆下午开黑五排。")
         XCTAssertEqual(model.displaySummary(for: fullWindow), "## 小型草坪婚礼咨询与英雄联盟五排\n\n上午谈婚庆下午开黑五排。")
+        XCTAssertEqual(model.displaySummaryIcon(for: fullWindow), "gamecontroller")
+
+        // 2b. Re-receiving the same finished timestamp without an icon must NOT clobber the cached icon.
+        MemoryResponse.state.completedFeedItems.append(.init(
+            id: "sum-1727",
+            fingerprint: String(repeating: "b", count: 64),
+            text: "## 小型草坪婚礼咨询与英雄联盟五排\n\n上午谈婚庆下午开黑五排。",
+            icon: nil,
+            finished: 1_798_277_248,
+            sessionID: sessionID.uuidString.lowercased(),
+            firstSpanID: firstSpanID.uuidString.lowercased(),
+            windowID: "\(Int64(start.timeIntervalSince1970))-28800",
+            windowEndAt: end1709.timeIntervalSince1970
+        ))
+        await summaries.syncCompletedSummaries(minimumInterval: 0)
+        model.refreshCachedSummaries()
+        XCTAssertEqual(model.displaySummaryIcon(for: fullWindow), "gamecontroller")
 
         // 3. Layer 2 splits window back down to 13:04 (with different post-split text) -> anti-shrink guard rejects stale 17:27 summary!
         let shrunkWindow = makeEventWindow(end: end1304, text: "拆分后的前半场婚庆独立文本内容，长度足够触发摘要。", macEventKey: eventKey)
@@ -990,6 +1008,7 @@ final class RemoteContextSyncTests: XCTestCase {
             fingerprint: TranscriptText.canonicalContentFingerprint(for: guitarWin.text)
         )
         XCTAssertEqual(legacyHit?.text, "## 吉他课手型纠偏与滑音节拍训练\n\n老师纠正左手按弦与滑音节奏。")
+        XCTAssertNil(legacyHit?.icon)
         XCTAssertEqual(legacyHit?.isCurrent, true)
 
         // 5. Legacy v1 disk cache without `completedFeedVersion` resets cursor & watermark once on upgrade.
@@ -1063,6 +1082,7 @@ private final class MemoryResponses: @unchecked Sendable {
         let id: String
         let fingerprint: String
         let text: String
+        var icon: String? = nil
         let finished: Double
         var sessionID: String? = nil
         var firstSpanID: String? = nil
@@ -1218,6 +1238,7 @@ private final class MemoryResponses: @unchecked Sendable {
                 }
                 let encodedItems: [[String: Any]] = slice.map { item in
                     var dict: [String: Any] = ["id": item.id, "fingerprint": item.fingerprint, "text": item.text, "finished": item.finished]
+                    if let ic = item.icon { dict["icon"] = ic }
                     if let s = item.sessionID { dict["session_id"] = s }
                     if let f = item.firstSpanID { dict["first_span_id"] = f }
                     if let w = item.windowID { dict["window_id"] = w }

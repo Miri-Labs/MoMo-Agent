@@ -20,7 +20,7 @@ _SOURCE_SKELETON_CACHE: OrderedDict[tuple, tuple[str, float, int, float, float, 
 _SOURCE_SNAPSHOT_CACHE: OrderedDict[tuple[str, str, str], tuple[float, dict]] = OrderedDict()
 _SOURCE_SNAPSHOT_MAX_ENTRIES = 24
 _SOURCE_SNAPSHOT_TTL_SEC = 180.0
-_DONE_SUMMARY_CACHE: dict[tuple[str, int, int, str, str], tuple[str, float, int]] = {}
+_DONE_SUMMARY_CACHE: dict[tuple[str, int, int, str, str], tuple[str, str | None, float, int]] = {}
 
 
 def _db_identity(db_path: Path):
@@ -612,9 +612,9 @@ class ContextStore:
         first_span_id: str | None,
         win_key: str,
         end_at: float,
-    ) -> str | None:
+    ) -> tuple[str | None, str | None]:
         if not library_id:
-            return None
+            return None, None
         fallback = (
             done_by_event.get((library_id, session_id, first_span_id))
             if session_id and first_span_id
@@ -627,14 +627,14 @@ class ContextStore:
                 else None
             ) or done_by_window.get((library_id, win_key))
         if fallback is None:
-            return None
-        fb_text, fb_end = fallback
+            return None, None
+        fb_text, fb_icon, fb_end = fallback
         # Never show a pre-split summary on a window that shrank.
         if fb_end is None or end_at >= fb_end - 1.0:
-            return fb_text
-        return None
+            return fb_text, fb_icon
+        return None, None
 
-    def build_windows(self, source_id, source_revision, payload, excluded, done_by_fp, active_fps, summarize=False, cutoff=0.0):
+    def build_windows(self, source_id, source_revision, payload, excluded, done_by_fp, active_fps, summarize=False, cutoff=0.0, icon_by_fp=None):
         spans = payload.get("spans") or []
         if not spans:
             return []
@@ -646,6 +646,7 @@ class ContextStore:
         done_by_event, done_by_window = (
             ({}, {}) if excluded else recording_summary.load_event_fallback_summaries(self)
         )
+        icon_map = icon_by_fp if icon_by_fp is not None else {}
         windows = []
         for g in groups:
             w_spans = g["spans"]
@@ -657,8 +658,11 @@ class ContextStore:
             win_key = f"{int(g['recorded_at'])}-{tz_offset}"
             first_span_id = str(g["first_span_id"]).lower()
             w_summary = None
+            w_icon = None
             if not excluded:
                 w_summary = done_by_fp.get(fp)
+                if w_summary is not None:
+                    w_icon = icon_map.get(fp)
                 if (
                     w_summary is None
                     and summarize
@@ -679,12 +683,15 @@ class ContextStore:
                         )
                         if receipt.get("state") == "done" and receipt.get("text"):
                             w_summary = receipt["text"]
+                            w_icon = recording_summary.normalize_summary_icon(receipt.get("icon"))
                             done_by_fp[fp] = w_summary
+                            if w_icon:
+                                icon_map[fp] = w_icon
                         active_fps.add(fp)
                     except Exception:
                         pass
                 if w_summary is None:
-                    w_summary = self._resolve_window_fallback_summary(
+                    w_summary, w_icon = self._resolve_window_fallback_summary(
                         done_by_event, done_by_window, library_id, session_id, first_span_id, win_key, g["end_at"]
                     )
             preview = "  ".join(timeline_events.clean_span_body(s["text"]) for s in w_spans)[:256].replace("\n", " ")
@@ -702,6 +709,8 @@ class ContextStore:
                 "preview": preview,
                 "summary": w_summary,
             }
+            if w_icon:
+                win_obj["summary_icon"] = w_icon
             if g.get("scene"):
                 win_obj["scene"] = g["scene"]
             if g.get("chapters"):
@@ -784,6 +793,10 @@ class ContextStore:
     def _load_summary_index(self):
         import recording_summary
         return recording_summary.load_summary_index(self, cache=_DONE_SUMMARY_CACHE, cache_lock=_CACHE_LOCK)
+
+    def _load_summary_index_with_icons(self):
+        import recording_summary
+        return recording_summary.load_summary_index_with_icons(self, cache=_DONE_SUMMARY_CACHE, cache_lock=_CACHE_LOCK)
 
     def list_sources(self, after="", limit=50, summarize=False, include_organization=True, metadata_only=False, order="id"):
         if not 1 <= limit <= 200:
@@ -939,7 +952,7 @@ class ContextStore:
 
         import recording_summary as _rs
         import timeline_events as _te
-        done_by_fp, active_fps = self._load_summary_index()
+        done_by_fp, icon_by_fp, active_fps = self._load_summary_index_with_icons()
         done_by_event, done_by_window = _rs.load_event_fallback_summaries(self)
         id_placeholders = ",".join("?" for _ in page_ids)
         excluded_ids = {
@@ -979,8 +992,11 @@ class ContextStore:
                 win_key = f"{int(w['recorded_at'])}-{tz_offset}"
                 first_span_id = w.get("first_span_id")
                 w_summary = None
+                w_icon = None
                 if not excluded:
                     w_summary = done_by_fp.get(fp)
+                    if w_summary is not None:
+                        w_icon = icon_by_fp.get(fp)
                     if (
                         w_summary is None
                         and summarize
@@ -990,7 +1006,6 @@ class ContextStore:
                         and fp not in active_fps
                         and library_id is not None
                     ):
-                        import recording_summary
                         if current_payload is None:
                             prow = self.db.execute("SELECT revision, payload FROM sources WHERE id=?", (sid,)).fetchone()
                             if prow is None or prow["revision"] != rev:
@@ -1004,9 +1019,9 @@ class ContextStore:
                             skipped_rel = set(w.get("skipped_rel_indices") or ())
                             w_spans = [s for idx_rel, s in enumerate(raw_slice) if idx_rel not in skipped_rel] if skipped_rel else raw_slice
                             w_text = "\n\n".join(s["text"] for s in w_spans)
-                            if w_text and recording_summary.content_fingerprint(w_text) == fp:
+                            if w_text and _rs.content_fingerprint(w_text) == fp:
                                 try:
-                                    receipt = recording_summary.enqueue(
+                                    receipt = _rs.enqueue(
                                         self,
                                         {"library_id": library_id, "window_id": win_key, "revision": fp, "text": w_text},
                                         auto_background=True,
@@ -1017,12 +1032,15 @@ class ContextStore:
                                     )
                                     if receipt.get("state") == "done" and receipt.get("text"):
                                         w_summary = receipt["text"]
+                                        w_icon = _rs.normalize_summary_icon(receipt.get("icon"))
                                         done_by_fp[fp] = w_summary
+                                        if w_icon:
+                                            icon_by_fp[fp] = w_icon
                                     active_fps.add(fp)
                                 except Exception:
                                     pass
                     if w_summary is None:
-                        w_summary = self._resolve_window_fallback_summary(
+                        w_summary, w_icon = self._resolve_window_fallback_summary(
                             done_by_event, done_by_window, library_id, session_id, first_span_id, win_key, w["end_at"]
                         )
                 win_obj = {
@@ -1039,12 +1057,16 @@ class ContextStore:
                     "preview": w["preview"],
                     "summary": w_summary,
                 }
+                if w_icon:
+                    win_obj["summary_icon"] = w_icon
                 if w.get("scene"):
                     win_obj["scene"] = w["scene"]
                 if w.get("chapters"):
                     win_obj["chapters"] = list(w["chapters"])
                 windows.append(win_obj)
-            recorded_summary = next((w["summary"] for w in reversed(windows) if w["summary"]), None) if not excluded else None
+            latest_summarized = next((w for w in reversed(windows) if w["summary"]), None) if not excluded else None
+            recorded_summary = latest_summarized["summary"] if latest_summarized else None
+            recorded_icon = latest_summarized.get("summary_icon") if latest_summarized else None
             analysis = analyses_map.get((sid, rev))
             if include_organization:
                 job = self.db.execute(
@@ -1054,7 +1076,7 @@ class ContextStore:
                 organization = dict(job) if job else None
             else:
                 organization = None
-            items.append({
+            item_obj = {
                 "id": sid,
                 "revision": rev,
                 "hash": hrow["hash"],
@@ -1073,7 +1095,10 @@ class ContextStore:
                 "summary": analysis[0] if analysis else recorded_summary,
                 "suggested_actions": analysis[1] if analysis else [],
                 "organization": organization,
-            })
+            }
+            if recorded_icon:
+                item_obj["summary_icon"] = recorded_icon
+            items.append(item_obj)
         return {"revision": self.revision, "items": items, "next_cursor": items[-1]["id"] if len(header_rows) > limit and items else None}
 
     def list_sources_in_window(

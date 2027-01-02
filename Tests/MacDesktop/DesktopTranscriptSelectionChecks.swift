@@ -6,7 +6,31 @@ import SwiftUI
 
 @main
 enum DesktopTranscriptSelectionChecks {
-    private static func makeSource(id: String, recordedAt: Double, spanSeconds: Double = 300, preview: String) throws -> ContextSource {
+    private static func makeSource(
+        id: String,
+        recordedAt: Double,
+        spanSeconds: Double = 300,
+        preview: String,
+        summary: String? = nil,
+        summaryIcon: String? = nil
+    ) throws -> ContextSource {
+        var winPayload: [String: Any] = [
+            "id": "\(id)#w0",
+            "source_id": id,
+            "source_revision": "1",
+            "recorded_at": recordedAt,
+            "end_at": recordedAt + spanSeconds,
+            "offset": 0,
+            "end": preview.count,
+            "total_characters": preview.count,
+            "preview": preview,
+        ]
+        if let summary {
+            winPayload["summary"] = summary
+        }
+        if let summaryIcon {
+            winPayload["summary_icon"] = summaryIcon
+        }
         let payload: [String: Any] = [
             "id": id,
             "kind": "recording",
@@ -14,20 +38,7 @@ enum DesktopTranscriptSelectionChecks {
             "recorded_at": recordedAt,
             "total_characters": preview.count,
             "preview": preview,
-            "windows": [
-                [
-                    "id": "\(id)#w0",
-                    "source_id": id,
-                    "source_revision": "1",
-                    "recorded_at": recordedAt,
-                    "end_at": recordedAt + spanSeconds,
-                    "offset": 0,
-                    "end": preview.count,
-                    "total_characters": preview.count,
-                    "summary": preview,
-                    "preview": preview,
-                ]
-            ],
+            "windows": [winPayload],
         ]
         let data = try JSONSerialization.data(withJSONObject: payload)
         let decoder = JSONDecoder()
@@ -47,8 +58,36 @@ enum DesktopTranscriptSelectionChecks {
     @MainActor
     static func main() throws {
         _ = NSApplication.shared
-        let s1 = try makeSource(id: "src-1", recordedAt: 1_764_470_400, spanSeconds: 18, preview: "上午产品评审\n讨论转录页面选中高亮细节")
-        let s2 = try makeSource(id: "src-2", recordedAt: 1_764_474_000, spanSeconds: 2_220, preview: "下午客户端联调\n验证输入框连续打字焦点")
+        // Verify all 37 whitelisted SF Symbols exist natively on macOS and invalid/legacy values fall back cleanly.
+        precondition(TranscriptIconCatalog.orderedSymbols.count == 37, "Expected exactly 37 curated SF Symbols")
+        for sym in TranscriptIconCatalog.orderedSymbols {
+            precondition(
+                NSImage(systemSymbolName: sym, accessibilityDescription: nil) != nil,
+                "Whitelisted SF Symbol \(sym) must resolve natively on macOS"
+            )
+            precondition(TranscriptIconCatalog.resolve(sym).symbolName == sym)
+        }
+        precondition(TranscriptIconCatalog.resolve("`Cup.And.Saucer`") == .init(symbolName: "cup.and.saucer", group: .food))
+        precondition(TranscriptIconCatalog.resolve("sparkles") == .fallback)
+        precondition(TranscriptIconCatalog.resolve("figure.walk") == .fallback)
+        precondition(TranscriptIconCatalog.resolve(nil) == .fallback)
+
+        let s1 = try makeSource(
+            id: "src-1",
+            recordedAt: 1_764_470_400,
+            spanSeconds: 180,
+            preview: "上午产品评审",
+            summary: "## 上午产品评审\n\n讨论转录页面选中高亮细节。",
+            summaryIcon: "laptopcomputer"
+        )
+        let s2 = try makeSource(
+            id: "src-2",
+            recordedAt: 1_764_474_000,
+            spanSeconds: 2_220,
+            preview: "下午客户端联调",
+            summary: "## 下午客户端联调\n\n验证输入框连续打字焦点与时间轴卡片视觉层级。",
+            summaryIcon: "sparkles"
+        )
         let snapshot = DesktopTranscriptSnapshot.build(sources: [s1, s2], dayStartHour: 8, version: 1)
         precondition(snapshot.ordered.count == 2)
         let w1 = snapshot.ordered[0]
@@ -57,17 +96,16 @@ enum DesktopTranscriptSelectionChecks {
         precondition(w2.endTimeLabel != nil && w2.endTimeLabel != w2.startTimeLabel, "Long recording (>=5m) must carry V2 endTimeLabel on macOS")
 
         func buildEntries(activeID: String?) -> [MacTranscriptListEntry] {
-            snapshot.ordered.map { item in
-                let (headline, excerpt) = MacTranscriptListEntry.splitDigest(item.displayPreview)
-                return .window(
-                    item: item,
-                    timeLabel: item.startTimeLabel,
-                    endTimeLabel: item.endTimeLabel,
-                    headline: headline,
-                    excerpt: excerpt,
-                    isSelected: activeID == item.id
-                )
-            }
+            DesktopSources.buildTimelineEntries(
+                currentVisible: snapshot.ordered,
+                early: [],
+                daytime: snapshot.ordered,
+                expanded: true,
+                activeWindowID: activeID,
+                dayContext: nil,
+                query: "",
+                dayStartHour: 8
+            )
         }
 
         let host = NSHostingView(
@@ -101,6 +139,10 @@ enum DesktopTranscriptSelectionChecks {
         precondition(tableView.numberOfRows == 2)
         let cell0 = tableView.view(atColumn: 0, row: 0, makeIfNecessary: true) as! MacTranscriptRowCellView
         let cell1 = tableView.view(atColumn: 0, row: 1, makeIfNecessary: true) as! MacTranscriptRowCellView
+        precondition(cell0.displayedIconSymbolName == "laptopcomputer", "Valid whitelisted icon must render on macOS card")
+        precondition(cell0.displayedDensity == .compact, "3m recording must use compact single-row card density")
+        precondition(cell1.displayedIconSymbolName == "bubble.left", "Invalid/hallucinated icon must fall back to bubble.left")
+        precondition(cell1.displayedDensity == .summary, "37m summarized recording must use summary two-row card density")
         precondition(!cell0.isSelectedState && !cell0.showsSelectionIndicator && !cell0.isAccessibilitySelected())
         precondition(!cell1.isSelectedState && !cell1.showsSelectionIndicator && !cell1.isAccessibilitySelected())
 
@@ -124,6 +166,10 @@ enum DesktopTranscriptSelectionChecks {
             onSelectWindow: { _ in }
         )
         pump()
+        precondition(cell0.displayedIconSymbolName == "laptopcomputer", "Valid whitelisted icon must render on macOS card")
+        precondition(cell0.displayedDensity == .compact, "3m recording must use compact single-row card density")
+        precondition(cell1.displayedIconSymbolName == "bubble.left", "Invalid/hallucinated icon must fall back to bubble.left")
+        precondition(cell1.displayedDensity == .summary, "37m summarized recording must use summary two-row card density")
         precondition(!cell0.isSelectedState && !cell0.showsSelectionIndicator && !cell0.isAccessibilitySelected())
         precondition(cell1.isSelectedState && cell1.showsSelectionIndicator && cell1.isAccessibilitySelected())
 
@@ -191,7 +237,7 @@ enum DesktopTranscriptSelectionChecks {
             now: tNow
         )
         precondition(searchEntries.count == 1)
-        if case let .window(_, _, searchEndLabel, _, _, _, _) = searchEntries[0] {
+        if case let .window(_, _, searchEndLabel, _, _, _, _, _, _) = searchEntries[0] {
             precondition(searchEndLabel == nil, "Search results use datedTimeLabel and must not attach V2 endTimeLabel")
         } else {
             fatalError("Expected window entry in search results")
@@ -250,6 +296,62 @@ enum DesktopTranscriptSelectionChecks {
         precondition(sunriseCell.accessibilityIdentifier() == "desktop.\(srID)")
         precondition(sunsetCell.accessibilityIdentifier() == "desktop.\(ssID)")
 
-        print("PASS: Mac transcript timeline selection, sunrise/sunset assembly, polar preservation, and accessibility state")
+        // Whisper vs multi-sentence unsummarized short clip boundary on macOS:
+        // - Ultra-short (<30s, <=24 chars, unsummarized) -> .whisper (no icon badge, quiet dot).
+        // - Multi-sentence (<30s, >24 chars, unsummarized with early period) -> .compact with full snippet intact (not chopped).
+        let sWhisper = try makeSource(
+            id: "src-whisper",
+            recordedAt: 1_764_478_000,
+            spanSeconds: 12,
+            preview: "好，马上下来"
+        )
+        let sShortMulti = try makeSource(
+            id: "src-short-multi",
+            recordedAt: 1_764_479_000,
+            spanSeconds: 20,
+            preview: "我们先去喝杯咖啡吧。然后下午再把设计稿和图标白名单仔细过一遍。"
+        )
+        let extraSnap = DesktopTranscriptSnapshot.build(sources: [sWhisper, sShortMulti], dayStartHour: 8, version: 2)
+        let extraEntries = DesktopSources.buildTimelineEntries(
+            currentVisible: extraSnap.ordered,
+            early: [],
+            daytime: extraSnap.ordered,
+            expanded: true,
+            activeWindowID: nil,
+            dayContext: nil,
+            query: "",
+            dayStartHour: 8
+        )
+        precondition(extraEntries.count == 2)
+        if case let .window(_, _, _, hW, eW, _, dW, _, _) = extraEntries[0] {
+            precondition(dW == .whisper && hW == "好，马上下来" && eW.isEmpty, "Ultra-short unsummarized clip must use .whisper density")
+        } else {
+            fatalError("Expected whisper window entry")
+        }
+        if case let .window(_, _, _, hM, eM, _, dM, _, _) = extraEntries[1] {
+            precondition(dM == .compact, "Multi-sentence >24 char clip must stay .compact, not .whisper")
+            precondition(hM.contains("图标白名单") && eM.isEmpty, "Compact unsummarized card must preserve full snippet instead of chopping at first period")
+        } else {
+            fatalError("Expected compact multi-sentence window entry")
+        }
+
+        // Verify Light <-> Dark appearance switch updates dynamic CGColor resolution on MacTranscriptRowCellView.
+        host.rootView = MacTranscriptTimelineListView(
+            entries: buildEntries(activeID: nil),
+            onToggleEarly: {},
+            onSelectWindow: { _ in }
+        )
+        window.appearance = NSAppearance(named: .aqua)
+        pump()
+        let lightCell = tableView.view(atColumn: 0, row: 0, makeIfNecessary: true) as! MacTranscriptRowCellView
+        let lightCardColor = lightCell.subviews.compactMap { $0.layer?.backgroundColor }.first { $0.alpha > 0.5 }
+        window.appearance = NSAppearance(named: .darkAqua)
+        lightCell.viewDidChangeEffectiveAppearance()
+        pump()
+        let darkCardColor = lightCell.subviews.compactMap { $0.layer?.backgroundColor }.first { $0.alpha > 0.5 }
+        precondition(lightCardColor != nil && darkCardColor != nil && lightCardColor != darkCardColor,
+                     "Switching Light <-> Dark appearance must update MacTranscriptRowCellView CGColor fills")
+
+        print("PASS: Mac transcript timeline selection, whisper/compact boundaries, Light/Dark appearance, sunrise/sunset assembly, polar preservation, and accessibility state")
     }
 }

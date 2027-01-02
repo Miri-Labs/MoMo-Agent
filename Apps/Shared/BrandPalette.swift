@@ -23,23 +23,14 @@ enum MoMoPalette {
     static let failure = Color("PhoneFailure")
     static let failureBackground = Color("PhoneFailureBackground")
 
-    private static func dynamicColor(
+    static func dynamicColor(
         light: (CGFloat, CGFloat, CGFloat),
         dark: (CGFloat, CGFloat, CGFloat),
         lightAlpha: CGFloat = 1.0,
         darkAlpha: CGFloat = 1.0
     ) -> Color {
         #if os(macOS)
-        Color(nsColor: NSColor(name: nil) { appearance in
-            let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            let c = isDark ? dark : light
-            return NSColor(
-                srgbRed: c.0 / 255,
-                green: c.1 / 255,
-                blue: c.2 / 255,
-                alpha: isDark ? darkAlpha : lightAlpha
-            )
-        })
+        Color(nsColor: dynamicNSColor(light: light, dark: dark, lightAlpha: lightAlpha, darkAlpha: darkAlpha))
         #else
         Color(uiColor: UIColor { traits in
             let isDark = traits.userInterfaceStyle == .dark
@@ -53,6 +44,26 @@ enum MoMoPalette {
         })
         #endif
     }
+
+    #if os(macOS)
+    static func dynamicNSColor(
+        light: (CGFloat, CGFloat, CGFloat),
+        dark: (CGFloat, CGFloat, CGFloat),
+        lightAlpha: CGFloat = 1.0,
+        darkAlpha: CGFloat = 1.0
+    ) -> NSColor {
+        NSColor(name: nil) { appearance in
+            let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let c = isDark ? dark : light
+            return NSColor(
+                srgbRed: c.0 / 255,
+                green: c.1 / 255,
+                blue: c.2 / 255,
+                alpha: isDark ? darkAlpha : lightAlpha
+            )
+        }
+    }
+    #endif
 
     /// Outer gray shell & sidebar (#F2F2F4 Light / #0D0D0F Dark).
     static let sidebar = dynamicColor(light: (242, 242, 244), dark: (13, 13, 15))
@@ -122,6 +133,28 @@ enum MoMoPalette {
     static let userBubbleInk = dynamicColor(light: (252, 252, 252), dark: (247, 247, 248))
     static let assistantBubbleFill = dynamicColor(light: (241, 241, 239), dark: (30, 30, 33))
     static let codeSurface = dynamicColor(light: (245, 245, 244), dark: (22, 22, 24))
+
+    /// Minimalist timeline card surface & subtle hairline tokens (exact Light/Dark parity).
+    static let timelineCardFill = dynamicColor(light: (243, 243, 242), dark: (27, 27, 27))
+    static let timelineCardHoverFill = dynamicColor(light: (236, 236, 235), dark: (34, 34, 36))
+    static let timelineCardBorder = dynamicColor(
+        light: (28, 28, 28),
+        dark: (255, 255, 255),
+        lightAlpha: 0.055,
+        darkAlpha: 0.065
+    )
+    static let timelineCardActiveBorder = dynamicColor(
+        light: (28, 28, 28),
+        dark: (245, 245, 245),
+        lightAlpha: 0.34,
+        darkAlpha: 0.42
+    )
+    static let timelineSecondaryInk = dynamicColor(
+        light: (28, 28, 28),
+        dark: (245, 245, 245),
+        lightAlpha: 0.62,
+        darkAlpha: 0.58
+    )
 
     static var tertiaryInk: Color { ink.opacity(0.42) }
     static var hoverFill: Color { ink.opacity(0.05) }
