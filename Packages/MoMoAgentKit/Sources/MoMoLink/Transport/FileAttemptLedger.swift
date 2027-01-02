@@ -28,8 +28,10 @@ public struct FileTransferObservation: Sendable {
 /// A small restart-safe journal. Only actual SDK byte progress renews the stall clock.
 public struct FileAttemptLedger: Codable, Sendable, Equatable {
     public static let lease: TimeInterval = 15 * 60
-    public static let stallRotationIntervals: [TimeInterval] = [15 * 60, 30 * 60, 60 * 60]
+    public static let stallThreshold: TimeInterval = 5 * 60
+    public static let stallRotationIntervals: [TimeInterval] = [5 * 60, 10 * 60, 20 * 60]
     public static let cancelledRetryCooldown: TimeInterval = 5 * 60
+    public static let cancellingGraceTimeout: TimeInterval = 3 * 60
     public private(set) var controlGeneration = UUID()
     public private(set) var acceptsLegacyControlCallbacks = true
     public private(set) var controlScopeID: UUID?
@@ -60,6 +62,14 @@ public struct FileAttemptLedger: Codable, Sendable, Equatable {
 
     public var hasCancellingOutstanding: Bool {
         attempts.values.contains { $0.outstanding && $0.cancellationRequestedAt != nil }
+    }
+
+    private func activeCancellingGraceDeadline(now: Date) -> Date? {
+        attempts.values.compactMap { attempt -> Date? in
+            guard attempt.outstanding, let cancelledAt = attempt.cancellationRequestedAt else { return nil }
+            let deadline = cancelledAt.addingTimeInterval(Self.cancellingGraceTimeout)
+            return deadline > now ? deadline : nil
+        }.max()
     }
 
     private mutating func resetStallRotationBackoff() {
@@ -214,29 +224,31 @@ public struct FileAttemptLedger: Codable, Sendable, Equatable {
         return active.contains { now.timeIntervalSince($0.lastProgressAt) >= threshold }
     }
 
-    /// Remaining seconds until the next bounded single-slot stall rotation (15m -> 30m -> 60m).
-    /// Returns `0` when rotation is due now, or `nil` if the queue is empty, moving, or already cancelling a slot.
+    /// Remaining seconds until the next bounded single-slot stall rotation (5m -> 10m -> 20m).
+    /// Returns `0` when rotation is due now, or `nil` if the queue is empty or making real byte progress.
+    /// A cancelled transfer still lingering in `wcd` only holds off the next rotation for `cancellingGraceTimeout` (3m).
     public func nextStallRotationDelay(now: Date = Date()) -> TimeInterval? {
         let active = attempts.values.filter { $0.outstanding && $0.cancellationRequestedAt == nil }
-        guard !active.isEmpty, !hasCancellingOutstanding else { return nil }
-        if hasRecentProgress(within: Self.lease, now: now) {
+        guard !active.isEmpty else { return nil }
+        if hasRecentProgress(within: Self.stallThreshold, now: now) {
             return nil
         }
         guard let oldestProgressAt = active.map(\.lastProgressAt).min() else { return nil }
-        let oldestDueAt = oldestProgressAt.addingTimeInterval(Self.lease)
+        let oldestDueAt = oldestProgressAt.addingTimeInterval(Self.stallThreshold)
         let backoffDueAt = lastStallRotationAt?.addingTimeInterval(nextStallRotationInterval) ?? oldestDueAt
-        let dueAt = max(oldestDueAt, backoffDueAt)
+        let cancelGraceDueAt = activeCancellingGraceDeadline(now: now) ?? oldestDueAt
+        let dueAt = max(oldestDueAt, max(backoffDueAt, cancelGraceDueAt))
         return max(0, dueAt.timeIntervalSince(now))
     }
 
     /// Retires at most 1 oldest stalled background transfer so `wcd` can accept a fresh high-priority chunk,
-    /// advancing the exponential backoff window (15m -> 30m -> 60m) to prevent cancel-retry storms.
+    /// advancing the exponential backoff window (5m -> 10m -> 20m) to prevent cancel-retry storms.
     @discardableResult
     public mutating func rotateStalledAttempt(now: Date = Date()) -> UUID? {
         guard nextStallRotationDelay(now: now) == 0 else { return nil }
         let stalled = attempts.values.filter {
             $0.outstanding && $0.cancellationRequestedAt == nil
-                && now.timeIntervalSince($0.lastProgressAt) >= Self.lease
+                && now.timeIntervalSince($0.lastProgressAt) >= Self.stallThreshold
         }
         guard let victim = stalled.min(by: { lhs, rhs in
             if lhs.completedUnits != rhs.completedUnits { return lhs.completedUnits < rhs.completedUnits }

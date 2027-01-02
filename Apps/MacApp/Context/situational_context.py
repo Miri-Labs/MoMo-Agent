@@ -408,6 +408,8 @@ def read_situational_context(store, data_dir=None, now: float | None = None) -> 
         "phone": phone_info,
         "watch": watch_info,
     }
+    if enabled_telemetry is not None and enabled_telemetry.get("watch_peer_state") is not None:
+        devices["watch_peer_state"] = enabled_telemetry["watch_peer_state"]
 
     # 3. Mobility & Place
     enabled_motion = next((d for d in motion_docs if d.get("state") == "enabled"), None)

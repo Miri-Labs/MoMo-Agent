@@ -145,7 +145,91 @@ class DeviceTelemetryTests(unittest.TestCase):
         self.assertEqual(snap["state"], "disabled")
         self.assertIsNone(snap["phone"])
         self.assertIsNone(snap["watch"])
+        self.assertNotIn("watch_peer_state", snap)
         self.assertEqual(0, self.store.db.execute("SELECT COUNT(*) FROM jobs").fetchone()[0])
+
+    def test_watch_sync_observability_fields_validation_and_persistence(self) -> None:
+        enriched = copy.deepcopy(self.payload)
+        enriched["watch_peer_state"] = "available"
+        enriched["watch"].update({
+            "source_build": "199",
+            "sync_route": "backgroundFileFallback",
+            "wc_reachable": False,
+            "outstanding_files": 2,
+            "fallback_stalled": True,
+            "has_local_sync": False,
+        })
+        receipt = sync_device_telemetry(self.store, enriched)
+        self.assertEqual(receipt["revision"], 1)
+
+        snap = read_device_telemetry(self.store, now=BASE_TS + 10)["items"][0]
+        self.assertEqual(snap["watch_peer_state"], "available")
+        self.assertEqual(snap["watch"]["source_build"], "199")
+        self.assertEqual(snap["watch"]["sync_route"], "backgroundFileFallback")
+        self.assertFalse(snap["watch"]["wc_reachable"])
+        self.assertEqual(snap["watch"]["outstanding_files"], 2)
+        self.assertTrue(snap["watch"]["fallback_stalled"])
+        self.assertFalse(snap["watch"]["has_local_sync"])
+
+        sit = read_situational_context(self.store, now=BASE_TS + 10)
+        self.assertEqual(sit["devices"]["watch_peer_state"], "available")
+        self.assertEqual(sit["devices"]["watch"]["source_build"], "199")
+        self.assertEqual(sit["devices"]["watch"]["sync_route"], "backgroundFileFallback")
+        self.assertFalse(sit["devices"]["watch"]["wc_reachable"])
+        self.assertEqual(sit["devices"]["watch"]["outstanding_files"], 2)
+        self.assertTrue(sit["devices"]["watch"]["fallback_stalled"])
+        self.assertFalse(sit["devices"]["watch"]["has_local_sync"])
+
+        # watch_peer_state can be reported even when watch snapshot is absent (e.g. not_paired).
+        unpaired = make_telemetry_payload(self.device_id, revision=2, observed_at=BASE_TS + 20)
+        unpaired["watch"] = None
+        unpaired["watch_peer_state"] = "not_paired"
+        sync_device_telemetry(self.store, unpaired)
+        unpaired_sit = read_situational_context(self.store, now=BASE_TS + 25)
+        self.assertIsNone(unpaired_sit["devices"]["watch"])
+        self.assertEqual(unpaired_sit["devices"]["watch_peer_state"], "not_paired")
+
+        # Disabled snapshot must reject watch_peer_state.
+        bad_disabled = make_telemetry_payload(self.device_id, revision=3, state="disabled", observed_at=BASE_TS + 30)
+        bad_disabled["watch_peer_state"] = "available"
+        with self.assertRaises(ValueError):
+            sync_device_telemetry(self.store, bad_disabled)
+
+        # Legacy payload without new optional fields stays byte-identical for idempotent same-revision retries.
+        legacy_device = str(uuid.uuid4())
+        legacy_payload = make_telemetry_payload(legacy_device, revision=1, observed_at=BASE_TS)
+        self.assertEqual(sync_device_telemetry(self.store, legacy_payload)["revision"], 1)
+        self.assertEqual(sync_device_telemetry(self.store, copy.deepcopy(legacy_payload))["revision"], 1)
+        legacy_stored = json.loads(
+            self.store.db.execute(
+                "SELECT payload FROM device_telemetry_snapshots WHERE device_id=?", (legacy_device,)
+            ).fetchone()["payload"]
+        )
+        self.assertNotIn("watch_peer_state", legacy_stored)
+        for omitted in ("source_build", "sync_route", "wc_reachable", "outstanding_files", "fallback_stalled", "has_local_sync"):
+            self.assertNotIn(omitted, legacy_stored["watch"])
+
+        # Invalid field values and wrong types are rejected strictly.
+        invalid_cases = [
+            ("watch_peer_state", "connected", True),
+            ("source_build", "   ", False),
+            ("sync_route", "bad route!", False),
+            ("sync_route", "localSync\n", False),
+            ("wc_reachable", 1, False),
+            ("outstanding_files", -1, False),
+            ("outstanding_files", True, False),
+            ("fallback_stalled", "true", False),
+            ("has_local_sync", 0, False),
+        ]
+        for idx, (field, bad_val, is_top_level) in enumerate(invalid_cases, start=4):
+            bad = copy.deepcopy(enriched)
+            bad["revision"] = idx
+            if is_top_level:
+                bad[field] = bad_val
+            else:
+                bad["watch"][field] = bad_val
+            with self.assertRaises(ValueError, msg=f"Expected ValueError for {field}={bad_val!r}"):
+                sync_device_telemetry(self.store, bad)
 
     def test_mac_probe_parsers_and_15s_memory_cache(self) -> None:
         laptop_batt = (

@@ -35,7 +35,10 @@ private struct FileQueueDiagnostic: Encodable {
 
 @MainActor public final class WatchConnectivityTransport: NSObject, WCSessionDelegate {
     let session: WCSession
-    private var submissions = LinkSubmissionState(maximumOutstandingFiles: LinkSubmissionState.fallbackMaximumOutstandingFiles)
+    private var submissions = LinkSubmissionState(
+        maximumOutstandingFiles: LinkSubmissionState.fallbackMaximumOutstandingFiles,
+        maximumTotalOutstandingFiles: LinkSubmissionState.fallbackMaximumTotalOutstandingFiles
+    )
     public var hasPendingAudioBacklog = false
     private var controlSubmissions = LinkControlSubmissionState()
     private var interactiveControls = LinkControlSubmissionState(maximumOutstandingCount: 16)
@@ -680,22 +683,31 @@ private struct FileQueueDiagnostic: Encodable {
         audioBlockRetryDelay() != nil
     }
     public var outstandingFileCount: Int { session.outstandingFileTransfers.count }
-    public func hasStalledBackgroundFiles(olderThan threshold: TimeInterval = FileAttemptLedger.lease, now: Date = Date()) -> Bool {
+    public var activeOutstandingFileCount: Int { outstandingFileSlotCounts().active }
+    public func hasStalledBackgroundFiles(olderThan threshold: TimeInterval = FileAttemptLedger.stallThreshold, now: Date = Date()) -> Bool {
         fileAttempts.hasStalledOutstanding(olderThan: threshold, now: now)
     }
     public var hasCancellingBackgroundFiles: Bool {
         fileAttempts.hasCancellingOutstanding
     }
     public func nextStallRotationDelay(now: Date = Date()) -> TimeInterval? {
-        fileAttempts.nextStallRotationDelay(now: now)
+        guard let delay = fileAttempts.nextStallRotationDelay(now: now) else { return nil }
+        guard !isSaturatedWithCancellingZombies else { return nil }
+        return delay
     }
     public func isStalledBackgroundFileRotationDue(now: Date = Date()) -> Bool {
-        session.activationState == .activated && !session.isReachable && fileAttempts.nextStallRotationDelay(now: now) == 0
+        session.activationState == .activated
+            && !session.isReachable
+            && nextStallRotationDelay(now: now) == 0
     }
     @discardableResult
     public func rotateStalledBackgroundFileIfDue(now: Date = Date()) throws -> UUID? {
         guard session.activationState == .activated, !session.isReachable else { return nil }
         let transfers = try refreshOutstanding()
+        guard !isSaturatedWithCancellingZombies(
+            active: submissions.activeOutstandingCount,
+            total: submissions.totalOutstandingCount
+        ) else { return nil }
         var next = fileAttempts
         guard let rotatedChunkID = next.rotateStalledAttempt(now: now) else { return nil }
         try saveAttempts(next, immediate: true)
@@ -715,7 +727,40 @@ private struct FileQueueDiagnostic: Encodable {
     public var outstandingControlBytes: Int { controlSubmissions.outstandingByteCount }
     public var interactiveOutstandingControlCount: Int { interactiveControls.outstandingCount }
     public var canAdmitMoreFiles: Bool {
-        !submissions.isChannelCoolingDown() && session.outstandingFileTransfers.count < submissions.maximumOutstandingCount
+        guard !submissions.isChannelCoolingDown() else { return false }
+        let counts = outstandingFileSlotCounts()
+        return counts.active < submissions.maximumOutstandingCount
+            && counts.total < submissions.maximumTotalOutstandingCount
+    }
+
+    private var hasAnyCancelledAttempt: Bool {
+        fileAttempts.attempts.values.contains { $0.cancellationRequestedAt != nil }
+    }
+
+    private func isSaturatedWithCancellingZombies(active: Int, total: Int) -> Bool {
+        total >= submissions.maximumTotalOutstandingCount && total > active
+    }
+
+    private var isSaturatedWithCancellingZombies: Bool {
+        guard hasAnyCancelledAttempt else { return false }
+        let counts = outstandingFileSlotCounts()
+        return isSaturatedWithCancellingZombies(active: counts.active, total: counts.total)
+    }
+
+    private func outstandingFileSlotCounts() -> (active: Int, total: Int) {
+        let transfers = session.outstandingFileTransfers
+        guard hasAnyCancelledAttempt else {
+            return (transfers.count, transfers.count)
+        }
+        var active = 0
+        for transfer in transfers {
+            let chunkID = (transfer.file.metadata?["chunk_id"] as? String).flatMap(UUID.init(uuidString:))
+            let isCancelling = chunkID.map { fileAttempts.attempts[$0]?.cancellationRequestedAt != nil } ?? false
+            if !isCancelling {
+                active += 1
+            }
+        }
+        return (active, transfers.count)
     }
 
     public func nextRetryDelay(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> TimeInterval? {

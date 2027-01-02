@@ -60,8 +60,15 @@ final class SituationalContextContractTests: XCTestCase, @unchecked Sendable {
                 batteryState: "unplugged",
                 lowPowerMode: false,
                 thermalState: 0,
-                freeStorageBytes: 2_147_483_648
-            )
+                freeStorageBytes: 2_147_483_648,
+                sourceBuild: "199",
+                syncRoute: "backgroundFileFallback",
+                wcReachable: false,
+                outstandingFiles: 2,
+                fallbackStalled: true,
+                hasLocalSync: false
+            ),
+            watchPeerState: "available"
         )
 
         let transport = CaptureTransport(responseJSON: #"{"device_id":"11111111-2222-3333-4444-555555555555","revision":7}"#)
@@ -97,6 +104,26 @@ final class SituationalContextContractTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(watch["pending_bytes"] as? Int64, 24_576)
         XCTAssertEqual(watch["battery_level"] as? Double, 0.16)
         XCTAssertEqual(watch["battery_state"] as? String, "unplugged")
+        XCTAssertEqual(watch["source_build"] as? String, "199")
+        XCTAssertEqual(watch["sync_route"] as? String, "backgroundFileFallback")
+        XCTAssertEqual(watch["wc_reachable"] as? Bool, false)
+        XCTAssertEqual(watch["outstanding_files"] as? Int, 2)
+        XCTAssertEqual(watch["fallback_stalled"] as? Bool, true)
+        XCTAssertEqual(watch["has_local_sync"] as? Bool, false)
+        XCTAssertEqual(json["watch_peer_state"] as? String, "available")
+
+        // Verify legacy persisted snapshot JSON without new optional fields decodes cleanly.
+        let legacyJSON = """
+        {"deviceId":"11111111-2222-3333-4444-555555555555","revision":1,"state":"enabled","observedAt":1700000100,"timezone":"Asia/Shanghai","watch":{"deviceId":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee","sampledAt":1700000095,"activity":"recording","pendingChunkCount":1,"pendingBytes":4096,"batteryState":"unplugged","lowPowerMode":false,"thermalState":0}}
+        """
+        let decodedLegacy = try JSONDecoder().decode(DeviceTelemetrySnapshot.self, from: Data(legacyJSON.utf8))
+        XCTAssertNil(decodedLegacy.watchPeerState)
+        XCTAssertNil(decodedLegacy.watch?.sourceBuild)
+        XCTAssertNil(decodedLegacy.watch?.syncRoute)
+        XCTAssertNil(decodedLegacy.watch?.wcReachable)
+        XCTAssertNil(decodedLegacy.watch?.outstandingFiles)
+        XCTAssertNil(decodedLegacy.watch?.fallbackStalled)
+        XCTAssertNil(decodedLegacy.watch?.hasLocalSync)
 
         let mismatched = CaptureTransport(responseJSON: #"{"device_id":"11111111-2222-3333-4444-555555555555","revision":6}"#)
         do {
