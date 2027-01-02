@@ -684,7 +684,7 @@ class MacAudioTransferRobustnessTests(unittest.TestCase):
         speech_map = {name: sp for name, _, sp in chunks_spec}
 
         class DecoupledBridge:
-            def vad(self, audio_path: str, threshold: float = 0.45, *, analyze_acoustic: bool = True):
+            def vad(self, audio_path: str, threshold: float = 0.45, *, analyze_acoustic: bool = True, **_kwargs):
                 nm = name_by_path[audio_path]
                 vad_order.append((nm, analyze_acoustic))
                 sp = speech_map[nm]

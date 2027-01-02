@@ -37,6 +37,7 @@ from context_store import Conflict, canonical
 from voiceprint_store import VoiceprintStore
 
 AUDIO_RETENTION_PRESET_DAYS: tuple[int, ...] = (7, 30, 90, 365, 0)
+AUDIO_TRIAGE_MODES: tuple[str, ...] = ("off", "observe", "surgical")
 
 # Dual-lane scheduling constants:
 # - Live Lane prioritizes recent speech (<= 10 min old) in chronological order, capped at 60s
@@ -62,6 +63,7 @@ DEFAULT_SPEECH_SETTINGS: dict[str, Any] = {
     "auto_enroll_from_confirm": True,
     "auto_adapt_voiceprints": True,
     "auto_claim_guests": True,
+    "audio_triage_mode": "observe",
 }
 
 
@@ -470,6 +472,19 @@ def init_audio_pipeline_schema(db: sqlite3.Connection) -> None:
             if own_transaction:
                 db.rollback()
             raise
+    if "audio_quality" not in {r[1] for r in db.execute("PRAGMA table_info(audio_chunks)")}:
+        own_transaction = not db.in_transaction
+        if own_transaction:
+            db.execute("BEGIN IMMEDIATE")
+        try:
+            if "audio_quality" not in {r[1] for r in db.execute("PRAGMA table_info(audio_chunks)")}:
+                db.execute("ALTER TABLE audio_chunks ADD COLUMN audio_quality TEXT")
+            if own_transaction:
+                db.commit()
+        except Exception:
+            if own_transaction:
+                db.rollback()
+            raise
     db.execute("CREATE INDEX IF NOT EXISTS idx_audio_chunks_status ON audio_chunks(transcription_status, recorded_at)")
     # Drop legacy full-table indexes that tricked SQLite's planner into scanning all historical 'speech' rows
     # (and using a temp B-tree for acoustic ORDER BY). Partial indexes cover only the ~0-5 pending rows.
@@ -630,6 +645,7 @@ class MacSpeechBridgeClient:
         *,
         analyze_acoustic: bool = True,
         acoustic_engine: str | None = None,
+        source_kind: str | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "audio_path": audio_path,
@@ -638,6 +654,8 @@ class MacSpeechBridgeClient:
         }
         if acoustic_engine:
             payload["acoustic_engine"] = acoustic_engine
+        if source_kind:
+            payload["source_kind"] = source_kind
         return self._call("POST", "/internal/v1/vad", payload, timeout=45.0)
 
     def acoustic(self, audio_path: str, *, engine: str = "auto") -> dict[str, Any]:
@@ -656,6 +674,9 @@ class MacSpeechBridgeClient:
         language_hint: str | None = None,
         extract_speaker_embeddings: bool = True,
         lane: str | None = None,
+        source_kind: str | None = None,
+        ast_music_ratio: float | None = None,
+        audio_triage_mode: str | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "audio_paths": audio_paths,
@@ -666,6 +687,12 @@ class MacSpeechBridgeClient:
         }
         if lane:
             payload["lane"] = lane
+        if source_kind:
+            payload["source_kind"] = source_kind
+        if ast_music_ratio is not None:
+            payload["ast_music_ratio"] = float(ast_music_ratio)
+        if audio_triage_mode:
+            payload["audio_triage_mode"] = audio_triage_mode
         return self._call(
             "POST",
             "/internal/v1/transcribe-window",
@@ -782,6 +809,8 @@ class AudioPipeline:
             settings["custom_hotwords"] = list(DEFAULT_SPEECH_SETTINGS["custom_hotwords"])
         else:
             settings["custom_hotwords"] = [x for x in raw_hw if isinstance(x, str)]
+        if settings.get("audio_triage_mode") not in AUDIO_TRIAGE_MODES:
+            settings["audio_triage_mode"] = DEFAULT_SPEECH_SETTINGS["audio_triage_mode"]
         return settings
 
     def update_settings(self, patch: dict[str, Any]) -> dict[str, Any]:
@@ -851,6 +880,11 @@ class AudioPipeline:
             updates["auto_adapt_voiceprints"] = bool(patch["auto_adapt_voiceprints"])
         if "auto_claim_guests" in patch:
             updates["auto_claim_guests"] = bool(patch["auto_claim_guests"])
+        if "audio_triage_mode" in patch:
+            v = str(patch["audio_triage_mode"] or "").strip().lower()
+            if v not in AUDIO_TRIAGE_MODES:
+                raise ValueError("audio_triage_mode must be one of off, observe, surgical")
+            updates["audio_triage_mode"] = v
 
         if updates:
             with self.store.write():
@@ -1398,7 +1432,7 @@ class AudioPipeline:
                     """
                     UPDATE audio_chunks
                     SET vad_status='pending', transcription_status='pending', acoustic_status='pending',
-                        acoustic_tags=NULL, retry_at=0, window_id=NULL, error=NULL, updated_at=?
+                        acoustic_tags=NULL, audio_quality=NULL, retry_at=0, window_id=NULL, error=NULL, updated_at=?
                     WHERE source_id=?
                     """,
                     (now, clean),
@@ -1515,6 +1549,7 @@ class AudioPipeline:
                     str(fpath),
                     threshold=float(settings.get("vad_threshold", 0.45)),
                     analyze_acoustic=analyze_acoustic,
+                    source_kind=str(row["source_kind"] or "watch"),
                 )
             except urllib.error.HTTPError as exc:
                 detail = self._read_http_error_detail(exc)
@@ -1546,10 +1581,17 @@ class AudioPipeline:
             speech_sec = float(vad_res.get("speech_seconds") or 0.0)
             intervals = vad_res.get("intervals") or []
             actual_dur = float(vad_res.get("duration_sec") or row["duration_sec"])
-            # Fail-open acoustic tagging: persist structured acoustic_tags if returned inline;
-            # otherwise leave acoustic_status='pending' for the decoupled GPU acoustic worker.
+            # Fail-open acoustic tagging: keep `acoustic_tags` strictly pure for AST/SoundAnalysis
+            # so `acoustic_tags IS NOT NULL` watermarks and LIMIT queries never confuse pending chunks.
+            # Physical `audio_quality` triage telemetry is stored in its dedicated orthogonal column.
             acoustic_obj = parse_acoustic_tags_json(vad_res.get("acoustic"))
             acoustic_json = json.dumps(acoustic_obj, ensure_ascii=False) if acoustic_obj else None
+            audio_quality = vad_res.get("audio_quality")
+            audio_quality_json = (
+                json.dumps(audio_quality, ensure_ascii=False)
+                if isinstance(audio_quality, dict) and audio_quality.get("route")
+                else None
+            )
             if acoustic_json is not None:
                 next_acoustic_status = "done"
             elif analyze_acoustic:
@@ -1562,7 +1604,8 @@ class AudioPipeline:
                     """
                     UPDATE audio_chunks
                     SET vad_status=?, speech_seconds=?, vad_intervals=?, duration_sec=?,
-                        acoustic_tags=?, acoustic_status=?, transcription_status=?, retry_at=0, updated_at=?
+                        acoustic_tags=?, acoustic_status=?, audio_quality=?, transcription_status=?,
+                        retry_at=0, updated_at=?
                     WHERE chunk_id=?
                     """,
                     (
@@ -1572,6 +1615,7 @@ class AudioPipeline:
                         actual_dur,
                         acoustic_json,
                         next_acoustic_status,
+                        audio_quality_json,
                         "pending" if has_speech else "silent",
                         now,
                         chunk_id,
@@ -2124,6 +2168,18 @@ class AudioPipeline:
                 )
             return {"window_id": window_id, "source_id": source_id, "lane": lane, "status": next_status, "error": err_msg}
 
+        window_source_kind = str(chunks[0]["source_kind"] or "watch") if chunks else "watch"
+        window_ast_music = max(
+            (
+                float(parsed_ac["music_ratio"])
+                for r in chunks
+                if (parsed_ac := parse_acoustic_tags_json(r["acoustic_tags"]))
+                and parsed_ac.get("music_ratio") is not None
+            ),
+            default=None,
+        )
+        triage_mode = str(settings.get("audio_triage_mode") or DEFAULT_SPEECH_SETTINGS["audio_triage_mode"])
+
         try:
             resp = speech_bridge.transcribe_window(
                 audio_paths,
@@ -2131,6 +2187,9 @@ class AudioPipeline:
                 language_hint=settings.get("language_hint"),
                 extract_speaker_embeddings=True,
                 lane=lane,
+                source_kind=window_source_kind,
+                ast_music_ratio=window_ast_music,
+                audio_triage_mode=triage_mode,
             )
         except urllib.error.HTTPError as exc:
             code = int(exc.code)
